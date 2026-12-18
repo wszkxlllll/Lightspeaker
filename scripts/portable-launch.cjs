@@ -304,7 +304,7 @@ function openIsolatedManage(url) {
   }
   const profile = path.join(runDirectory, "manage-profile");
   fs.mkdirSync(profile, { recursive: true });
-  const child = spawn(edge, ["--new-window", "--no-first-run", "--no-default-browser-check", "--remote-debugging-port=0", `--user-data-dir=${profile}`, url], { detached: true, stdio: "ignore", windowsHide: true });
+  const child = spawn(edge, ["--new-window", "--no-first-run", "--no-default-browser-check", "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0", `--user-data-dir=${profile}`, url], { detached: true, stdio: "ignore", windowsHide: true });
   child.unref();
   if (Number.isInteger(child.pid)) fs.writeFileSync(browserPidPath, JSON.stringify({ pid: child.pid, profile: path.resolve(profile), startedAt: new Date().toISOString() }, null, 2), "utf8");
   console.log(`已用隔离 Edge 配置打开电脑管理页（不使用默认浏览器用户资料）：${url}`);
