@@ -364,6 +364,131 @@ test("Host-shaped intent, receipt, and verification hooks use one durable operat
   }
 });
 
+test("formal nested verifier operation completes the matching business item and survives restart", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "lightspeaker-task-nested-verification-"));
+  const port = createTaskPort({ config: { dataDir: directory, allowCommit: true } });
+  try {
+    const created = await port.create({ text: "send one nested operation", pairingId: "pair-nested", scope: commitScope });
+    await port.requestApproval(created.taskId, { approvalId: "approval-nested", operationId: "operation-nested", summary: "send" });
+    assert.equal((await port.command({
+      type: "approve",
+      taskId: created.taskId,
+      commandId: "approve-nested",
+      pairingId: "pair-nested",
+      approvalId: "approval-nested",
+    })).accepted, true);
+    assert.equal((await port.recordIntent(created.taskId, {
+      taskId: created.taskId,
+      operationId: "operation-nested",
+      approvalId: "approval-nested",
+      effect: "commit",
+    })).accepted, true);
+    await port.recordDispatch({ taskId: created.taskId, operationId: "operation-nested", attempt: 1 });
+    await port.recordReceipt({ taskId: created.taskId, operationId: "operation-nested", attempt: 1, outcome: "accepted" });
+
+    await port.recordVerification(created.taskId, {
+      proposal: {
+        taskId: created.taskId,
+        revision: created.revision,
+        generation: created.controlGeneration,
+        ownerPairingId: "pair-nested",
+        action: { steps: [{ id: "send", operationId: "operation-nested", effect: "commit" }] },
+      },
+      verification: {
+        status: "confirmed",
+        result: {
+          operationId: "operation-nested",
+          status: "verified",
+          summary: "business result confirmed",
+        },
+      },
+    });
+    const completed = await port.view(created.taskId, "pair-nested");
+    assert.equal(completed?.status, "succeeded");
+    assert.equal(completed?.lastResult?.operationId, "operation-nested");
+    assert.equal(completed?.lastResult?.text, "business result confirmed");
+    port.close();
+
+    const reopened = createTaskPort({ config: { dataDir: directory } });
+    try {
+      const persisted = await reopened.view(created.taskId, "pair-nested");
+      assert.equal(persisted?.status, "succeeded");
+      assert.equal(persisted?.lastResult?.operationId, "operation-nested");
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    port.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("nested verifier operation conflicts and owner mismatches are rejected explicitly", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "lightspeaker-task-verification-binding-"));
+  const port = createTaskPort({ config: { dataDir: directory, allowCommit: true } });
+  try {
+    const created = await port.create({ text: "verify one bound operation", pairingId: "pair-binding", scope: commitScope });
+    await port.requestApproval(created.taskId, { approvalId: "approval-binding", operationId: "operation-binding", summary: "send" });
+    await port.command({ type: "approve", taskId: created.taskId, commandId: "approve-binding", pairingId: "pair-binding", approvalId: "approval-binding" });
+    await port.recordIntent(created.taskId, { operationId: "operation-binding", approvalId: "approval-binding", effect: "commit" });
+    await port.recordDispatch({ taskId: created.taskId, operationId: "operation-binding", attempt: 1 });
+    await port.recordReceipt({ taskId: created.taskId, operationId: "operation-binding", attempt: 1, outcome: "accepted" });
+
+    await assert.rejects(
+      () => port.recordVerification(created.taskId, {
+        proposal: { action: { steps: [{ operationId: "operation-binding" }] } },
+        verification: { status: "confirmed", result: { operationId: "operation-other" } },
+      }),
+      /TASK_VERIFICATION_OPERATION_CONFLICT/u,
+    );
+    await assert.rejects(
+      () => port.recordVerification(created.taskId, {
+        proposal: { ownerPairingId: "pair-other", action: { steps: [{ operationId: "operation-binding" }] } },
+        verification: { status: "confirmed", result: { operationId: "operation-binding" } },
+      }),
+      /TASK_VERIFICATION_OWNER_MISMATCH/u,
+    );
+    const unchanged = await port.view(created.taskId, "pair-binding");
+    assert.equal(unchanged?.status, "active");
+    assert.equal(unchanged?.lastResult, undefined);
+  } finally {
+    port.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("nested verifier uncertainty becomes durable waiting_verification instead of a false success", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "lightspeaker-task-nested-unknown-"));
+  const port = createTaskPort({ config: { dataDir: directory, allowCommit: true } });
+  try {
+    const created = await port.create({ text: "send and check later", pairingId: "pair-unknown", scope: commitScope });
+    await port.requestApproval(created.taskId, { approvalId: "approval-unknown", operationId: "operation-unknown", summary: "send" });
+    await port.command({ type: "approve", taskId: created.taskId, commandId: "approve-unknown", pairingId: "pair-unknown", approvalId: "approval-unknown" });
+    await port.recordIntent(created.taskId, { operationId: "operation-unknown", approvalId: "approval-unknown", effect: "commit" });
+    await port.recordDispatch({ taskId: created.taskId, operationId: "operation-unknown", attempt: 1 });
+    await port.recordReceipt({ taskId: created.taskId, operationId: "operation-unknown", attempt: 1, outcome: "accepted" });
+    await port.recordVerification(created.taskId, {
+      proposal: { action: { steps: [{ operationId: "operation-unknown" }] } },
+      verification: { status: "unconfirmed", result: { operationId: "operation-unknown", summary: "mailbox not available" } },
+    });
+    const waiting = await port.view(created.taskId, "pair-unknown");
+    assert.equal(waiting?.status, "waiting_verification");
+
+    port.close();
+    const reopened = createTaskPort({ config: { dataDir: directory } });
+    try {
+      const persisted = await reopened.view(created.taskId, "pair-unknown");
+      assert.equal(persisted?.status, "waiting_verification");
+      assert.equal(persisted?.facts?.some((fact) => fact.key === "execution"), false);
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    port.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test("finish hook does not trust a model-only success without a persisted read fact", async () => {
   const directory = mkdtempSync(join(tmpdir(), "lightspeaker-task-finish-fact-"));
   const port = createTaskPort({ config: { dataDir: directory } });

@@ -265,14 +265,28 @@ export function createTaskPort(context: TaskPortContext = {}) {
       const record = objectRecord(value);
       const proposal = objectRecord(record.proposal);
       const verification = objectRecord(record.verification ?? value);
-      const operationId = stringValue(proposal.operationId) || stringValue(verification.operationId);
-      if (!operationId) return;
       const state = store.getTaskState(asTaskId(taskId));
-      const operation = state?.operations[operationId];
-      if (!operation || ["verified", "mismatch", "rejected", "cancelled", "not_dispatched"].includes(operation.status)) return;
+      if (!state) throw new Error("TASK_VERIFICATION_UNKNOWN_TASK");
+      assertVerificationBinding(taskId, state, record, proposal, verification);
+      const operationId = resolveVerificationOperationId(record, proposal, verification);
+      const operation = state.operations[operationId];
+      if (!operation) throw new Error(`TASK_VERIFICATION_UNKNOWN_OPERATION:${operationId}`);
+      if (operation.taskId !== state.taskId) throw new Error(`TASK_VERIFICATION_OPERATION_TASK_MISMATCH:${operationId}`);
+      if (operation.revision !== state.revision || operation.controlGeneration !== state.controlGeneration) {
+        throw new Error(`TASK_VERIFICATION_STALE_OPERATION:${operationId}`);
+      }
+      if (!["dispatched", "unknown"].includes(operation.status)) {
+        throw new Error(`TASK_VERIFICATION_OPERATION_NOT_PENDING:${operationId}:${operation.status}`);
+      }
       const status = stringValue(verification.status);
-      const result = status === "confirmed" || status === "verified" ? "verified" : "unknown";
-      store.recordVerification({ taskId: asTaskId(taskId), operationId: asOperationId(operationId), result, details: redactExecutionFact(value) });
+      const verificationResult = objectRecord(verification.result);
+      const resultStatus = status || stringValue(verificationResult.status) || stringValue(record.status);
+      const result = resultStatus === "confirmed" || resultStatus === "verified"
+        ? "verified"
+        : resultStatus === "mismatch" || resultStatus === "failed"
+          ? "mismatch"
+          : "unknown";
+      store.recordVerification({ taskId: asTaskId(taskId), operationId: asOperationId(operationId), result, details: redactExecutionFact(value, operationId) });
     },
 
     async finishTask(input: {
@@ -592,7 +606,7 @@ function numberValue(value: unknown): number | undefined {
   return typeof value === "number" && Number.isSafeInteger(value) ? value : undefined;
 }
 
-function redactExecutionFact(result: unknown): Record<string, unknown> {
+function redactExecutionFact(result: unknown, operationIdOverride?: string): Record<string, unknown> {
   const record = result && typeof result === "object" ? (result as Record<string, unknown>) : {};
   const proposal = record.proposal && typeof record.proposal === "object" ? (record.proposal as Record<string, unknown>) : {};
   const execution = record.result && typeof record.result === "object" ? (record.result as Record<string, unknown>) : {};
@@ -604,13 +618,102 @@ function redactExecutionFact(result: unknown): Record<string, unknown> {
       ? stringValue((verificationResult as Record<string, unknown>).summary) || stringValue((verificationResult as Record<string, unknown>).text)
       : "";
   return {
-    operationId: typeof proposal.operationId === "string" ? proposal.operationId : undefined,
+    operationId: operationIdOverride || (typeof proposal.operationId === "string" ? proposal.operationId : undefined),
     executionStatus: typeof execution.status === "string" ? execution.status : undefined,
     verificationStatus: typeof verification.status === "string" ? verification.status : undefined,
     ...(verificationText ? { verificationSummary: verificationText.slice(0, 1_000) } : {}),
     reason: typeof execution.reason === "string" ? execution.reason : undefined,
     recordedAt: Date.now(),
   };
+}
+
+type VerificationCandidate = { value: string; path: string };
+
+function resolveVerificationOperationId(
+  record: Record<string, unknown>,
+  proposal: Record<string, unknown>,
+  verification: Record<string, unknown>,
+): string {
+  const candidates: VerificationCandidate[] = [];
+  const add = (path: string, value: unknown) => {
+    const operationId = stringValue(value);
+    if (operationId) candidates.push({ value: operationId, path });
+  };
+
+  add("operationId", record.operationId);
+  add("proposal.operationId", proposal.operationId);
+  const action = objectRecord(proposal.action);
+  add("proposal.action.operationId", action.operationId);
+  add("verification.operationId", verification.operationId);
+  const verificationResult = objectRecord(verification.result);
+  add("verification.result.operationId", verificationResult.operationId);
+  add("result.operationId", objectRecord(record.result).operationId);
+
+  const steps = action.steps;
+  if (Array.isArray(steps)) {
+    const stepCandidates: VerificationCandidate[] = [];
+    steps.forEach((step, index) => {
+      const stepRecord = objectRecord(step);
+      const operationId = stringValue(stepRecord.operationId);
+      if (operationId) stepCandidates.push({ value: operationId, path: `proposal.action.steps[${index}].operationId` });
+    });
+    if (stepCandidates.length > 0) {
+      if (steps.length !== 1) {
+        throw new Error("TASK_VERIFICATION_OPERATION_AMBIGUOUS:proposal.action.steps must contain exactly one step");
+      }
+      candidates.push(...stepCandidates);
+    }
+  }
+
+  const unique = new Map<string, VerificationCandidate[]>();
+  for (const candidate of candidates) {
+    const same = unique.get(candidate.value) ?? [];
+    same.push(candidate);
+    unique.set(candidate.value, same);
+  }
+  if (unique.size === 0) throw new Error("TASK_VERIFICATION_OPERATION_REQUIRED");
+  if (unique.size > 1) {
+    const details = [...unique.entries()].map(([value, entries]) => `${entries[0].path}=${value}`).join(",");
+    throw new Error(`TASK_VERIFICATION_OPERATION_CONFLICT:${details}`);
+  }
+  return [...unique.keys()][0];
+}
+
+function assertVerificationBinding(
+  taskId: string,
+  state: TaskState,
+  record: Record<string, unknown>,
+  proposal: Record<string, unknown>,
+  verification: Record<string, unknown>,
+): void {
+  const bindings: Array<{ path: string; value: Record<string, unknown> }> = [
+    { path: "payload", value: record },
+    { path: "proposal", value: proposal },
+    { path: "verification", value: verification },
+    { path: "proposal.action", value: objectRecord(proposal.action) },
+    { path: "verification.result", value: objectRecord(verification.result) },
+    { path: "result", value: objectRecord(record.result) },
+  ];
+  for (const binding of bindings) {
+    const suppliedTaskId = stringValue(binding.value.taskId);
+    if (suppliedTaskId && suppliedTaskId !== taskId) {
+      throw new Error(`TASK_VERIFICATION_TASK_MISMATCH:${binding.path}`);
+    }
+    for (const key of ["pairingId", "ownerPairingId"] as const) {
+      const suppliedOwner = stringValue(binding.value[key]);
+      if (suppliedOwner && suppliedOwner !== state.ownerPairingId) {
+        throw new Error(`TASK_VERIFICATION_OWNER_MISMATCH:${binding.path}.${key}`);
+      }
+    }
+    const suppliedRevision = numberValue(binding.value.revision);
+    if (suppliedRevision !== undefined && suppliedRevision !== state.revision) {
+      throw new Error(`TASK_VERIFICATION_REVISION_MISMATCH:${binding.path}`);
+    }
+    const suppliedGeneration = numberValue(binding.value.controlGeneration ?? binding.value.generation);
+    if (suppliedGeneration !== undefined && suppliedGeneration !== state.controlGeneration) {
+      throw new Error(`TASK_VERIFICATION_GENERATION_MISMATCH:${binding.path}`);
+    }
+  }
 }
 
 function redactVerificationDetails(value: unknown): unknown {
