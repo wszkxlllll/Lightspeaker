@@ -1,11 +1,14 @@
 [CmdletBinding()]
 param(
-  [ValidateSet('start', 'reset', 'restart', 'stop', 'health')]
+  [ValidateSet('start', 'reset', 'restart', 'stop', 'health', 'smart-start', 'smart-reset')]
   [string] $Command = 'start',
   [string] $HostRoot,
   [string] $LabRoot = 'E:\Lightspeaker-Acceptance-20261219\mail-lab',
   [string] $NodePath,
   [string] $JavaPath,
+  [string] $EnvFile,
+  [switch] $RequireVoice,
+  [switch] $NoOpen,
   [int] $HostPort = 14890,
   [int] $SmtpPort = 15125,
   [int] $ImapPort = 15143,
@@ -76,10 +79,15 @@ function Ensure-Password {
 $node = Resolve-Node
 $orchestrator = Join-Path $packageRoot 'e2e\mail-lab\portable-drill.mjs'
 if (-not (Test-Path -LiteralPath $orchestrator -PathType Leaf)) { throw "Missing portable drill entry: $orchestrator" }
-if ($Command -in @('start', 'reset', 'restart')) {
+if ($Command -in @('start', 'reset', 'restart', 'smart-start', 'smart-reset')) {
   Ensure-Password
   $java = Resolve-Java
   $env:MAIL_LAB_JAVA = $java
+}
+if ($Command -in @('smart-start', 'smart-reset')) {
+  if (-not $EnvFile) { $EnvFile = Read-Host 'Authorized external .env path for the selected model and optional voice (no contents are copied)' }
+  if ([string]::IsNullOrWhiteSpace($EnvFile) -or -not (Test-Path -LiteralPath $EnvFile -PathType Leaf)) { throw 'Smart drill requires an existing external .env path.' }
+  $env:LIGHTSPEAKER_ENV_FILE = (Resolve-Path -LiteralPath $EnvFile).Path
 }
 $env:MAIL_LAB_ROOT = (Resolve-Path -LiteralPath $LabRoot).Path
 $env:LIGHTSPEAKER_PORTABLE_ROOT = (Resolve-Path -LiteralPath $HostRoot).Path
@@ -88,7 +96,11 @@ $env:LIGHTSPEAKER_DRILL_HOST_PORT = [string]$HostPort
 $env:MAIL_LAB_SMTP_PORT = [string]$SmtpPort
 $env:MAIL_LAB_IMAP_PORT = [string]$ImapPort
 $env:MAIL_LAB_HTTP_PORT = [string]$HttpPort
-$arguments = @($orchestrator, $Command, '--host-root', $HostRoot, '--lab-root', $LabRoot, '--node', $node, '--host-port', $HostPort, '--smtp-port', $SmtpPort, '--imap-port', $ImapPort, '--http-port', $HttpPort)
+$orchestratorCommand = if ($Command -eq 'smart-start') { 'smart-start' } elseif ($Command -eq 'smart-reset') { 'smart-reset' } else { $Command }
+$arguments = @($orchestrator, $orchestratorCommand, '--host-root', $HostRoot, '--lab-root', $LabRoot, '--node', $node, '--host-port', $HostPort, '--smtp-port', $SmtpPort, '--imap-port', $ImapPort, '--http-port', $HttpPort)
 if ($env:MAIL_LAB_JAVA) { $arguments += @('--java', $env:MAIL_LAB_JAVA) }
+if ($EnvFile) { $arguments += @('--env-file', $EnvFile, '--mode', 'smart') }
+if ($RequireVoice) { $arguments += '--require-voice' }
+if ($NoOpen) { $arguments += '--no-open' }
 & $node @arguments
 exit $LASTEXITCODE

@@ -24,12 +24,12 @@ main().catch((error) => {
 
 async function main() {
   const config = loadConfig();
-  if (command === "start") {
+  if (command === "start" || command === "smart-start") {
     await startRound(config);
     await waitForStopSignal(config);
     return;
   }
-  if (command === "reset" || command === "restart") {
+  if (command === "reset" || command === "restart" || command === "smart-reset") {
     await stopRound(config);
     await resetMailState(config);
     await startRound(config);
@@ -53,6 +53,9 @@ function loadConfig() {
   const labRoot = path.resolve(String(args["lab-root"] ?? process.env.MAIL_LAB_ROOT ?? "E:\\Lightspeaker-Acceptance-20261219\\mail-lab"));
   const node = path.resolve(String(args.node ?? process.env.MAIL_LAB_NODE ?? process.execPath));
   const java = String(args.java ?? process.env.MAIL_LAB_JAVA ?? "java");
+  const intelligent = args.mode === "smart" || args.mode === "intelligent" || command === "smart-start" || command === "smart-reset";
+  const envProfile = intelligent ? inspectModelEnv(args["env-file"] ?? process.env.LIGHTSPEAKER_ENV_FILE, args["require-voice"] === true) : { model: undefined, voiceConfigured: false, envFile: undefined };
+  const openManage = args["no-open"] !== true;
   const hostPort = numberArg(args["host-port"], process.env.LIGHTSPEAKER_DRILL_HOST_PORT, 14890);
   const smtpPort = numberArg(args["smtp-port"], process.env.MAIL_LAB_SMTP_PORT, 15125);
   const imapPort = numberArg(args["imap-port"], process.env.MAIL_LAB_IMAP_PORT, 15143);
@@ -78,10 +81,35 @@ function loadConfig() {
     httpPort,
     runRoot,
     metadata: path.join(runRoot, "round.json"),
+    history: path.join(runRoot, "round-history.jsonl"),
     hostData: path.join(runRoot, "data"),
     hostLog: path.join(runRoot, "host.stderr.log"),
     mailLog: path.join(runRoot, "mail.stdout.log"),
+    intelligent,
+    envFile: envProfile.envFile,
+    model: envProfile.model,
+    voiceConfigured: envProfile.voiceConfigured,
+    openManage,
   };
+}
+
+function inspectModelEnv(value, requireVoice) {
+  if (!value) throw new Error("Smart mail drill requires --env-file pointing to an authorized external model/voice environment file");
+  const envFile = path.resolve(String(value));
+  if (!existsSync(envFile)) throw new Error(`Smart mail drill env file was not found: ${envFile}`);
+  const selected = {};
+  const text = readFileSync(envFile, "utf8");
+  for (const line of text.split(/\r?\n/u)) {
+    const match = /^\s*([A-Z][A-Z0-9_]*)\s*=\s*(.*?)\s*$/u.exec(line);
+    if (!match) continue;
+    const key = match[1];
+    if (["OPENAI_API_KEY", "OPENAI_BASE_URL", "LIGHTSPEAKER_MODEL", "DASHSCOPE_API_KEY", "DASHSCOPE_WORKSPACE_ID", "DASHSCOPE_REALTIME_ASR_ENDPOINT"].includes(key)) selected[key] = match[2].trim().replace(/^(['"])(.*)\1$/u, "$2");
+    if (["MAIL_LAB_PASSWORD", "LIGHTSPEAKER_MAIL_PASSWORD", "LIGHTSPEAKER_MAIL_IMAP_PORT", "LIGHTSPEAKER_MAIL_IMAP_HOST", "LIGHTSPEAKER_MAIL_ACCOUNTS", "LIGHTSPEAKER_ALLOW_COMMIT", "LIGHTSPEAKER_BROWSER_URL", "LIGHTSPEAKER_APPROVED_ORIGINS"].includes(key)) throw new Error(`Smart mail drill env file must not contain ${key}; mail and drill scope are injected by this selected loopback round`);
+  }
+  if (!selected.OPENAI_API_KEY) throw new Error("Smart mail drill env file must define OPENAI_API_KEY; no model credential was exposed or copied");
+  const voiceConfigured = Boolean(selected.DASHSCOPE_API_KEY && (selected.DASHSCOPE_REALTIME_ASR_ENDPOINT || selected.DASHSCOPE_WORKSPACE_ID));
+  if (requireVoice && !voiceConfigured) throw new Error("Smart mail drill requested voice, but DASHSCOPE_API_KEY plus workspace or realtime endpoint is missing");
+  return { envFile, model: selected.LIGHTSPEAKER_MODEL || "gpt-6.1-terra", voiceConfigured };
 }
 
 async function startRound(config) {
@@ -109,12 +137,15 @@ async function startRound(config) {
   let hostChild;
   try {
     await waitForMail(config, mailChild);
-    hostChild = spawn(config.node, hostArgs(config, roundData), { cwd: config.hostRoot, env, windowsHide: true, stdio: ["ignore", "ignore", "pipe"] });
+    hostChild = spawn(config.node, hostArgs(config, roundData), { cwd: config.hostRoot, env, windowsHide: true, stdio: ["ignore", config.intelligent ? "pipe" : "ignore", "pipe"] });
     pipeToLog(hostChild, config.hostLog, true);
-    const metadata = { schemaVersion: 1, roundId, hostPid: hostChild.pid, mailPid: mailChild.pid, hostPort: config.hostPort, mailPorts: { smtp: config.smtpPort, imap: config.imapPort, http: config.httpPort }, hostRoot: config.hostRoot, labRoot: config.labRoot, dataDir: roundData, startedAt: new Date().toISOString() };
+    const hostOutput = [];
+    if (config.intelligent) hostChild.stdout.on("data", (chunk) => { hostOutput.push(chunk.toString("utf8")); if (hostOutput.join("").length > 20_000) hostOutput.splice(0, hostOutput.length - 1); });
+    const metadata = { schemaVersion: 1, roundId, mode: config.intelligent ? "smart" : "offline", model: config.model, voiceConfigured: config.voiceConfigured, hostPid: hostChild.pid, mailPid: mailChild.pid, hostPort: config.hostPort, mailPorts: { smtp: config.smtpPort, imap: config.imapPort, http: config.httpPort }, hostRoot: config.hostRoot, labRoot: config.labRoot, dataDir: roundData, startedAt: new Date().toISOString() };
     writeFileSync(config.metadata, JSON.stringify(metadata, null, 2) + "\n", "utf8");
+    writeFileSync(config.history, JSON.stringify({ ...metadata, hostPid: undefined, mailPid: undefined }) + "\n", { encoding: "utf8", flag: "a" });
     await waitForHost(config, hostChild);
-    console.log(JSON.stringify({ ok: true, roundId, host: `http://127.0.0.1:${config.hostPort}/`, roundcube: `http://127.0.0.1:${config.httpPort}/`, smtp: `127.0.0.1:${config.smtpPort}`, imap: `127.0.0.1:${config.imapPort}`, mailboxVerification: true, modelConfigured: false, loopbackOnly: true }, null, 2));
+    console.log(JSON.stringify({ ok: true, mode: config.intelligent ? "smart" : "offline", roundId, host: `http://127.0.0.1:${config.hostPort}/`, manage: `http://127.0.0.1:${config.hostPort}/manage`, phone: `http://127.0.0.1:${config.hostPort}/phone`, pairingUrl: parsePairingUrl(hostOutput.join("")), roundcube: `http://127.0.0.1:${config.httpPort}/`, smtp: `127.0.0.1:${config.smtpPort}`, imap: `127.0.0.1:${config.imapPort}`, mailboxVerification: true, modelConfigured: config.intelligent, model: config.model, voiceConfigured: config.voiceConfigured, visibleBrowser: config.intelligent, commitScope: config.intelligent ? "loopback Roundcube origin only; Review/Execution/Verifier gates remain active" : "disabled", loopbackOnly: true }, null, 2));
     watchChild(hostChild, config, "host", roundId);
     watchChild(mailChild, config, "mail", roundId);
   } catch (error) {
@@ -130,7 +161,10 @@ function mailArgs(config) {
 }
 
 function hostArgs(config, dataDir) {
-  return [config.hostRunner, config.hostEntry, "--host", "127.0.0.1", "--port", String(config.hostPort), "--data-dir", dataDir, "--browser-url", "about:blank", "--no-open", "--max-turns", "8"];
+  const values = [config.hostRunner, config.hostEntry, "--host", "127.0.0.1", "--port", String(config.hostPort), "--data-dir", dataDir, "--max-turns", config.intelligent ? "40" : "8"];
+  if (config.intelligent) values.push("--env-file", config.envFile, "--model", config.model, "--model-usage-file", path.join(config.runRoot, "model-usage.jsonl"), "--agent-trace-file", path.join(config.runRoot, "agent-trace.jsonl"), "--browser-url", `http://127.0.0.1:${config.httpPort}/`, "--approved-origin", `http://127.0.0.1:${config.httpPort}`, "--visible", config.openManage ? "--open" : "--no-open", "--allow-commit", "--allow-sensitive-fields");
+  else values.push("--browser-url", "about:blank", "--no-open");
+  return values;
 }
 
 function safeChildEnv(config, password) {
@@ -150,6 +184,7 @@ function safeChildEnv(config, password) {
   env.LIGHTSPEAKER_MAIL_PASSWORD = password;
   env.LIGHTSPEAKER_MAIL_CHANNEL = "greenmail";
   env.LIGHTSPEAKER_MAIL_ACCOUNTS = "sender@exhibit.test,lin@exhibit.test,chen@exhibit.test";
+  if (config.intelligent) env.LIGHTSPEAKER_ALLOW_SENSITIVE_FIELDS = "true";
   return env;
 }
 
@@ -171,7 +206,7 @@ async function waitForHost(config, child) {
     try {
       const response = await fetch(`http://127.0.0.1:${config.hostPort}/api/health`);
       const body = await response.json();
-      if (response.ok && body.ok === true && body.capabilities?.mailboxVerification === true) return body;
+      if (response.ok && body.ok === true && body.capabilities?.mailboxVerification === true && (!config.intelligent || body.capabilities?.modelConfigured === true)) return body;
     } catch {}
     await sleep(250);
   }
@@ -186,7 +221,7 @@ async function health(config) {
     try {
       const response = await fetch(`http://127.0.0.1:${config.hostPort}/api/health`);
       const body = await response.json();
-      host = { ok: response.ok && body.ok === true && body.capabilities?.mailboxVerification === true, running: true, mailboxVerification: Boolean(body.capabilities?.mailboxVerification), modelConfigured: Boolean(body.capabilities?.modelConfigured) };
+      host = { ok: response.ok && body.ok === true && body.capabilities?.mailboxVerification === true && (!config.intelligent || body.capabilities?.modelConfigured === true), running: true, mailboxVerification: Boolean(body.capabilities?.mailboxVerification), modelConfigured: Boolean(body.capabilities?.modelConfigured) };
     } catch {}
   }
   return { ok: mail.ok && host.ok, loopbackOnly: true, host, mail: { ok: mail.ok, running: mail.running, endpoints: { roundcube: `http://127.0.0.1:${config.httpPort}/`, smtp: `127.0.0.1:${config.smtpPort}`, imap: `127.0.0.1:${config.imapPort}` } }, roundId: metadata?.roundId ?? null };
@@ -259,6 +294,7 @@ function pipeToLog(child, file, stderrOnly = false) {
 
 function readMetadata(config) { try { return JSON.parse(readFileSync(config.metadata, "utf8")); } catch { return undefined; } }
 function safeJson(file) { try { return JSON.parse(readFileSync(file, "utf8")); } catch { return undefined; } }
+function parsePairingUrl(text) { return text.match(/Phone pairing:\s*(\S+)/u)?.[1] ?? null; }
 function processAlive(pid) { if (!Number.isSafeInteger(pid) || pid <= 0) return false; try { process.kill(pid, 0); return true; } catch { return false; } }
 function processInfo(pid) {
   const result = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `Get-CimInstance Win32_Process -Filter \"ProcessId=${Number(pid)}\" | Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress`], { encoding: "utf8", windowsHide: true });

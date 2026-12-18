@@ -54,6 +54,7 @@ if (Test-Path -LiteralPath $phoneAccessSource) {
 $mailPortableFiles = @(
   'e2e/mail-lab/mail-lab.mjs',
   'e2e/mail-lab/portable-drill.mjs',
+  'e2e/mail-lab/browser-login-probe.mjs',
   'e2e/mail-lab/README.md',
   'scripts/mail-lab/PORTABLE-CONTENTS.txt',
   'scripts/mail-lab/mail-lab.ps1',
@@ -70,6 +71,10 @@ $mailPortableFiles = @(
   'scripts/mail-lab/drill-restart.cmd',
   'scripts/mail-lab/drill-stop.cmd',
   'scripts/mail-lab/drill-health.cmd',
+  'scripts/mail-lab/smart-start.cmd',
+  'scripts/mail-lab/smart-reset.cmd',
+  'scripts/mail-lab/smart-stop.cmd',
+  'scripts/mail-lab/smart-health.cmd',
   'scripts/mail-lab/README.md'
 )
 foreach ($relative in $mailPortableFiles) {

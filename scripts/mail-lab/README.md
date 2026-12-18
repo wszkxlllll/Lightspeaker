@@ -116,3 +116,30 @@ MAIL_LAB_SMTP_PORT=15225
 ```
 
 `drill-health.cmd` 同时检查 Host 与邮件服务；`drill-stop.cmd` 只停止本演练在 metadata 中登记且能核对归属的进程。便携包要复制的入口清单见 `PORTABLE-CONTENTS.txt`。第三方资产仍通过 `LabRoot` 指向 E 盘独立目录，不打进便携包。
+
+## 智能体邮箱演练（显式选择）
+
+需要真实模型和可见隔离 Edge 时，使用 `smart-start.cmd`，不要把个人 Host 的 `start.cmd` 当成演练入口：
+
+```powershell
+& .\scripts\mail-lab\smart-start.cmd `
+  -HostRoot 'E:\Lightspeaker-Acceptance-20261219\portable-mail-test' `
+  -LabRoot 'E:\Lightspeaker-Acceptance-20261219\portable-mail-test\mail-lab' `
+  -EnvFile '<authorized external .env path>' `
+  -HostPort 15990 -SmtpPort 15725 -ImapPort 15743 -HttpPort 15780
+```
+
+它只在本次显式选择后读取 `.env` 中的 `OPENAI_API_KEY`、`OPENAI_BASE_URL`、`LIGHTSPEAKER_MODEL` 以及可选的 `DASHSCOPE_*` 语音字段；不会复制文件内容或写入产品配置。邮箱临时密码只询问一次，并与 Host reader 同进程传递。缺少模型凭据会在启动前明确报错；缺少语音字段只报告语音不可用，使用 `-RequireVoice` 时才阻止启动。
+
+智能模式的 Host 只批准当前 Roundcube loopback origin，启动 `--visible --allow-commit --allow-sensitive-fields`，但每个受审写入仍须经过 Review、Execution 最终复查和独立邮箱查账；它不会自动提交任务、发送或批准。启动输出会给出 `/manage`、`/phone`、Roundcube 和一次性配对 URL。用户应手动登录 Roundcube 一次；可见浏览器在用户通过 `/manage` 配对并提交明确任务后打开当前 Roundcube 页面。
+
+智能模式不会把模型 key、邮箱密码或配对 URL 写入日志；`smart-health.cmd` 只输出 `modelConfigured`、`mailboxVerification`、端点和轮次 ID。离线 `drill-start.cmd` 仍保留，默认不读模型、不允许 commit。
+
+如需只验证真实 Chromium 是否打开了当前 Roundcube 登录初态，可在智能演练运行期间执行：
+
+```powershell
+$env:MAIL_WEB_ORIGIN = 'http://127.0.0.1:15780/'
+& .\e2e\mail-lab\browser-login-probe.mjs $env:MAIL_WEB_ORIGIN --visible
+```
+
+该探针只观察登录控件和页面标题，不填账号、不改值、不发送、不批准；正式智能演练仍由用户手动登录并提交明确任务。

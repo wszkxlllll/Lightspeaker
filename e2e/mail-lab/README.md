@@ -109,3 +109,7 @@ Host 的正式写入仍须由 Review/Execution 产生一次性决定，投递后
 `portable-drill.mjs` 由 `scripts/mail-lab/drill-*.cmd` 调用。它在同一 orchestrator 中启动本地 Roundcube/GreenMail 与便携包内的 `scripts/run-host.cjs`，把临时密码只放入两个子进程的环境；不传入命令行、不写入 round metadata、不复制个人 `.env`。Host 使用独立端口、独立 data 目录、`about:blank` 和无模型配置，个人 Host 的 `config/user.json` 不参与。
 
 演练开始时会输出 Host 与 Roundcube 地址，并把 Host health 中的 `mailboxVerification` 作为启动条件。操作者仍需手动登录合成 Roundcube；脚本不替用户填任务、修改字段、发送邮件或批准。`reset` 会换用新的 Host data 目录并重新创建空的 GreenMail/Roundcube 轮次，随后应重新调用 Host-owned `captureMailboxBaseline`。
+
+智能入口是同一 orchestrator 的显式 `smart-start`/`smart-reset` 命令。它要求调用方给出外部 `.env` 路径，校验 `OPENAI_API_KEY`，从同一文件读取模型和可选 `DASHSCOPE_*` 语音字段，并把 `--env-file` 交给正式 Host。Host 以可见模式打开当前 Roundcube loopback origin，启用隔离范围的受审 commit 和敏感登录字段；个人 Host 的默认配置、外部来源和任意导航不被扩大。没有实际用户任务和登录时，智能入口只报告已配置，不宣称模型已完成邮箱操作。
+
+`browser-login-probe.mjs <Roundcube URL> --visible` 是独立的只读页面探针：它通过现有 `BrowserExecutionPort` 打开真实 Chromium，确认 Roundcube 登录控件可见，但绝不填账号或改动页面。正式智能演练的登录和任务仍由操作者完成。
