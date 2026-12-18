@@ -101,6 +101,8 @@ export interface ReviewContext {
   task: TaskView;
   proposal: Extract<AgentProposal, { kind: "act" }>;
   observation?: unknown;
+  /** The active Host turn signal; live evidence must be cancellable by pause/revise/cancel. */
+  signal?: AbortSignal;
 }
 
 export type ReviewDecision =

@@ -457,7 +457,12 @@ function parseHeaders(text: string): Map<string, string> {
 }
 
 function decodeHeader(value: string): string {
-  return value.replace(/=\?([^?]+)\?([bBqQ])\?([^?]+)\?=/gu, (_full, charset: string, encoding: string, payload: string) => {
+  // RFC 2047 says linear white space between adjacent encoded-words is
+  // structural folding, not a character in the decoded header. Restrict the
+  // removal to the encoded-word/encoded-word boundary so ordinary text spaces
+  // (or a space encoded inside a Q word) remain observable.
+  const compacted = value.replace(/(=\?[^?]+\?[bBqQ]\?[^?]+\?=)[\t ]+(?==\?[^?]+\?[bBqQ]\?[^?]+\?=)/gu, "$1");
+  return compacted.replace(/=\?([^?]+)\?([bBqQ])\?([^?]+)\?=/gu, (_full, charset: string, encoding: string, payload: string) => {
     try {
       const bytes = encoding.toLowerCase() === "b" ? Buffer.from(payload, "base64") : decodeQuotedPrintableBytes(Buffer.from(payload.replace(/_/gu, " "), "ascii"));
       return decodeCharset(bytes, charset);

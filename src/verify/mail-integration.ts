@@ -69,10 +69,10 @@ export async function createMailIntegration(config: IsolatedMailboxConfig): Prom
       // SMTP delivery and IMAP indexing are asynchronous. Re-read only the
       // independent mailbox; never replay the browser operation. A missing
       // message remains unconfirmed after this bounded window.
-      for (let attempt = 0; attempt < 90; attempt += 1) {
+      for (let attempt = 0; attempt < 10; attempt += 1) {
         result = await immediateReader.read(input);
-        if (result.evidence?.completeness.complete === true || attempt === 89) return result;
-        await delay(1_000);
+        if (result.evidence?.completeness.complete === true || attempt === 9) return result;
+        await delay(500);
       }
       throw new Error("MAILBOX_VERIFICATION_POLL_EXHAUSTED");
     },

@@ -253,7 +253,7 @@ export class HostRuntime {
     // model may return an ordered batch, but Host advances only its first step
     // and asks the model for the next step after the live receipt is recorded.
     const single = singleStepProposal(proposal);
-    const decision = await this.services.review.evaluate({ task, proposal: single });
+    const decision = await this.services.review.evaluate({ task, proposal: single, signal });
     this.emit("review.finished", taskId, { kind: decision.kind });
     if (decision.kind === "stop") return "wait";
     if (decision.kind === "observe") {

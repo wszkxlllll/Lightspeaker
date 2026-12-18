@@ -78,6 +78,10 @@ function rawMail(to: string, uid: string): string {
   return `From: sender@example.test\r\nTo: ${to}\r\nSubject: Approved subject\r\nMessage-ID: <${uid}@synthetic.test>\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\nApproved body\r\n`;
 }
 
+function rawSubjectMail(to: string, uid: string, subjectHeader: string): string {
+  return `From: sender@example.test\r\nTo: ${to}\r\nSubject: ${subjectHeader}\r\nMessage-ID: <${uid}@synthetic.test>\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\nApproved body\r\n`;
+}
+
 function quotedPrintable(value: string): string {
   return [...Buffer.from(value, "utf8")].map((byte) => byte >= 0x20 && byte <= 0x7e && byte !== 0x3d ? String.fromCharCode(byte) : `=${byte.toString(16).toUpperCase().padStart(2, "0")}`).join("");
 }
@@ -159,6 +163,38 @@ test("reader decodes Chinese RFC2047 subject and quoted-printable UTF-8 plain te
     assert.equal(result.evidence.completeness.complete, true);
     assert.equal(result.evidence.fields.find((field) => field.key === "subject")?.value, "中文主题");
     assert.equal(result.evidence.fields.find((field) => field.key === "body")?.value, "你好，世界");
+  } finally { await close(fake.server); }
+});
+
+test("reader removes only structural whitespace between adjacent RFC2047 B/Q words", async () => {
+  const chinese = Buffer.from("中文", "utf8").toString("base64");
+  const cases = [
+    { uid: "11", header: `=?UTF-8?B?${chinese}?=\r\n =?UTF-8?Q?Subject?=`, expected: "中文Subject" },
+    { uid: "12", header: "=?UTF-8?Q?Hello?=\r\n\t=?UTF-8?Q?World?=", expected: "HelloWorld" },
+    { uid: "13", header: "Hello =?UTF-8?Q?World?=", expected: "Hello World" },
+    { uid: "14", header: "=?UTF-8?Q?Hello_World?=", expected: "Hello World" },
+  ];
+  for (const item of cases) {
+    const fake = await startFakeImap({ [newRecipient]: [{ uid: item.uid, raw: rawSubjectMail(newRecipient, `message-${item.uid}`, item.header) }] });
+    try {
+      const subjectExpected: ExpectedResult = { ...expected, fields: [
+        { key: "recipients", value: [newRecipient], comparison: "set", required: true },
+        { key: "subject", value: item.expected, required: true },
+        { key: "body", value: "Approved body", required: true },
+      ] };
+      const result = await readIsolatedMailbox(config(fake.port), { taskId: `task-subject-${item.uid}`, expected: subjectExpected, baselineUids: { [newRecipient]: [] }, expectedRecipients: [newRecipient] });
+      assert.equal(result.evidence.completeness.complete, true, item.expected);
+      assert.equal(result.evidence.fields.find((field) => field.key === "subject")?.value, item.expected);
+    } finally { await close(fake.server); }
+  }
+});
+
+test("reader rejects a different encoded subject instead of relaxing exact business comparison", async () => {
+  const fake = await startFakeImap({ [newRecipient]: [{ uid: "15", raw: rawSubjectMail(newRecipient, "message-different-subject", "=?UTF-8?Q?Other_subject?=") }] });
+  try {
+    const result = await readIsolatedMailbox(config(fake.port), { taskId: "task-different-subject", expected, baselineUids: { [newRecipient]: [] }, expectedRecipients: [newRecipient] });
+    assert.equal(result.evidence.completeness.complete, false);
+    assert.equal(result.evidence.completeness.uncertain.includes("mailbox-delivery-integrity"), true);
   } finally { await close(fake.server); }
 });
 
