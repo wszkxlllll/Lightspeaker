@@ -94,6 +94,8 @@ test("runs observe and one multi-step act before returning a non-authoritative r
   assert.equal(executor.proposals[1]?.kind === "act" ? executor.proposals[1].steps.length : 0, 2);
   assert.deepEqual(events.filter((event) => event === "proposal.executed"), ["proposal.executed", "proposal.executed"]);
   assert.equal(provider.requests.length, 3);
+  assert.match(provider.requests[0]?.instructions ?? "", /page:text/u);
+  assert.match(provider.requests[0]?.instructions ?? "", /Never repeat an identical observe request/u);
 });
 test("pause invalidates a late model response without calling the executor", async () => {
   const provider = new QueueProvider(["pending"]);
