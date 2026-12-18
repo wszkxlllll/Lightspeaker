@@ -68,9 +68,9 @@ export function createTaskPort(context: TaskPortContext = {}) {
       const taskId = asTaskId(input.taskId);
       const current = store.getTaskState(taskId);
       if (!current) throw new Error(`unknown task ${input.taskId}`);
-      if (!input.pairingId) return { accepted: false, reason: "PAIRING_REQUIRED", view: toView(current) };
+      if (!input.pairingId) return { accepted: false, reason: "PAIRING_REQUIRED", view: forbiddenView(taskId) };
       if (current.ownerPairingId !== input.pairingId) {
-        return { accepted: false, reason: "TASK_OWNER_MISMATCH", view: toView(current) };
+        return { accepted: false, reason: "TASK_OWNER_MISMATCH", view: forbiddenView(taskId) };
       }
       const nextGeneration = current.controlGeneration + 1;
       const result = store.recordCommand({
@@ -89,9 +89,9 @@ export function createTaskPort(context: TaskPortContext = {}) {
       const taskId = asTaskId(command.taskId);
       const current = store.getTaskState(taskId);
       if (!current) throw new Error(`unknown task ${command.taskId}`);
-      if (!command.pairingId) return { accepted: false, reason: "PAIRING_REQUIRED", view: toView(current) };
+      if (!command.pairingId) return { accepted: false, reason: "PAIRING_REQUIRED", view: forbiddenView(taskId) };
       if (current.ownerPairingId !== command.pairingId) {
-        return { accepted: false, reason: "TASK_OWNER_MISMATCH", view: toView(current) };
+        return { accepted: false, reason: "TASK_OWNER_MISMATCH", view: forbiddenView(taskId) };
       }
       const taskCommand = toTaskCommand(command, current);
       const result = store.recordCommand(taskCommand);
@@ -416,6 +416,10 @@ function toView(state: TaskState | undefined): TaskView {
       : {}),
     ...(state.lastOutcome === undefined ? {} : { lastResult: state.lastOutcome }),
   };
+}
+
+function forbiddenView(taskId: TaskState["taskId"]): TaskView {
+  return { taskId, status: "forbidden", revision: 0, controlGeneration: 0, facts: [] };
 }
 
 function summaryText(summary: unknown): string {

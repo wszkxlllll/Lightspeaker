@@ -22,10 +22,13 @@ test("task owner pairing is persisted and gates views and commands", async () =>
     });
     assert.equal(denied.accepted, false);
     assert.equal(denied.reason, "TASK_OWNER_MISMATCH");
+    assert.equal(denied.view.status, "forbidden");
+    assert.deepEqual(denied.view.facts, []);
 
     const missing = await port.command({ type: "pause", taskId: created.taskId, commandId: "pause-without-owner" });
     assert.equal(missing.accepted, false);
     assert.equal(missing.reason, "PAIRING_REQUIRED");
+    assert.equal(missing.view.status, "forbidden");
 
     const accepted = await port.command({
       type: "pause",
