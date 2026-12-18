@@ -39,6 +39,12 @@ export function buildProviderRequest(input: AgentTaskInput, history: readonly Pr
     instructions: `${BASE_INSTRUCTIONS}\n${capabilityInstructions}`,
     input: [...history, currentMessage],
     tools,
+    taskContext: {
+      taskId: input.taskId,
+      revision: input.revision,
+      controlGeneration: input.controlGeneration,
+      ...(input.observations[0] === undefined ? {} : { observation: { id: input.observations[0].id, summary: compactObservationSummary(input.observations[0].summary) } }),
+    },
   };
 }
 function buildTaskEnvelope(input: AgentTaskInput): JsonObject {

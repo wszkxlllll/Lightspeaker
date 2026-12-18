@@ -312,6 +312,7 @@ function observationEvidence(observation: AgentObservation, answer: string, task
   const sourceUrl = extractUrl(observation.summary);
   const sourceExcerpts = text === undefined ? [] : extractRelevantExcerpts(text, answer);
   const relatedFields = extractRelatedFields(observation.fields, answer);
+  const claims = text === undefined ? { supported: false, checks: [] as readonly JsonObject[] } : objectiveClaimChecks(text, answer, sourceUrl);
   return {
     source: "browser-observation",
     taskId,
@@ -324,7 +325,8 @@ function observationEvidence(observation: AgentObservation, answer: string, task
     fieldCount: Object.keys(observation.fields ?? {}).length,
     sourceExcerpts,
     relatedFields,
-    relevant: sourceUrl !== undefined && (sourceExcerpts.length > 0 || relatedFields.length > 0),
+    objectiveClaims: claims.checks,
+    relevant: sourceUrl !== undefined && claims.supported && (sourceExcerpts.length > 0 || relatedFields.length > 0),
   };
 }
 
@@ -370,6 +372,78 @@ function answerTokens(answer: string): readonly string[] {
     if (token && token.length >= 2) tokens.add(token);
   }
   return [...tokens].slice(0, 24);
+}
+
+function objectiveClaimChecks(text: string, answer: string, sourceUrl: string | undefined): { supported: boolean; checks: readonly JsonObject[] } {
+  const checks: JsonObject[] = [];
+  const answerTimes = extractClockMinutes(answer);
+  const sourceTimes = extractClockMinutes(text);
+  for (const minutes of answerTimes) checks.push({ kind: "time", value: minutes, sourceMatched: sourceTimes.includes(minutes) });
+  const answerNumbers = extractObjectiveNumbers(answer);
+  const sourceNumbers = extractObjectiveNumbers(text);
+  for (const value of answerNumbers) checks.push({ kind: "number", value, sourceMatched: sourceNumbers.includes(value) });
+  const answerUrls = [...answer.matchAll(/https?:\/\/[^\s)\]}>]+/giu)].map((match) => match[0]?.replace(/[.,。；;]+$/u, "")).filter((value): value is string => Boolean(value));
+  for (const url of answerUrls) checks.push({ kind: "url", value: url, sourceMatched: sourceUrl === url });
+  const statusClaim = /(?:开放|闭馆|open|closed|available|unavailable)/iu.test(answer) && !/(?:未核实|未确认|未列出|无法|not verified|not listed|unable|unknown)/iu.test(answer);
+  if (statusClaim) checks.push({ kind: "status", value: "asserted", sourceMatched: /(?:开放|闭馆|open|closed|available|unavailable)/iu.test(text) });
+  const location = extractLocationClaim(answer);
+  if (location !== undefined) checks.push({ kind: "location", value: location, sourceMatched: text.toLocaleLowerCase().includes(location.toLocaleLowerCase()) });
+  return { supported: checks.every((check) => check.sourceMatched === true), checks };
+}
+
+function extractClockMinutes(text: string): readonly number[] {
+  const minutes: number[] = [];
+  const clockMatches = [
+    ...text.matchAll(/(?<!\d)(\d{1,2})\s*(?::|：)\s*(\d{2})\s*(a\.?m\.?|p\.?m\.?)?/giu),
+    ...text.matchAll(/(?<!\d)(\d{1,2})\s*(a\.?m\.?|p\.?m\.?)\b/giu),
+  ];
+  for (const match of clockMatches) {
+    const hour = Number(match[1]);
+    const minute = match[2] === undefined ? 0 : Number(match[2]);
+    if (!Number.isInteger(hour) || !Number.isInteger(minute) || minute > 59) continue;
+    const meridiem = (match[3] ?? match[2])?.replace(/\./gu, "").toLocaleLowerCase();
+    const normalizedHour = meridiem === "pm" && hour < 12 ? hour + 12 : meridiem === "am" && hour === 12 ? 0 : hour;
+    minutes.push(normalizedHour * 60 + minute);
+  }
+  return [...new Set(minutes)];
+}
+
+/** Numeric claims exclude clock digits and URLs, but retain ordinary counts/prices. */
+function extractObjectiveNumbers(text: string): readonly string[] {
+  const withoutUrls = text.replace(/https?:\/\/[^\s)\]}>]+/giu, " ");
+  const withoutClocks = withoutUrls.replace(/(?<!\d)\d{1,2}\s*(?:(?::|：)\s*\d{2}|a\.?m\.?|p\.?m\.?)\b/giu, " ");
+  const values: string[] = [];
+  for (const match of withoutClocks.matchAll(/(?<![\w])\d[\d,.]*(?![\w])/gu)) {
+    const value = normalizeNumberClaim(match[0] ?? "");
+    if (value !== undefined && !values.includes(value)) values.push(value);
+  }
+  return values;
+}
+
+function normalizeNumberClaim(value: string): string | undefined {
+  const compact = value.replace(/\.$/u, "");
+  if (!/^\d[\d,.]*$/u.test(compact)) return undefined;
+  const separators = [...compact.matchAll(/[.,]/gu)].map((match) => match.index ?? -1).filter((index) => index >= 0);
+  let normalized = compact;
+  if (separators.length > 0) {
+    const last = separators.at(-1) ?? -1;
+    const fractionalDigits = compact.length - last - 1;
+    const decimal = fractionalDigits >= 1 && fractionalDigits <= 2;
+    if (decimal) normalized = `${compact.slice(0, last).replace(/[.,]/gu, "")}.${compact.slice(last + 1)}`;
+    else normalized = compact.replace(/[.,]/gu, "");
+  }
+  if (!/^\d+(?:\.\d+)?$/u.test(normalized)) return undefined;
+  const number = Number(normalized);
+  return Number.isFinite(number) ? String(number) : undefined;
+}
+
+function extractLocationClaim(answer: string): string | undefined {
+  if (/(?:未核实|未确认|未列出|无法|not verified|not listed|unable|unknown)/iu.test(answer)) return undefined;
+  const match = /(?:地址|地点|位置)\s*(?:是|为|在|:|：)|(?:address|location)\s*(?:is|at|in|:)/iu.exec(answer)
+    ?? /(?:位于|located\s+(?:at|in))\s*/iu.exec(answer);
+  if (!match || match.index === undefined) return undefined;
+  const phrase = answer.slice(match.index + match[0].length).split(/[。.!！?？\n;,，；]/u)[0]?.trim() ?? "";
+  return phrase.length >= 2 ? phrase : undefined;
 }
 
 function decisionSummary(decision: ProviderResponse["decision"]): JsonValue {

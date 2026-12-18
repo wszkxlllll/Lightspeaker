@@ -141,6 +141,13 @@ export interface ProviderRequest {
   readonly instructions: string;
   readonly input: readonly ProviderInputItem[];
   readonly tools: readonly ProviderToolDefinition[];
+  /** Host-owned control identity; never sent as a model-visible tool result. */
+  readonly taskContext?: {
+    readonly taskId: string;
+    readonly revision: number;
+    readonly controlGeneration: number;
+    readonly observation?: { readonly id: string; readonly summary: string };
+  };
 }
 
 export interface ProviderUsage {

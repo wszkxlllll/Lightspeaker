@@ -87,8 +87,70 @@ test("Host agent carries a compact live observation reference with a finish prop
   assert.deepEqual(result.proposal.result, {
     status: "success",
     summary: "hours",
-    evidence: { source: "browser-observation", taskId: "task-finish-evidence", revision: 1, generation: 1, observationId: "obs-live", sourceUrl: "https://example.test", summary: "official page · https://example.test", complete: true, fieldCount: 2, sourceExcerpts: ["hours"], relatedFields: [], relevant: true },
+    evidence: { source: "browser-observation", taskId: "task-finish-evidence", revision: 1, generation: 1, observationId: "obs-live", sourceUrl: "https://example.test", summary: "official page · https://example.test", complete: true, fieldCount: 2, sourceExcerpts: ["hours"], relatedFields: [], objectiveClaims: [], relevant: true },
   });
+});
+
+test("Host agent accepts clock facts only when every asserted time is present in the observed source", async () => {
+  const source = "Monday regular hours are 9:00 A.M. to 6:00 P.M. The museum is open.";
+  const provider = new QueueProvider([response("finish-supported", { kind: "finish", status: "success", summary: "Monday regular hours: 09:00–18:00." })]);
+  const browser = {
+    capabilities: () => capabilities,
+    async observeForAgent() {
+      return { id: "obs-hours", summary: "official page · https://example.test", complete: true, fields: { "page:text": { value: source } } };
+    },
+  };
+  const port = createHostAgentPort({ provider, browser });
+  const task = { taskId: "task-objective-hours", revision: 1, controlGeneration: 1, userRequest: "read hours", facts: [] };
+  const preparation = await port.next({ task, signal: new AbortController().signal });
+  assert.equal(preparation.proposal.kind, "observe");
+  port.record(task.taskId, { kind: "observe", status: "executed", observation: { id: "obs-hours", summary: "official page · https://example.test", complete: true, fields: { "page:text": { value: source } } } });
+  const result = await port.next({ task, signal: new AbortController().signal });
+  assert.equal(result.proposal.kind, "finish");
+  if (result.proposal.kind !== "finish") return;
+  const evidence = (result.proposal.result as { evidence?: { objectiveClaims?: readonly { kind?: string; sourceMatched?: boolean }[] } }).evidence;
+  assert.deepEqual(evidence?.objectiveClaims, [
+    { kind: "time", value: 540, sourceMatched: true },
+    { kind: "time", value: 1080, sourceMatched: true },
+  ]);
+});
+
+test("Host agent does not close on a fabricated clock fact that shares only the page URL", async () => {
+  const source = "Monday regular hours are 9:00 A.M. to 6:00 P.M. The museum is open.";
+  const provider = new QueueProvider([response("finish-fabricated", { kind: "finish", status: "success", summary: "Monday regular hours: 03:17–04:19. Source: https://example.test" })]);
+  const browser = {
+    capabilities: () => capabilities,
+    async observeForAgent() {
+      return { id: "obs-hours-fake", summary: "official page · https://example.test", complete: true, fields: { "page:text": { value: source } } };
+    },
+  };
+  const port = createHostAgentPort({ provider, browser });
+  const task = { taskId: "task-objective-hours-fake", revision: 1, controlGeneration: 1, userRequest: "read hours", facts: [] };
+  const result = await port.next({ task, signal: new AbortController().signal });
+  assert.equal(result.proposal.kind, "clarify");
+  assert.match(result.proposal.kind === "clarify" ? result.proposal.question : "", /可信结果|原文/u);
+});
+
+test("Host evidence checks numeric, location, status, URL, and text claims independently", async () => {
+  const source = "Monday regular hours are 9:00 A.M. to 6:00 P.M. The museum is open. Address: 75001 Paris. Admission: €22,50.";
+  const provider = new QueueProvider([response("finish-objective", { kind: "finish", status: "success", summary: "Monday 09:00–18:00; open. Address: 75001 Paris. Admission: €22.50. Source: https://example.test" })]);
+  const browser = {
+    capabilities: () => capabilities,
+    async observeForAgent() {
+      return { id: "obs-objective", summary: "official page · https://example.test", complete: true, fields: { "page:text": { value: source } } };
+    },
+  };
+  const port = createHostAgentPort({ provider, browser });
+  const task = { taskId: "task-objective-all", revision: 1, controlGeneration: 1, userRequest: "read the page", facts: [] };
+  const preparation = await port.next({ task, signal: new AbortController().signal });
+  assert.equal(preparation.proposal.kind, "observe");
+  port.record(task.taskId, { kind: "observe", status: "executed", observation: { id: "obs-objective", summary: "official page · https://example.test", complete: true, fields: { "page:text": { value: source } } } });
+  const result = await port.next({ task, signal: new AbortController().signal });
+  assert.equal(result.proposal.kind, "finish");
+  if (result.proposal.kind !== "finish") return;
+  const evidence = (result.proposal.result as { evidence?: { objectiveClaims?: readonly { kind?: string; sourceMatched?: boolean }[] } }).evidence;
+  assert.equal(evidence?.objectiveClaims?.every((claim) => claim.sourceMatched === true), true);
+  assert.deepEqual(new Set(evidence?.objectiveClaims?.map((claim) => claim.kind)), new Set(["time", "number", "status", "location", "url"]));
 });
 
 test("Host agent projects page text once and keeps raw browser observations out of continuation history", async () => {

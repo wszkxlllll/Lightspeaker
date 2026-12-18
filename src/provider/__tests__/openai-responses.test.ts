@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildGuiToolDefinitions } from "../../agent/tool-schema.js";
-import type { GuiBackendCapabilities } from "../contracts.js";
+import { ProviderError, type GuiBackendCapabilities } from "../contracts.js";
 import { OpenAiResponsesProvider, normalizeResponsesEndpoint } from "../openai-responses.js";
 
 const capabilities: GuiBackendCapabilities = {
@@ -28,6 +28,14 @@ class FakeStreamHttp extends FakeHttp {
     this.streamBodies.push(body);
     const chunks = this.chunks;
     return (async function* () { for (const chunk of chunks) yield chunk; })();
+  }
+}
+
+class NetworkFailingStreamHttp extends FakeHttp {
+  public readonly streamBodies: Record<string, unknown>[] = [];
+  public async postStream(_url: string, body: Record<string, unknown>): Promise<AsyncIterable<Uint8Array>> {
+    this.streamBodies.push(body);
+    throw new ProviderError("synthetic stream network failure", "OPENAI_STREAM_NETWORK_ERROR", true);
   }
 }
 
@@ -115,20 +123,33 @@ test("runs only read-effect candidate preparation before completion and reports 
     streaming: true,
     readOnlyPreparation: {
       baseline: { observationId: "baseline-1" },
-      async prepareRead(input) { prepared.push({ callId: input.callId, baseline: input.baseline }); return { ready: true }; },
+      async prepareRead(input) {
+        prepared.push({ callId: input.callId, baseline: input.baseline });
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        return { ready: true };
+      },
     },
   }).decide(request(), { signal: new AbortController().signal });
   assert.deepEqual(prepared, [{ callId: "call-prep", baseline: { observationId: "baseline-1" } }]);
   assert.deepEqual(result.preparedRead, { ready: true });
   assert.equal(typeof result.telemetry?.firstCandidateMs, "number");
   assert.equal(typeof result.telemetry?.finalDecisionMs, "number");
-  assert.equal((result.telemetry?.firstCandidateMs ?? -1) <= (result.telemetry?.finalDecisionMs ?? -2), true);
+  assert.equal((result.telemetry?.firstCandidateMs ?? -1) < (result.telemetry?.finalDecisionMs ?? -2), true);
 });
 
 test("discards a truncated stream and falls back to one complete non-streaming response", async () => {
   const http = new FakeStreamHttp({ id: "resp-fallback", status: "completed", output: [{ type: "function_call", call_id: "call-fallback", name: "observe", arguments: "{}" }] }, sse([
     { event: "response.created", data: { sequence_number: 0, response: { id: "resp-truncated", status: "in_progress" } } },
   ]));
+  const result = await new OpenAiResponsesProvider({ apiKey: "fixture-key", httpClient: http, streaming: true }).decide(request(), { signal: new AbortController().signal });
+  assert.equal(result.decision.kind, "observe");
+  assert.equal(http.streamBodies[0]?.stream, true);
+  assert.equal(http.bodies[0]?.stream, false);
+  assert.equal(result.telemetry?.transport, "stream-fallback");
+});
+
+test("falls back to complete non-streaming Responses after a stream network failure", async () => {
+  const http = new NetworkFailingStreamHttp({ id: "resp-network-fallback", status: "completed", output: [{ type: "function_call", call_id: "call-network-fallback", name: "observe", arguments: "{}" }] });
   const result = await new OpenAiResponsesProvider({ apiKey: "fixture-key", httpClient: http, streaming: true }).decide(request(), { signal: new AbortController().signal });
   assert.equal(result.decision.kind, "observe");
   assert.equal(http.streamBodies[0]?.stream, true);

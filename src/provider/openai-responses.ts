@@ -68,6 +68,9 @@ export interface FetchResponsesHttpClientOptions {
 export interface ReadOnlyPreparationInput {
   readonly requestId: string;
   readonly callId: string;
+  readonly taskId?: string;
+  readonly revision?: number;
+  readonly controlGeneration?: number;
   readonly arguments: JsonObject;
   readonly baseline?: JsonValue;
   readonly signal: AbortSignal;
@@ -271,7 +274,7 @@ export class OpenAiResponsesProvider implements ModelProvider {
         result = await this.decideNonStream(request, options.signal);
       }
     } catch (error) {
-      if (!streamAvailable || !this.fallbackToNonStreaming || !(error instanceof ProviderError) || error.code !== "OPENAI_STREAM_INCOMPLETE") throw error;
+      if (!streamAvailable || !this.fallbackToNonStreaming || !shouldFallbackToNonStreaming(error)) throw error;
       transport = "stream-fallback";
       result = await this.decideNonStream(request, options.signal);
     }
@@ -306,7 +309,7 @@ export class OpenAiResponsesProvider implements ModelProvider {
     if (postStream === undefined) throw new ProviderError("OpenAI streaming transport is unavailable.", "OPENAI_STREAM_UNAVAILABLE", true);
     const body = this.buildBody(request, true);
     const chunks = await postStream.call(this.httpClient, this.endpoint, body, { Authorization: `Bearer ${this.options.apiKey}`, "Content-Type": "application/json" }, signal);
-    return parseStreamingResponsesDecision(chunks, request.tools, this.id, signal, request.requestId, this.readOnlyPreparation, startedAt);
+    return parseStreamingResponsesDecision(chunks, request.tools, this.id, signal, request.requestId, this.readOnlyPreparation, startedAt, request.taskContext);
   }
 
   private async recordUsage(result: ProviderResponse): Promise<void> {
@@ -347,6 +350,17 @@ export class OpenAiResponsesProvider implements ModelProvider {
     };
     return deepFreeze(body);
   }
+}
+
+function shouldFallbackToNonStreaming(error: unknown): error is ProviderError {
+  if (!(error instanceof ProviderError)) return false;
+  // A stream can fail before a complete decision exists (for example an API
+  // gateway closing an SSE connection).  A complete Responses request is the
+  // stable, non-dispatching fallback.  Semantic/parser-integrity errors stay
+  // failures so a malformed stream cannot be silently reinterpreted.
+  return error.code === "OPENAI_STREAM_INCOMPLETE"
+    || error.code === "OPENAI_STREAM_NETWORK_ERROR"
+    || error.code === "OPENAI_STREAM_BODY_MISSING";
 }
 
 function structuredDecisionFormat(): Record<string, unknown> {
@@ -442,6 +456,7 @@ async function parseStreamingResponsesDecision(
   requestId: string,
   readOnlyPreparation: ReadOnlyPreparation | undefined,
   startedAt: number,
+  taskContext: ProviderRequest["taskContext"],
 ): Promise<StreamingDecisionResult> {
   const decoder = new TextDecoder();
   let buffer = "";
@@ -463,7 +478,14 @@ async function parseStreamingResponsesDecision(
     const args = parseObjectArguments(call.argumentsText);
     const candidate = parseAct(args);
     if (candidate.steps.some((step) => step.effect !== "read")) return;
-    const value = await readOnlyPreparation.prepareRead({ requestId, callId: call.callId, arguments: args, ...(readOnlyPreparation.baseline === undefined ? {} : { baseline: readOnlyPreparation.baseline }), signal });
+    const value = await readOnlyPreparation.prepareRead({
+      requestId,
+      callId: call.callId,
+      ...(taskContext === undefined ? {} : { taskId: taskContext.taskId, revision: taskContext.revision, controlGeneration: taskContext.controlGeneration }),
+      arguments: args,
+      ...(readOnlyPreparation.baseline === undefined && taskContext?.observation === undefined ? {} : { baseline: readOnlyPreparation.baseline ?? taskContext?.observation }),
+      signal,
+    });
     if (value !== undefined && !isJsonValue(value)) throw new ProviderError("Read-only preparation returned a non-JSON result.", "OPENAI_READ_PREPARATION_INVALID", false);
     call.prepared = true;
     if (value !== undefined) preparedRead = value;
