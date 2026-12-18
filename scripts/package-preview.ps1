@@ -46,7 +46,7 @@ $phoneAccessSource = Join-Path $repoRoot 'scripts/phone-access'
 if (Test-Path -LiteralPath $phoneAccessSource) {
   $phoneAccessTarget = Join-Path $target 'scripts/phone-access'
   New-Item -ItemType Directory -Force -Path $phoneAccessTarget | Out-Null
-  foreach ($phoneFile in @('README.md', 'check.mjs')) {
+  foreach ($phoneFile in @('README.md', 'check.mjs', 'open-loopback.cmd', 'phone-wizard.cmd', 'phone-wizard.ps1')) {
     $source = Join-Path $phoneAccessSource $phoneFile
     if (Test-Path -LiteralPath $source) { Copy-Item -LiteralPath $source -Destination (Join-Path $phoneAccessTarget $phoneFile) }
   }
@@ -146,7 +146,7 @@ The package uses only runtime/node/node.exe. npm, the source repository, and Des
 The selected .env path is private local configuration: it may contain the model/provider settings and, when voice is enabled, the ASR endpoint/model and its credential. The package stores only that path and never copies or prints the .env contents. Keep ASR credentials in the user-owned .env; an absent ASR configuration is reported as an actionable setup warning.
 The default listener is local-only HTTP. On the same computer, open the printed http://127.0.0.1:<port>/phone (or let /manage generate a pairing link); no certificate is needed for this loopback path. A real phone must use the separately configured LAN HTTPS entry, with a user-owned certificate whose SAN covers the exact private address. Never ignore a phone TLS warning, copy the private key to the phone, install a certificate automatically, or expose the service publicly.
 In LAN HTTPS mode the phone listener and the computer management page are deliberately separate: the phone uses https://<private-host>:<port>/phone, while the computer page uses http://127.0.0.1:<port+1>/manage. The actual addresses are printed by start.cmd and check.cmd.
-The package includes scripts/phone-access/check.mjs for checking a public certificate fingerprint, validity and SAN with the bundled Node runtime; it never prints private-key contents. It does not generate or install certificates.
+The package includes scripts/phone-access/check.mjs for checking a public certificate fingerprint, validity and SAN with the bundled Node runtime, plus phone-wizard.cmd for an interactive LAN HTTPS certificate check and start. The wizard never copies or prints private-key contents, installs certificates, changes firewall/router settings, or generates certificates. Use open-loopback.cmd for a computer-only fallback.
 For the optional isolated local mailbox, the package includes scripts/mail-lab/README.md and the listed mail-lab controls. It does not include Java, PHP, Roundcube, GreenMail, passwords or mail state; point MAIL_LAB_ROOT at a separately prepared E: directory, then use start.cmd, health.cmd, reset.cmd and stop.cmd. The mail lab is loopback-only and never represents external mail delivery.
 The package does not contain an external mailbox, mail account, credentials or test logs. Mail verification is available only when the user separately starts the isolated local mail lab and points the selected .env settings at it; do not use a real account for the preview.
 "@

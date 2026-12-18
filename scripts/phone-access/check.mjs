@@ -4,6 +4,10 @@ import { isIP } from "node:net";
 import { resolve } from "node:path";
 
 const args = parseArgs(process.argv.slice(2));
+if (args.fromEnv) {
+  args.cert = process.env.LIGHTSPEAKER_TLS_CERT;
+  args.key = process.env.LIGHTSPEAKER_TLS_KEY;
+}
 if (args.help || args.cert === undefined || args.host === undefined) {
   process.stdout.write("用法：node scripts/phone-access/check.mjs --cert <证书.pem> --host <手机访问的IP或主机名> [--key <私钥.pem>]\n");
   process.exit(args.help ? 0 : 2);
@@ -11,7 +15,8 @@ if (args.help || args.cert === undefined || args.host === undefined) {
 
 try {
   const certificateBytes = readRegularFile(args.cert, "证书");
-  const certificate = new X509Certificate(certificateBytes);
+  let certificate;
+  try { certificate = new X509Certificate(certificateBytes); } catch { throw new Error("证书无法解析"); }
   const hostname = stripBrackets(args.host);
   const validFrom = Date.parse(certificate.validFrom);
   const validTo = Date.parse(certificate.validTo);
@@ -20,8 +25,14 @@ try {
   }
   if (!certificate.checkHost(hostname)) throw new Error("证书 SAN 不包含手机实际访问的主机名或 IP");
   if (args.key !== undefined) {
-    const key = createPrivateKey(readRegularFile(args.key, "私钥"));
-    if (!certificate.checkPrivateKey(key)) throw new Error("私钥与证书不匹配");
+    let key;
+    try { key = createPrivateKey(readRegularFile(args.key, "私钥")); } catch { throw new Error("私钥无法解析"); }
+    try {
+      if (!certificate.checkPrivateKey(key)) throw new Error("私钥与证书不匹配");
+    } catch (error) {
+      if (error instanceof Error && error.message === "私钥与证书不匹配") throw error;
+      throw new Error("无法核对私钥与证书");
+    }
   }
   process.stdout.write(JSON.stringify({
     ok: true,
@@ -30,6 +41,7 @@ try {
     fingerprint256: certificate.fingerprint256,
     validFrom: certificate.validFrom,
     validTo: certificate.validTo,
+    selfSigned: certificate.subject === certificate.issuer,
     keyChecked: args.key !== undefined,
   }, null, 2) + "\n");
 } catch (error) {
@@ -42,6 +54,7 @@ function parseArgs(values) {
   for (let index = 0; index < values.length; index += 1) {
     const value = values[index];
     if (value === "--help" || value === "-h") { result.help = true; continue; }
+    if (value === "--from-env") { result.fromEnv = true; continue; }
     if (!value?.startsWith("--")) throw new Error("参数必须使用 --name value 形式");
     const name = value.slice(2);
     const next = values[index + 1];
@@ -53,12 +66,16 @@ function parseArgs(values) {
 }
 
 function readRegularFile(filePath, label) {
-  const absolute = resolve(filePath);
-  const stat = lstatSync(absolute);
-  if (!stat.isFile() || stat.isSymbolicLink() || stat.size === 0 || stat.size > 4 * 1024 * 1024) {
-    throw new Error(`${label}必须是 4 MiB 以内的普通文件`);
+  try {
+    const absolute = resolve(filePath);
+    const stat = lstatSync(absolute);
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.size === 0 || stat.size > 4 * 1024 * 1024) {
+      throw new Error("not a bounded regular file");
+    }
+    return readFileSync(absolute);
+  } catch {
+    throw new Error(`${label}不可读，或不是 4 MiB 以内的普通文件`);
   }
-  return readFileSync(absolute);
 }
 
 function stripBrackets(value) {
