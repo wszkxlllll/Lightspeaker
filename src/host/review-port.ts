@@ -45,7 +45,7 @@ export class BrowserReviewPort implements ReviewPort {
 
     let evidence;
     try {
-      evidence = await this.browser.evidenceFor(step, context.task);
+      evidence = await this.browser.evidenceFor(step, context.task, context.signal);
     } catch (error) {
       return { kind: "stop", reason: `EVIDENCE_UNAVAILABLE:${safeError(error)}` };
     }

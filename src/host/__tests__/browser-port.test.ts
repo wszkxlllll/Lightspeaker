@@ -68,16 +68,46 @@ test("safe same-origin navigation is read, while exit, download, external, and a
   const safe = { ...current.elements[1]!, tag: "a", type: "a", role: "button", actionSignals: ["href=/?_task=mail", "onclick=return app.command('list',this)"] };
   const logout = { ...safe, actionSignals: ["href=/?_task=logout", "onclick=return app.command('logout',this)"] };
   const download = { ...safe, actionSignals: ["href=/download/notice.pdf", "download=notice.pdf"] };
+  const downloadAttribute = { ...safe, actionSignals: ["href=/read", "download=notice.txt"] };
   const external = { ...safe, actionSignals: ["href=https://outside.example/read"] };
   const arbitrary = { ...safe, actionSignals: ["href=/?_task=mail", "onclick=doSomething()"] };
   const safeEvidence = await evidenceFor(safe);
   assert.equal(safeEvidence.facts.observed, "read");
   assert.equal(safeEvidence.facts.submitBoundary, "absent");
-  for (const element of [logout, download, external, arbitrary]) {
+  for (const element of [logout, download, downloadAttribute, external, arbitrary]) {
     const evidence = await evidenceFor(element);
     assert.equal(evidence.facts.observed, "unknown");
     assert.equal(evidence.facts.submitBoundary, "unknown");
   }
+});
+
+test("model projection removes hidden tokens/options and avoids repeating visible rich-editor text", () => {
+  const current = observation();
+  const richBody = "visible rich editor body and signature that should be carried once";
+  const projected = new HostBrowserFacade({} as unknown as ExecutionPort).projectObservation({
+    ...current,
+    text: `${current.text} ${richBody}`,
+    elements: [
+      ...current.elements,
+      { index: 2, tag: "div", role: "generic", name: richBody, value: richBody, id: "rich-editor", disabled: false, editable: true, rect: { x: 0, y: 160, width: 200, height: 40 }, visible: true, obstructed: false, fingerprint: "rich-body" },
+      { index: 3, tag: "input", fieldName: "_token", type: "hidden", value: "csrf-secret", disabled: false, editable: true, rect: { x: 0, y: 0, width: 0, height: 0 }, visible: false, obstructed: false, fingerprint: "hidden-token" },
+      { index: 4, tag: "textarea", fieldName: "_to", type: "textarea", value: "lin@exhibit.test", disabled: false, editable: true, rect: { x: 0, y: 0, width: 0, height: 0 }, visible: false, obstructed: false, fingerprint: "hidden-recipient" },
+      { index: 5, tag: "select", fieldName: "_priority", type: "select", value: "普通", selected: "普通", disabled: false, editable: true, rect: { x: 0, y: 0, width: 0, height: 0 }, visible: false, obstructed: false, fingerprint: "hidden-option" },
+    ],
+  });
+  const fieldValue = (key: string) => {
+    const field = projected.fields?.[key];
+    return field && typeof field === "object" && !Array.isArray(field) ? (field as { value?: unknown }).value : undefined;
+  };
+  assert.equal(fieldValue("control:2"), undefined);
+  assert.equal((projected.fields?.["control:2"] as { name?: unknown } | undefined)?.name, undefined);
+  assert.equal((projected.fields?.["control:2"] as { id?: unknown } | undefined)?.id, "rich-editor");
+  assert.equal(projected.fields?.["control:3"], undefined);
+  assert.equal(fieldValue("control:4"), "lin@exhibit.test");
+  assert.equal(projected.fields?.["control:5"], undefined);
+  assert.equal(projected.summary.includes(richBody), false);
+  const projectedText = fieldValue("page:text");
+  assert.equal(typeof projectedText === "string" && projectedText.includes(richBody), true);
 });
 
 function composeObservation(ambiguous = false): BrowserObservation {

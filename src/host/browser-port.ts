@@ -33,26 +33,31 @@ export class HostBrowserFacade {
 
   public projectObservation(observation: BrowserObservation): AgentObservation {
     const pageText = observation.text ?? "";
+    const modelElements = observation.elements.filter((element) => !isSensitiveField(element) && (element.visible || isFocused(observation, element) || isModelBusinessField(element)));
     const fields = Object.fromEntries([
       ["page:text", { value: pageText.slice(0, 16_000), visible: true, source: "body.innerText" }],
-      ...observation.elements.filter((element) => !isSensitiveField(element)).slice(0, 160).map((element) => [
-      `control:${element.index}`,
-      {
-        reference: referenceFor(observation, element),
-        ...(element.role === undefined ? {} : { role: element.role }),
-        ...(element.name === undefined ? {} : { name: element.name }),
-        ...(element.id === undefined ? {} : { id: element.id }),
-        ...(element.type === undefined ? {} : { type: element.type }),
-        ...(element.value === undefined ? {} : { value: element.value.slice(0, 400) }),
-        editable: element.editable,
-        visible: element.visible,
-        obstructed: element.obstructed,
-        focused: isFocused(observation, element),
-      },
-    ] as const),
+      ...modelElements.slice(0, 160).map((element) => {
+        const name = modelName(element, pageText);
+        const value = modelValue(element, pageText);
+        return [
+          `control:${element.index}`,
+          {
+            reference: referenceFor(observation, element),
+            ...(element.role === undefined ? {} : { role: element.role }),
+            ...(name === undefined ? {} : { name }),
+            ...(element.id === undefined ? {} : { id: element.id }),
+            ...(element.type === undefined ? {} : { type: element.type }),
+            ...(value === undefined ? {} : { value }),
+            editable: element.editable,
+            visible: element.visible,
+            obstructed: element.obstructed,
+            focused: isFocused(observation, element),
+          },
+        ] as const;
+      }),
     ]);
     const capture = observation as BrowserObservation & { readonly screenshot?: { readonly mediaType: string; readonly dataBase64: string } };
-    return { id: observation.observationId, summary: `${observation.title || "Untitled page"} · ${observation.url} · ${observation.elements.length} controls · ${pageText.slice(0, 180)}`, complete: observation.complete, fields, ...(capture.screenshot === undefined ? {} : { image: capture.screenshot }) };
+    return { id: observation.observationId, summary: `${observation.title || "Untitled page"} · ${observation.url} · ${observation.elements.length} controls`, complete: observation.complete, fields, ...(capture.screenshot === undefined ? {} : { image: capture.screenshot }) };
   }
 
   public async evidenceFor(step: any, task: TaskView, signal = new AbortController().signal): Promise<SurfaceEvidence> {
@@ -210,7 +215,7 @@ function anonymousRecipientControls(observation: BrowserObservation): readonly B
 
 function recipientControlForCompose(controls: readonly BrowserElementSnapshot[], observation: BrowserObservation): BrowserElementSnapshot | undefined {
   const named = uniqueEmailControl(controls, "recipients");
-  if (named !== undefined) return named;
+  if (named !== undefined && (named.visible || evidenceValue(named, observation) !== undefined)) return named;
   const anonymous = anonymousRecipientControls(observation);
   return anonymous.length === 1 ? anonymous[0] : undefined;
 }
@@ -367,6 +372,10 @@ function isSafeReadNavigation(element: BrowserElementSnapshot, observation: Brow
   // read. It needs its own observed consequence instead of inheriting href.
   if (target.pathname === current.pathname && target.search === current.search && target.hash !== current.hash) return false;
   const routeText = `${target.pathname} ${target.search}`;
+  // The download attribute changes a normal-looking same-origin anchor into
+  // a file transfer.  Its href may still be a harmless-looking read route,
+  // so keep this explicit signal unknown instead of treating it as navigation.
+  if (signals.some((signal) => /^download=/iu.test(signal))) return false;
   if (/(?:send|share|submit|save|publish|delete|post|upload|attach|download|approve|confirm|activate|deactivate|enable|disable|revoke|remove|create|update|logout|logoff|signout)/iu.test(routeText)) return false;
   if (/\.(?:pdf|zip|docx?|xlsx?|pptx?|ics|csv)(?:$|[?#])/iu.test(target.pathname)) return false;
   const scripts = signals.filter((signal) => /^(?:command|data-command|data-action|data-event|onclick|formaction)=/iu.test(signal));
@@ -375,12 +384,45 @@ function isSafeReadNavigation(element: BrowserElementSnapshot, observation: Brow
   if (/(?:send|share|submit|save|publish|delete|post|upload|attach|download|approve|confirm|activate|deactivate|enable|disable|revoke|remove|create|update|logout|logoff|signout)/iu.test(scriptText)) return false;
   // Allow an explicit navigation expression or a command carrying a route;
   // arbitrary JavaScript next to a same-origin href remains unknown.
-  return /(?:location|window\.open|navigate|redirect|route|switch-task|command\s*\(\s*['"])/iu.test(scriptText);
+  return /(?:location|window\.open|navigate|redirect|route|switch-task|command\s*\(\s*['"]|(?:^|=)nav:)/iu.test(scriptText);
 }
 
 function isBusinessField(element: BrowserElementSnapshot): boolean {
   if (isSensitiveField(element) || element.type === "submit" || element.role === "button" || element.tag === "button") return false;
   return element.editable;
+}
+
+function isModelBusinessField(element: BrowserElementSnapshot): boolean {
+  return ["account", "recipients", "cc", "bcc", "replyTo", "followupTo", "subject", "body", "attachments"].includes(fieldKind(element) ?? "");
+}
+
+function modelValue(element: BrowserElementSnapshot, pageText: string): string | undefined {
+  const value = element.value;
+  if (value === undefined) return undefined;
+  // A visible rich editor already contributes its text through body.innerText;
+  // avoid sending that same long body/signature a second time as a control
+  // value. Native textareas whose value is not painted remain structured.
+  if (value.length >= 24 && normalizedContains(pageText, value) && (element.tag === "div" || element.role === "generic")) return undefined;
+  return value.slice(0, 400);
+}
+
+function modelName(element: BrowserElementSnapshot, pageText: string): string | undefined {
+  const name = element.name;
+  const value = element.value;
+  // Generic contenteditable elements often expose their live body as the
+  // accessible name when they have no label.  Keep the structural reference,
+  // but do not send that same body a third time as name/value/page text.
+  if (name !== undefined && value !== undefined && value.length >= 24
+    && (element.tag === "div" || element.role === "generic")
+    && normalizedContains(pageText, value) && normalizedContains(value, name)) return undefined;
+  return name;
+}
+
+function normalizedContains(haystack: string, needle: string): boolean {
+  const normalize = (value: string) => value.replace(/\s+/gu, " ").trim().toLocaleLowerCase();
+  const left = normalize(haystack);
+  const right = normalize(needle);
+  return right.length > 0 && left.includes(right);
 }
 
 /**
@@ -398,6 +440,7 @@ function evidenceValue(element: BrowserElementSnapshot, observation: BrowserObse
 }
 
 function isSensitiveField(element: BrowserElementSnapshot): boolean {
+  if (element.sensitive === true) return true;
   if (element.type === "password") return true;
   const identity = `${element.fieldName ?? ""} ${element.id ?? ""} ${element.name ?? ""} ${element.type ?? ""}`;
   return /password|passcode|secret|token|credential|authorization|csrf|密码|(?:^|[_\-\s])pass(?:word|code)?(?:$|[_\-\s])/iu.test(identity);
