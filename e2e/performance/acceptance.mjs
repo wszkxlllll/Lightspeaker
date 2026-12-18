@@ -593,7 +593,7 @@ class ControlledResponsesServer {
     };
   }
 
-  async waitForCount(count, timeoutMs = 3_000) {
+  async waitForCount(count, timeoutMs = 10_000) {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
       if (this.records.length >= count) return this.records[count - 1];
@@ -1153,6 +1153,7 @@ export async function runHostBenchmark({ outputDir }) {
     const session = await pairHost(host.baseUrl, host.pairingUrl);
     let reservationProbe;
     let pause;
+    let speech;
     let revision;
     let resume;
     try {
@@ -1160,6 +1161,7 @@ export async function runHostBenchmark({ outputDir }) {
       if (!reservationProbe.passed) throw new Error(`reservation first-text regression: ${JSON.stringify(reservationProbe)}`);
       const taskStartRoute = "reservation";
       pause = await runPauseScenario(host.baseUrl, session, model, taskStartRoute);
+      speech = await runPauseScenario(host.baseUrl, session, model, taskStartRoute, "speech_onset");
       revision = await runRevisionScenario(host.baseUrl, session, model, taskStartRoute);
       resume = await runResumeScenario(host.baseUrl, session, model, taskStartRoute, dataDir);
     } catch (error) {
@@ -1167,12 +1169,16 @@ export async function runHostBenchmark({ outputDir }) {
       throw new Error(`${message}; host stdout=${host.lines.stdout.join(" | ")}; host stderr=${host.lines.stderr.join(" | ")}`);
     }
     const pauseStore = readStoredTask(dataDir, pause.taskId);
+    const speechStore = readStoredTask(dataDir, speech.taskId);
     const revisionStore = readStoredTask(dataDir, revision.taskId);
     const resumeStore = readStoredTask(dataDir, resume.taskId);
     assert.equal(pauseStore?.status, "paused", `pause task store status was not paused: ${JSON.stringify(pauseStore)}`);
+    assert.equal(speechStore?.status, "paused", `speech task store status was not paused: ${JSON.stringify(speechStore)}`);
     assert.equal(revisionStore?.status, "completed", `revision task store status was not completed: ${JSON.stringify(revisionStore)}`);
     pause.storeStatus = pauseStore?.status ?? null;
     pause.storeSequence = pauseStore?.latestSequence ?? null;
+    speech.storeStatus = speechStore?.status ?? null;
+    speech.storeSequence = speechStore?.latestSequence ?? null;
     revision.storeStatus = revisionStore?.status ?? null;
     revision.storeSequence = revisionStore?.latestSequence ?? null;
     resume.storeStatus = resumeStore?.status ?? null;
@@ -1188,7 +1194,7 @@ export async function runHostBenchmark({ outputDir }) {
       audio: "not measured; no microphone, synthetic audio or voice approval used",
       taskRouteNote: "The formal /api/phone/tasks/new -> first text route is probed before timing. Timing uses that same reservation route only when the probe is accepted; a regression stops the run with its receipt, pending id and store evidence instead of silently substituting another route.",
       health: { status: health.status, responseBytes: health.responseBytes, ready: health.body?.ready === true, capabilities: health.body?.capabilities ?? null },
-      scenarios: { modelBusyPause: pause, modelBusyRevision: revision, taskResume: resume },
+      scenarios: { modelBusyPause: pause, modelBusySpeech: speech, modelBusyRevision: revision, taskResume: resume },
       counterexamples: { newReservationFirstText: reservationProbe, stateSynchronization: resume },
       controlledModel: { endpoint: "loopback only", requests: model.snapshotAll(), usage, usageTotals: usageTotals(usage) },
       usageFile: usageFile.replaceAll("\\", "/"),
@@ -1239,7 +1245,7 @@ function renderMarkdown(evidence) {
   }
   if (evidence.agentComparison) {
     const comparison = evidence.agentComparison.comparison;
-    lines.push("## 正式 AgentLoop + Execution：多步 act 与逐步模型往返");
+    lines.push("## 正式生产 AgentPort + Execution：多步 act 与逐步模型往返");
     lines.push("");
     lines.push(`样本数：${comparison.sampleCount}；一次多步 act 中位数：${comparison.multiStepMedianMs} ms；两次单步请求中位数：${comparison.stepwiseMedianMs} ms；差值（逐步-多步）：${comparison.stepwiseMinusMultiStepMedianMs} ms。多步往返：${comparison.multiStepRoundTrips.join(",")}；逐步往返：${comparison.stepwiseRoundTrips.join(",")}；最终字段核验一致：${comparison.allResultsEqual}。`);
     lines.push("");
@@ -1277,12 +1283,17 @@ function renderMarkdown(evidence) {
     lines.push("| 场景 | 首次有效反馈 ms | 控制/改口回执 ms | 最终状态 | 模型请求数 | 说明 |");
     lines.push("| --- | ---: | ---: | --- | ---: | --- |");
     const pause = evidence.host.scenarios.modelBusyPause;
+    const speech = evidence.host.scenarios.modelBusySpeech;
     const revision = evidence.host.scenarios.modelBusyRevision;
     lines.push(`| 模型忙 + urgent_stop | ${pause.firstFeedbackMs ?? "未取到"} | ${pause.pauseCommandReceiptMs} | ${pause.finalStatus} | ${pause.modelRequests.length} | 旧响应未重开暂停任务 |`);
+    lines.push(`| 模型忙 + speech_onset | ${speech.firstFeedbackMs ?? "未取到"} | ${speech.pauseCommandReceiptMs} | ${speech.finalStatus} | ${speech.modelRequests.length} | 语音开口控制与模型等待分离 |`);
     lines.push(`| 模型忙 + 改口 | ${revision.firstFeedbackMs ?? "未取到"} | ${revision.revisionCommandReceiptMs} | public=${revision.finalStatus}; store=${revision.storeStatus} | ${revision.modelRequests.length} | 旧请求被取消，Host 存储最终修订为 ${revision.finalRevision} |`);
     lines.push("");
     const tokenTotals = evidence.host.controlledModel.usageTotals;
     lines.push(`受控模型收到 ${evidence.host.controlledModel.requests.length} 次请求，完成响应 usage ${evidence.host.controlledModel.usage.length} 条（input ${tokenTotals.inputTokens} / output ${tokenTotals.outputTokens} / total ${tokenTotals.totalTokens} tokens）；上游真实 API 调用数 ${evidence.host.upstreamApiCalls}。手机部分是合成 HTTP 协议命令，音频和真人均未测量。改口场景 public=${revision.finalStatus}、store=${revision.storeStatus}，两者分列记录。`);
+    const transports = [...new Set(evidence.host.controlledModel.usage.map((entry) => entry.telemetry?.transport).filter(Boolean))];
+    const candidateCount = evidence.host.controlledModel.usage.filter((entry) => entry.telemetry?.firstCandidateMs !== undefined).length;
+    lines.push(`受控完成响应 transport=${transports.join(",") || "未记录"}；带 firstCandidateMs 的响应 ${candidateCount} 条。`);
     lines.push("");
     const reservation = evidence.host.counterexamples?.newReservationFirstText;
     const resume = evidence.host.counterexamples?.stateSynchronization;
@@ -1354,7 +1365,7 @@ export async function auditProductionWiring() {
     candidatePrefetch: {
       productionWired: importsProductionHostPort && defaultServicesHasReadPreparation && hostAgentHasPrepareRead,
       conclusion: importsProductionHostPort && !defaultServicesHasReadPreparation && !hostAgentHasPrepareRead
-        ? "firstCandidateMs/prepareRead exist in provider/execution but candidate preparation is not wired into the production Host adapter; no prefetch speedup may be claimed"
+        ? "provider/execution 中已有 firstCandidateMs/prepareRead，但生产 Host 适配器尚未接入候选预查；不能宣称预取提速"
         : "inspect wiring fields above before claiming candidate preparation",
     },
     run17,

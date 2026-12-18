@@ -303,7 +303,7 @@ export class BrowserPage implements BrowserBackend {
     await this.options.cdp.command("DOM.enable", {}, signal);
     await this.options.cdp.command("Page.setLifecycleEventsEnabled", { enabled: true }, signal).catch(() => undefined);
     await this.options.cdp.command("Page.setDownloadBehavior", { behavior: "deny" }, signal).catch(() => undefined);
-    await this.options.cdp.evaluate(`(() => { if (!Number.isInteger(window.__lightspeakerDomMutationVersion)) { window.__lightspeakerDomMutationVersion = 0; new MutationObserver(() => { window.__lightspeakerDomMutationVersion += 1; }).observe(document, { subtree: true, childList: true, attributes: true }); } return window.__lightspeakerDomMutationVersion; })()`, signal).catch(() => undefined);
+    await this.installDomMutationObserver(signal);
     await this.assertAuthorizedPage(signal);
   }
 
@@ -312,7 +312,12 @@ export class BrowserPage implements BrowserBackend {
     const beforeGeneration = this.pageGeneration;
     await this.options.cdp.command("Page.navigate", { url }, signal);
     await this.waitForReady(signal, beforeGeneration + 1, 10_000, url);
+    await this.installDomMutationObserver(signal);
     return this.observe(signal);
+  }
+
+  private async installDomMutationObserver(signal?: AbortSignal): Promise<void> {
+    await this.options.cdp.evaluate(`(() => { if (!Number.isInteger(window.__lightspeakerDomMutationVersion)) { window.__lightspeakerDomMutationVersion = 0; new MutationObserver(() => { window.__lightspeakerDomMutationVersion += 1; }).observe(document, { subtree: true, childList: true, attributes: true }); } return window.__lightspeakerDomMutationVersion; })()`, signal).catch(() => undefined);
   }
 
   public async observe(signal?: AbortSignal): Promise<BrowserObservation> {

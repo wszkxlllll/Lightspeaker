@@ -64,6 +64,8 @@ test("formal Host records model-busy control and revision timing without upstrea
     assert.equal(result.upstreamApiCalls, 0);
     assert.equal(result.scenarios.modelBusyPause.finalStatus, "paused");
     assert.equal(result.scenarios.modelBusyPause.taskStartRoute, "reservation");
+    assert.equal(result.scenarios.modelBusySpeech.finalStatus, "paused");
+    assert.equal(result.scenarios.modelBusySpeech.controlKind, "speech_onset");
     assert.ok(["working", "completed"].includes(result.scenarios.modelBusyRevision.finalStatus));
     assert.equal(result.scenarios.modelBusyRevision.taskStartRoute, "reservation");
     assert.equal(result.scenarios.modelBusyRevision.finalRevision, 2);
