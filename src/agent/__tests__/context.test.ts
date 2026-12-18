@@ -9,6 +9,23 @@ const capabilities = {
   actions: [{ name: "readText", description: "Read visible text", inputSchema: { type: "object" }, effects: ["read"], target: "reference" }],
 } as const;
 
+test("decision instructions route write approval through commit act and Review", () => {
+  const request = buildProviderRequest({
+    taskId: "task-write-instructions",
+    revision: 1,
+    controlGeneration: 1,
+    userRequest: "send the prepared message",
+    facts: [],
+    observations: [{ id: "obs-write-instructions", summary: "Compose page", complete: true, fields: { "page:text": { value: "send" } } }],
+    capabilities,
+  }, [], "request-write-instructions");
+  assert.match(request.instructions, /Never use a clarify decision to ask for approval/u);
+  assert.match(request.instructions, /effect=commit/u);
+  assert.match(request.instructions, /A plain user reply never approves a write/u);
+  const act = request.tools.find((tool) => tool.name === "act");
+  assert.match(act?.description ?? "", /Review owns the approval card/u);
+});
+
 test("model fact projection keeps bounded source proof and drops raw/private Task payloads", () => {
   const input: AgentTaskInput = {
     taskId: "task-fact-projection",

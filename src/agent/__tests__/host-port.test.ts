@@ -150,6 +150,60 @@ test("Host agent does not close on a fabricated clock fact that shares only the 
   assert.match(result.proposal.kind === "clarify" ? result.proposal.question : "", /可信结果|原文/u);
 });
 
+test("Host agent does not forward an approval request as an ordinary clarification", async () => {
+  const provider = new QueueProvider([response("approval-question", { kind: "clarify", question: "Please approve or reject via Host phone approval before sending this email." })]);
+  const browser = {
+    capabilities: () => ({ ...capabilities, actions: [{ ...capabilities.actions[0], effects: ["read", "draft", "commit"] as const }] }),
+    async observeForAgent() { return { id: "obs-approval-question", summary: "Compose page · https://example.test", complete: true, fields: { "page:text": { value: "recipient subject body send" } } }; },
+  };
+  const port = createHostAgentPort({ provider, browser });
+  const task = { taskId: "task-approval-question", revision: 1, controlGeneration: 1, scope: { maxEffect: "commit", allowCommit: true }, userRequest: "send the prepared message", facts: [] };
+  const result = await port.next({ task, signal: new AbortController().signal });
+  assert.equal(result.proposal.kind, "clarify");
+  if (result.proposal.kind !== "clarify") return;
+  assert.match(result.proposal.question, /未生成审批单|effect=commit/u);
+  assert.doesNotMatch(result.proposal.question, /approve|reject|批准|拒绝|发送/u);
+});
+
+test("Host agent preserves a factual partial write rejection instead of asking for website evidence", async () => {
+  const provider = new QueueProvider([response("partial-rejected", { kind: "finish", status: "partial", summary: "用户拒绝了提交，邮件未发送。" })]);
+  const browser = {
+    capabilities: () => ({ ...capabilities, actions: [{ ...capabilities.actions[0], effects: ["read", "draft", "commit"] as const }] }),
+    async observeForAgent() { return { id: "obs-partial-rejected", summary: "Compose page · https://example.test", complete: true, fields: { "page:text": { value: "draft remains open" } } }; },
+  };
+  const port = createHostAgentPort({ provider, browser });
+  const task = { taskId: "task-partial-rejected", revision: 1, controlGeneration: 1, scope: { maxEffect: "commit", allowCommit: true }, userRequest: "send the prepared message", facts: [] };
+  const preparation = await port.next({ task, signal: new AbortController().signal });
+  assert.equal(preparation.proposal.kind, "observe");
+  port.record(task.taskId, { kind: "observe", status: "executed", observation: { id: "obs-partial-rejected", summary: "Compose page · https://example.test", complete: true, fields: { "page:text": { value: "draft remains open" } } } });
+  const result = await port.next({ task, signal: new AbortController().signal });
+  assert.equal(result.proposal.kind, "finish");
+  if (result.proposal.kind !== "finish") return;
+  assert.equal((result.proposal.result as { status?: string }).status, "partial");
+  assert.equal(JSON.stringify(result.proposal.result).includes("官网原文"), false);
+});
+
+test("Host agent blocks a write success claim without an independently verified operation", async () => {
+  const provider = new QueueProvider([response("write-success-without-verification", { kind: "finish", status: "success", summary: "邮件已发送。" })]);
+  const browser = {
+    capabilities: () => ({ ...capabilities, actions: [{ ...capabilities.actions[0], effects: ["read", "draft", "commit"] as const }] }),
+    async observeForAgent() { return { id: "obs-write-success", summary: "Compose page · https://example.test", complete: true, fields: { "page:text": { value: "邮件已发送。" } } }; },
+  };
+  const port = createHostAgentPort({ provider, browser });
+  const task = {
+    taskId: "task-write-success",
+    revision: 1,
+    controlGeneration: 1,
+    scope: { maxEffect: "commit", allowCommit: true },
+    userRequest: "send the prepared message",
+    facts: [{ key: "execution", source: "host", value: { proposal: { operationId: "op-draft" }, verification: { status: "confirmed", result: { status: "performed", businessVerified: false } } } }],
+  };
+  const result = await port.next({ task, signal: new AbortController().signal });
+  assert.equal(result.proposal.kind, "clarify");
+  assert.match(result.proposal.kind === "clarify" ? result.proposal.question : "", /独立验证|effect=commit/u);
+  assert.doesNotMatch(result.proposal.kind === "clarify" ? result.proposal.question : "", /官网原文|继续查找/u);
+});
+
 test("Host evidence checks numeric, location, status, URL, and text claims independently", async () => {
   const source = "Monday regular hours are 9:00 A.M. to 6:00 P.M. The museum is open. Address: 75001 Paris. Admission: €22,50.";
   const provider = new QueueProvider([response("finish-objective", { kind: "finish", status: "success", summary: "Monday 09:00–18:00; open. Address: 75001 Paris. Admission: €22.50. Source: https://example.test" })]);

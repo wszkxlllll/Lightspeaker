@@ -20,6 +20,7 @@ interface HostTaskView {
   readonly taskId: string;
   readonly revision: number;
   readonly controlGeneration: number;
+  readonly scope?: { readonly maxEffect?: string; readonly allowCommit?: boolean };
   readonly userRequest?: string;
   readonly facts?: readonly { readonly key: string; readonly value: unknown; readonly source?: string }[];
 }
@@ -110,7 +111,7 @@ export class HostAgentPort {
         await this.trace({ type: "model.approved_proposal.replay", taskId: task.taskId, revision: task.revision, observationId: approved.observation.id });
         return {
           requestId: `approved-${randomUUID()}`,
-          proposal: toHostProposal(task.taskId, task.revision, task.controlGeneration, approved.response.decision, approved.observation),
+          proposal: toHostProposal(task.taskId, task.revision, task.controlGeneration, approved.response.decision, approved.observation, task),
         };
       }
       this.pending.delete(task.taskId);
@@ -123,7 +124,7 @@ export class HostAgentPort {
         this.deferredFinishes.delete(task.taskId);
         const observation = this.lastObservations.get(task.taskId) ?? deferred.observation;
         await this.trace({ type: "model.finish.ready", taskId: task.taskId, revision: task.revision, observationId: observation.id });
-        return { requestId: `finish-${randomUUID()}`, proposal: toHostProposal(task.taskId, task.revision, task.controlGeneration, deferred.decision, observation) };
+        return { requestId: `finish-${randomUUID()}`, proposal: toHostProposal(task.taskId, task.revision, task.controlGeneration, deferred.decision, observation, task) };
       }
     }
     const previous = this.progress.get(task.taskId);
@@ -175,7 +176,7 @@ export class HostAgentPort {
     const response = await this.provider.decide(request, { signal: input.signal });
     this.sentObservations.set(task.taskId, { revision: task.revision, generation: task.controlGeneration, observationId: observation.id });
     if (response.decision.kind === "finish") {
-      const finishProposal = toHostProposal(task.taskId, task.revision, task.controlGeneration, response.decision, observation);
+      const finishProposal = toHostProposal(task.taskId, task.revision, task.controlGeneration, response.decision, observation, task);
       if (finishProposal.kind === "finish" && response.decision.status !== "blocked") {
         this.deferredFinishes.set(task.taskId, { decision: response.decision, revision: task.revision, generation: task.controlGeneration, observation });
         await this.trace({ type: "model.finish.prepare_read", taskId: task.taskId, revision: task.revision, observationId: observation.id });
@@ -205,7 +206,7 @@ export class HostAgentPort {
     const proposalSignature = stableJson(decisionSignature(response.decision));
     this.pending.set(task.taskId, { response, observation, revision: task.revision, generation: task.controlGeneration, proposalSignature, noProgressCount: 0, blocked: false });
     await this.trace({ type: "model.response", taskId: task.taskId, revision: task.revision, requestId, responseId: response.responseId, usage: response.usage ?? null, decision: decisionSummary(response.decision) });
-    return { requestId, proposal: toHostProposal(task.taskId, task.revision, task.controlGeneration, response.decision, observation) };
+    return { requestId, proposal: toHostProposal(task.taskId, task.revision, task.controlGeneration, response.decision, observation, task) };
   }
 
   public record(taskId: string, output: unknown): void {
@@ -298,12 +299,35 @@ function isHostAgentContext(value: unknown): value is HostAgentContext {
   return Boolean(record.provider && typeof (record.provider as ModelProvider).decide === "function" && record.browser && typeof (record.browser as HostBrowserPort).observeForAgent === "function" && typeof (record.browser as HostBrowserPort).capabilities === "function");
 }
 
-function toHostProposal(taskId: string, revision: number, generation: number, decision: ProviderResponse["decision"], observation?: AgentObservation): HostProposal {
+function toHostProposal(taskId: string, revision: number, generation: number, decision: ProviderResponse["decision"], observation?: AgentObservation, task?: HostTaskView): HostProposal {
   if (decision.kind === "observe") return { kind: "observe", taskId, revision, generation, request: decision.request };
-  if (decision.kind === "clarify") return { kind: "clarify", taskId, revision, generation, question: decision.question };
+  if (decision.kind === "clarify") {
+    const question = isApprovalRequest(decision.question)
+      ? "当前模型没有提出可审查的提交动作；系统未生成审批单，也不会将普通回答视为授权。请补充缺失的业务字段，或让模型提出 effect=commit 的动作。"
+      : decision.question;
+    return { kind: "clarify", taskId, revision, generation, question };
+  }
   if (decision.kind === "finish") {
     const evidence = observation === undefined ? undefined : observationEvidence(observation, decision.summary, taskId, revision, generation);
-    if (decision.status !== "blocked" && (evidence === undefined || evidence.relevant !== true)) {
+    const result = {
+      status: decision.status,
+      summary: decision.summary,
+      ...(evidence === undefined ? {} : { evidence }),
+      ...(verifiedOperationId(task) === undefined ? {} : { operationId: verifiedOperationId(task) }),
+    };
+    if (decision.status === "partial" || decision.status === "blocked") {
+      return { kind: "finish", taskId, revision, generation, result };
+    }
+    if (isCommitTask(task) && verifiedOperationId(task) === undefined) {
+      return {
+        kind: "clarify",
+        taskId,
+        revision,
+        generation,
+        question: "业务写入尚未有独立验证的成功事实；未生成可核验结案依据。请先形成 effect=commit 的提交动作，或明确缺少的业务字段。",
+      };
+    }
+    if (evidence === undefined || evidence.relevant !== true) {
       return {
         kind: "clarify",
         taskId,
@@ -313,15 +337,11 @@ function toHostProposal(taskId: string, revision: number, generation: number, de
       };
     }
     return {
-    kind: "finish",
-    taskId,
-    revision,
-    generation,
-    result: {
-      status: decision.status,
-      summary: decision.summary,
-      ...(evidence === undefined ? {} : { evidence }),
-    },
+      kind: "finish",
+      taskId,
+      revision,
+      generation,
+      result,
     };
   }
   return {
@@ -340,6 +360,42 @@ function toHostProposal(taskId: string, revision: number, generation: number, de
       })),
     },
   };
+}
+
+function isApprovalRequest(question: string): boolean {
+  const text = question.trim();
+  if (!text) return false;
+  if (/(?:\bapprove(?:d|al)?\b|\breject(?:ed|ion)?\b|phone\s+approval|批准|审批|拒绝|授权)/iu.test(text)) return true;
+  return /(?:\b(?:should|shall|can|may)\b|是否|要不要|可以不可以).{0,40}(?:\bsend\b|\bsubmit\b|\bsave\b|发送|提交|保存)/iu.test(text);
+}
+
+function isCommitTask(task: HostTaskView | undefined): boolean {
+  return task?.scope?.maxEffect === "commit" || task?.scope?.allowCommit === true;
+}
+
+function verifiedOperationId(task: HostTaskView | undefined): string | undefined {
+  if (!isCommitTask(task)) return undefined;
+  for (const fact of task?.facts ?? []) {
+    if (fact.key !== "execution" || !fact.value || typeof fact.value !== "object" || Array.isArray(fact.value)) continue;
+    const value = fact.value as Record<string, unknown>;
+    const verification = value.verification;
+    if (!verification || typeof verification !== "object" || Array.isArray(verification)) continue;
+    const verificationRecord = verification as Record<string, unknown>;
+    const status = verificationRecord.status;
+    const verificationResult = verificationRecord.result;
+    const resultRecord = verificationResult && typeof verificationResult === "object" && !Array.isArray(verificationResult)
+      ? verificationResult as Record<string, unknown>
+      : undefined;
+    const businessVerified = value.businessVerified === true || resultRecord?.businessVerified === true || resultRecord?.status === "verified";
+    if (!businessVerified) continue;
+    const proposal = value.proposal;
+    const proposalOperationId = proposal && typeof proposal === "object" && !Array.isArray(proposal)
+      ? (proposal as Record<string, unknown>).operationId
+      : undefined;
+    const operationId = value.operationId ?? verificationRecord.operationId ?? proposalOperationId;
+    if ((status === "confirmed" || status === "verified") && typeof operationId === "string" && operationId.trim()) return operationId;
+  }
+  return undefined;
 }
 
 /** Keep the completion proof compact; the full page remains at the browser/model boundary. */

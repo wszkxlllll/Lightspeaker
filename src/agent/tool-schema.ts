@@ -29,6 +29,7 @@ export function buildGuiToolDefinitions(capabilities: GuiBackendCapabilities): r
     "Propose one or more ordered GUI steps. The executor may stop after any step and must re-check the live target before input.",
     "Each step must include action, arguments, target, and an effect declaration (read, draft, commit, or unknown).",
     "The effect is only the model's declaration; it is not approval and cannot authorize a driver call or a success claim.",
+    "For a completed write request, propose the observed submit/send/save control as an act step with effect=commit. Never ask for approval or rejection in a clarify response; Review owns the approval card and the pause before dispatch.",
     "Do not use an unavailable action. Do not combine an approval decision with a GUI step.",
     "Current backend action capabilities:",
     actionCatalog,
