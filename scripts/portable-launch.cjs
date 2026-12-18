@@ -176,8 +176,8 @@ async function stop() {
     console.log("Lightspeaker 当前没有由本包登记的运行实例。");
     return;
   }
-  const info = processInfo(metadata.pid);
-  if (!info || !isOwnedProcess(info)) throw new Error(`PID ${metadata.pid} 不是可确认的本包 Host，已拒绝停止`);
+  // readPidInfo() already performed the exact executable/command-line
+  // ownership check; avoid a second slow CIM query on the ordinary stop path.
   const result = spawnSync("taskkill.exe", ["/PID", String(metadata.pid), "/T", "/F"], { encoding: "utf8", windowsHide: true });
   if (result.status !== 0 && processInfo(metadata.pid)) throw new Error(result.stderr || `无法停止 PID ${metadata.pid}`);
   fs.rmSync(pidPath, { force: true });
