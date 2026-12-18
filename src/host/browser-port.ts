@@ -282,6 +282,9 @@ function emailEvidenceFor(step: any, element: BrowserElementSnapshot, form: Brow
     ...(subject === undefined ? {} : { subject }),
     ...(body === undefined ? {} : { body }),
     ...(attachments === undefined ? {} : { attachments }),
+    ...(recipients === undefined ? {} : {
+      consequences: [{ key: "external-disclosure", kind: "external-disclosure", label: "recipients", value: recipients, publicValue: recipients.join(", "), source: "application", status: "confirmed" as const }],
+    }),
     observed: "commit",
     submitBoundary: "confirmed",
     automaticPersistence: "absent",

@@ -61,3 +61,38 @@ test("an observed share command or write-action anchor is reviewed as commit, wh
   assert.equal((await evidenceFor(anchor)).facts.observed, "commit");
   assert.equal((await evidenceFor(plain)).facts.observed, "unknown");
 });
+
+function composeObservation(ambiguous = false): BrowserObservation {
+  const elements = [
+    { index: 0, tag: "select", id: "_from", fieldName: "_from", name: "From", type: "select", value: "sender@exhibit.test", disabled: false, editable: true, rect: { x: 0, y: 0, width: 100, height: 20 }, visible: true, obstructed: false, fingerprint: "from-0" },
+    { index: 1, tag: "textarea", fieldName: "_to", name: "To", type: "textarea", value: "lin@exhibit.test", disabled: false, editable: true, rect: { x: 0, y: 25, width: 100, height: 20 }, visible: true, obstructed: false, fingerprint: "to-0" },
+    { index: 2, tag: "input", id: "_subject", fieldName: "_subject", name: "Subject", type: "text", value: "Subject", disabled: false, editable: true, rect: { x: 0, y: 50, width: 100, height: 20 }, visible: true, obstructed: false, fingerprint: "subject-0" },
+    { index: 3, tag: "textarea", id: "_message", fieldName: "_message", name: "Message", type: "textarea", value: "Body", disabled: false, editable: true, rect: { x: 0, y: 75, width: 100, height: 20 }, visible: true, obstructed: false, fingerprint: "body-0" },
+    { index: 4, tag: "div", role: "region", name: "Attachments", type: "div", disabled: false, editable: false, rect: { x: 0, y: 100, width: 100, height: 20 }, visible: true, obstructed: false, fingerprint: "attachments-region" },
+    { index: 5, tag: "button", id: "send-outside", role: "button", name: "Send", type: "button", actionSignals: ["onclick=app.command('send')"], disabled: false, editable: false, rect: { x: 0, y: 125, width: 100, height: 20 }, visible: true, obstructed: false, fingerprint: "send-outside" },
+  ];
+  const forms = [{ index: 0, name: "compose", action: "/send", method: "post", controls: [0, 1, 2, 3] }];
+  if (!ambiguous) return { ...observation(), elements, forms };
+  const second = elements.slice(0, 4).map((element, offset) => ({ ...element, index: element.index + 6, id: element.id === undefined ? undefined : `${element.id}-second`, fieldName: element.fieldName, fingerprint: `${element.fingerprint}-second` }));
+  return { ...observation(), elements: [...elements, ...second], forms: [...forms, { index: 1, name: "compose-second", action: "/send", method: "post", controls: second.map((element) => element.index) }] };
+}
+
+test("a form-outside send command binds to one complete compose context", async () => {
+  const current = composeObservation();
+  const execution = { observe: async () => ({ status: "executed" as const, observation: current }) } as unknown as ExecutionPort;
+  const evidence = await new HostBrowserFacade(execution).evidenceFor({ action: "click", effect: "commit", target: { reference: "control:5" }, arguments: {} }, task);
+  assert.equal(evidence.kind, "email");
+  assert.equal(evidence.target.kind, "mail-compose");
+  assert.equal(evidence.target.proof, "account-record");
+  assert.equal(evidence.completeness.missing.length, 0);
+  assert.deepEqual(evidence.fields.map((field) => field.key), ["account", "from", "recipients", "cc", "bcc", "replyTo", "followupTo", "subject", "body", "attachments"]);
+});
+
+test("a form-outside send command is unproven when two compose forms are present", async () => {
+  const current = composeObservation(true);
+  const execution = { observe: async () => ({ status: "executed" as const, observation: current }) } as unknown as ExecutionPort;
+  const evidence = await new HostBrowserFacade(execution).evidenceFor({ action: "click", effect: "commit", target: { reference: "control:5" }, arguments: {} }, task);
+  assert.equal(evidence.target.proof, "unknown");
+  assert.equal(evidence.fields.length, 0);
+  assert.equal(evidence.facts.observed, "commit");
+});
