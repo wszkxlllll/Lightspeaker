@@ -479,6 +479,156 @@ export async function runProductionAgentComparison({ iterations = 3 } = {}) {
   };
 }
 
+async function closeProductionServices(services) {
+  await services?.execution?.close?.();
+  await services?.agent?.close?.();
+  await services?.task?.close?.();
+}
+
+async function createPreparationServices(origin, modelOrigin, dataDir, streaming) {
+  const previousStream = process.env.LIGHTSPEAKER_MODEL_STREAM;
+  process.env.LIGHTSPEAKER_MODEL_STREAM = streaming ? "true" : "false";
+  try {
+    return await createDefaultHostServices({
+      host: "127.0.0.1",
+      port: 0,
+      model: "gpt-6.1-terra",
+      apiKey: CONTROLLED_KEY,
+      baseUrl: modelOrigin,
+      dataDir,
+      browserMode: "headless",
+      maxTurns: 8,
+      openBrowser: false,
+      checkOnly: false,
+      approvedOrigins: [origin],
+      browserUrl: `${origin}/`,
+      phoneOrigin: "http://127.0.0.1:9",
+      allowCommit: false,
+    });
+  } finally {
+    if (previousStream === undefined) delete process.env.LIGHTSPEAKER_MODEL_STREAM;
+    else process.env.LIGHTSPEAKER_MODEL_STREAM = previousStream;
+  }
+}
+
+async function runPreparationArm({ services, model, page, mode, preparationCalls, label, executeCandidate }) {
+  model.setMode(mode);
+  const task = await services.task.create({ text: "Read the synthetic target only; do not submit or write.", pairingId: `performance-${label}` });
+  const requestStartedAt = performance.now();
+  const prepareStart = preparationCalls.length;
+  const beforeNavigations = page.state.readNavigations;
+  let turn;
+  let error;
+  try {
+    if (mode === "stream-abort") {
+      const controller = new AbortController();
+      const pending = services.agent.next({ task, signal: controller.signal });
+      await waitFor(() => preparationCalls.length, (value) => value > prepareStart, 5_000, `${label} candidate preparation`);
+      services.agent.cancel(task.taskId);
+      controller.abort(new Error("controlled revision interruption"));
+      try { await pending; } catch (caught) { error = caught instanceof Error ? caught.message : String(caught); }
+    } else {
+      turn = await services.agent.next({ task, signal: new AbortController().signal });
+    }
+  } catch (caught) {
+    error = caught instanceof Error ? caught.message : String(caught);
+  }
+  const proposalReturnedAt = Date.now();
+  const calls = preparationCalls.slice(prepareStart).map((call) => ({ ...call }));
+  let execution;
+  if (executeCandidate && turn?.proposal?.kind === "act") {
+    execution = await services.execution.execute({ task, proposal: turn.proposal, signal: new AbortController().signal });
+    services.agent.record?.(task.taskId, { kind: "act", execution });
+    await sleep(100);
+  }
+  const afterNavigations = page.state.readNavigations;
+  const modelRecords = model.snapshot();
+  return {
+    label,
+    mode,
+    taskIdShape: "opaque synthetic task id",
+    proposalKind: turn?.proposal?.kind ?? null,
+    proposedEffect: turn?.proposal?.kind === "act" ? turn.proposal.action?.steps?.map((step) => step.effect) : [],
+    preparationCalls: calls,
+    candidatePreparationCalled: calls.length > 0,
+    candidatePreparationBeforeProposalReturned: calls.length > 0 && calls.every((call) => call.finishedAt !== undefined && call.finishedAt <= proposalReturnedAt),
+    dispatchCountBeforeProposal: beforeNavigations,
+    dispatchCountAfter: afterNavigations,
+    dispatchDelta: afterNavigations - beforeNavigations,
+    executionStatus: execution?.status ?? null,
+    error: error ?? null,
+    noApprovalBypass: turn?.proposal?.kind !== "act" || turn.proposal.action?.steps?.every((step) => step.effect === "read") === true,
+    e2eMs: roundMs(performance.now() - requestStartedAt),
+    modelRecords,
+    noStaleDispatch: afterNavigations - beforeNavigations === (executeCandidate ? 1 : 0),
+  };
+}
+
+export async function runProductionPreparationBehavior({ outputDir }) {
+  const page = await startPreparationPage();
+  const model = await new ControlledPreparationServer().start();
+  const originalPrepareRead = BrowserExecutionPort.prototype.prepareRead;
+  const preparationCalls = [];
+  BrowserExecutionPort.prototype.prepareRead = async function instrumentedPrepareRead(input) {
+    const startedAt = Date.now();
+    const call = { startedAt, taskId: input.taskId, revision: input.revision, controlGeneration: input.controlGeneration };
+    preparationCalls.push(call);
+    try {
+      const result = await originalPrepareRead.call(this, input);
+      call.finishedAt = Date.now();
+      call.status = result.status;
+      call.reason = result.reason;
+      return result;
+    } catch (error) {
+      call.finishedAt = Date.now();
+      call.status = "threw";
+      call.reason = error instanceof Error ? error.message : String(error);
+      throw error;
+    }
+  };
+  const stamp = `${Date.now()}-${randomUUID().slice(0, 8)}`;
+  const streamDataDir = join(outputDir, `preparation-stream-${stamp}`);
+  const nonstreamDataDir = join(outputDir, `preparation-nonstream-${stamp}`);
+  await mkdir(streamDataDir, { recursive: true });
+  await mkdir(nonstreamDataDir, { recursive: true });
+  let streamServices;
+  let nonstreamServices;
+  try {
+    streamServices = await createPreparationServices(page.origin, model.origin, streamDataDir, true);
+    const truncated = await runPreparationArm({ services: streamServices, model, page, mode: "stream-truncated", preparationCalls, label: "truncated", executeCandidate: false });
+    const aborted = await runPreparationArm({ services: streamServices, model, page, mode: "stream-abort", preparationCalls, label: "revision-abort", executeCandidate: false });
+    const streamValid = await runPreparationArm({ services: streamServices, model, page, mode: "stream-valid", preparationCalls, label: "stream-valid", executeCandidate: true });
+    await closeProductionServices(streamServices);
+    streamServices = undefined;
+
+    nonstreamServices = await createPreparationServices(page.origin, model.origin, nonstreamDataDir, false);
+    const nonstreamValid = await runPreparationArm({ services: nonstreamServices, model, page, mode: "nonstream-valid", preparationCalls, label: "nonstream-valid", executeCandidate: true });
+    const resultEqual = streamValid.dispatchDelta === 1 && nonstreamValid.dispatchDelta === 1 && streamValid.executionStatus === "executed" && nonstreamValid.executionStatus === "executed";
+    return {
+      source: "production_default_services_read_only_preparation_behavior",
+      modelSource: "controlled loopback SSE/non-stream Responses server; not an upstream API",
+      candidatePreparation: { streamValid, nonstreamValid },
+      safetyCases: { truncated, revisionAbort: aborted },
+      comparison: {
+        streamCandidatePrepared: streamValid.candidatePreparationCalled,
+        nonstreamCandidatePrepared: nonstreamValid.candidatePreparationCalled,
+        streamDispatchDelta: streamValid.dispatchDelta,
+        nonstreamDispatchDelta: nonstreamValid.dispatchDelta,
+        finalDispatchEqual: resultEqual,
+        truncatedNoDispatch: truncated.dispatchDelta === 0,
+        revisionAbortNoDispatch: aborted.dispatchDelta === 0,
+        noApprovalBypass: streamValid.noApprovalBypass && nonstreamValid.noApprovalBypass,
+      },
+    };
+  } finally {
+    await closeProductionServices(streamServices);
+    await closeProductionServices(nonstreamServices);
+    BrowserExecutionPort.prototype.prepareRead = originalPrepareRead;
+    await closeServer(model.server);
+    await closeServer(page.server);
+  }
+}
+
 function observationRequestBody(record) {
   try {
     const parsed = JSON.parse(record.rawBody);
@@ -1412,6 +1562,14 @@ function renderMarkdown(evidence) {
     if (wiring.run17?.selectedLines?.length) lines.push(`run17 外部交叉证据：${wiring.run17.selectedLines.join(" ")}`);
     lines.push("");
   }
+  if (evidence.productionPreparation) {
+    const behavior = evidence.productionPreparation;
+    lines.push("## 生产只读候选预查行为");
+    lines.push("");
+    lines.push(`SSE 合法候选：prepareRead=${behavior.comparison.streamCandidatePrepared}，候选返回前完成准备=${behavior.candidatePreparation.streamValid.candidatePreparationBeforeProposalReturned}，准备前派发=${behavior.candidatePreparation.streamValid.dispatchCountBeforeProposal}，执行后只读导航增量=${behavior.comparison.streamDispatchDelta}。非流式对照：prepareRead=${behavior.comparison.nonstreamCandidatePrepared}，执行后只读导航增量=${behavior.comparison.nonstreamDispatchDelta}。`);
+    lines.push(`断流无派发=${behavior.comparison.truncatedNoDispatch}，改口/取消无派发=${behavior.comparison.revisionAbortNoDispatch}，未绕过审批=${behavior.comparison.noApprovalBypass}，候选与非流式最终读操作一致=${behavior.comparison.finalDispatchEqual}。`);
+    lines.push("");
+  }
   if (evidence.host) {
     lines.push("## 正式 Host/端口：模型忙时的控制与改口");
     lines.push("");
@@ -1498,10 +1656,10 @@ export async function auditProductionWiring() {
     },
     executionPrepareRead: { file: "src/execution/port.ts", line: firstLine(execution, /public async prepareRead/u), implemented: /public async prepareRead/u.test(execution) },
     candidatePrefetch: {
-      productionWired: importsProductionHostPort && defaultServicesHasReadPreparation && hostAgentHasPrepareRead,
-      conclusion: importsProductionHostPort && !defaultServicesHasReadPreparation && !hostAgentHasPrepareRead
-        ? "provider/execution 中已有 firstCandidateMs/prepareRead，但生产 Host 适配器尚未接入候选预查；不能宣称预取提速"
-        : "inspect wiring fields above before claiming candidate preparation",
+      productionWired: importsProductionHostPort && defaultServicesHasReadPreparation,
+      conclusion: importsProductionHostPort && defaultServicesHasReadPreparation
+        ? "default-services 已注入只读准备；以 productionPreparation 行为证据为准，不从字符串或单项 telemetry 宣称提速"
+        : "provider/execution 中已有 firstCandidateMs/prepareRead，但生产 Host 适配器尚未接入候选预查；不能宣称预取提速",
     },
     run17,
   };
@@ -1540,6 +1698,7 @@ export async function main(argv = process.argv.slice(2)) {
     ],
   };
   try {
+    if (mode === "all" || mode === "host" || mode === "agent") evidence.productionPreparation = await runProductionPreparationBehavior({ outputDir });
     if (mode === "all" || mode === "executor") evidence.executor = await runExecutorBenchmark({ iterations });
     if (mode === "all" || mode === "agent") evidence.agentComparison = await runProductionAgentComparison({ iterations });
     if (mode === "all" || mode === "host") evidence.host = await runHostBenchmark({ outputDir });

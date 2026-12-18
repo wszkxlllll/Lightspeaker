@@ -8,6 +8,7 @@ import {
   auditProductionWiring,
   jsonBytes,
   runProductionAgentComparison,
+  runProductionPreparationBehavior,
   runExecutorBenchmark,
   runHostBenchmark,
   summarizeSamples,
@@ -32,7 +33,24 @@ test("production wiring audit does not confuse provider telemetry with wired rea
   assert.equal(wiring.provider.candidateTelemetryLine > 0, true);
   assert.equal(wiring.executionPrepareRead.implemented, true);
   assert.equal(wiring.defaultServicesProviderOptions.readOnlyPreparationWired, true);
-  assert.equal(wiring.candidatePrefetch.productionWired, false);
+  assert.equal(wiring.candidatePrefetch.productionWired, true);
+});
+
+test("production default-services invokes read-only preparation and keeps unsafe stream cases inert", async () => {
+  const outputDir = await mkdtemp(join(tmpdir(), "lightspeaker-preparation-test-"));
+  try {
+    const result = await runProductionPreparationBehavior({ outputDir });
+    assert.equal(result.comparison.streamCandidatePrepared, true);
+    assert.equal(result.candidatePreparation.streamValid.candidatePreparationBeforeProposalReturned, true);
+    assert.equal(result.comparison.nonstreamCandidatePrepared, false);
+    assert.equal(result.comparison.streamDispatchDelta, 1);
+    assert.equal(result.comparison.nonstreamDispatchDelta, 1);
+    assert.equal(result.comparison.truncatedNoDispatch, true);
+    assert.equal(result.comparison.revisionAbortNoDispatch, true);
+    assert.equal(result.comparison.noApprovalBypass, true);
+  } finally {
+    await rm(outputDir, { recursive: true, force: true });
+  }
 });
 
 test("formal executor measures legal continuous and stepwise actions on isolated Edge", async () => {

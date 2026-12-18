@@ -106,6 +106,7 @@ test("parses a complete Terra Responses stream only after ordered arguments and 
   assert.equal(result.telemetry?.transport, "stream");
   assert.equal(typeof result.telemetry?.firstCandidateMs, "number");
   assert.equal(typeof result.telemetry?.finalDecisionMs, "number");
+  assert.equal(result.telemetry?.readOnlyPreparation, "not_requested");
   assert.equal(http.streamBodies[0]?.stream, true);
 });
 
@@ -134,6 +135,8 @@ test("runs only read-effect candidate preparation before completion and reports 
   assert.deepEqual(result.preparedRead, { ready: true });
   assert.equal(typeof result.telemetry?.firstCandidateMs, "number");
   assert.equal(typeof result.telemetry?.finalDecisionMs, "number");
+  assert.equal(result.telemetry?.readOnlyPreparation, "used");
+  assert.equal(typeof result.telemetry?.readOnlyPreparationMs, "number");
   assert.equal((result.telemetry?.firstCandidateMs ?? -1) < (result.telemetry?.finalDecisionMs ?? -2), true);
 });
 

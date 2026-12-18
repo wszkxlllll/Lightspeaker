@@ -264,14 +264,19 @@ export class OpenAiResponsesProvider implements ModelProvider {
     const streamAvailable = this.streaming && typeof this.httpClient.postStream === "function";
     let result: ProviderResponse;
     let firstCandidateMs: number | undefined;
+    let readOnlyPreparation: ProviderTelemetryPreparation | undefined;
+    let readOnlyPreparationMs: number | undefined;
     let transport: "stream" | "nonstream" | "stream-fallback" = streamAvailable ? "stream" : "nonstream";
     try {
       if (streamAvailable) {
         const streamed = await this.decideStream(request, options.signal, startedAt);
         result = streamed.response;
         firstCandidateMs = streamed.firstCandidateMs;
+        readOnlyPreparation = streamed.readOnlyPreparation;
+        readOnlyPreparationMs = streamed.readOnlyPreparationMs;
       } else {
         result = await this.decideNonStream(request, options.signal);
+        readOnlyPreparation = "not_requested";
       }
     } catch (error) {
       if (!streamAvailable || !this.fallbackToNonStreaming || !shouldFallbackToNonStreaming(error)) throw error;
@@ -282,7 +287,14 @@ export class OpenAiResponsesProvider implements ModelProvider {
     const durationMs = Math.max(0, Date.now() - startedAt);
     const enriched = {
       ...result,
-      telemetry: { transport, durationMs, ...(firstCandidateMs === undefined ? {} : { firstCandidateMs }), finalDecisionMs: durationMs },
+      telemetry: {
+        transport,
+        durationMs,
+        ...(firstCandidateMs === undefined ? {} : { firstCandidateMs }),
+        finalDecisionMs: durationMs,
+        ...(readOnlyPreparation === undefined ? {} : { readOnlyPreparation }),
+        ...(readOnlyPreparationMs === undefined ? {} : { readOnlyPreparationMs }),
+      },
     };
     await this.recordUsage(enriched);
     return enriched;
@@ -304,7 +316,7 @@ export class OpenAiResponsesProvider implements ModelProvider {
     return parseResponsesDecision(payload, request.tools, this.id);
   }
 
-  private async decideStream(request: ProviderRequest, signal: AbortSignal, startedAt: number): Promise<{ response: ProviderResponse; firstCandidateMs?: number }> {
+  private async decideStream(request: ProviderRequest, signal: AbortSignal, startedAt: number): Promise<StreamingDecisionResult> {
     const postStream = this.httpClient.postStream;
     if (postStream === undefined) throw new ProviderError("OpenAI streaming transport is unavailable.", "OPENAI_STREAM_UNAVAILABLE", true);
     const body = this.buildBody(request, true);
@@ -445,7 +457,11 @@ interface StreamFunctionCall {
 interface StreamingDecisionResult {
   readonly response: ProviderResponse;
   readonly firstCandidateMs?: number;
+  readonly readOnlyPreparation?: ProviderTelemetryPreparation;
+  readonly readOnlyPreparationMs?: number;
 }
+
+type ProviderTelemetryPreparation = "used" | "discarded" | "not_requested";
 
 /** Parse Responses SSE only at complete response.completed boundaries. */
 async function parseStreamingResponsesDecision(
@@ -469,6 +485,8 @@ async function parseStreamingResponsesDecision(
   let completed: JsonObject | undefined;
   let preparedRead: JsonValue | undefined;
   let firstCandidateMs: number | undefined;
+  let preparationStartedAt: number | undefined;
+  let preparationInvoked = false;
   const calls = new Map<string, StreamFunctionCall>();
 
   const prepareCandidate = async (call: StreamFunctionCall): Promise<void> => {
@@ -478,14 +496,16 @@ async function parseStreamingResponsesDecision(
     const args = parseObjectArguments(call.argumentsText);
     const candidate = parseAct(args);
     if (candidate.steps.some((step) => step.effect !== "read")) return;
+    preparationInvoked = true;
+    preparationStartedAt ??= Date.now();
     const value = await readOnlyPreparation.prepareRead({
-      requestId,
-      callId: call.callId,
-      ...(taskContext === undefined ? {} : { taskId: taskContext.taskId, revision: taskContext.revision, controlGeneration: taskContext.controlGeneration }),
-      arguments: args,
-      ...(readOnlyPreparation.baseline === undefined && taskContext?.observation === undefined ? {} : { baseline: readOnlyPreparation.baseline ?? taskContext?.observation }),
-      signal,
-    });
+        requestId,
+        callId: call.callId,
+        ...(taskContext === undefined ? {} : { taskId: taskContext.taskId, revision: taskContext.revision, controlGeneration: taskContext.controlGeneration }),
+        arguments: args,
+        ...(readOnlyPreparation.baseline === undefined && taskContext?.observation === undefined ? {} : { baseline: readOnlyPreparation.baseline ?? taskContext?.observation }),
+        signal,
+      });
     if (value !== undefined && !isJsonValue(value)) throw new ProviderError("Read-only preparation returned a non-JSON result.", "OPENAI_READ_PREPARATION_INVALID", false);
     call.prepared = true;
     if (value !== undefined) preparedRead = value;
@@ -582,7 +602,13 @@ async function parseStreamingResponsesDecision(
   }
   if (completed === undefined) throw streamInvalid("OpenAI stream ended before response.completed.");
   const response = parseResponsesDecision(mergeStreamFunctionCalls(completed, calls), offeredTools, model);
-  return { response: { ...response, ...(preparedRead === undefined ? {} : { preparedRead }) }, ...(firstCandidateMs === undefined ? {} : { firstCandidateMs }) };
+  const preparationStatus: ProviderTelemetryPreparation = preparedRead === undefined ? preparationInvoked ? "discarded" : "not_requested" : "used";
+  return {
+    response: { ...response, ...(preparedRead === undefined ? {} : { preparedRead }) },
+    ...(firstCandidateMs === undefined ? {} : { firstCandidateMs }),
+    readOnlyPreparation: preparationStatus,
+    ...(preparationStartedAt === undefined ? {} : { readOnlyPreparationMs: Math.max(0, Date.now() - preparationStartedAt) }),
+  };
 }
 
 function mergeStreamFunctionCalls(response: JsonObject, calls: ReadonlyMap<string, StreamFunctionCall>): JsonObject {

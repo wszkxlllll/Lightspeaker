@@ -164,6 +164,9 @@ export interface ProviderTelemetry {
   readonly firstCandidateMs?: number;
   /** Final complete, validated decision. */
   readonly finalDecisionMs: number;
+  /** Whether a complete stream candidate was prepared through the read-only integration hook. */
+  readonly readOnlyPreparation?: "used" | "discarded" | "not_requested";
+  readonly readOnlyPreparationMs?: number;
 }
 
 export interface ProviderResponse {
