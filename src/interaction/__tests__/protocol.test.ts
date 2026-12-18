@@ -193,7 +193,7 @@ test("revision invalidates a current approval and accepts the new request", asyn
   const revised = await controller.handle(command("task-4", "c1", "text", { approvalId: "approval-1", text: "改发给陈老师，改到下午" }));
   assert.equal(revised.status, "applied");
   assert.equal(controller.snapshot().revision, 1);
-  assert.equal(controller.snapshot().controlGeneration, 0);
+  assert.equal(controller.snapshot().controlGeneration, 1);
   assert.equal(controller.snapshot().approval, undefined);
   assert.equal(seen, "改发给陈老师，改到下午");
 });
@@ -264,17 +264,70 @@ test("Host succeeded view closes the public phone task instead of leaving it wor
   assert.equal(controller.snapshot().result?.text, "已完成");
 });
 
-test("pending Host question is visible and a real answer advances the revision", async () => {
-  let answer = "";
-  const controller = new InteractionController("task-question", { onUserText: ({ text }) => { answer = text; } });
-  controller.syncTaskView({ taskId: "task-question", status: "waiting_user", revision: 0, controlGeneration: 0, pendingQuestion: { question: "要查上午场还是下午场？" } });
+test("pending Host question requires a bound onset and answers through the Host lane", async () => {
+  let answerInput: { text: string; questionId?: string; answer?: boolean; source: string } | undefined;
+  const controller = new InteractionController("task-question", {
+    onUserText: (input) => {
+      answerInput = { text: input.text, questionId: input.questionId, answer: input.answer, source: input.source };
+      return { answered: true };
+    },
+  });
+  controller.syncTaskView({ taskId: "task-question", status: "waiting_user", revision: 0, controlGeneration: 0, pendingQuestion: { questionId: "question-1", question: "要查上午场还是下午场？" } });
   assert.equal(controller.snapshot().question?.question, "要查上午场还是下午场？");
+  assert.equal(controller.snapshot().question?.questionId, "question-1");
   assert.equal(controller.snapshot().status, "waiting_user");
-  const reply = await controller.handle(command("task-question", "answer-1", "speech_final", { utteranceId: "answer-utterance", text: "下午场" }));
+
+  const missingBinding = await controller.handle(command("task-question", "answer-missing-binding", "text", { text: "下午场" }));
+  assert.equal(missingBinding.status, "rejected");
+  assert.equal(answerInput, undefined);
+
+  const onset = await controller.handle(command("task-question", "answer-onset", "speech_onset", {
+    questionId: "question-1", revision: 0, controlGeneration: 0, utteranceId: "answer-utterance",
+  }));
+  assert.equal(onset.status, "accepted");
+  const reply = await controller.handle(command("task-question", "answer-final", "speech_final", {
+    questionId: "question-1", revision: 0, controlGeneration: 0, utteranceId: "answer-utterance", text: "下午场",
+  }));
   assert.equal(reply.status, "applied");
-  assert.equal(answer, "下午场");
+  assert.deepEqual(answerInput, { text: "下午场", questionId: "question-1", answer: true, source: "speech" });
   assert.equal(controller.snapshot().question, undefined);
+  // The phone advances its projection immediately, while the Host callback
+  // persists the same revision and authoritative task facts.
   assert.equal(controller.snapshot().revision, 1);
+  controller.syncTaskView({ taskId: "task-question", status: "active", revision: 1, controlGeneration: 1 });
+  assert.equal(controller.snapshot().revision, 1);
+});
+
+test("late clarification answer cannot become a revision after the question is gone", async () => {
+  let callbackCount = 0;
+  const controller = new InteractionController("task-question-late", {
+    onUserText: () => { callbackCount += 1; return { answered: true }; },
+  });
+  controller.syncTaskView({ taskId: "task-question-late", status: "waiting_user", revision: 0, controlGeneration: 0, pendingQuestion: { questionId: "question-late", question: "是否继续？" } });
+  controller.syncTaskView({ taskId: "task-question-late", status: "active", revision: 1, controlGeneration: 0 });
+  // A delayed waiting view from the old generation must not reopen the
+  // question after the Host has already advanced the Task.
+  controller.syncTaskView({ taskId: "task-question-late", status: "waiting_user", revision: 0, controlGeneration: 0, pendingQuestion: { questionId: "question-late", question: "旧问题" } });
+  assert.equal(controller.snapshot().question, undefined);
+  const late = await controller.handle(command("task-question-late", "late-answer", "text", {
+    questionId: "question-late", revision: 0, controlGeneration: 0, text: "继续",
+  }));
+  assert.equal(late.status, "rejected");
+  assert.equal(callbackCount, 0);
+  assert.equal(controller.snapshot().revision, 1);
+});
+
+test("an explicit Host rejection of a bound answer is not reported as an unknown retry", async () => {
+  const controller = new InteractionController("task-question-host-reject", {
+    onUserText: () => ({ answered: false, rejected: true, reason: "CLARIFICATION_NOT_CURRENT" }),
+  });
+  controller.syncTaskView({ taskId: "task-question-host-reject", status: "waiting_user", revision: 0, controlGeneration: 0, pendingQuestion: { questionId: "question-host-reject", question: "是否继续？" } });
+  const receipt = await controller.handle(command("task-question-host-reject", "host-reject", "text", {
+    questionId: "question-host-reject", revision: 0, controlGeneration: 0, text: "继续",
+  }));
+  assert.equal(receipt.status, "rejected");
+  assert.equal(receipt.message, "CLARIFICATION_NOT_CURRENT");
+  assert.equal(controller.snapshot().question?.questionId, "question-host-reject");
 });
 
 test("verified Host result is preserved as a public result without private evidence", () => {

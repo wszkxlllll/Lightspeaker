@@ -22,6 +22,7 @@ const { createSecureEntry } = await import("../../dist/src/host/secure-entry.js"
 
 const views = new Map();
 const commands = [];
+const clarificationAnswers = [];
 const createdScopes = [];
 let createdCount = 0;
 const taskId = "task-controlled-card";
@@ -31,10 +32,23 @@ views.set(taskId, baseView(taskId));
 const fakeTask = {
   async create(input) { const id = createdCount === 0 ? taskId : `${taskId}-${createdCount + 1}`; createdCount += 1; createdScopes.push({ taskId: id, scope: input.scope }); const view = { ...baseView(id), userRequest: input.text, ...(input.scope === undefined ? {} : { scope: input.scope }) }; views.set(id, view); return view; },
   async view(id) { return views.get(id); },
+  async answerClarification(input) {
+    const current = views.get(input.taskId) || baseView(input.taskId);
+    if (current.pendingQuestion?.questionId !== input.questionId) return { accepted: false, reason: "CLARIFICATION_NOT_CURRENT", view: current };
+    clarificationAnswers.push({ taskId: input.taskId, questionId: input.questionId, text: input.text, pairingId: input.pairingId });
+    const next = { ...current, status: "active", revision: current.revision + 1, controlGeneration: current.controlGeneration + 1, pendingQuestion: undefined };
+    views.set(input.taskId, next);
+    return { accepted: true, view: next };
+  },
   async command(command) {
     commands.push({ type: command.type, taskId: command.taskId, pairingId: command.pairingId });
     const current = views.get(command.taskId) || baseView(command.taskId);
-    const next = { ...current, status: command.type === "approve" ? "completed" : command.type === "reject" ? "paused" : command.type === "pause" ? "paused" : command.type === "resume" ? "active" : command.type === "cancel" ? "cancelled" : current.status, ...(command.type === "revise" ? { revision: current.revision + 1 } : {}) };
+    const next = {
+      ...current,
+      status: command.type === "approve" ? "completed" : command.type === "reject" ? "paused" : command.type === "pause" ? "paused" : command.type === "resume" ? "active" : command.type === "cancel" ? "cancelled" : command.type === "revise" ? "active" : current.status,
+      ...(command.type === "revise" ? { revision: current.revision + 1, controlGeneration: current.controlGeneration + 1 } : {}),
+      ...(command.type === "pause" || command.type === "resume" ? { controlGeneration: current.controlGeneration + 1 } : {}),
+    };
     views.set(command.taskId, next);
     return { accepted: true, view: next };
   },
@@ -52,6 +66,7 @@ const runtime = {
   async createTask(input) { const view = await fakeTask.create(input); await services.interaction?.publish(view); return view; },
   async view(id) { return fakeTask.view(id); },
   async command(command) { const result = await fakeTask.command(command); await services.interaction?.publish(result.view); return result; },
+  async answerClarification(input) { const result = await fakeTask.answerClarification(input); await services.interaction?.publish(result.view); return result; },
   async health() { return {}; },
 };
 const config = {
@@ -92,7 +107,7 @@ try {
   await waitForDom(cdp, "document.querySelector('#taskStatus')?.textContent.includes('电脑正在处理')", 15_000);
   const resumedText = await evaluate(cdp, "document.querySelector('#taskStatus')?.textContent || ''");
 
-  await bridge.interaction.publish({ taskId, status: "waiting_approval", revision: 1, controlGeneration: 1, pendingApproval: richApproval("approval-card-1", 1, 1) });
+  await bridge.interaction.publish({ taskId, status: "waiting_approval", revision: 1, controlGeneration: 3, pendingApproval: richApproval("approval-card-1", 1, 3) });
   await waitForDom(cdp, "document.querySelector('#approvalCard') && !document.querySelector('#approvalCard').classList.contains('hidden')", 15_000);
   const card = await evaluate(cdp, "({ title: document.querySelector('#approvalTitle').textContent, consequence: document.querySelector('#approvalConsequence').textContent, fields: document.querySelector('#approvalFields').innerText, approveDisabled: document.querySelector('#approveButton').disabled, replayDisabled: document.querySelector('#replayButton').disabled, viewport: { width: innerWidth, height: innerHeight } })");
   await evaluate(cdp, "document.querySelector('#replayButton').click()");
@@ -101,21 +116,28 @@ try {
   await evaluate(cdp, "document.querySelector('#approveButton').click()");
   await waitFor(() => commands.some((item) => item.type === "approve"), Boolean, 5_000, "button approval");
 
-  await bridge.interaction.publish({ taskId, status: "waiting_approval", revision: 2, controlGeneration: 2, pendingApproval: richApproval("approval-card-2", 2, 2, "第二张") });
+  await bridge.interaction.publish({ taskId, status: "waiting_approval", revision: 2, controlGeneration: 4, pendingApproval: richApproval("approval-card-2", 2, 4, "第二张") });
   await waitForDom(cdp, "document.querySelector('#approvalTitle').textContent.includes('第二张')", 15_000);
   await evaluate(cdp, "document.querySelector('#rejectButton').click()");
   await waitFor(() => commands.some((item) => item.type === "reject"), Boolean, 5_000, "button rejection");
-  await bridge.interaction.publish({ taskId, status: "waiting_approval", revision: 3, controlGeneration: 2, pendingApproval: richApproval("approval-card-incomplete", 3, 2, "不完整", false) });
+  await bridge.interaction.publish({ taskId, status: "waiting_approval", revision: 3, controlGeneration: 4, pendingApproval: richApproval("approval-card-incomplete", 3, 4, "不完整", false) });
   await waitForDom(cdp, "document.querySelector('#approvalTitle')?.textContent.includes('不完整')", 15_000);
   const decisionsBeforeIncompleteApprove = commands.filter((item) => item.type === "approve").length;
   const incompleteCard = await evaluate(cdp, "({ approveDisabled: document.querySelector('#approveButton')?.disabled, availability: document.querySelector('#approvalAvailability')?.textContent || '' })");
   await evaluate(cdp, "document.querySelector('#approveButton').click()");
   await sleep(250);
   const incompleteApproveBlocked = commands.filter((item) => item.type === "approve").length === decisionsBeforeIncompleteApprove;
-  await bridge.interaction.publish({ taskId, status: "waiting_user", revision: 4, controlGeneration: 2, pendingQuestion: { question: "要查上午场还是下午场？" } });
+  const reviseCommandsBeforeQuestion = commands.filter((item) => item.type === "revise").length;
+  const pendingQuestion = { questionId: "question-controlled-1", question: "要查上午场还是下午场？", revision: 4, controlGeneration: 4 };
+  views.set(taskId, { ...views.get(taskId), status: "waiting_user", revision: 4, controlGeneration: 4, pendingQuestion });
+  await bridge.interaction.publish({ taskId, status: "waiting_user", revision: 4, controlGeneration: 4, pendingQuestion });
   await waitForDom(cdp, "document.querySelector('#taskStatus')?.textContent.includes('上午场')", 15_000);
   const questionText = await evaluate(cdp, "document.querySelector('#taskStatus')?.textContent || ''");
-  await bridge.interaction.publish({ taskId, status: "completed", revision: 3, controlGeneration: 2, lastResult: { status: "verified", outcome: "succeeded", text: "受控结果已核验", source: "verifier" } });
+  await evaluate(cdp, "document.querySelector('#taskInput').value='下午场'; document.querySelector('#taskForm').requestSubmit()");
+  await waitFor(() => clarificationAnswers.length, (value) => value === 1, 5_000, "clarification answer through formal page");
+  await waitForDom(cdp, "document.querySelector('#taskStatus')?.textContent.includes('电脑正在处理')", 15_000);
+  const answerEvidence = { answer: clarificationAnswers[0], originalRequest: views.get(taskId)?.userRequest, reviseCommandsBeforeQuestion, reviseCommandsAfterAnswer: commands.filter((item) => item.type === "revise").length, revision: bridge.interaction.controller(taskId).snapshot().revision, controlGeneration: bridge.interaction.controller(taskId).snapshot().controlGeneration };
+  await bridge.interaction.publish({ taskId, status: "completed", revision: 5, controlGeneration: 5, lastResult: { status: "verified", outcome: "succeeded", text: "受控结果已核验", source: "verifier" } });
   await waitForDom(cdp, "document.querySelector('#resultCard') && !document.querySelector('#resultCard').classList.contains('hidden') && document.querySelector('#resultText')?.textContent.includes('已核验')", 15_000);
   const verifiedResult = await evaluate(cdp, "document.querySelector('#resultText')?.textContent || ''");
   const replayQueued = bridge.interaction.controller(taskId).events().filter((event) => event.type === "playback.queued").length;
@@ -129,7 +151,7 @@ try {
   await bridge.interaction.publish({ taskId: secondTaskId, status: "completed", revision: 0, controlGeneration: 0, lastResult: { status: "verified", outcome: "succeeded", text: "第二项已核验", source: "verifier" } });
   await waitForDom(cdp, "document.querySelector('#resultText')?.textContent.includes('第二项已核验')", 15_000);
   const secondFinal = await evaluate(cdp, "({ taskId: sessionStorage.getItem('lightspeaker.phone.task.v1'), status: document.querySelector('#taskStatus')?.textContent || '', result: document.querySelector('#resultText')?.textContent || '' })");
-  console.log(JSON.stringify({ controlledEvidence: true, paired: true, selectedScope, createdScopes, initialRevision, revisedRevision, pausedText, resumedText, card, replayVisible, replayQueued, incompleteCard, incompleteApproveBlocked, questionText, verifiedResult, secondInitialRevision, secondFinal, decisions: commands.filter((item) => item.type === "approve" || item.type === "reject"), externalWrite: false }));
+  console.log(JSON.stringify({ controlledEvidence: true, paired: true, selectedScope, createdScopes, initialRevision, revisedRevision, pausedText, resumedText, card, replayVisible, replayQueued, incompleteCard, incompleteApproveBlocked, questionText, answerEvidence, verifiedResult, secondInitialRevision, secondFinal, decisions: commands.filter((item) => item.type === "approve" || item.type === "reject"), externalWrite: false }));
 } finally {
   cdp?.close();
   if (child && child.exitCode === null) { child.kill(); await once(child, "exit").catch(() => undefined); }

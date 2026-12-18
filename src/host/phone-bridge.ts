@@ -20,7 +20,9 @@ export interface PhoneStaticAsset {
 }
 
 export interface PhoneBridgeOptions {
-  readonly runtime: Pick<HostRuntime, "createTask" | "view" | "command">;
+  readonly runtime: Pick<HostRuntime, "createTask" | "view" | "command"> & {
+    readonly answerClarification?: (input: { taskId: string; questionId: string; text: string; pairingId?: string }) => Promise<{ accepted: boolean; view: TaskView; reason?: string }>;
+  };
   readonly services: HostServices;
   readonly config: Pick<HostConfig, "phoneOrigin" | "port"> & { readonly envFile?: string; readonly allowCommit?: boolean };
   readonly voiceProvider?: VoiceProvider;
@@ -174,6 +176,25 @@ export class PhoneBridge {
         if (!result.accepted) throw new Error(result.reason ?? "Host rejected the decision");
       },
       onUserText: async (input) => {
+        // Interaction marks a normal answer explicitly and carries the exact
+        // question id.  Never infer "answer" merely because the task happens
+        // to be waiting: an explicit 改口 must remain a requirement revision,
+        // while a stale answer must be rejected by the Host's current id.
+        if (input.answer === true && input.questionId !== undefined && this.runtime.answerClarification !== undefined) {
+          const answered = await this.runtime.answerClarification({
+            taskId,
+            questionId: input.questionId,
+            text: input.text,
+            ...(input.pairingId === undefined ? {} : { pairingId: input.pairingId }),
+          });
+          await this.interaction.publish(answered.view);
+          if (!answered.accepted) return { answered: false, rejected: true, reason: answered.reason ?? "Host rejected the clarification answer" };
+          this.initialTexts.delete(taskId);
+          return { answered: true };
+        }
+        if (input.answer === true && input.questionId !== undefined) {
+          throw new Error("Host 尚未接入澄清回答入口");
+        }
         const initial = this.initialTexts.get(taskId);
         if (initial !== undefined && initial === input.text) {
           this.initialTexts.delete(taskId);

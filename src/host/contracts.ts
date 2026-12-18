@@ -56,6 +56,13 @@ export interface TaskPort {
   view(taskId: string): Promise<TaskView | undefined>;
   command(command: HostCommand): Promise<{ accepted: boolean; view: TaskView; reason?: string }>;
   requestClarification?(taskId: string, question: string): Promise<TaskView>;
+  /** Persist an answer to the current Host-owned clarification question. */
+  answerClarification?(input: {
+    taskId: string;
+    questionId: string;
+    text: string;
+    pairingId?: string;
+  }): Promise<{ accepted: boolean; view: TaskView; reason?: string }>;
   /** Durable resume transition; optional until the storage adapter exposes it. */
   resume?(input: { taskId: string; commandId: string; pairingId?: string; controlGeneration?: number }): Promise<{ accepted: boolean; view: TaskView; reason?: string }>;
   requestApproval?(taskId: string, approval: { approvalId: string; operationId?: string; summary: string; confirmation?: TaskApprovalCard; expiresAt?: number }): Promise<void>;

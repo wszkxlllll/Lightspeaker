@@ -251,6 +251,20 @@ function isInitialTaskInput() {
   return state.taskId === "default" || state.pendingTask;
 }
 
+// A clarification answer is valid only for the exact Host question and task
+// generation currently rendered on this phone.  The Host still rechecks these
+// facts; this helper merely keeps text and voice commands bound across a
+// reconnect instead of silently turning an answer into a new requirement.
+function currentQuestionCommandExtras() {
+  const question = state.snapshot?.question;
+  if (!question?.questionId) return {};
+  return {
+    questionId: question.questionId,
+    revision: question.revision,
+    controlGeneration: question.controlGeneration,
+  };
+}
+
 function renderTaskScope(snapshot) {
   if (!dom.taskScope) return;
   const saved = snapshot?.scope;
@@ -558,7 +572,7 @@ function pendingCommandKind(kind) {
 
 function commandKeyFor(taskId, kind, extras) {
   const stable = {};
-  for (const key of ["approvalId", "revision", "controlGeneration", "playbackId", "utteranceId", "text", "scope"]) {
+  for (const key of ["approvalId", "questionId", "revision", "controlGeneration", "playbackId", "utteranceId", "text", "scope"]) {
     if (extras[key] !== undefined) stable[key] = extras[key];
   }
   return JSON.stringify({ taskId, kind, ...stable });
@@ -635,7 +649,7 @@ async function submitTask(event) {
   if (!text) { dom.taskInput.focus(); return; }
   state.sending = true;
   dom.sendTaskButton.disabled = true;
-  await sendCommand("text", { text, ...(isInitialTaskInput() ? { scope: selectedTaskScope() } : {}) });
+  await sendCommand("text", { text, ...currentQuestionCommandExtras(), ...(isInitialTaskInput() ? { scope: selectedTaskScope() } : {}) });
   state.sending = false;
   dom.sendTaskButton.disabled = false;
   dom.taskInput.focus();
@@ -748,7 +762,7 @@ async function submitSpeechTranscript(text) {
       showNotice("没有有效的语音开始记录，本次内容不能批准当前确认单。请重听后再说，或用按钮决定。", "warning");
     } else {
       setVoiceStatus("已转写，但没有确认语音开始；正在按普通文字委托处理。", "error");
-      await sendCommand("text", { text, ...(isInitialTaskInput() ? { scope: selectedTaskScope() } : {}) });
+      await sendCommand("text", { text, ...currentQuestionCommandExtras(), ...(isInitialTaskInput() ? { scope: selectedTaskScope() } : {}) });
     }
     clearVoiceOnset();
     return;
@@ -758,6 +772,7 @@ async function submitSpeechTranscript(text) {
   await sendCommand("speech_final", {
     utteranceId: onset.utteranceId,
     text,
+    ...currentQuestionCommandExtras(),
     ...(isInitialTaskInput() ? { scope: selectedTaskScope() } : {}),
     ...(approval ? { approvalId: approval.approvalId, revision: approval.revision } : {}),
     ...(playback ? { playbackId: playback.playbackId } : {}),
@@ -778,7 +793,7 @@ function onSpeechOnset() {
   state.voiceMetrics.uploadBacklogAtOnset = Math.max(0, state.voiceMetrics.chunksQueued - state.voiceMetrics.chunksSent);
   publishVoiceMetrics();
   stopLocalPlayback();
-  const extras = { utteranceId };
+  const extras = { utteranceId, ...currentQuestionCommandExtras() };
   // Waiting after a complete playback is the one case where onset remains
   // bound to the approval; the Host otherwise invalidates old content.
   if (snapshot?.status === "waiting_user" && approval && playback?.state === "ended") Object.assign(extras, { approvalId: approval.approvalId, playbackId: playback.playbackId });
@@ -829,7 +844,7 @@ function startRecognition() {
     }
     const visible = finalText || interim;
     if (visible) { dom.transcriptBox.classList.remove("hidden"); dom.transcriptText.textContent = visible; }
-    if (interim && voiceOnsetConfirmed()) void sendCommand("speech_partial", { utteranceId: state.voiceOnset.utteranceId, text: interim });
+    if (interim && voiceOnsetConfirmed()) void sendCommand("speech_partial", { utteranceId: state.voiceOnset.utteranceId, text: interim, ...currentQuestionCommandExtras() });
     if (finalText) void submitSpeechTranscript(finalText);
   };
   recognition.onerror = (event) => {

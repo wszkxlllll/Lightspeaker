@@ -107,6 +107,11 @@ export interface TaskScopeView {
 export interface UserTextReceipt {
   /** The Host already persisted this text as the task's initial requirement. */
   readonly initial?: boolean;
+  /** The Host answered a durable clarification question. */
+  readonly answered?: boolean;
+  /** The Host explicitly rejected the bound clarification (usually stale). */
+  readonly rejected?: boolean;
+  readonly reason?: string;
 }
 
 export interface PlaybackView {
@@ -131,6 +136,7 @@ export interface TranscriptView {
 }
 
 export interface PendingQuestionView {
+  readonly questionId?: string;
   readonly question: string;
   readonly revision: number;
   readonly controlGeneration: number;
@@ -193,6 +199,7 @@ export interface InteractionCommand {
   readonly playbackId?: string;
   readonly utteranceId?: string;
   readonly text?: string;
+  readonly questionId?: string;
   readonly scope?: TaskScopeSelection;
 }
 
@@ -271,6 +278,8 @@ export interface InteractionCallbacks {
     readonly controlGeneration: number;
     readonly text: string;
     readonly utteranceId?: string;
+    readonly questionId?: string;
+    readonly answer?: boolean;
     readonly source: "text" | "speech";
   }) => Promise<UserTextReceipt | void> | UserTextReceipt | void;
   readonly now?: () => number;
@@ -283,8 +292,9 @@ interface InternalPlayback extends PlaybackView {
 
 interface AcceptedSpeechOnset {
   readonly utteranceId: string;
-  readonly approvalId: string;
-  readonly playbackId: string;
+  readonly approvalId?: string;
+  readonly playbackId?: string;
+  readonly questionId?: string;
   readonly revision: number;
   readonly startedAt: number;
 }
@@ -323,6 +333,7 @@ export class InteractionController {
   private transcriptValue: TranscriptView | undefined;
   private speechOnsetValue: AcceptedSpeechOnset | undefined;
   private resultValue: ResultView | undefined;
+  private readonly retiredQuestionIds = new Set<string>();
   private sequence = 0;
   private revisionValue = 0;
   private generationValue = 0;
@@ -386,7 +397,7 @@ export class InteractionController {
     readonly status?: string;
     readonly revision?: number;
     readonly controlGeneration?: number;
-    readonly pendingQuestion?: { readonly question: string; readonly revision?: number; readonly controlGeneration?: number };
+    readonly pendingQuestion?: { readonly questionId?: string; readonly question: string; readonly revision?: number; readonly controlGeneration?: number };
     readonly pendingApproval?: {
       readonly approvalId: string;
       readonly operationId?: string;
@@ -413,6 +424,10 @@ export class InteractionController {
     if (view.taskId !== this.taskId) throw new Error("task view belongs to another interaction task");
     const nextRevision = Number.isSafeInteger(view.revision) && view.revision! >= 0 ? view.revision! : this.revisionValue;
     const nextGeneration = Number.isSafeInteger(view.controlGeneration) && view.controlGeneration! >= 0 ? view.controlGeneration! : this.generationValue;
+    // Task is the authority for both counters. A delayed projection must not
+    // reopen an old clarification or regress a terminal/working state while a
+    // reconnect is catching up.
+    if (nextRevision < this.revisionValue || nextGeneration < this.generationValue) return;
     if (nextRevision > this.revisionValue || nextGeneration > this.generationValue) {
       this.revisionValue = Math.max(this.revisionValue, nextRevision);
       this.generationValue = Math.max(this.generationValue, nextGeneration);
@@ -421,18 +436,33 @@ export class InteractionController {
     }
     const status = normalizeStatus(view.status, this.snapshotValue.status);
     const priorNotice = this.snapshotValue.latestNotice;
+    const currentQuestion = this.snapshotValue.question;
+    const currentQuestionId = currentQuestion?.questionId;
+    if (currentQuestion !== undefined && currentQuestionId !== undefined && (
+      status !== "waiting_user"
+      || view.pendingQuestion?.questionId !== currentQuestionId
+      || (view.revision !== undefined && view.revision !== currentQuestion.revision)
+      || (view.controlGeneration !== undefined && view.controlGeneration !== currentQuestion.controlGeneration)
+    )) this.retireQuestion(currentQuestionId);
+    const pendingQuestion = view.pendingQuestion;
+    const pendingQuestionIsCurrent = status === "waiting_user"
+      && pendingQuestion?.question !== undefined
+      && (view.revision === undefined || view.revision === this.revisionValue)
+      && (view.controlGeneration === undefined || view.controlGeneration === this.generationValue)
+      && (pendingQuestion.revision === undefined || pendingQuestion.revision === this.revisionValue)
+      && (pendingQuestion.controlGeneration === undefined || pendingQuestion.controlGeneration === this.generationValue);
     this.snapshotValue = {
       ...this.snapshotValue,
       revision: this.revisionValue,
       controlGeneration: this.generationValue,
       status,
       ...(view.scope === undefined ? {} : { scope: normalizeTaskScope(view.scope) }),
-      ...(status === "waiting_user" && view.pendingQuestion?.question
-        ? { question: { question: view.pendingQuestion.question, revision: this.revisionValue, controlGeneration: this.generationValue }, latestNotice: view.pendingQuestion.question }
+      ...(pendingQuestionIsCurrent
+        ? { question: { ...(pendingQuestion.questionId === undefined ? {} : { questionId: pendingQuestion.questionId }), question: pendingQuestion.question, revision: this.revisionValue, controlGeneration: this.generationValue }, latestNotice: pendingQuestion.question }
         : status === "waiting_user" ? {} : { question: undefined }),
     };
-    if (view.pendingQuestion?.question) {
-      if (priorNotice !== view.pendingQuestion.question) this.emit("notice", { text: view.pendingQuestion.question, delivery: "polite" });
+    if (pendingQuestionIsCurrent) {
+      if (priorNotice !== pendingQuestion.question) this.emit("notice", { text: pendingQuestion.question, delivery: "polite" });
     }
     if (view.pendingApproval !== undefined && view.pendingApproval.approvalId) {
       const pending = view.pendingApproval;
@@ -489,6 +519,7 @@ export class InteractionController {
   }
 
   public setResult(result: ResultView): void {
+    this.retireQuestion(this.snapshotValue.question?.questionId);
     this.resultValue = structuredClone(result);
     this.snapshotValue = {
       ...this.snapshotValue,
@@ -642,8 +673,44 @@ export class InteractionController {
     return this.rejected(command.commandId, "不支持的交互命令。", "unsupported_command");
   }
 
+  private questionMatches(command: InteractionCommand): boolean {
+    const question = this.snapshotValue.question;
+    return question !== undefined
+      && question.questionId !== undefined
+      && command.questionId === question.questionId
+      && (command.revision === undefined || command.revision === question.revision)
+      && (command.controlGeneration === undefined || command.controlGeneration === question.controlGeneration)
+      && question.revision === this.revisionValue
+      && question.controlGeneration === this.generationValue;
+  }
+
+  private retireQuestion(questionId: string | undefined): void {
+    if (questionId === undefined) return;
+    this.retiredQuestionIds.add(questionId);
+    if (this.retiredQuestionIds.size > 128) this.retiredQuestionIds.delete(this.retiredQuestionIds.values().next().value!);
+  }
+
+  private clarificationAnswerRequired(command: InteractionCommand): CommandReceipt {
+    if (command.questionId !== undefined && this.retiredQuestionIds.has(command.questionId)) return this.rejected(command.commandId, "这条回答对应的澄清问题已经失效，未创建新任务。", "clarification_not_current");
+    return this.rejected(command.commandId, "请回答当前电脑提出的问题；如果要改口，请明确说出新的目标。", "clarification_answer_required");
+  }
+
   private async applyControl(command: InteractionCommand): Promise<CommandReceipt> {
     const kind = command.kind as ControlKind;
+    if (command.kind === "speech_onset" && this.snapshotValue.question !== undefined) {
+      // A pending clarification owns the microphone onset.  A missing or
+      // mismatched question binding must not fall through to the ordinary
+      // speech-interruption pause path, otherwise a late answer could mutate
+      // control state without ever being attached to the question.
+      if (!this.questionMatches(command)) return this.clarificationAnswerRequired(command);
+      if (!isSafeId(command.utteranceId ?? "")) return this.rejected(command.commandId, "没有可用的语音开始编号。", "invalid_transcript");
+      const startedAt = this.now();
+      this.transcriptValue = { utteranceId: command.utteranceId!, revision: this.revisionValue, text: "", final: false, startedAt };
+      this.speechOnsetValue = { utteranceId: command.utteranceId!, questionId: command.questionId, revision: this.revisionValue, startedAt };
+      this.snapshotValue = { ...this.snapshotValue, transcript: this.transcriptValue };
+      this.emit("speech.onset", { utteranceId: command.utteranceId, questionId: command.questionId });
+      return this.accepted(command.commandId, "已开始听取这条回答。", false);
+    }
     // After a confirmation has finished playing, the microphone is the
     // decision channel. Do not send a second pause that would invalidate the
     // very approval the user is answering; bind the onset to a new utterance
@@ -752,6 +819,20 @@ export class InteractionController {
     if (!text || !isSafeId(command.utteranceId ?? "")) return this.rejected(command.commandId, "没有可用的完整转写。", "invalid_transcript");
     const existing = this.transcriptValue;
     if (existing !== undefined && existing.utteranceId !== command.utteranceId) return this.rejected(command.commandId, "旧发言的转写已失效。", "utterance_stale");
+    if (command.questionId !== undefined && this.retiredQuestionIds.has(command.questionId)) return this.clarificationAnswerRequired(command);
+    if (this.snapshotValue.question !== undefined) {
+      if (classifyDecision(text) === "revise") {
+        // Explicitly saying 改口 is allowed to revise the current task, but a
+        // command carrying another active question id is not allowed to jump
+        // across clarification turns.
+        if (command.questionId !== undefined && !this.questionMatches(command)) return this.clarificationAnswerRequired(command);
+        return this.applyRevision(command, text, "speech");
+      }
+      if (!this.questionMatches(command)) return this.clarificationAnswerRequired(command);
+      const onset = this.speechOnsetValue;
+      if (onset === undefined || onset.questionId !== command.questionId || onset.utteranceId !== command.utteranceId) return this.rejected(command.commandId, "这条语音没有绑定到当前澄清问题，未提交回答。", "clarification_not_current");
+      return this.applyClarificationAnswer(command, text, "speech");
+    }
     const onset = this.speechOnsetValue;
     const startedAt = onset !== undefined && onset.utteranceId === command.utteranceId ? onset.startedAt : existing?.startedAt ?? this.now();
     const transcript: TranscriptView = { utteranceId: command.utteranceId!, revision: this.revisionValue, text, final: true, startedAt, endedAt: this.now() };
@@ -764,12 +845,12 @@ export class InteractionController {
       this.speechOnsetValue = undefined;
       return this.expireApproval(command.commandId);
     }
-    const onsetMatchesCurrent = onset !== undefined
+    const onsetMatchesCurrent = onset !== undefined && playback !== undefined
       && onset.utteranceId === command.utteranceId
       && onset.approvalId === approval?.approvalId
       && onset.playbackId === command.playbackId
       && onset.revision === this.revisionValue
-      && playback?.playbackId === onset.playbackId
+      && playback.playbackId === onset.playbackId
       && playback.approvalId === onset.approvalId
       && playback.revision === this.revisionValue
       && playback.state === "ended"
@@ -800,6 +881,15 @@ export class InteractionController {
   private async applyText(command: InteractionCommand): Promise<CommandReceipt> {
     const text = command.text?.trim() ?? "";
     if (!text) return this.rejected(command.commandId, "请输入要委托或修改的内容。", "empty_text");
+    if (command.questionId !== undefined && this.retiredQuestionIds.has(command.questionId)) return this.clarificationAnswerRequired(command);
+    if (this.snapshotValue.question !== undefined) {
+      if (command.kind === "revise" || classifyDecision(text) === "revise") {
+        if (command.questionId !== undefined && !this.questionMatches(command)) return this.clarificationAnswerRequired(command);
+        return this.applyRevision(command, text);
+      }
+      if (!this.questionMatches(command)) return this.clarificationAnswerRequired(command);
+      return this.applyClarificationAnswer(command, text, "text");
+    }
     const approval = this.approvalValue;
     if (approval !== undefined && approval.expiresAt <= this.now()) this.expireApproval(command.commandId);
     const currentApproval = this.approvalValue;
@@ -811,14 +901,61 @@ export class InteractionController {
     return this.applyRevision(command, text);
   }
 
+  private async applyClarificationAnswer(command: InteractionCommand, text: string, source: "text" | "speech"): Promise<CommandReceipt> {
+    const question = this.snapshotValue.question;
+    if (!question || !this.questionMatches(command) || question.questionId === undefined) return this.clarificationAnswerRequired(command);
+    // The Host callback may publish the durable Task view before it returns.
+    // Capture the pre-answer revision so that local fallback advancement does
+    // not increment an already-authoritative Host revision a second time.
+    const answerBaseRevision = this.revisionValue;
+    if (source === "speech") {
+      const onset = this.speechOnsetValue;
+      if (onset?.questionId !== question.questionId || onset.utteranceId !== command.utteranceId) return this.rejected(command.commandId, "这条语音没有绑定到当前澄清问题，未提交回答。", "clarification_not_current");
+      const transcript: TranscriptView = { utteranceId: command.utteranceId!, revision: this.revisionValue, text, final: true, startedAt: onset.startedAt, endedAt: this.now() };
+      this.transcriptValue = transcript;
+      this.snapshotValue = { ...this.snapshotValue, transcript };
+      this.emit("speech.final", { utteranceId: transcript.utteranceId, text });
+    }
+    if (!this.callbacks.onUserText) return this.unknown(command.commandId, "Host 尚未接入澄清回答入口，本次回答没有提交。" );
+    let callbackResult: UserTextReceipt | void;
+    try {
+      callbackResult = await this.callbacks.onUserText({
+        taskId: this.taskId,
+        pairingId: command.pairingId,
+        revision: this.revisionValue,
+        controlGeneration: this.generationValue,
+        text,
+        ...(command.utteranceId === undefined ? {} : { utteranceId: command.utteranceId }),
+        questionId: question.questionId,
+        answer: true,
+        source,
+      });
+    } catch {
+      return this.unknown(command.commandId, "电脑没有确认这次回答，当前问题仍在等待。" );
+    }
+    if (callbackResult?.answered !== true) {
+      if (callbackResult?.rejected === true) return this.rejected(command.commandId, callbackResult.reason ?? "这条回答已失效，当前问题仍在等待。", "clarification_not_current");
+      return this.unknown(command.commandId, "电脑尚未接入澄清回答入口，当前问题仍在等待。" );
+    }
+    const nextRevision = Math.max(this.revisionValue, answerBaseRevision + 1);
+    const nextGeneration = Math.max(this.generationValue, question.controlGeneration + 1);
+    this.revisionValue = nextRevision;
+    this.generationValue = nextGeneration;
+    this.retireQuestion(question.questionId);
+    this.speechOnsetValue = undefined;
+    this.snapshotValue = { ...this.snapshotValue, revision: nextRevision, controlGeneration: nextGeneration, status: "working", question: undefined, controlPending: false };
+    this.emit("revision.changed", { text, source, answered: true, questionId: question.questionId });
+    return this.accepted(command.commandId, "已回答电脑的问题，正在继续原任务。" );
+  }
+
   private async applyRevision(command: InteractionCommand, text: string, source: "text" | "speech" = "text"): Promise<CommandReceipt> {
     if (!this.callbacks.onUserText) return this.unknown(command.commandId, "Host 尚未接入任务输入入口，最新要求没有提交。" );
     const nextRevision = this.revisionValue + 1;
-    // Requirement revisions are durable Task revisions. They do not advance
-    // the control generation; only the Host-owned pause/resume/control lane
-    // may do that. Keeping this generation aligned avoids RESUME_GENERATION_STALE
-    // after the first phone-created task.
-    const nextGeneration = this.generationValue;
+    // A revise closes the old Host/Execution turn before Task accepts it. The
+    // durable generation therefore advances with the revision; otherwise the
+    // stopped Execution lane would be one generation ahead of Task and the
+    // next proposal would be rejected as stale.
+    const nextGeneration = this.generationValue + 1;
     let callbackResult: UserTextReceipt | void;
     try {
       callbackResult = await this.callbacks.onUserText({ taskId: this.taskId, pairingId: command.pairingId, revision: nextRevision, controlGeneration: nextGeneration, text, utteranceId: command.utteranceId, source });
