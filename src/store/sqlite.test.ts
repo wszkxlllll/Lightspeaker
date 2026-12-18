@@ -86,6 +86,8 @@ test("approved write intent is occupied once and unknown receipt survives restar
       },
     });
     assert.equal(decision.accepted, true);
+    assert.equal(decision.events.some((event) => event.type === "work.registered"), true);
+    assert.equal(decision.state.work["work:approval-write"].status, "ready");
     assert.equal(store.registerWriteIntent({ taskId, operationId, approvalId }).accepted, true);
     assert.equal(store.registerWriteIntent({ taskId, operationId, approvalId }).accepted, true);
     store.recordReceipt({ taskId, operationId, attempt: 1, outcome: "unknown", details: { connection: "lost" } });
@@ -248,6 +250,32 @@ test("task owner survives a store restart", () => {
   const reopened = new SqliteStore(path, { clock: fixedClock(5_000) });
   try {
     assert.equal(reopened.getTaskState(taskId)?.ownerPairingId, "pair-a");
+  } finally {
+    reopened.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("restart revokes an unconsumed approval and keeps it out of executable work", () => {
+  const directory = mkdtempSync(join(tmpdir(), "lightspeaker-approval-restart-"));
+  const path = join(directory, "state.sqlite");
+  const first = new SqliteStore(path, { clock: fixedClock(6_000) });
+  const taskId = asTaskId("task-approval-restart");
+  const operationId = asOperationId("op-approval-restart");
+  const approvalId = asApprovalId("approval-restart");
+  first.createTask(taskId, "restart before approval");
+  first.createOperation({ taskId, operationId, kind: "send", targetKey: "message:restart", revision: 0, controlGeneration: 0 });
+  first.issueApproval({ taskId, approvalId, operationId, revision: 0, controlGeneration: 0, summary: "send" });
+  first.close();
+  const reopened = new SqliteStore(path, { clock: fixedClock(7_000) });
+  try {
+    const recovery = reopened.recover();
+    const state = reopened.getTaskState(taskId);
+    assert.ok(state);
+    if (!state) throw new Error("task state was not restored");
+    assert.equal(state.approvals[approvalId].status, "revoked");
+    assert.equal(state.operations[operationId].status, "cancelled");
+    assert.equal(recovery.readyWork.some((item) => item.operationId === operationId), false);
   } finally {
     reopened.close();
     rmSync(directory, { recursive: true, force: true });

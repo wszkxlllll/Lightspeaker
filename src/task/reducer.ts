@@ -155,7 +155,16 @@ export function reduceTask(state: TaskState, event: TaskEvent): TaskState {
 
     case "approval.revoked": {
       const approval = requireApproval(next, event.payload.approvalId);
-      if (approval.status === "pending") approval.status = "revoked";
+      if ((approval.status === "pending" || approval.status === "approved") && approval.consumedAt === undefined) {
+        approval.status = "revoked";
+        const operation = next.operations[approval.operationId];
+        if (operation) {
+          operation.status = operation.status === "planned" ? "cancelled" : operation.status;
+          for (const work of Object.values(next.work)) {
+            if (work.operationId === operation.operationId && ["ready", "claimed", "waiting"].includes(work.status)) work.status = "cancelled";
+          }
+        }
+      }
       break;
     }
 

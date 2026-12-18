@@ -167,7 +167,35 @@ export class SqliteStore {
         this.checkCommandTarget(state, command);
         const event = this.eventForCommand(state, command);
         const appended = this.appendEventTx(command.taskId, event);
-        result = { accepted: true, state: appended.state, events: [appended.event] };
+        const events = [appended.event];
+        let finalState = appended.state;
+        // Approval and the corresponding executable work item share this
+        // transaction. A restart can therefore resume/recheck the item
+        // without ever treating an approval as a hidden, in-memory signal.
+        if (command.type === "decide_approval" && command.payload.decision === "approved") {
+          const approval = finalState.approvals[command.payload.approvalId];
+          if (approval) {
+            const workItemId = asWorkItemId(`work:${approval.approvalId}`);
+            if (!finalState.work[workItemId]) {
+              const work = this.appendEventTx(command.taskId, {
+                type: "work.registered",
+                payload: {
+                  workItemId,
+                  kind: "approved-operation",
+                  operationId: approval.operationId,
+                  revision: approval.revision,
+                  controlGeneration: approval.controlGeneration,
+                  details: { approvalId: approval.approvalId },
+                },
+                occurredAt: this.clock.now(),
+                eventId: asEventId(newId("evt")),
+              });
+              events.push(work.event);
+              finalState = work.state;
+            }
+          }
+        }
+        result = { accepted: true, state: finalState, events };
       } catch (error) {
         result = {
           accepted: false,
@@ -423,6 +451,25 @@ export class SqliteStore {
 
   recover(): RecoverySnapshot {
     return this.withTransaction(() => {
+      // Approval UI state is session-scoped. After a Host restart, any
+      // unconsumed pending/approved decision is revoked and must be rebuilt
+      // from fresh evidence; an intent that crossed the dispatch boundary is
+      // deliberately preserved for verification.
+      const taskRows = this.db.prepare("SELECT task_id FROM tasks ORDER BY task_id").all() as SqlRow[];
+      for (const row of taskRows) {
+        const taskId = asTaskId(String(row.task_id));
+        const state = this.requireTask(taskId);
+        for (const approval of Object.values(state.approvals)) {
+          if ((approval.status === "pending" || approval.status === "approved") && approval.consumedAt === undefined) {
+            this.appendEventTx(taskId, {
+              type: "approval.revoked",
+              payload: { approvalId: approval.approvalId, reason: "host restarted; fresh evidence required" },
+              occurredAt: this.clock.now(),
+              eventId: asEventId(newId("evt")),
+            });
+          }
+        }
+      }
       // A crashed worker may leave planning work claimed. Re-queueing it is
       // safe: an actual write must still have a persisted intent and is never
       // dispatched from this recovery operation. The recovery is an event so
@@ -438,7 +485,6 @@ export class SqliteStore {
           eventId: asEventId(newId("evt")),
         });
       }
-      const taskRows = this.db.prepare("SELECT task_id FROM tasks ORDER BY task_id").all() as SqlRow[];
       const tasks = taskRows.map((row) => this.requireTask(asTaskId(String(row.task_id))));
       const operationRows = this.db
         .prepare(
