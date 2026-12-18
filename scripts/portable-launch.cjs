@@ -13,6 +13,7 @@ const configPath = path.join(configDirectory, "user.json");
 const runDirectory = path.join(root, "run");
 const dataDirectory = path.join(root, "data");
 const pidPath = path.join(runDirectory, "host.json");
+const browserPidPath = path.join(runDirectory, "manage-browser.json");
 const logPath = path.join(runDirectory, "host.log");
 const command = process.argv[2] ?? "start";
 
@@ -169,12 +170,17 @@ async function start(coreOnly) {
 
 function stop() {
   const metadata = readPidInfo();
-  if (!metadata) { console.log("Lightspeaker 当前没有由本包登记的运行实例。"); return; }
+  if (!metadata) {
+    closeManagedBrowser();
+    console.log("Lightspeaker 当前没有由本包登记的运行实例。");
+    return;
+  }
   const info = processInfo(metadata.pid);
   if (!info || !isOwnedProcess(info)) throw new Error(`PID ${metadata.pid} 不是可确认的本包 Host，已拒绝停止`);
   const result = spawnSync("taskkill.exe", ["/PID", String(metadata.pid), "/T", "/F"], { encoding: "utf8", windowsHide: true });
   if (result.status !== 0 && processInfo(metadata.pid)) throw new Error(result.stderr || `无法停止 PID ${metadata.pid}`);
   fs.rmSync(pidPath, { force: true });
+  closeManagedBrowser();
   console.log(`已关闭本包登记的 Host PID ${metadata.pid}；外部业务变化不会因关闭而回滚。`);
 }
 
@@ -299,8 +305,34 @@ function openIsolatedManage(url) {
   fs.mkdirSync(profile, { recursive: true });
   const child = spawn(edge, ["--new-window", "--no-first-run", "--no-default-browser-check", `--user-data-dir=${profile}`, url], { detached: true, stdio: "ignore", windowsHide: true });
   child.unref();
+  if (Number.isInteger(child.pid)) fs.writeFileSync(browserPidPath, JSON.stringify({ pid: child.pid, profile: path.resolve(profile), startedAt: new Date().toISOString() }, null, 2), "utf8");
   console.log(`已用隔离 Edge 配置打开电脑管理页（不使用默认浏览器用户资料）：${url}`);
   return true;
+}
+
+function closeManagedBrowser() {
+  if (!fs.existsSync(browserPidPath)) return false;
+  let metadata;
+  try { metadata = JSON.parse(fs.readFileSync(browserPidPath, "utf8")); } catch { metadata = undefined; }
+  const expectedProfile = path.resolve(path.join(runDirectory, "manage-profile"));
+  const profile = metadata && typeof metadata.profile === "string" ? path.resolve(metadata.profile) : undefined;
+  let closed = false;
+  if (profile === expectedProfile && Number.isInteger(metadata?.pid)) {
+    const info = processInfo(metadata.pid);
+    if (info && isOwnedBrowserProcess(info, expectedProfile)) {
+      const result = spawnSync("taskkill.exe", ["/PID", String(metadata.pid), "/T", "/F"], { encoding: "utf8", windowsHide: true });
+      closed = result.status === 0 || !processInfo(metadata.pid);
+    }
+  }
+  fs.rmSync(browserPidPath, { force: true });
+  if (closed) console.log("已关闭本包登记的隔离 Edge 管理页；未触碰默认浏览器用户资料。");
+  return closed;
+}
+
+function isOwnedBrowserProcess(info, profile) {
+  const executable = String(info?.ExecutablePath ?? "").toLowerCase();
+  const commandLine = String(info?.CommandLine ?? "");
+  return executable.endsWith("\\msedge.exe") && commandLine.includes("--user-data-dir=") && commandLine.includes(profile);
 }
 
 function isPortAvailable(host, port) {
