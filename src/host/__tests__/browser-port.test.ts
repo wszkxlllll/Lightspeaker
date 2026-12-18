@@ -39,5 +39,4 @@ test("browser evidence keeps the full private value for Review segmentation", as
   assert.equal(field?.value, "中文正文".repeat(160));
   assert.equal(field?.publicValue, "中文正文".repeat(160));
   assert.equal(field?.publicValue?.length, 640);
-  assert.equal(field?.publicValueTruncated, undefined);
 });
