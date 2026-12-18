@@ -78,6 +78,17 @@ function rawMail(to: string, uid: string): string {
   return `From: sender@example.test\r\nTo: ${to}\r\nSubject: Approved subject\r\nMessage-ID: <${uid}@synthetic.test>\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\nApproved body\r\n`;
 }
 
+function quotedPrintable(value: string): string {
+  return [...Buffer.from(value, "utf8")].map((byte) => byte >= 0x20 && byte <= 0x7e && byte !== 0x3d ? String.fromCharCode(byte) : `=${byte.toString(16).toUpperCase().padStart(2, "0")}`).join("");
+}
+
+function rawChineseMultipart(to: string, uid: string): string {
+  const plain = quotedPrintable("你好，世界");
+  const softWrapped = `${plain.slice(0, 9)}=\r\n${plain.slice(9)}`;
+  const subject = Buffer.from("中文主题", "utf8").toString("base64");
+  return `From: sender@example.test\r\nTo: ${to}\r\nSubject: =?UTF-8?B?${subject}?=\r\nMessage-ID: <${uid}@synthetic.test>\r\nContent-Type: multipart/alternative; boundary="alt-${uid}"\r\n\r\n--alt-${uid}\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n${softWrapped}\r\n--alt-${uid}\r\nContent-Type: text/html; charset=UTF-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n${quotedPrintable("<p>你好，<b>世界</b></p>")}\r\n--alt-${uid}--\r\n`;
+}
+
 test("isolated reader verifies one new GreenMail message from an explicit UID baseline", async () => {
   const fake = await startFakeImap({ [newRecipient]: [{ uid: "2", raw: rawMail(newRecipient, "message-2") }] });
   try {
@@ -122,6 +133,37 @@ test("baseline capture reads only UIDs for the next operation", async () => {
   try {
     const baseline = await captureMailboxBaseline(config(fake.port), [newRecipient]);
     assert.deepEqual(baseline, { [newRecipient]: ["7"] });
+  } finally { await close(fake.server); }
+});
+
+test("reader decodes Chinese RFC2047 subject and quoted-printable UTF-8 plain text from multipart", async () => {
+  const fake = await startFakeImap({ [newRecipient]: [{ uid: "9", raw: rawChineseMultipart(newRecipient, "message-cn") }] });
+  try {
+    const chineseExpected: ExpectedResult = {
+      ...expected,
+      fields: [
+        { key: "recipients", value: [newRecipient], comparison: "set", required: true },
+        { key: "subject", value: "中文主题", required: true },
+        { key: "body", value: "你好，世界", required: true },
+      ],
+    };
+    const result = await readIsolatedMailbox(config(fake.port), { taskId: "task-cn", expected: chineseExpected, baselineUids: { [newRecipient]: ["8"] }, expectedRecipients: [newRecipient] });
+    assert.equal(result.evidence.completeness.complete, true);
+    assert.equal(result.evidence.fields.find((field) => field.key === "subject")?.value, "中文主题");
+    assert.equal(result.evidence.fields.find((field) => field.key === "body")?.value, "你好，世界");
+  } finally { await close(fake.server); }
+});
+
+test("reader does not report success when matching content is delivered to the forbidden recipient", async () => {
+  const fake = await startFakeImap({
+    [newRecipient]: [],
+    [oldRecipient]: [{ uid: "10", raw: rawMail(oldRecipient, "wrong-recipient") }],
+  });
+  try {
+    const result = await readIsolatedMailbox(config(fake.port, [newRecipient, oldRecipient]), expectation({ [newRecipient]: [], [oldRecipient]: [] }, [oldRecipient]));
+    assert.equal(result.evidence.completeness.complete, false);
+    assert.equal(result.evidence.completeness.uncertain.includes("mailbox-delivery-integrity"), true);
+    assert.equal(result.evidence.source.independent, true);
   } finally { await close(fake.server); }
 });
 

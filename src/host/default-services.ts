@@ -1,4 +1,5 @@
 import { OpenAiResponsesProvider } from "../provider/openai-responses.js";
+import { join } from "node:path";
 import { createExecutionPort } from "../execution/port.js";
 import { createTaskPort } from "../task/index.js";
 import { createHostAgentPort } from "../agent/host-port.js";
@@ -8,12 +9,13 @@ import type { HostConfig } from "./config.js";
 import type { HostServices } from "./contracts.js";
 import { BrowserReviewPort } from "./review-port.js";
 import { GenericVerifierPort } from "./verify-port.js";
-import { captureMailboxBaseline, createIsolatedMailboxResultReader, type IsolatedMailboxConfig, type MailboxExpectation } from "../verify/isolated-mailbox.js";
-import type { ExpectedResult, VerificationValue } from "../verify/contracts.js";
+import { createMailIntegration, type MailIntegration } from "../verify/mail-integration.js";
+import type { JsonValue } from "../provider/contracts.js";
+import type { TaskScopeInput } from "../task/types.js";
 
 /** Formal Host composition for the current independent module set. */
 export async function createDefaultHostServices(config: HostConfig): Promise<HostServices> {
-  const execution = await createExecutionPort({ config: { browserUrl: config.browserUrl, browserOrigins: config.approvedOrigins, browserMode: config.browserMode, openBrowser: config.openBrowser, allowSensitiveFields: config.allowSensitiveFields === true } });
+  const execution = await createExecutionPort({ config: { browserUrl: config.browserUrl, browserOrigins: config.approvedOrigins, browserMode: config.browserMode, openBrowser: config.openBrowser, allowSensitiveFields: config.allowSensitiveFields === true, ...(config.browserProfileRoot === undefined ? {} : { browserProfileRoot: config.browserProfileRoot }) } });
   const browser = new HostBrowserFacade(execution);
   try {
     const task = decorateTaskPort(createTaskPort({ config }));
@@ -25,6 +27,8 @@ export async function createDefaultHostServices(config: HostConfig): Promise<Hos
         model: config.model as any,
         ...(config.baseUrl ? { endpoint: config.baseUrl } : {}),
         ...(config.modelUsageFile ? { usageFile: config.modelUsageFile } : {}),
+        ...(process.env.LIGHTSPEAKER_MODEL_STREAM === "true" ? { streaming: true } : {}),
+        readOnlyPreparation: createReadOnlyPreparation(execution, task),
       });
       const cachedBrowser = createCachedAgentBrowser(browser);
       const hostAgent = createHostAgentPort({ provider, browser: cachedBrowser.browser, config: config.agentTraceFile ? { agentTraceFile: config.agentTraceFile } : undefined });
@@ -40,12 +44,16 @@ export async function createDefaultHostServices(config: HostConfig): Promise<Hos
     }
     const review = new BrowserReviewPort(browser, config);
     const setSafetyHooks = (execution as unknown as { setSafetyHooks?: (hooks: Record<string, unknown>) => void }).setSafetyHooks;
-    const mailbox = createMailboxBridge(config);
+    const mailbox = createMailIntegrationForConfig(config);
     const safetyHooks = {
       captureEvidence: async (input: { task: any; step: any }) => browser.evidenceFor(input.step, input.task),
       authorize: async (input: { task: any; step: any; permit: unknown; evidence: unknown }) => {
+        if (mailbox !== undefined) {
+          const prepared = await mailbox.prepare({ task: input.task, step: input.step, evidence: input.evidence });
+          if (!prepared.prepared) return { authorized: false, reason: prepared.reason ?? "MAILBOX_BASELINE_UNAVAILABLE" };
+        }
         const authorized = await review.authorize(input);
-        if (authorized.authorized) await mailbox?.stage(input.task, input.step, input.evidence);
+        if (!authorized.authorized) mailbox?.discard({ task: input.task, step: input.step, evidence: input.evidence });
         return authorized;
       },
       registerIntent: async (intent: unknown) => {
@@ -70,14 +78,63 @@ export async function createDefaultHostServices(config: HostConfig): Promise<Hos
     throw error;
   }
 }
-function createMailboxConfig(config: HostConfig): IsolatedMailboxConfig | undefined {
+
+function createReadOnlyPreparation(execution: any, task: any) {
+  const cache = new Map<string, JsonValue>();
+  return {
+    async prepareRead(input: { requestId: string; callId: string; taskId?: string; revision?: number; controlGeneration?: number; arguments: any; baseline?: any; signal: AbortSignal }): Promise<JsonValue | undefined> {
+      if (!input.taskId || !Number.isSafeInteger(input.revision) || !Number.isSafeInteger(input.controlGeneration)) return { status: "discarded", reason: "PREPARE_CONTEXT_MISSING" };
+      const revision = input.revision as number;
+      const controlGeneration = input.controlGeneration as number;
+      const steps = input.arguments && typeof input.arguments === "object" && Array.isArray(input.arguments.steps) ? input.arguments.steps : [];
+      if (steps.length === 0 || steps.some((step: any) => !step || step.effect !== "read")) return { status: "discarded", reason: "PREPARE_READ_ONLY_REQUIRED" };
+      const current = await task.view(input.taskId);
+      if (!current || current.revision !== revision || current.controlGeneration !== controlGeneration) return { status: "discarded", reason: "PREPARE_STALE_TASK" };
+      const baselineId = input.baseline && typeof input.baseline.id === "string" ? input.baseline.id : undefined;
+      const cacheKey = `${input.taskId}\u0000${revision}\u0000${controlGeneration}\u0000${baselineId ?? ""}\u0000${JSON.stringify(input.arguments)}`;
+      if (cache.has(cacheKey)) return cache.get(cacheKey);
+      if (typeof execution.prepareRead !== "function") return { status: "discarded", reason: "PREPARE_READ_UNAVAILABLE" };
+      const result = await execution.prepareRead({ taskId: input.taskId, revision, controlGeneration, request: { scope: "page" }, signal: input.signal });
+      if (result.status !== "executed") return { status: "discarded", reason: result.reason ?? "PREPARE_READ_FAILED" };
+      const observation = result.observation && typeof result.observation === "object" ? result.observation as Record<string, unknown> : {};
+      const observationId = typeof observation.observationId === "string" ? observation.observationId : undefined;
+      const pageId = typeof observation.pageId === "string" ? observation.pageId : undefined;
+      const baselineGeneration = baselineId?.split(":").slice(0, 2).join(":");
+      const preparedGeneration = observationId?.split(":").slice(0, 2).join(":");
+      if (baselineGeneration && preparedGeneration && baselineGeneration !== preparedGeneration) return { status: "discarded", reason: "PREPARE_PAGE_GENERATION_CHANGED" };
+      const prepared = {
+        status: "prepared",
+        taskId: input.taskId,
+        revision,
+        controlGeneration,
+        baselineObservationId: baselineId ?? null,
+        observationId: observationId ?? null,
+        pageId: pageId ?? null,
+        url: typeof observation.url === "string" ? observation.url : null,
+        complete: observation.complete === true,
+        textLength: typeof observation.text === "string" ? observation.text.length : 0,
+      };
+      cache.set(cacheKey, prepared);
+      return prepared;
+    },
+  };
+}
+
+function createMailIntegrationForConfig(config: HostConfig): MailIntegration | undefined {
   const configured = config.mailbox;
   const password = configured?.password ?? process.env.LIGHTSPEAKER_MAIL_PASSWORD ?? process.env.MAIL_LAB_PASSWORD;
   const portValue = configured?.port ?? process.env.LIGHTSPEAKER_MAIL_IMAP_PORT ?? process.env.MAIL_LAB_IMAP_PORT;
   if (!password || !portValue) return undefined;
   const port = Number(portValue);
   if (!Number.isInteger(port) || port < 1 || port > 65_535) return undefined;
-  return { host: configured?.host ?? "127.0.0.1", port, password, ...(configured?.username ? { username: configured.username } : {}), ...(configured?.mailbox ? { mailbox: configured.mailbox } : {}), ...(configured?.accounts ? { accounts: configured.accounts.map((address) => ({ address })) } : {}), channel: configured?.channel ?? "greenmail", rejectUnauthorized: false };
+  const host = configured?.host ?? "127.0.0.1";
+  const accounts = configured?.accounts?.map((address) => ({ address })) ?? [];
+  // The mailbox password is already supplied through trusted local config and
+  // is never logged or sent to the model. It derives the in-memory AES key;
+  // GreenMail generates a different password per rehearsal, preventing key
+  // reuse across sessions without adding a manual secret setup step.
+  const recoveryKey = `lightspeaker-mail-recovery-v1\u0000${host}\u0000${port}\u0000${accounts.map((account) => account.address.toLowerCase()).sort().join(",")}\u0000${password}`;
+  return createMailIntegration({ host, port, password, ...(configured?.username ? { username: configured.username } : {}), ...(configured?.mailbox ? { mailbox: configured.mailbox } : {}), ...(accounts.length === 0 ? {} : { accounts }), channel: configured?.channel ?? "greenmail", rejectUnauthorized: false, recoveryFile: join(config.dataDir, "mailbox-recovery.json"), recoveryKey });
 }
 
 function createCachedAgentBrowser(browser: HostBrowserFacade): {
@@ -126,131 +183,10 @@ function observationFromAgentOutput(output: unknown): unknown {
   return after && typeof after === "object" ? after : undefined;
 }
 
-interface MailboxBridge {
-  readonly reader: ReturnType<typeof createIsolatedMailboxResultReader>;
-  stage(task: any, step: any, evidence: unknown): Promise<void>;
-}
-
-function createMailboxBridge(config: HostConfig): MailboxBridge | undefined {
-  const mailboxConfig = createMailboxConfig(config);
-  if (mailboxConfig === undefined) return undefined;
-  const expectations = new Map<string, MailboxExpectation>();
-  const reader = createIsolatedMailboxResultReader(mailboxConfig, async (input) => {
-    const operationId = operationIdFromProposal(input.proposal);
-    return operationId === undefined ? undefined : expectations.get(`${taskIdFromView(input.task)}\u0000${operationId}`);
-  });
-  return {
-    reader,
-    async stage(task, step, evidence) {
-      const expected = expectedMailboxResult(task, step, evidence);
-      if (expected === undefined) return;
-      const recipients = expected.fields.find((field) => field.key === "recipients")?.value;
-      if (!Array.isArray(recipients) || recipients.length === 0) return;
-      const forbidden = (mailboxConfig.accounts ?? [])
-        .map((account) => account.address.trim().toLowerCase())
-        .filter((address) => !recipients.some((value) => typeof value === "string" && value.trim().toLowerCase() === address));
-      const baseline = await captureMailboxBaseline(mailboxConfig, [...recipients.filter((value): value is string => typeof value === "string"), ...forbidden]);
-      const operationId = operationIdFromStep(step);
-      const taskId = taskIdFromView(task);
-      if (operationId === undefined || taskId === undefined) return;
-      expectations.set(`${taskId}\u0000${operationId}`, {
-        taskId,
-        expected,
-        baselineUids: baseline,
-        expectedRecipients: recipients.filter((value): value is string => typeof value === "string"),
-        ...(forbidden.length === 0 ? {} : { forbiddenRecipients: forbidden }),
-      });
-    },
-  };
-}
-
-function expectedMailboxResult(task: unknown, step: unknown, evidence: unknown): ExpectedResult | undefined {
-  const record = evidence && typeof evidence === "object" ? evidence as { fields?: unknown } : {};
-  if (!Array.isArray(record.fields)) return undefined;
-  const fields = record.fields.filter((value): value is { key?: unknown; label?: unknown; value?: unknown } => Boolean(value && typeof value === "object"));
-  const valueFor = (aliases: readonly string[]): VerificationValue | undefined => {
-    const field = fields.find((candidate) => aliases.some((alias) => fieldMatches(candidate, alias)));
-    return toVerificationValue(field?.value);
-  };
-  const recipients = addressValues(valueFor(["recipients", "recipient", "to"]));
-  const subject = stringValue(valueFor(["subject", "title"]));
-  const body = stringValue(valueFor(["body", "message", "content"]));
-  if (recipients.length === 0 || subject === undefined || body === undefined) return undefined;
-  const operationId = operationIdFromStep(step);
-  const taskId = taskIdFromView(task);
-  if (operationId === undefined || taskId === undefined) return undefined;
-  const from = stringValue(valueFor(["from", "sender", "account"]));
-  const expectedFields: ExpectedResult["fields"] = [
-    { key: "recipients", label: "recipients", value: recipients, comparison: "set", required: true, publicValue: recipients.join(", ") },
-    { key: "subject", label: "subject", value: subject, comparison: "equal", required: true, publicValue: subject },
-    { key: "body", label: "body", value: body, comparison: "equal", required: true, publicValue: body.slice(0, 300) },
-    ...(from === undefined ? [] : [{ key: "from", label: "from", value: from, comparison: "equal" as const, required: true, publicValue: from }]),
-  ];
-  return {
-    operationId,
-    action: "send",
-    target: {
-      kind: "mailbox",
-      identity: `inbox:${[...recipients].sort().join(",")}`,
-      account: recipients[0],
-      proof: "account-record",
-      publicName: "selected isolated mailbox",
-    },
-    fields: expectedFields,
-  };
-}
-
-function fieldMatches(field: { key?: unknown; label?: unknown }, alias: string): boolean {
-  const text = `${typeof field.key === "string" ? field.key : ""} ${typeof field.label === "string" ? field.label : ""}`
-    .toLocaleLowerCase()
-    .replace(/[^a-z0-9]+/gu, " ")
-    .trim();
-  const wanted = alias.toLocaleLowerCase();
-  return text.split(/\s+/u).includes(wanted) || text.includes(` ${wanted} `) || text.startsWith(`${wanted} `) || text.endsWith(` ${wanted}`);
-}
-
-function addressValues(value: VerificationValue | undefined): readonly string[] {
-  const values = Array.isArray(value) ? value : value === undefined ? [] : [value];
-  return [...new Set(values.filter((item): item is string => typeof item === "string").flatMap((item) => item.split(/[,;]\s*/u)).map((item) => item.trim().toLowerCase()).filter(Boolean))];
-}
-
-function stringValue(value: VerificationValue | undefined): string | undefined {
-  return typeof value === "string" && value.trim() ? value : undefined;
-}
-
-function toVerificationValue(value: unknown): VerificationValue | undefined {
-  if (value === null || typeof value === "string" || typeof value === "number" || typeof value === "boolean") return value;
-  if (Array.isArray(value)) {
-    const values = value.map(toVerificationValue);
-    return values.every((item): item is VerificationValue => item !== undefined) ? values : undefined;
-  }
-  return undefined;
-}
-
-function operationIdFromProposal(proposal: unknown): string | undefined {
-  const value = proposal && typeof proposal === "object" ? proposal as { action?: unknown } : {};
-  const action = value.action && typeof value.action === "object" ? value.action as { steps?: unknown } : {};
-  const first = Array.isArray(action.steps) ? action.steps[0] : undefined;
-  return operationIdFromStep(first);
-}
-
-function operationIdFromStep(step: unknown): string | undefined {
-  if (!step || typeof step !== "object") return undefined;
-  const value = step as { operationId?: unknown; id?: unknown };
-  if (typeof value.operationId === "string" && value.operationId.trim()) return value.operationId;
-  return typeof value.id === "string" && value.id.trim() ? value.id : undefined;
-}
-
-function taskIdFromView(task: unknown): string | undefined {
-  if (!task || typeof task !== "object") return undefined;
-  const taskId = (task as { taskId?: unknown }).taskId;
-  return typeof taskId === "string" && taskId.trim() ? taskId : undefined;
-}
-
 function decorateTaskPort(base: any): any {
   const requests = new Map<string, string>();
   return {
-    async create(input: { text: string; pairingId?: string }) {
+    async create(input: { text: string; pairingId?: string; scope?: TaskScopeInput }) {
       const view = await base.create(input);
       requests.set(view.taskId, input.text);
       return { ...view, userRequest: input.text, facts: view.facts ?? [] };
@@ -268,6 +204,7 @@ function decorateTaskPort(base: any): any {
       return result;
     },
     resume: base.resume?.bind(base),
+    requestClarification: base.requestClarification?.bind(base),
     requestApproval: base.requestApproval.bind(base),
     recordExecution: base.recordExecution.bind(base),
     recordIntent: base.recordIntent?.bind(base),

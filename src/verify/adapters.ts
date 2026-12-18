@@ -7,6 +7,29 @@ import type {
   VerificationValue,
 } from "./contracts.js";
 
+const PUBLIC_SUMMARY_LIMIT = 320;
+const SENSITIVE_KEY = /(password|passcode|token|secret|cookie|authorization|csrf|credential|api(?:[_ -]?key)?|access(?:[_ -]?key)?)/iu;
+const SENSITIVE_VALUE = /(bearer\s+|(?:password|passcode|token|secret|api[_ -]?key|authorization)\s*[:=]\s*)[^\s,;]+/giu;
+
+function displayVerificationValue(value: VerificationValue): string {
+  if (value === null) return "none";
+  if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") return String(value);
+  if (Array.isArray(value)) return value.map(displayVerificationValue).join(", ");
+  return Object.entries(value).map(([key, item]) => `${key}: ${displayVerificationValue(item)}`).join(", ");
+}
+
+/** Public verifier summaries never alter the private comparison value. */
+export function publicVerificationSummary(key: string, value: VerificationValue | undefined): string | undefined {
+  if (value === undefined) return undefined;
+  if (SENSITIVE_KEY.test(key)) return "[已隐藏]";
+  const source = displayVerificationValue(value);
+  const sanitized = source.replace(SENSITIVE_VALUE, "$1[已隐藏]");
+  if (sanitized !== source) return "[已隐藏]";
+  const characters = Array.from(sanitized);
+  if (characters.length <= PUBLIC_SUMMARY_LIMIT) return sanitized;
+  return `${characters.slice(0, PUBLIC_SUMMARY_LIMIT).join("")}…（内容过长，已分段查证）`;
+}
+
 export interface ResultFieldInput {
   readonly key: string;
   readonly label?: string;
@@ -99,17 +122,17 @@ export interface MailboxResultInput {
 export function adaptMailboxResult(input: MailboxResultInput): ResultEvidence {
   const message = input.message;
   const fields: ResultFieldInput[] = [
-    { key: "account", label: "account", value: input.account, publicValue: input.account, required: true, source: "mailbox" },
-    { key: "from", label: "from", value: message?.from, publicValue: message?.from, required: true, source: "mailbox" },
-    { key: "recipients", label: "recipients", value: message?.recipients === undefined ? undefined : [...message.recipients], publicValue: message?.recipients?.join(", "), required: true, source: "mailbox" },
-    { key: "cc", label: "cc", value: message?.cc === undefined ? undefined : [...message.cc], publicValue: message?.cc?.join(", ") ?? "", required: true, source: "mailbox" },
-    { key: "bcc", label: "bcc", value: message?.bcc === undefined ? undefined : [...message.bcc], publicValue: message?.bcc?.join(", ") ?? "", required: true, source: "mailbox" },
-    { key: "replyTo", label: "reply-to", value: message?.replyTo === undefined ? undefined : [...message.replyTo], publicValue: message?.replyTo?.join(", ") ?? "", required: true, source: "mailbox" },
-    { key: "followupTo", label: "follow-up-to", value: message?.followupTo === undefined ? undefined : [...message.followupTo], publicValue: message?.followupTo?.join(", ") ?? "", required: true, source: "mailbox" },
-    { key: "subject", label: "subject", value: message?.subject, publicValue: message?.subject, required: true, source: "mailbox" },
-    { key: "body", label: "body", value: message?.body, publicValue: message?.body, required: true, source: "mailbox" },
-    { key: "attachments", label: "attachments", value: message?.attachments === undefined ? undefined : [...message.attachments], publicValue: message?.attachments?.join(", ") ?? "none", required: true, source: "mailbox" },
-    { key: "messageId", label: "message id", value: message?.messageId, publicValue: message?.messageId, required: true, source: "mailbox" },
+    { key: "account", label: "account", value: input.account, publicValue: publicVerificationSummary("account", input.account), required: true, source: "mailbox" },
+    { key: "from", label: "from", value: message?.from, publicValue: publicVerificationSummary("from", message?.from), required: true, source: "mailbox" },
+    { key: "recipients", label: "recipients", value: message?.recipients === undefined ? undefined : [...message.recipients], publicValue: publicVerificationSummary("recipients", message?.recipients === undefined ? undefined : [...message.recipients]), required: true, source: "mailbox" },
+    { key: "cc", label: "cc", value: message?.cc === undefined ? undefined : [...message.cc], publicValue: publicVerificationSummary("cc", message?.cc === undefined ? undefined : [...message.cc]), required: true, source: "mailbox" },
+    { key: "bcc", label: "bcc", value: message?.bcc === undefined ? undefined : [...message.bcc], publicValue: publicVerificationSummary("bcc", message?.bcc === undefined ? undefined : [...message.bcc]), required: true, source: "mailbox" },
+    { key: "replyTo", label: "reply-to", value: message?.replyTo === undefined ? undefined : [...message.replyTo], publicValue: publicVerificationSummary("replyTo", message?.replyTo === undefined ? undefined : [...message.replyTo]), required: true, source: "mailbox" },
+    { key: "followupTo", label: "follow-up-to", value: message?.followupTo === undefined ? undefined : [...message.followupTo], publicValue: publicVerificationSummary("followupTo", message?.followupTo === undefined ? undefined : [...message.followupTo]), required: true, source: "mailbox" },
+    { key: "subject", label: "subject", value: message?.subject, publicValue: publicVerificationSummary("subject", message?.subject), required: true, source: "mailbox" },
+    { key: "body", label: "body", value: message?.body, publicValue: publicVerificationSummary("body", message?.body), required: true, source: "mailbox" },
+    { key: "attachments", label: "attachments", value: message?.attachments === undefined ? undefined : [...message.attachments], publicValue: publicVerificationSummary("attachments", message?.attachments === undefined ? undefined : [...message.attachments]), required: true, source: "mailbox" },
+    { key: "messageId", label: "message id", value: message?.messageId, publicValue: publicVerificationSummary("messageId", message?.messageId), required: true, source: "mailbox" },
   ];
   return resultFrom({
     kind: "email",

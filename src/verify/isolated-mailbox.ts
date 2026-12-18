@@ -22,6 +22,9 @@ export interface IsolatedMailboxConfig {
   readonly timeoutMs?: number;
   readonly channel?: "mailbox" | "greenmail" | "roundcube";
   readonly accounts?: readonly IsolatedMailboxAccount[];
+  /** Optional encrypted local recovery ledger; never stores plaintext message bodies. */
+  readonly recoveryFile?: string;
+  readonly recoveryKey?: string | Uint8Array;
 }
 
 export interface IsolatedMailboxAccount {
@@ -35,10 +38,17 @@ export interface MailboxExpectation {
   readonly expected: ExpectedResult;
   /** Every checked mailbox needs the UIDs seen before this operation. */
   readonly baselineUids: Readonly<Record<string, readonly string[]>>;
+  /** UIDVALIDITY binds the UID baseline to the same mailbox incarnation. */
+  readonly baselineUidValidity?: Readonly<Record<string, string>>;
   /** Newly delivered messages must be exactly one per expected recipient. */
   readonly expectedRecipients?: readonly string[];
   /** Old recipients are checked for zero new messages with the approved content. */
   readonly forbiddenRecipients?: readonly string[];
+}
+
+export interface MailboxBaselineSnapshot {
+  readonly uids: readonly string[];
+  readonly uidValidity?: string;
 }
 
 export interface MailboxReaderInput {
@@ -64,6 +74,7 @@ interface MailboxReadSummary {
   readonly newMessages: readonly ListedMessage[];
   readonly matching: readonly ListedMessage[];
   readonly contentMatches: readonly ListedMessage[];
+  readonly uidValidityMismatch: boolean;
 }
 
 /**
@@ -87,9 +98,15 @@ export const createMailboxResultReader = createIsolatedMailboxResultReader;
 
 /** Capture pre-dispatch UIDs without reading message bodies or changing flags. */
 export async function captureMailboxBaseline(config: IsolatedMailboxConfig, addresses: readonly string[]): Promise<Readonly<Record<string, readonly string[]>>> {
+  const snapshot = await captureMailboxBaselineSnapshot(config, addresses);
+  return Object.fromEntries(Object.entries(snapshot).map(([address, value]) => [address, value.uids]));
+}
+
+/** Capture UIDs plus UIDVALIDITY for restart-safe, same-mailbox verification. */
+export async function captureMailboxBaselineSnapshot(config: IsolatedMailboxConfig, addresses: readonly string[]): Promise<Readonly<Record<string, MailboxBaselineSnapshot>>> {
   validateConfig(config);
   const accounts = accountsFor(config, normalizeAddresses(addresses), []);
-  const output: Record<string, readonly string[]> = {};
+  const output: Record<string, MailboxBaselineSnapshot> = {};
   for (const address of normalizeAddresses(addresses)) {
     const account = accounts.get(address);
     if (account === undefined) throw new Error(`MAILBOX_ACCOUNT_NOT_CONFIGURED:${address}`);
@@ -97,8 +114,9 @@ export async function captureMailboxBaseline(config: IsolatedMailboxConfig, addr
     const session = await ImapSession.connect(config, username, account.password ?? config.password);
     try {
       await session.command(`LOGIN ${imapQuote(username)} ${imapQuote(account.password ?? config.password)}`);
-      await session.command(`SELECT ${imapQuote(config.mailbox ?? "INBOX")}`);
-      output[address] = parseSearchUids(await session.command("UID SEARCH ALL"));
+      const selected = await session.command(`SELECT ${imapQuote(config.mailbox ?? "INBOX")}`);
+      const uidValidity = parseUidValidity(selected);
+      output[address] = { uids: parseSearchUids(await session.command("UID SEARCH ALL")), ...(uidValidity === undefined ? {} : { uidValidity }) };
     } finally { await session.close(); }
   }
   return output;
@@ -119,10 +137,13 @@ export async function readIsolatedMailbox(config: IsolatedMailboxConfig, expecta
     if (accountConfig === undefined) throw new Error(`MAILBOX_ACCOUNT_NOT_CONFIGURED:${account}`);
     const baseline = expectation.baselineUids[account];
     if (baseline === undefined) throw new Error(`MAILBOX_BASELINE_REQUIRED:${account}`);
-    const messages = await readMailbox(accountConfig, config, new Set(baseline.map(String)));
+    const mailbox = await readMailbox(accountConfig, config, new Set(baseline.map(String)));
+    const expectedUidValidity = expectation.baselineUidValidity?.[account];
+    const uidValidityMismatch = expectedUidValidity !== undefined && mailbox.uidValidity !== expectedUidValidity;
+    const messages = mailbox.messages;
     const matching = messages.filter((message) => matchesExpected(message, expectation.expected, account));
     const contentMatches = messages.filter((message) => matchesApprovedContent(message, expectation.expected));
-    summaries.push({ account, newMessages: messages, matching, contentMatches });
+    summaries.push({ account, newMessages: messages, matching, contentMatches, uidValidityMismatch });
   }
 
   const positive = summaries.filter((summary) => expectedRecipients.includes(summary.account));
@@ -135,6 +156,7 @@ export async function readIsolatedMailbox(config: IsolatedMailboxConfig, expecta
   const integrityIssues = [
     ...(!positiveCountsValid ? ["expected recipient did not receive exactly one matching new message"] : []),
     ...(!negativeClean ? ["a forbidden/old recipient received matching new content"] : []),
+    ...(summaries.some((summary) => summary.uidValidityMismatch) ? ["mailbox UIDVALIDITY changed after the baseline"] : []),
   ];
   const message = representative === undefined ? undefined : {
     ...representative,
@@ -211,13 +233,14 @@ function accountsFor(config: IsolatedMailboxConfig, expectedRecipients: readonly
   return configured;
 }
 
-async function readMailbox(account: IsolatedMailboxAccount, config: IsolatedMailboxConfig, baseline: ReadonlySet<string>): Promise<readonly ListedMessage[]> {
+async function readMailbox(account: IsolatedMailboxAccount, config: IsolatedMailboxConfig, baseline: ReadonlySet<string>): Promise<{ readonly messages: readonly ListedMessage[]; readonly uidValidity?: string }> {
   const username = account.username ?? config.username ?? account.address;
   const password = account.password ?? config.password;
   const session = await ImapSession.connect(config, username, password);
   try {
     await session.command(`LOGIN ${imapQuote(username)} ${imapQuote(password)}`);
-    await session.command(`SELECT ${imapQuote(config.mailbox ?? "INBOX")}`);
+    const selected = await session.command(`SELECT ${imapQuote(config.mailbox ?? "INBOX")}`);
+    const uidValidity = parseUidValidity(selected);
     const searched = await session.command("UID SEARCH ALL");
     const uids = parseSearchUids(searched);
     const messages: ListedMessage[] = [];
@@ -230,7 +253,7 @@ async function readMailbox(account: IsolatedMailboxAccount, config: IsolatedMail
         messages.push({ ...parsed, messageId: parsed.messageId ?? `imap-uid:${uid}`, uid, deliveredTo: normalizeAddress(account.address) });
       }
     }
-    return messages;
+    return { messages, ...(uidValidity === undefined ? {} : { uidValidity }) };
   } finally {
     await session.close();
   }
@@ -341,10 +364,17 @@ function parseExpectation(value: unknown, task: unknown): MailboxExpectation | u
       if (Array.isArray(uids)) baselineUids[normalizeAddress(account)] = uids.filter((uid): uid is string => typeof uid === "string");
     }
   }
+  const baselineUidValidity: Record<string, string> = {};
+  if (record.baselineUidValidity && typeof record.baselineUidValidity === "object" && !Array.isArray(record.baselineUidValidity)) {
+    for (const [account, validity] of Object.entries(record.baselineUidValidity as Record<string, unknown>)) {
+      if (typeof validity === "string" && validity.trim()) baselineUidValidity[normalizeAddress(account)] = validity;
+    }
+  }
   return {
     taskId,
     expected: expectedValue,
     baselineUids,
+    ...(Object.keys(baselineUidValidity).length === 0 ? {} : { baselineUidValidity }),
     expectedRecipients: Array.isArray(record.expectedRecipients) ? record.expectedRecipients.filter((item): item is string => typeof item === "string") : undefined,
     forbiddenRecipients: Array.isArray(record.forbiddenRecipients) ? record.forbiddenRecipients.filter((item): item is string => typeof item === "string") : undefined,
   };
@@ -358,6 +388,10 @@ function parseSearchUids(buffer: Buffer): readonly string[] {
   const text = buffer.toString("utf8");
   const match = text.match(/\* SEARCH([^\r\n]*)/u);
   return match?.[1]?.trim().split(/\s+/u).filter(Boolean) ?? [];
+}
+
+function parseUidValidity(buffer: Buffer): string | undefined {
+  return buffer.toString("latin1").match(/\bUIDVALIDITY\s+(\d+)/iu)?.[1];
 }
 
 function extractLiterals(buffer: Buffer): readonly Buffer[] {
@@ -376,9 +410,9 @@ function extractLiterals(buffer: Buffer): readonly Buffer[] {
 function parseMessage(raw: Buffer): MailboxMessage {
   const separator = raw.indexOf(Buffer.from("\r\n\r\n"));
   const headerText = (separator < 0 ? raw : raw.subarray(0, separator)).toString("utf8");
-  const bodyText = (separator < 0 ? Buffer.alloc(0) : raw.subarray(separator + 4)).toString("utf8");
+  const bodyBuffer = separator < 0 ? Buffer.alloc(0) : raw.subarray(separator + 4);
   const headers = parseHeaders(headerText);
-  const body = decodeBody(headers, bodyText);
+  const body = decodeBody(headers, bodyBuffer);
   return {
     from: firstAddress(headers.get("from")),
     recipients: addressList(headers.get("to")),
@@ -388,7 +422,7 @@ function parseMessage(raw: Buffer): MailboxMessage {
     followupTo: addressList(headers.get("followup-to")) ?? [],
     subject: decodeHeader(headers.get("subject") ?? ""),
     body: normalizeBody(body),
-    attachments: attachmentNames(headers, bodyText),
+    attachments: attachmentNames(headers, bodyBuffer),
     messageId: normalizeMessageId(headers.get("message-id")),
   };
 }
@@ -409,43 +443,99 @@ function parseHeaders(text: string): Map<string, string> {
 function decodeHeader(value: string): string {
   return value.replace(/=\?([^?]+)\?([bBqQ])\?([^?]+)\?=/gu, (_full, charset: string, encoding: string, payload: string) => {
     try {
-      const bytes = encoding.toLowerCase() === "b" ? Buffer.from(payload, "base64") : Buffer.from(payload.replace(/_/gu, " ").replace(/=([0-9A-F]{2})/giu, (_match, hex: string) => String.fromCharCode(Number.parseInt(hex, 16))), "latin1");
-      return new TextDecoder(charset, { fatal: false }).decode(bytes);
+      const bytes = encoding.toLowerCase() === "b" ? Buffer.from(payload, "base64") : decodeQuotedPrintableBytes(Buffer.from(payload.replace(/_/gu, " "), "ascii"));
+      return decodeCharset(bytes, charset);
     } catch { return payload; }
   });
 }
 
-function decodeBody(headers: Map<string, string>, body: string): string {
+function decodeBody(headers: Map<string, string>, body: Buffer): string {
   const contentTypeRaw = headers.get("content-type") ?? "";
   const contentType = contentTypeRaw.toLowerCase();
   const transfer = (headers.get("content-transfer-encoding") ?? "").toLowerCase();
   if (contentType.startsWith("multipart/")) {
     const boundary = contentTypeRaw.match(/boundary\s*=\s*(?:"([^"]+)"|([^;\s]+))/iu)?.[1] ?? contentTypeRaw.match(/boundary\s*=\s*(?:"([^"]+)"|([^;\s]+))/iu)?.[2];
     if (boundary) {
-      const parts = body.split(`--${boundary}`).filter((part) => part.trim() && !part.trim().startsWith("--"));
+      const parts = splitMultipart(body, boundary);
       const parsed = parts.map((part) => {
-        const split = part.replace(/^\r?\n/u, "").split(/\r?\n\r?\n/u);
-        const partHeaders = parseHeaders(split.shift() ?? "");
-        return { headers: partHeaders, body: decodeBody(partHeaders, split.join("\n\n")) };
+        const partSeparator = part.indexOf(Buffer.from("\r\n\r\n"));
+        const partHeaderText = (partSeparator < 0 ? part : part.subarray(0, partSeparator)).toString("utf8");
+        const partHeaders = parseHeaders(partHeaderText);
+        const partBody = partSeparator < 0 ? Buffer.alloc(0) : part.subarray(partSeparator + 4);
+        return { headers: partHeaders, body: decodeBody(partHeaders, partBody) };
       });
       const plain = parsed.find((part) => (part.headers.get("content-type") ?? "").toLowerCase().startsWith("text/plain"));
       const html = parsed.find((part) => (part.headers.get("content-type") ?? "").toLowerCase().startsWith("text/html"));
       return plain?.body ?? (html ? htmlToText(html.body) : parsed[0]?.body ?? "");
     }
   }
-  if (transfer === "base64") {
-    try { return Buffer.from(body.replace(/\s+/gu, ""), "base64").toString("utf8"); } catch { return body; }
-  }
-  if (transfer === "quoted-printable") return body.replace(/=\r?\n/gu, "").replace(/=([0-9A-F]{2})/giu, (_match, hex: string) => String.fromCharCode(Number.parseInt(hex, 16)));
-  return body;
+  const decoded = transfer === "base64"
+    ? Buffer.from(body.toString("ascii").replace(/\s+/gu, ""), "base64")
+    : transfer === "quoted-printable" ? decodeQuotedPrintableBytes(body) : body;
+  return decodeCharset(decoded, charsetOf(contentTypeRaw));
 }
 
-function attachmentNames(headers: Map<string, string>, body: string): readonly string[] {
+function splitMultipart(body: Buffer, boundary: string): readonly Buffer[] {
+  const marker = `--${boundary}`;
+  const parts = body.toString("latin1").split(marker)
+    .map((part) => part.replace(/^\r?\n/u, "").replace(/\r?\n--\s*$/u, "").replace(/\r?\n$/u, ""))
+    .filter((part) => part.trim() && !part.trim().startsWith("--"));
+  return parts.map((part) => Buffer.from(part, "latin1"));
+}
+
+function charsetOf(contentType: string): string {
+  return contentType.match(/charset\s*=\s*(?:"([^"]+)"|([^;\s]+))/iu)?.[1]
+    ?? contentType.match(/charset\s*=\s*(?:"([^"]+)"|([^;\s]+))/iu)?.[2]
+    ?? "utf-8";
+}
+
+function decodeCharset(value: Buffer, charset: string): string {
+  try {
+    const normalized = charset.trim().toLowerCase() === "utf8" ? "utf-8" : charset.trim();
+    return new TextDecoder(normalized, { fatal: false }).decode(value);
+  } catch {
+    return value.toString("utf8");
+  }
+}
+
+function decodeQuotedPrintableBytes(value: Buffer): Buffer {
+  const output: number[] = [];
+  for (let index = 0; index < value.length; index += 1) {
+    const current = value[index]!;
+    if (current !== 0x3d) {
+      output.push(current);
+      continue;
+    }
+    if (value[index + 1] === 0x0d && value[index + 2] === 0x0a) {
+      index += 2;
+      continue;
+    }
+    if (value[index + 1] === 0x0a) {
+      index += 1;
+      continue;
+    }
+    const high = value[index + 1];
+    const low = value[index + 2];
+    if (high !== undefined && low !== undefined && isHex(high) && isHex(low)) {
+      output.push(Number.parseInt(String.fromCharCode(high, low), 16));
+      index += 2;
+      continue;
+    }
+    output.push(current);
+  }
+  return Buffer.from(output);
+}
+
+function isHex(value: number): boolean {
+  return (value >= 0x30 && value <= 0x39) || (value >= 0x41 && value <= 0x46) || (value >= 0x61 && value <= 0x66);
+}
+
+function attachmentNames(headers: Map<string, string>, body: Buffer): readonly string[] {
   const names: string[] = [];
   const disposition = headers.get("content-disposition") ?? "";
   const file = disposition.match(/filename\s*=\s*(?:"([^"]+)"|([^;\s]+))/iu)?.[1] ?? disposition.match(/filename\s*=\s*(?:"([^"]+)"|([^;\s]+))/iu)?.[2];
   if (file) names.push(decodeHeader(file));
-  const nested = body.match(/content-disposition:\s*attachment[^\r\n]*filename\s*=\s*(?:"([^"]+)"|([^;\s]+))/giu) ?? [];
+  const nested = body.toString("latin1").match(/content-disposition:\s*attachment[^\r\n]*filename\s*=\s*(?:"([^"]+)"|([^;\s]+))/giu) ?? [];
   for (const item of nested) {
     const nestedFile = item.match(/filename\s*=\s*(?:"([^"]+)"|([^;\s]+))/iu)?.[1] ?? item.match(/filename\s*=\s*(?:"([^"]+)"|([^;\s]+))/iu)?.[2];
     if (nestedFile) names.push(decodeHeader(nestedFile));

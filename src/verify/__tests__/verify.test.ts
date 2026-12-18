@@ -57,6 +57,31 @@ test("independent mailbox evidence verifies every business field and consequence
   assert.equal(result.public.summary, "Business result verified.");
 });
 
+test("a 500-character Chinese mailbox body compares privately while public verification stays summarized", () => {
+  const longBody = "中文正文".repeat(125);
+  const longExpected: ExpectedResult = {
+    ...expected,
+    fields: expected.fields.map((field) => field.key === "body" ? { ...field, value: longBody, publicValue: `${Array.from(longBody).slice(0, 320).join("")}…（内容过长，已分段查证）` } : field),
+  };
+  const longEvidence = mailbox({ message: {
+    messageId: "message-long-cn",
+    from: "sender@mail.test",
+    recipients: ["person@example.test"],
+    cc: [],
+    bcc: [],
+    replyTo: [],
+    followupTo: [],
+    subject: "Meeting",
+    body: longBody,
+    attachments: [],
+  } });
+  const result = new Verifier().verify({ expected: longExpected, evidence: longEvidence, dispatch: { status: "accepted" } });
+  assert.equal(result.public.status, "verified");
+  const publicBody = result.public.items.find((item) => item.key === "body");
+  assert.match(publicBody?.actual ?? "", /内容过长/u);
+  assert.equal((publicBody?.actual ?? "").includes(longBody), false);
+});
+
 test("ordinary transport receipt cannot report success and must not invite a retry", () => {
   const receipt = adaptReceipt({ operationId: "operation-1", target, receiptId: "receipt-1", status: "accepted" });
   const result = new Verifier().verify({ expected, evidence: receipt, dispatch: { status: "accepted", receiptId: "receipt-1" } });
