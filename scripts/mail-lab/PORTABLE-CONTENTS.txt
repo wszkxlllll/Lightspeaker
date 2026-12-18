@@ -1,0 +1,24 @@
+Copy these source files into a user package when mail-lab controls are included:
+
+e2e/mail-lab/mail-lab.mjs
+e2e/mail-lab/portable-drill.mjs
+e2e/mail-lab/README.md
+scripts/mail-lab/mail-lab.ps1
+scripts/mail-lab/start.cmd
+scripts/mail-lab/reset.cmd
+scripts/mail-lab/stop.cmd
+scripts/mail-lab/health.cmd
+scripts/mail-lab/check.cmd
+scripts/mail-lab/smoke.cmd
+scripts/mail-lab/prepare.cmd
+scripts/mail-lab/drill.ps1
+scripts/mail-lab/drill-start.cmd
+scripts/mail-lab/drill-reset.cmd
+scripts/mail-lab/drill-restart.cmd
+scripts/mail-lab/drill-stop.cmd
+scripts/mail-lab/drill-health.cmd
+scripts/mail-lab/README.md
+
+Do not copy GreenMail, Roundcube, PHP, .env files, private keys, passwords,
+mail logs, or acceptance state into the product package. The user points
+MAIL_LAB_ROOT or -LabRoot at a separate E: asset/runtime directory.
