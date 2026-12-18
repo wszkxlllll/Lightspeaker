@@ -91,6 +91,25 @@ test("Host agent carries a compact live observation reference with a finish prop
   });
 });
 
+test("Host agent replays the exact pending proposal after approval without a second model operation", async () => {
+  const act = { kind: "act" as const, steps: [{ id: "send", action: "click", arguments: {}, effect: "read" as const, target: { reference: "control:1" } }] };
+  const provider = new QueueProvider([response("first", act), response("next", act)]);
+  const browser = {
+    capabilities: () => capabilities,
+    async observeForAgent() { return { id: "obs-approved", summary: "same page", complete: true, fields: { "control:1": { reference: "control:1" } } }; },
+  };
+  const port = createHostAgentPort({ provider, browser });
+  const task = { taskId: "task-approved-replay", revision: 1, controlGeneration: 1, userRequest: "read", facts: [] };
+  const first = await port.next({ task, signal: new AbortController().signal });
+  port.resumeApproved("task-approved-replay");
+  const replay = await port.next({ task, signal: new AbortController().signal });
+  assert.deepEqual(replay.proposal, first.proposal);
+  assert.equal(provider.requests.length, 1);
+  port.record(task.taskId, { kind: "act", execution: { status: "executed" } });
+  await port.next({ task, signal: new AbortController().signal });
+  assert.equal(provider.requests.length, 2);
+});
+
 test("Host agent accepts clock facts only when every asserted time is present in the observed source", async () => {
   const source = "Monday regular hours are 9:00 A.M. to 6:00 P.M. The museum is open.";
   const provider = new QueueProvider([response("finish-supported", { kind: "finish", status: "success", summary: "Monday regular hours: 09:00–18:00." })]);

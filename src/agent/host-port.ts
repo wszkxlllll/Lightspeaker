@@ -43,6 +43,7 @@ interface PendingTurn {
   noProgressSignature?: string;
   noProgressCount: number;
   blocked: boolean;
+  resumeApproved?: boolean;
 }
 
 interface ProgressState {
@@ -94,6 +95,18 @@ export class HostAgentPort {
 
   public async next(input: { readonly task: HostTaskView; readonly signal: AbortSignal }): Promise<{ requestId: string; proposal: HostProposal }> {
     const task = input.task;
+    const approved = this.pending.get(task.taskId);
+    if (approved?.resumeApproved === true) {
+      approved.resumeApproved = false;
+      if (approved.revision === task.revision && approved.generation === task.controlGeneration) {
+        await this.trace({ type: "model.approved_proposal.replay", taskId: task.taskId, revision: task.revision, observationId: approved.observation.id });
+        return {
+          requestId: `approved-${randomUUID()}`,
+          proposal: toHostProposal(task.taskId, task.revision, task.controlGeneration, approved.response.decision, approved.observation),
+        };
+      }
+      this.pending.delete(task.taskId);
+    }
     const deferred = this.deferredFinishes.get(task.taskId);
     if (deferred !== undefined) {
       if (deferred.revision !== task.revision || deferred.generation !== task.controlGeneration) {
@@ -236,6 +249,11 @@ export class HostAgentPort {
     this.reuseObservation.delete(taskId);
     this.deferredFinishes.delete(taskId);
     this.lastObservations.delete(taskId);
+  }
+
+  public resumeApproved(taskId: string): void {
+    const turn = this.pending.get(taskId);
+    if (turn !== undefined) turn.resumeApproved = true;
   }
 
   public async close(): Promise<void> {
