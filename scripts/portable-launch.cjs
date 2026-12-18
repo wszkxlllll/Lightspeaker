@@ -93,6 +93,8 @@ async function check() {
   if (!edge) warnings.push("未找到 Microsoft Edge；Host 的浏览器执行和本机管理页自动打开不可用，可设置 LIGHTSPEAKER_EDGE_PATH 后重试");
   const metadata = readPidInfo();
   const host = metadata ? { running: true, pid: metadata.pid, ...(await fetchHealth(config)) } : { running: false };
+  if (config && !metadata) problems.push("Host 尚未启动，请运行 start.cmd；本次 check 只完成了依赖预检");
+  else if (metadata && host.health !== "ok") problems.push("Host 已登记但健康接口未通过，请查看 run/host.log 后重试");
   console.log(JSON.stringify({
     ok: problems.length === 0,
     runtime: { version: process.versions.node, path: process.execPath, packageOwned: samePath(process.execPath, runtimePath) },
