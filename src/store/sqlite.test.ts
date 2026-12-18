@@ -213,3 +213,27 @@ test("stale approval and termination commands cannot revive a task", () => {
     assert.equal(resume.state.status, "cancelled");
   });
 });
+
+test("read completion persists evidence and closes the task once", () => {
+  withStore((store) => {
+    const taskId = asTaskId("task-finish");
+    store.createTask(taskId, "read a page");
+    const completed = store.finishTask({
+      taskId,
+      status: "completed",
+      reason: "facts complete",
+      evidence: { observationId: "obs-1", complete: true },
+    });
+    assert.equal(completed.accepted, true);
+    assert.equal(completed.state.status, "completed");
+    assert.equal(completed.state.facts.some((fact) => fact.kind === "task.completion.evidence"), true);
+    const duplicate = store.finishTask({
+      taskId,
+      status: "completed",
+      reason: "late finish",
+      evidence: { observationId: "obs-2", complete: true },
+    });
+    assert.equal(duplicate.accepted, false);
+    assert.equal(duplicate.reason, "task_already_terminal");
+  });
+});

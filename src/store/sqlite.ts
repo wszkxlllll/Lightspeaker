@@ -7,6 +7,7 @@ import {
   asCommandId,
   asEventId,
   asOperationId,
+  asPairingId,
   asTaskId,
   asWorkItemId,
   newId,
@@ -14,6 +15,7 @@ import {
   stableJson,
   type ApprovalId,
   type OperationId,
+  type PairingId,
   type TaskId,
 } from "../shared/ids.js";
 import { emptyTaskState, TaskTransitionError, reduceTask } from "../task/reducer.js";
@@ -88,11 +90,15 @@ export class SqliteStore {
   }
 
   createTask(taskId: TaskId, originalRequest: string, at = this.clock.now()): AppendedEvent {
+    return this.createOwnedTask(taskId, originalRequest, asPairingId("local-host"), at);
+  }
+
+  createOwnedTask(taskId: TaskId, originalRequest: string, ownerPairingId: PairingId, at = this.clock.now()): AppendedEvent {
     return this.withTransaction(() => {
       if (this.readTaskRow(taskId)) throw new Error(`task ${taskId} already exists`);
       return this.appendEventTx(taskId, {
         type: "task.created",
-        payload: { originalRequest },
+        payload: { originalRequest, ownerPairingId },
         occurredAt: at,
         eventId: asEventId(newId("evt")),
       });
@@ -101,7 +107,12 @@ export class SqliteStore {
 
   getTaskState(taskId: TaskId): TaskState | undefined {
     const row = this.readTaskRow(taskId);
-    return row ? parseJson<TaskState>(row.snapshot_json) : undefined;
+    if (!row) return undefined;
+    const state = parseJson<TaskState>(row.snapshot_json);
+    // Older snapshots did not carry an owner. Treat them as unbound rather
+    // than silently assigning a new pairing and granting cross-device access.
+    if (!state.ownerPairingId) state.ownerPairingId = asPairingId("unbound");
+    return state;
   }
 
   getTaskEvents(taskId: TaskId, afterSequence = 0): TaskEvent[] {
@@ -308,6 +319,59 @@ export class SqliteStore {
     });
   }
 
+  /**
+   * Close a task only after deterministic evidence has been recorded. A write
+   * operation must be independently verified; a read-only finish still has to
+   * carry the facts that make the result meaningful. This method only changes
+   * local state and never calls an external adapter.
+   */
+  finishTask(input: {
+    taskId: TaskId;
+    status: "completed" | "failed" | "cancelled";
+    reason: string;
+    evidence?: unknown;
+    operationId?: OperationId;
+    write?: boolean;
+  }): { accepted: boolean; reason?: string; state: TaskState; events: TaskEvent[] } {
+    return this.withTransaction(() => {
+      const state = this.requireTask(input.taskId);
+      if (["completed", "failed", "cancelled"].includes(state.status)) {
+        return { accepted: false, reason: "task_already_terminal", state, events: [] };
+      }
+      if (input.status === "completed") {
+        if (input.evidence === undefined) return { accepted: false, reason: "completion_evidence_required", state, events: [] };
+        const unresolved = Object.values(state.operations).find((operation) =>
+          ["intent_registered", "dispatched", "unknown"].includes(operation.status),
+        );
+        if (unresolved) return { accepted: false, reason: `operation_requires_verification:${unresolved.operationId}`, state, events: [] };
+        if (input.write && (!input.operationId || state.operations[input.operationId]?.status !== "verified")) {
+          return { accepted: false, reason: "write_requires_verified_operation", state, events: [] };
+        }
+      }
+      const events: TaskEvent[] = [];
+      const fact = this.appendEventTx(input.taskId, {
+        type: "fact.recorded",
+        payload: {
+          factId: newId("fact"),
+          kind: "task.completion.evidence",
+          source: "task",
+          payload: input.evidence ?? { reason: input.reason },
+        },
+        occurredAt: this.clock.now(),
+        eventId: asEventId(newId("evt")),
+      });
+      events.push(fact.event);
+      const ended = this.appendEventTx(input.taskId, {
+        type: "task.terminated",
+        payload: { status: input.status, reason: input.reason },
+        occurredAt: this.clock.now(),
+        eventId: asEventId(newId("evt")),
+      });
+      events.push(ended.event);
+      return { accepted: true, state: ended.state, events };
+    });
+  }
+
   registerWork(input: {
     taskId: TaskId;
     workItemId: WorkItem["workItemId"];
@@ -374,8 +438,8 @@ export class SqliteStore {
           eventId: asEventId(newId("evt")),
         });
       }
-      const taskRows = this.db.prepare("SELECT snapshot_json FROM tasks ORDER BY task_id").all() as SqlRow[];
-      const tasks = taskRows.map((row) => parseJson<TaskState>(row.snapshot_json));
+      const taskRows = this.db.prepare("SELECT task_id FROM tasks ORDER BY task_id").all() as SqlRow[];
+      const tasks = taskRows.map((row) => this.requireTask(asTaskId(String(row.task_id))));
       const operationRows = this.db
         .prepare(
           `SELECT task_id, operation_id, status, attempt FROM operations
@@ -474,9 +538,15 @@ export class SqliteStore {
     let state: TaskState;
     if (row) {
       state = parseJson<TaskState>(row.snapshot_json);
+      if (!state.ownerPairingId) state.ownerPairingId = asPairingId("unbound");
     } else {
       if (input.type !== "task.created") throw new Error(`task ${taskId} does not exist`);
-      state = emptyTaskState(taskId, input.payload.originalRequest, input.occurredAt);
+      state = emptyTaskState(
+        taskId,
+        input.payload.originalRequest,
+        input.occurredAt,
+        input.payload.ownerPairingId ?? asPairingId("local-host"),
+      );
       // task_events references tasks; seed the row before the first event.
       // The surrounding transaction rolls this seed back if anything fails.
       this.db
@@ -628,6 +698,28 @@ export class SqliteStore {
           occurredAt,
           eventId: asEventId(newId("evt")),
         };
+      case "replay": {
+        const approval = state.approvals[command.payload.approvalId];
+        if (
+          !approval ||
+          approval.status !== "pending" ||
+          approval.revision !== state.revision ||
+          approval.controlGeneration !== state.controlGeneration
+        ) {
+          throw new TaskTransitionError("approval is not current and cannot be replayed");
+        }
+        return {
+          type: "fact.recorded",
+          payload: {
+            factId: newId("fact"),
+            kind: "interaction.replay.requested",
+            source: "paired-user",
+            payload: { approvalId: command.payload.approvalId },
+          },
+          occurredAt,
+          eventId: asEventId(newId("evt")),
+        };
+      }
       case "terminate":
         return {
           type: "task.terminated",

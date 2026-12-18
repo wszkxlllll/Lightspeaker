@@ -11,6 +11,7 @@ type HostCommand = {
   type: "pause" | "cancel" | "revise" | "approve" | "reject" | "replay";
   taskId: string;
   commandId: string;
+  pairingId?: string;
   text?: string;
   approvalId?: string;
 };
@@ -36,16 +37,20 @@ type TaskView = {
 export function createTaskPort(context: TaskPortContext = {}) {
   const dataDir = context.config?.dataDir ?? process.env.LIGHTSPEAKER_DATA_DIR ?? join(process.cwd(), ".lightspeaker");
   const store = new SqliteStore(join(dataDir, "state.sqlite"));
+  // Re-queue only durable planning work. Persisted write intents are returned
+  // for verification/ownership checks and are never automatically dispatched.
+  store.recover();
 
   return {
     async create(input: { text: string; pairingId?: string }): Promise<TaskView> {
       const taskId = asTaskId(newId("task"));
-      store.createTask(taskId, input.text);
+      store.createOwnedTask(taskId, input.text, asPairingId(input.pairingId ?? "local-host"));
       return toView(store.getTaskState(taskId));
     },
 
-    async view(taskId: string): Promise<TaskView | undefined> {
+    async view(taskId: string, pairingId?: string): Promise<TaskView | undefined> {
       const state = store.getTaskState(asTaskId(taskId));
+      if (state && pairingId !== undefined && state.ownerPairingId !== pairingId) return undefined;
       return state ? toView(state) : undefined;
     },
 
@@ -53,12 +58,72 @@ export function createTaskPort(context: TaskPortContext = {}) {
       const taskId = asTaskId(command.taskId);
       const current = store.getTaskState(taskId);
       if (!current) throw new Error(`unknown task ${command.taskId}`);
-      if (command.type === "replay") {
-        return { accepted: false, reason: "replay_is_read_only", view: toView(current) };
+      if (!command.pairingId) return { accepted: false, reason: "PAIRING_REQUIRED", view: toView(current) };
+      if (current.ownerPairingId !== command.pairingId) {
+        return { accepted: false, reason: "TASK_OWNER_MISMATCH", view: toView(current) };
       }
       const taskCommand = toTaskCommand(command, current);
       const result = store.recordCommand(taskCommand);
       return { accepted: result.accepted, reason: result.reason, view: toView(result.state) };
+    },
+
+    async registerWriteIntent(input: {
+      taskId: string;
+      operationId: string;
+      approvalId: string;
+      attempt?: number;
+    }) {
+      return store.registerWriteIntent({
+        taskId: asTaskId(input.taskId),
+        operationId: asOperationId(input.operationId),
+        approvalId: asApprovalId(input.approvalId),
+        attempt: input.attempt,
+      });
+    },
+
+    async recordDispatch(input: { taskId: string; operationId: string; attempt: number; dispatchToken?: string }) {
+      return store.recordDispatch({ ...input, taskId: asTaskId(input.taskId), operationId: asOperationId(input.operationId) });
+    },
+
+    async recordReceipt(input: {
+      taskId: string;
+      operationId: string;
+      attempt: number;
+      outcome: "accepted" | "not_sent" | "unknown" | "rejected";
+      details?: unknown;
+    }) {
+      return store.recordReceipt({ ...input, taskId: asTaskId(input.taskId), operationId: asOperationId(input.operationId) });
+    },
+
+    async recordVerification(input: {
+      taskId: string;
+      operationId: string;
+      result: "verified" | "mismatch" | "unknown";
+      details?: unknown;
+    }) {
+      return store.recordVerification({ ...input, taskId: asTaskId(input.taskId), operationId: asOperationId(input.operationId) });
+    },
+
+    async finishTask(input: {
+      taskId: string;
+      status: "completed" | "failed" | "cancelled";
+      reason: string;
+      evidence?: unknown;
+      operationId?: string;
+      write?: boolean;
+    }) {
+      return store.finishTask({
+        taskId: asTaskId(input.taskId),
+        status: input.status,
+        reason: input.reason,
+        ...(input.evidence === undefined ? {} : { evidence: input.evidence }),
+        ...(input.write === undefined ? {} : { write: input.write }),
+        ...(input.operationId === undefined ? {} : { operationId: asOperationId(input.operationId) }),
+      });
+    },
+
+    recover() {
+      return store.recover();
     },
 
     async requestApproval(
@@ -120,7 +185,7 @@ export const taskPort = createTaskPort;
 function toTaskCommand(command: HostCommand, state: TaskState): TaskCommand {
   const base = {
     commandId: asCommandId(command.commandId),
-    pairingId: asPairingId("host-control"),
+    pairingId: asPairingId(command.pairingId ?? ""),
     taskId: state.taskId,
     targetRevision: state.revision,
     targetControlGeneration: state.controlGeneration,
@@ -155,7 +220,11 @@ function toTaskCommand(command: HostCommand, state: TaskState): TaskCommand {
         },
       };
     case "replay":
-      throw new Error("replay_is_read_only");
+      return {
+        ...base,
+        type: "replay",
+        payload: { approvalId: asApprovalId(command.approvalId ?? "") },
+      };
     default:
       return assertNever(command.type);
   }

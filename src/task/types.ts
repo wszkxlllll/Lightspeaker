@@ -108,6 +108,8 @@ export interface WorkItem {
 export interface TaskState {
   schemaVersion: 1;
   taskId: TaskId;
+  /** Pairing/session that created the task; kept private to Host/Task. */
+  ownerPairingId: PairingId;
   createdAt: number;
   updatedAt: number;
   sequence: number;
@@ -130,7 +132,7 @@ export interface TaskEventBase<TType extends string, TPayload> {
 }
 
 export type TaskEventInput =
-  | TaskEventBase<"task.created", { originalRequest: string }>
+  | TaskEventBase<"task.created", { originalRequest: string; ownerPairingId?: PairingId }>
   | TaskEventBase<"task.requirement.accepted", { request: string; revision: number }>
   | TaskEventBase<"task.paused", { reason: string; controlGeneration: number }>
   | TaskEventBase<"task.resumed", { controlGeneration: number }>
@@ -255,6 +257,7 @@ export type TaskCommand =
         channel: "button" | "voice" | "text" | "system";
       }
     >
+  | TaskCommandBase<"replay", { approvalId: ApprovalId }>
   | TaskCommandBase<"terminate", { reason: string }>;
 
 export interface StoredCommandResult {

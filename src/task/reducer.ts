@@ -1,3 +1,5 @@
+import { asPairingId } from "../shared/ids.js";
+import type { PairingId, TaskId } from "../shared/ids.js";
 import type { TaskEvent, TaskEventInput, TaskState } from "./types.js";
 import { TERMINAL_TASK_STATUSES } from "./types.js";
 
@@ -8,10 +10,16 @@ export class TaskTransitionError extends Error {
   }
 }
 
-export function emptyTaskState(taskId: TaskState["taskId"], originalRequest: string, at: number): TaskState {
+export function emptyTaskState(
+  taskId: TaskId,
+  originalRequest: string,
+  at: number,
+  ownerPairingId: PairingId = asPairingId("local-host"),
+): TaskState {
   return {
     schemaVersion: 1,
     taskId,
+    ownerPairingId,
     createdAt: at,
     updatedAt: at,
     sequence: 0,
@@ -46,6 +54,7 @@ export function reduceTask(state: TaskState, event: TaskEvent): TaskState {
         latest: event.payload.originalRequest,
         acceptedAt: event.occurredAt,
       };
+      if (event.payload.ownerPairingId !== undefined) next.ownerPairingId = event.payload.ownerPairingId;
       break;
 
     case "task.requirement.accepted":
