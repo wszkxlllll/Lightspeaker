@@ -1,0 +1,170 @@
+import type { Clock } from "../shared/clock.js";
+import type { PublicConfirmation } from "../review/contracts.js";
+import type { TaskApprovalCard } from "../task/types.js";
+
+/**
+ * The Host owns composition only.  These ports intentionally describe one
+ * decision at a time; an adapter may keep richer private state, but it cannot
+ * make a second dispatch path visible to the product entry point.
+ */
+
+export type HostCommand =
+  | { type: "pause"; taskId: string; commandId: string; pairingId?: string }
+  | { type: "resume"; taskId: string; commandId: string; pairingId?: string; controlGeneration?: number }
+  | { type: "cancel"; taskId: string; commandId: string; pairingId?: string }
+  | { type: "revise"; taskId: string; commandId: string; text: string; pairingId?: string }
+  | { type: "approve"; taskId: string; commandId: string; approvalId: string; pairingId?: string; decisionChannel?: "button" | "voice" | "text"; readback?: DecisionReadback }
+  | { type: "reject"; taskId: string; commandId: string; approvalId: string; pairingId?: string; decisionChannel?: "button" | "voice" | "text"; readback?: DecisionReadback }
+  | { type: "replay"; taskId: string; commandId: string; approvalId: string; pairingId?: string };
+
+export interface DecisionReadback {
+  readonly playbackId?: string;
+  readonly completed: boolean;
+  readonly voiceEligible?: boolean;
+}
+export interface TaskView {
+  taskId: string;
+  status: string;
+  revision: number;
+  controlGeneration: number;
+  userRequest?: string;
+  facts?: readonly { key: string; value: unknown; source?: string }[];
+  pendingApproval?: {
+    approvalId: string;
+    operationId?: string;
+    revision: number;
+    summary: string;
+    confirmation?: TaskApprovalCard;
+    title?: string;
+    action?: string;
+    target?: PublicConfirmation["target"];
+    fields?: PublicConfirmation["fields"];
+    differences?: PublicConfirmation["differences"];
+    consequences?: PublicConfirmation["consequences"];
+    speech?: PublicConfirmation["speech"];
+    expiresAt?: number;
+  };
+  lastResult?: unknown;
+}
+
+export interface TaskPort {
+  create(input: { text: string; pairingId?: string }): Promise<TaskView>;
+  view(taskId: string): Promise<TaskView | undefined>;
+  command(command: HostCommand): Promise<{ accepted: boolean; view: TaskView; reason?: string }>;
+  /** Durable resume transition; optional until the storage adapter exposes it. */
+  resume?(input: { taskId: string; commandId: string; pairingId?: string; controlGeneration?: number }): Promise<{ accepted: boolean; view: TaskView; reason?: string }>;
+  requestApproval?(taskId: string, approval: { approvalId: string; operationId?: string; summary: string; confirmation?: TaskApprovalCard; expiresAt?: number }): Promise<void>;
+  recordExecution?(taskId: string, result: unknown): Promise<void>;
+  recordIntent?(taskId: string, intent: unknown): Promise<void>;
+  recordReceipt?(taskId: string, receipt: unknown): Promise<void>;
+  recordVerification?(taskId: string, verification: unknown): Promise<void>;
+  recordFact?(taskId: string, fact: { kind: string; source: string; payload: unknown }): Promise<void>;
+  finish?(taskId: string, result: unknown): Promise<void>;
+  fail?(taskId: string, reason: string): Promise<void>;
+  recover?(): Promise<void> | void;
+  close?(): Promise<void> | void;
+}
+
+export type AgentProposal =
+  | { kind: "observe"; taskId: string; revision: number; generation: number; request?: unknown }
+  | { kind: "act"; taskId: string; revision: number; generation: number; action: unknown }
+  | { kind: "clarify"; taskId: string; revision: number; generation: number; question: string }
+  | { kind: "finish"; taskId: string; revision: number; generation: number; result: unknown };
+
+export interface AgentTurnInput {
+  task: TaskView;
+  signal: AbortSignal;
+}
+
+export interface AgentTurn {
+  proposal: AgentProposal;
+  /** The model/provider request id is for stale-response diagnostics only. */
+  requestId?: string;
+}
+
+export interface AgentPort {
+  next(input: AgentTurnInput): Promise<AgentTurn>;
+  cancel(taskId: string): void;
+  record?(taskId: string, output: unknown): void;
+  close?(): Promise<void> | void;
+}
+
+export interface ReviewContext {
+  task: TaskView;
+  proposal: Extract<AgentProposal, { kind: "act" }>;
+  observation?: unknown;
+}
+
+export type ReviewDecision =
+  | { kind: "allow"; permit: unknown }
+  | { kind: "approval"; approval: { approvalId: string; operationId?: string; summary: string; confirmation?: PublicConfirmation; expiresAt?: number } }
+  | { kind: "observe"; reason: string }
+  | { kind: "stop"; reason: string };
+
+export interface ReviewPort {
+  evaluate(context: ReviewContext): Promise<ReviewDecision>;
+  decide?(input: { task: TaskView; approvalId: string; decision: "approve" | "reject"; channel?: "button" | "voice" | "text"; readback?: DecisionReadback }): Promise<{ accepted: boolean; permit?: unknown; reason?: string }>;
+  authorize?(input: { task: TaskView; step: unknown; permit: unknown; evidence: unknown }): Promise<{ authorized: boolean; reason?: string }>;
+}
+
+export interface ExecutionContext {
+  task: TaskView;
+  proposal: Extract<AgentProposal, { kind: "act" }>;
+  permit?: unknown;
+  signal: AbortSignal;
+}
+
+export interface ExecutionResult {
+  status: "not_started" | "executed" | "uncertain" | "failed" | "blocked";
+  observation?: unknown;
+  receipt?: unknown;
+  reason?: string;
+}
+
+export interface ExecutionPort {
+  observe?(input: {
+    task: TaskView;
+    proposal: Extract<AgentProposal, { kind: "observe" }>;
+    signal: AbortSignal;
+  }): Promise<ExecutionResult>;
+  execute(context: ExecutionContext): Promise<ExecutionResult>;
+  stop(taskId: string, generation: number): Promise<{ confirmed: boolean; reason?: string }>;
+  resume?(generation: number): void;
+  health(): Promise<Record<string, unknown>>;
+  close(): Promise<void>;
+}
+
+export interface VerifierPort {
+  verify(input: {
+    task: TaskView;
+    proposal: Extract<AgentProposal, { kind: "act" }>;
+    execution: ExecutionResult;
+  }): Promise<{ status: "confirmed" | "partial" | "unconfirmed"; result?: unknown; missing?: string[] }>;
+}
+
+export interface InteractionPort {
+  publish(view: TaskView): Promise<void>;
+  close(): Promise<void>;
+  phoneApi?: {
+    handle(request: { method: string; path: string; headers?: Readonly<Record<string, string | undefined>>; body?: unknown; local?: boolean; origin?: string }): Promise<{ status: number; headers?: Readonly<Record<string, string>>; body?: unknown }>;
+  };
+  pairing?: { createChallenge(origin: string): { pairingUrl: string; code: string }; sessionsList?(): readonly unknown[] };
+}
+
+export interface HostServices {
+  task: TaskPort;
+  agent: AgentPort;
+  review: ReviewPort;
+  execution: ExecutionPort;
+  verifier: VerifierPort;
+  interaction?: InteractionPort;
+  clock?: Clock;
+}
+
+export interface HostEvent {
+  sequence: number;
+  at: number;
+  type: string;
+  taskId?: string;
+  data?: unknown;
+}

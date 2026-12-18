@@ -1,0 +1,306 @@
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, join, normalize, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { randomUUID } from "node:crypto";
+import type { HostConfig } from "./config.js";
+import type { HostCommand, HostServices, InteractionPort, TaskView } from "./contracts.js";
+import type { HostRuntime } from "./runtime.js";
+import { createInteractionPort, type InteractionPort as PhoneInteractionPort } from "../interaction/port.js";
+import type { InteractionCallbacks } from "../interaction/protocol.js";
+import type { VoiceProvider } from "../phone/audio.js";
+import type { SessionExpiryReason } from "../phone/api.js";
+import { createQwenRealtimeVoiceProvider, type QwenVoiceEnvironment } from "../phone/qwen.js";
+import type { PairingSession } from "../phone/pairing.js";
+
+/** Framework-neutral static response for the integration HTTP listener. */
+export interface PhoneStaticAsset {
+  readonly contentType: "text/html; charset=utf-8" | "text/javascript; charset=utf-8" | "text/css; charset=utf-8";
+  readonly body: string;
+}
+
+export interface PhoneBridgeOptions {
+  readonly runtime: Pick<HostRuntime, "createTask" | "view" | "command">;
+  readonly services: HostServices;
+  readonly config: Pick<HostConfig, "phoneOrigin" | "port"> & { readonly envFile?: string };
+  readonly voiceProvider?: VoiceProvider;
+  /** Primarily for deterministic Host integration tests; production defaults to 30s. */
+  readonly controlLeaseMs?: number;
+  /** Injectable clock for deterministic lease integration tests. */
+  readonly now?: () => number;
+}
+
+/**
+ * Thin Host-to-phone assembly. The bridge is intentionally the only place
+ * that translates phone decisions into HostRuntime commands; PhoneApi itself
+ * never imports Task, Review or Execution implementations.
+ *
+ * The integration listener may pass `bridge.interaction` to
+ * `startHostServer(..., interaction)` and use `bridge.staticAsset()` for the
+ * three files under `/phone/`. `HostRuntime.publish()` is wired to the same
+ * interaction port so approval cards and playback events come from one task
+ * fact stream.
+ */
+export class PhoneBridge {
+  public readonly interaction: PhoneInteractionPort;
+  public readonly phoneApi: PhoneInteractionPort["phoneApi"];
+  private readonly runtime: PhoneBridgeOptions["runtime"];
+  private readonly services: HostServices;
+  private readonly initialTexts = new Map<string, string>();
+  private readonly tasksByDevice = new Map<string, Set<string>>();
+
+  public constructor(options: PhoneBridgeOptions) {
+    this.runtime = options.runtime;
+    this.services = options.services;
+    let composed: PhoneInteractionPort | undefined;
+    composed = createInteractionPort({
+      config: { phoneOrigin: options.config.phoneOrigin, port: options.config.port },
+      voiceProvider: options.voiceProvider ?? createQwenRealtimeVoiceProvider(readVoiceEnvironment(options.config.envFile)),
+      controlLeaseMs: options.controlLeaseMs ?? 30_000,
+      onSessionConnected: (session) => this.handleSessionConnected(session),
+      onSessionExpired: (session, reason) => this.handleSessionExpired(session, reason),
+      onTaskClaimed: (taskId, deviceId) => this.recordTaskClaim(taskId, deviceId),
+      now: options.now,
+      interactionCallbacks: (taskId) => this.callbacksFor(taskId),
+      createTaskFromText: async (session, text) => {
+        const view = await this.createTaskFromPhone(session, text);
+        composed?.phoneApi.claimTask(view.taskId, session.deviceId);
+        return { taskId: view.taskId };
+      },
+      createTask: async (session) => {
+        // A "new task" button only reserves a task id. The first text command
+        // creates the real Host task, so no placeholder requirement is stored.
+        const taskId = `pending-${randomUUID()}`;
+        composed?.phoneApi.claimTask(taskId, session.deviceId);
+        return { taskId };
+      },
+    });
+    this.interaction = composed;
+    this.phoneApi = composed.phoneApi;
+    // HostRuntime reads services.interaction on every publish. Assigning this
+    // single port here prevents a second, hidden phone state path.
+    this.services.interaction = this.interaction;
+  }
+
+  /** The phone-facing API adapter used by the integration HTTP listener. */
+  public get api() { return this.phoneApi; }
+
+  /** Host can call this when it creates a task outside the phone command path. */
+  public claimTask(taskId: string, deviceId: string): boolean {
+    const claimed = this.phoneApi.claimTask(taskId, deviceId);
+    if (claimed) this.recordTaskClaim(taskId, deviceId);
+    return claimed;
+  }
+
+  /**
+   * Resolve only the formal page assets. Traversal, source maps and arbitrary
+   * files are deliberately excluded from the listener's public surface.
+   */
+  public staticAsset(pathname: string): PhoneStaticAsset | undefined {
+    const relative = pathname === "/" || pathname === "/phone" || pathname === "/phone/" || pathname === "/index.html"
+      ? "index.html"
+      : pathname === "/manage" || pathname === "/manage/" || pathname === "/manage.html"
+        ? "manage.html"
+      : pathname.replace(/^\/phone\//u, "").replace(/^\//u, "");
+    if (relative !== "index.html" && relative !== "app.js" && relative !== "styles.css" && relative !== "manage.html" && relative !== "manage.js") return undefined;
+    if (relative.includes("..") || relative.includes("\\")) return undefined;
+    const candidates = [
+      resolve(process.cwd(), "web", relative),
+      resolve(dirname(fileURLToPath(import.meta.url)), "../../web", relative),
+    ];
+    const file = candidates.find((candidate) => existsSync(candidate));
+    if (!file) return undefined;
+    const body = readFileSync(normalize(file), "utf8");
+    const contentType = relative === "index.html" || relative === "manage.html"
+      ? "text/html; charset=utf-8"
+      : relative === "app.js" || relative === "manage.js"
+        ? "text/javascript; charset=utf-8"
+        : "text/css; charset=utf-8";
+    return { contentType, body };
+  }
+
+  public async close(): Promise<void> {
+    this.phoneApi.close();
+    await this.interaction.close();
+  }
+
+  private callbacksFor(taskId: string): InteractionCallbacks {
+    return {
+      requestControl: async (request) => {
+        if (request.kind === "resume") {
+          try {
+            const result = await this.runtime.command({
+              type: "resume",
+              taskId,
+              commandId: `phone-resume-${randomUUID()}`,
+              pairingId: request.pairingId,
+              controlGeneration: request.controlGeneration,
+            });
+            if (!result.accepted) return { applied: false, message: result.reason ?? "电脑没有确认继续。" };
+            return { applied: true, message: "已恢复接收新的任务进度。" };
+          } catch {
+            return { applied: false, message: "电脑没有确认继续；请先同步当前任务。" };
+          }
+        }
+        const command: HostCommand = {
+          // The phone's urgent button is a safety pause. Cancellation is a
+          // separate Host decision and must never be inferred from an
+          // interruption while the user is speaking.
+          type: request.kind === "cancel" ? "cancel" : "pause",
+          taskId,
+          commandId: `phone-control-${randomUUID()}`,
+          pairingId: request.pairingId,
+        };
+        const result = await this.runtime.command(command);
+        return result.accepted
+          ? { applied: true, message: request.kind === "cancel" ? "已取消当前任务。" : "已暂停后续操作。" }
+          : { applied: false, message: result.reason ?? "电脑没有确认暂停。" };
+      },
+      onDecision: async (decision) => {
+        const command: HostCommand = {
+          type: decision.kind === "approve" ? "approve" : "reject",
+          taskId,
+          commandId: `phone-decision-${randomUUID()}`,
+          approvalId: decision.approvalId,
+          pairingId: decision.pairingId,
+          decisionChannel: decision.source,
+          readback: decision.readback,
+        };
+        const result = await this.runtime.command(command);
+        if (!result.accepted) throw new Error(result.reason ?? "Host rejected the decision");
+      },
+      onUserText: async (input) => {
+        const initial = this.initialTexts.get(taskId);
+        if (initial !== undefined && initial === input.text) {
+          this.initialTexts.delete(taskId);
+          return;
+        }
+        this.initialTexts.delete(taskId);
+        const result = await this.runtime.command({
+          type: "revise",
+          taskId,
+          commandId: `phone-revise-${randomUUID()}`,
+          text: input.text,
+          pairingId: input.pairingId,
+        });
+        if (!result.accepted) throw new Error(result.reason ?? "Host rejected the revised request");
+      },
+    };
+  }
+
+  private async createTaskFromPhone(session: PairingSession, text: string): Promise<TaskView> {
+    const view = await this.runtime.createTask({ text, pairingId: session.deviceId });
+    this.initialTexts.set(view.taskId, text);
+    return view;
+  }
+
+  private recordTaskClaim(taskId: string, deviceId: string): void {
+    let tasks = this.tasksByDevice.get(deviceId);
+    if (!tasks) {
+      tasks = new Set<string>();
+      this.tasksByDevice.set(deviceId, tasks);
+    }
+    tasks.add(taskId);
+  }
+
+  private handleSessionConnected(session: PairingSession): void {
+    for (const taskId of this.tasksByDevice.get(session.deviceId) ?? []) {
+      // /tasks/new reserves a phone-side id until the first text command
+      // creates the durable Host task.  Do not materialize an interaction
+      // controller for that placeholder during authentication: doing so
+      // makes the first text look like a revise of a task that does not
+      // exist, and the real createTaskFromText path is then bypassed.
+      if (taskId.startsWith("pending-")) continue;
+      this.interaction.controller(taskId).setConnection("connected");
+    }
+  }
+
+  /**
+   * A control lease is an authority boundary, not merely a UI connection
+   * state. PhoneApi expires only the control lease (the pairing identity can
+   * reconnect), while this callback stops every non-terminal Host task claimed
+   * by that device and invalidates
+   * the phone projection so an old approval cannot be replayed after a drop.
+   */
+  private handleSessionExpired(session: PairingSession, reason: SessionExpiryReason = "control_lease_expired"): void {
+    const taskIds = [...(this.tasksByDevice.get(session.deviceId) ?? [])];
+    for (const taskId of taskIds) {
+      // A pending reservation has no public task state to invalidate yet.
+      if (taskId.startsWith("pending-")) continue;
+      this.interaction.controller(taskId).setConnection("offline");
+    }
+    if (reason !== "control_lease_expired") {
+      this.tasksByDevice.delete(session.deviceId);
+      void Promise.all(taskIds.map(async (taskId) => {
+        if (taskId.startsWith("pending-")) {
+          this.phoneApi.releaseTask(taskId);
+          return;
+        }
+        try {
+          await this.runtime.command({
+            type: "cancel",
+            taskId,
+            commandId: `phone-session-expired-${randomUUID()}`,
+            pairingId: session.deviceId,
+          });
+        } catch {
+          // The session is already revoked. Keep the local projection offline
+          // even if the Host is closing or the task has disappeared.
+        } finally {
+          this.phoneApi.releaseTask(taskId);
+        }
+      }));
+      return;
+    }
+    void Promise.all(taskIds.map((taskId) => this.pauseAfterLeaseExpiry(taskId, session.deviceId))).then(() => {
+      // Host.publish() may have projected the pause while the asynchronous
+      // command was running; repeat the invalidation after that projection.
+      for (const taskId of taskIds) {
+        if (taskId.startsWith("pending-")) continue;
+        this.interaction.controller(taskId).setConnection("offline");
+      }
+    });
+  }
+
+  private async pauseAfterLeaseExpiry(taskId: string, deviceId: string): Promise<void> {
+    // A pending phone-only reservation has no Host task to pause yet.
+    if (taskId.startsWith("pending-")) return;
+    try {
+      const view = await this.runtime.view(taskId);
+      if (!view || isTerminalTask(view.status)) return;
+      await this.runtime.command({
+        type: "pause",
+        taskId,
+        commandId: `phone-lease-expired-${randomUUID()}`,
+        pairingId: deviceId,
+      });
+    } catch {
+      // The authority is already revoked and the projection is offline. A
+      // disappearing task or a closed Host must not create an unhandled
+      // rejection during lease cleanup.
+    }
+  }
+}
+
+export function createPhoneBridge(options: PhoneBridgeOptions): PhoneBridge {
+  return new PhoneBridge(options);
+}
+
+function readVoiceEnvironment(envFile: string | undefined): QwenVoiceEnvironment {
+  const selected: Record<string, string> = {};
+  const source = envFile ? (() => { try { return readFileSync(resolve(envFile), "utf8"); } catch { return ""; } })() : "";
+  for (const line of source.split(/\r?\n/u)) {
+    const match = /^\s*(DASHSCOPE_API_KEY|DASHSCOPE_WORKSPACE_ID|DASHSCOPE_REALTIME_ASR_ENDPOINT)\s*=\s*(.*?)\s*$/u.exec(line);
+    if (!match) continue;
+    selected[match[1]!] = match[2]!.trim().replace(/^(['"])(.*)\1$/u, "$2");
+  }
+  if (Object.keys(selected).length === 0) return process.env as QwenVoiceEnvironment;
+  return {
+    ...(selected.DASHSCOPE_API_KEY ? { DASHSCOPE_API_KEY: selected.DASHSCOPE_API_KEY } : {}),
+    ...(selected.DASHSCOPE_WORKSPACE_ID ? { DASHSCOPE_WORKSPACE_ID: selected.DASHSCOPE_WORKSPACE_ID } : {}),
+    ...(selected.DASHSCOPE_REALTIME_ASR_ENDPOINT ? { DASHSCOPE_REALTIME_ASR_ENDPOINT: selected.DASHSCOPE_REALTIME_ASR_ENDPOINT } : {}),
+  };
+}
+
+function isTerminalTask(status: string): boolean {
+  return ["finished", "succeeded", "completed", "failed", "cancelled", "canceled"].includes(status.toLowerCase());
+}
