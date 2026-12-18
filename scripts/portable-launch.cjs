@@ -317,32 +317,16 @@ function closeManagedBrowser() {
   }
   const expectedProfile = path.resolve(path.join(runDirectory, "manage-profile"));
   const profile = metadata && typeof metadata.profile === "string" ? path.resolve(metadata.profile) : undefined;
-  const candidates = processesForProfile(expectedProfile);
-  const owned = profile === expectedProfile ? candidates.filter((candidate) => isOwnedBrowserProcess(candidate, expectedProfile)) : [];
-  stopProcesses(owned);
-  const closed = processesForProfile(expectedProfile).length === 0;
+  const closed = profile === expectedProfile && stopManagedProfile(expectedProfile);
   fs.rmSync(browserPidPath, { force: true });
   if (closed) console.log("已关闭本包登记的隔离 Edge 管理页；未触碰默认浏览器用户资料。");
   return closed;
 }
 
-function stopProcesses(processes) {
-  const pids = processes.map((process) => Number(process.ProcessId)).filter((pid) => Number.isInteger(pid));
-  if (pids.length === 0) return;
-  const script = "$ids=$env:LIGHTSPEAKER_MANAGED_PIDS -split ',' | ForEach-Object { [int]$_ }; foreach($id in $ids){ Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }";
-  spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], { encoding: "utf8", windowsHide: true, env: { ...process.env, LIGHTSPEAKER_MANAGED_PIDS: pids.join(",") } });
-}
-
-function processesForProfile(profile) {
-  const script = "$OutputEncoding=[Console]::OutputEncoding=[Text.UTF8Encoding]::new(); $profile=$env:LIGHTSPEAKER_MANAGED_PROFILE; Get-CimInstance Win32_Process -Filter \"Name='msedge.exe'\" | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($profile) } | Select-Object ProcessId,ExecutablePath,CommandLine | ConvertTo-Json -Compress";
+function stopManagedProfile(profile) {
+  const script = "$OutputEncoding=[Console]::OutputEncoding=[Text.UTF8Encoding]::new(); $profile=$env:LIGHTSPEAKER_MANAGED_PROFILE; $items=@(Get-CimInstance Win32_Process -Filter \"Name='msedge.exe'\" | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($profile) -and $_.ExecutablePath -and $_.ExecutablePath.ToLower().EndsWith('\\msedge.exe') }); $ids=@($items | ForEach-Object { [int]$_.ProcessId }); foreach($id in $ids){ Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }; Start-Sleep -Milliseconds 150; $alive=@($ids | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue }); if($alive.Count -eq 0){ 'closed' } else { 'remaining' }";
   const result = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], { encoding: "utf8", windowsHide: true, env: { ...process.env, LIGHTSPEAKER_MANAGED_PROFILE: profile } });
-  if (result.status !== 0 || !result.stdout.trim()) return [];
-  try {
-    const parsed = JSON.parse(result.stdout);
-    return Array.isArray(parsed) ? parsed : [parsed];
-  } catch {
-    return [];
-  }
+  return result.status === 0 && result.stdout.trim().endsWith("closed");
 }
 
 function isOwnedBrowserProcess(info, profile) {
