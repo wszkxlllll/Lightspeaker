@@ -1,0 +1,96 @@
+param(
+  [string]$OutputRoot = 'E:\Lightspeaker-Preview',
+  [string]$VersionLabel = '',
+  [Parameter(Mandatory = $true)][string]$NodeRuntime,
+  [switch]$SkipBuild
+)
+
+$ErrorActionPreference = 'Stop'
+$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$nodePath = (Resolve-Path -LiteralPath $NodeRuntime).Path
+if (-not (Test-Path -LiteralPath $nodePath -PathType Leaf)) { throw "Node runtime not found: $NodeRuntime" }
+New-Item -ItemType Directory -Force -Path $OutputRoot | Out-Null
+$version = if ($VersionLabel) { $VersionLabel } else { "preview-$(Get-Date -Format 'yyyyMMdd-HHmmss')" }
+$target = Join-Path (Resolve-Path -LiteralPath $OutputRoot).Path $version
+if (Test-Path -LiteralPath $target) { throw "Refusing to overwrite existing preview directory: $target" }
+$nodeVersion = (& $nodePath --version).Trim()
+if ($nodeVersion -notmatch '^v24\.') { throw "Portable package requires Node 24, found $nodeVersion" }
+
+$oldProxy = $env:NODE_USE_ENV_PROXY
+try {
+  $env:NODE_USE_ENV_PROXY = if ($oldProxy) { $oldProxy } else { '1' }
+  if (-not $SkipBuild) {
+    & $nodePath (Join-Path $repoRoot 'node_modules/typescript/bin/tsc') '-p' (Join-Path $repoRoot 'tsconfig.json')
+    if ($LASTEXITCODE -ne 0) { throw "TypeScript build failed; use -SkipBuild only for a clearly marked design preview" }
+  }
+} finally {
+  if ($null -eq $oldProxy) { Remove-Item Env:NODE_USE_ENV_PROXY -ErrorAction SilentlyContinue } else { $env:NODE_USE_ENV_PROXY = $oldProxy }
+}
+
+New-Item -ItemType Directory -Force -Path $target, (Join-Path $target 'runtime/node'), (Join-Path $target 'scripts'), (Join-Path $target 'config'), (Join-Path $target 'data'), (Join-Path $target 'run') | Out-Null
+Copy-Item -LiteralPath $nodePath -Destination (Join-Path $target 'runtime/node/node.exe')
+
+$distSource = Join-Path $repoRoot 'dist'
+if (-not (Test-Path -LiteralPath $distSource)) { throw 'dist directory is missing' }
+Get-ChildItem -LiteralPath $distSource -Recurse -File -Filter '*.js' | ForEach-Object {
+  $relative = $_.FullName.Substring($distSource.Length).TrimStart('\','/')
+  $destination = Join-Path $target (Join-Path 'dist' $relative)
+  New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destination) | Out-Null
+  Copy-Item -LiteralPath $_.FullName -Destination $destination
+}
+Copy-Item -LiteralPath (Join-Path $repoRoot 'web') -Destination (Join-Path $target 'web') -Recurse
+Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts/portable-launch.cjs') -Destination (Join-Path $target 'scripts/portable-launch.cjs')
+Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts/run-host.cjs') -Destination (Join-Path $target 'scripts/run-host.cjs')
+
+$cmdTemplate = @"
+@echo off
+setlocal
+set "ROOT=%~dp0"
+set "NODE=%ROOT%runtime\node\node.exe"
+if not exist "%NODE%" (
+  echo Missing portable Node24: %NODE%
+  exit /b 1
+)
+"%NODE%" "%ROOT%scripts\portable-launch.cjs" {0}
+exit /b %ERRORLEVEL%
+"@
+foreach ($commandName in @('setup','check','start','core','stop','restart')) {
+  [IO.File]::WriteAllText((Join-Path $target "$commandName.cmd"), ($cmdTemplate -f $commandName), [Text.UTF8Encoding]::new($false))
+}
+
+$commit = (& git -C $repoRoot rev-parse HEAD).Trim()
+$dirty = [bool]((& git -C $repoRoot status --porcelain) -join '')
+$manifest = [ordered]@{
+  product = 'Lightspeaker V2 portable preview'
+  version = $version
+  sourceCommit = $commit
+  sourceDirty = $dirty
+  nodeVersion = $nodeVersion
+  buildVerified = (-not $SkipBuild)
+  secretsCopied = $false
+  npmRequiredAtRuntime = $false
+  runtimePath = 'runtime/node/node.exe'
+  firstUse = 'setup.cmd'
+  start = 'start.cmd'
+  stop = 'stop.cmd'
+  restart = 'restart.cmd'
+  check = 'check.cmd'
+  generatedAt = (Get-Date).ToUniversalTime().ToString('o')
+}
+[IO.File]::WriteAllText((Join-Path $target 'PACKAGE-MANIFEST.json'), ($manifest | ConvertTo-Json -Depth 4), [Text.UTF8Encoding]::new($false))
+$guide = @"
+Lightspeaker V2 portable preview
+
+1. Double-click setup.cmd once. It saves only the path to an existing .env file and the target page URL. It never copies .env contents.
+2. Double-click start.cmd for the normal computer-local Host.
+3. Double-click check.cmd for runtime/config/health diagnostics.
+4. Double-click stop.cmd to close only the Host process registered by this package. restart.cmd closes and starts it again.
+5. core.cmd runs the driver-free task/storage smoke entry.
+
+The package uses only runtime/node/node.exe. npm, the source repository, and DeskLatch are not runtime prerequisites.
+The default listener is local-only. A trusted phone HTTPS entry is not claimed unless a secure-entry build and certificate configuration are supplied separately.
+"@
+[IO.File]::WriteAllText((Join-Path $target 'FIRST-USE.txt'), $guide, [Text.UTF8Encoding]::new($false))
+Write-Output "PREVIEW_PACKAGE=$target"
+Write-Output "PREVIEW_NODE=$nodeVersion"
+Write-Output "PREVIEW_BUILD_VERIFIED=$(-not $SkipBuild)"
