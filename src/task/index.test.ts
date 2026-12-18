@@ -49,7 +49,11 @@ test("task port persists pause/resume generation and rejects stale continuation"
   const port = createTaskPort({ config: { dataDir: directory } });
   try {
     const created = await port.create({ text: "resume after a short lease", pairingId: "pair-resume" });
-    await port.recordFact(created.taskId, { kind: "read.observation", source: "browser", payload: { complete: true } });
+    await port.recordFact(created.taskId, {
+      kind: "read.observation",
+      source: "browser",
+      payload: { observationId: "obs-resume", url: "https://example.test/resume", text: "facts", complete: true },
+    });
     const paused = await port.command({
       type: "pause",
       taskId: created.taskId,
@@ -102,11 +106,48 @@ test("task port persists pause/resume generation and rejects stale continuation"
   }
 });
 
+test("task port exposes a durable public clarification and revises the same task", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "lightspeaker-task-clarify-"));
+  const port = createTaskPort({ config: { dataDir: directory } });
+  try {
+    const created = await port.create({ text: "find the official schedule", pairingId: "pair-clarify" });
+    const waiting = await port.requestClarification(created.taskId, "Which date should I check?");
+    assert.equal(waiting.status, "waiting_user");
+    assert.equal(waiting.pendingQuestion?.question, "Which date should I check?");
+    const reopened = createTaskPort({ config: { dataDir: directory } });
+    try {
+      const persisted = await reopened.view(created.taskId, "pair-clarify");
+      assert.equal(persisted?.pendingQuestion?.question, "Which date should I check?");
+      const answered = await reopened.command({
+        type: "revise",
+        taskId: created.taskId,
+        commandId: "clarify-answer",
+        pairingId: "pair-clarify",
+        text: "Check 2026-12-20",
+      });
+      assert.equal(answered.accepted, true);
+      assert.equal(answered.view.revision, 1);
+      assert.equal(answered.view.status, "active");
+      assert.equal(answered.view.pendingQuestion, undefined);
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    port.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test("task port exposes write boundary and finish gate without retrying unknown work", async () => {
   const directory = mkdtempSync(join(tmpdir(), "lightspeaker-task-boundary-"));
   const port = createTaskPort({ config: { dataDir: directory } });
   try {
     const created = await port.create({ text: "read-only task", pairingId: "pair-a" });
+    await port.recordFact(created.taskId, {
+      kind: "read.observation",
+      source: "browser",
+      payload: { observationId: "obs-boundary", url: "https://example.test/boundary", text: "read facts", complete: true },
+    });
     const finished = await port.finishTask({
       taskId: created.taskId,
       status: "completed",
@@ -226,6 +267,14 @@ test("Host-shaped intent, receipt, and verification hooks use one durable operat
     });
     const finished = await port.view(created.taskId);
     assert.equal(finished?.status, "succeeded");
+    assert.equal(finished?.lastResult?.outcome, "succeeded");
+    assert.equal(finished?.lastResult?.source, "verifier");
+    const reopened = createTaskPort({ config: { dataDir: directory } });
+    try {
+      assert.equal((await reopened.view(created.taskId, "pair-a"))?.lastResult?.outcome, "succeeded");
+    } finally {
+      reopened.close();
+    }
   } finally {
     port.close();
     rmSync(directory, { recursive: true, force: true });
@@ -239,9 +288,37 @@ test("finish hook does not trust a model-only success without a persisted read f
     const created = await port.create({ text: "read only", pairingId: "pair-a" });
     await port.finish(created.taskId, { status: "success", summary: "the model says done" });
     assert.equal((await port.view(created.taskId))?.status, "active");
-    await port.recordFact(created.taskId, { kind: "read.observation", source: "browser", payload: { complete: true } });
+    await port.recordFact(created.taskId, {
+      kind: "read.observation",
+      source: "browser",
+      payload: { observationId: "obs-finish", url: "https://example.test/read", text: "facts are complete", complete: true },
+    });
     await port.finish(created.taskId, { status: "success", summary: "facts are complete" });
     assert.equal((await port.view(created.taskId))?.status, "succeeded");
+  } finally {
+    port.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("partial finish is failed durably while retaining an honest partial result", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "lightspeaker-task-partial-"));
+  const port = createTaskPort({ config: { dataDir: directory } });
+  try {
+    const created = await port.create({ text: "read several fields", pairingId: "pair-partial" });
+    await port.finish(created.taskId, { status: "partial", summary: "已读到部分字段，另一个字段仍缺失。" });
+    const failed = await port.view(created.taskId, "pair-partial");
+    assert.equal(failed?.status, "failed");
+    assert.equal(failed?.lastResult?.outcome, "partial");
+    assert.match(failed?.lastResult?.text ?? "", /部分字段/u);
+    const reopened = createTaskPort({ config: { dataDir: directory } });
+    try {
+      const persisted = await reopened.view(created.taskId, "pair-partial");
+      assert.equal(persisted?.status, "failed");
+      assert.equal(persisted?.lastResult?.outcome, "partial");
+    } finally {
+      reopened.close();
+    }
   } finally {
     port.close();
     rmSync(directory, { recursive: true, force: true });

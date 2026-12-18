@@ -28,6 +28,7 @@ import type {
   StoredCommandResult,
   OperationRecord,
   TaskApprovalCard,
+  TaskResult,
   WorkItem,
 } from "../task/types.js";
 
@@ -354,6 +355,25 @@ export class SqliteStore {
     });
   }
 
+  recordClarification(input: { taskId: TaskId; question: string }): AppendedEvent {
+    return this.withTransaction(() => {
+      const state = this.requireTask(input.taskId);
+      const question = input.question.trim();
+      if (!question) throw new TaskTransitionError("clarification question is empty");
+      return this.appendEventTx(input.taskId, {
+        type: "task.clarification.requested",
+        payload: {
+          questionId: newId("question"),
+          question,
+          revision: state.revision,
+          controlGeneration: state.controlGeneration,
+        },
+        occurredAt: this.clock.now(),
+        eventId: asEventId(newId("evt")),
+      });
+    });
+  }
+
   /**
    * Close a task only after deterministic evidence has been recorded. A write
    * operation must be independently verified; a read-only finish still has to
@@ -367,6 +387,7 @@ export class SqliteStore {
     evidence?: unknown;
     operationId?: OperationId;
     write?: boolean;
+    result?: TaskResult;
   }): { accepted: boolean; reason?: string; state: TaskState; events: TaskEvent[] } {
     return this.withTransaction(() => {
       const state = this.requireTask(input.taskId);
@@ -375,6 +396,9 @@ export class SqliteStore {
       }
       if (input.status === "completed") {
         if (input.evidence === undefined) return { accepted: false, reason: "completion_evidence_required", state, events: [] };
+        if (!input.write && !hasCurrentReadEvidence(state)) {
+          return { accepted: false, reason: "verifiable_read_evidence_required", state, events: [] };
+        }
         const unresolved = Object.values(state.operations).find((operation) =>
           ["intent_registered", "dispatched", "unknown"].includes(operation.status),
         );
@@ -398,7 +422,7 @@ export class SqliteStore {
       events.push(fact.event);
       const ended = this.appendEventTx(input.taskId, {
         type: "task.terminated",
-        payload: { status: input.status, reason: input.reason },
+        payload: { status: input.status, reason: input.reason, ...(input.result === undefined ? {} : { result: input.result }) },
         occurredAt: this.clock.now(),
         eventId: asEventId(newId("evt")),
       });
@@ -833,6 +857,34 @@ export class SqliteStore {
 
 function parseJson<T = unknown>(value: unknown): T {
   return JSON.parse(String(value)) as T;
+}
+
+function hasCurrentReadEvidence(state: TaskState): boolean {
+  return state.facts.some((fact) =>
+    /^(?:read|observation)\./u.test(fact.kind) &&
+    fact.revision === state.revision &&
+    fact.controlGeneration === state.controlGeneration &&
+    /^(?:browser|web|application)$/iu.test(fact.source) &&
+    verifiableReadPayload(fact.payload, state.taskId),
+  );
+}
+
+function verifiableReadPayload(value: unknown, taskId: TaskId): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  if (typeof record.taskId === "string" && record.taskId !== taskId) return false;
+  if (typeof record.observationId !== "string" || !record.observationId.trim()) return false;
+  if (typeof record.url !== "string" || !/^https?:\/\//iu.test(record.url)) return false;
+  if (record.complete === false) return false;
+  if (typeof record.text === "string" && record.text.trim()) return true;
+  const fields = record.fields;
+  if (!fields || typeof fields !== "object" || Array.isArray(fields)) return false;
+  return Object.entries(fields as Record<string, unknown>).some(([key, field]) => {
+    if (/password|secret|token|cookie|authorization|credential/iu.test(key)) return false;
+    if (!field || typeof field !== "object" || Array.isArray(field)) return false;
+    const fieldValue = (field as Record<string, unknown>).value;
+    return typeof fieldValue === "string" && fieldValue.trim().length > 0;
+  });
 }
 
 function assertNever(value: never): never {

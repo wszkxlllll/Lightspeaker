@@ -1,5 +1,5 @@
 import { asPairingId } from "../shared/ids.js";
-import type { PairingId, TaskId } from "../shared/ids.js";
+import type { OperationId, PairingId, TaskId } from "../shared/ids.js";
 import type { TaskEvent, TaskEventInput, TaskState } from "./types.js";
 import { TERMINAL_TASK_STATUSES } from "./types.js";
 
@@ -66,7 +66,23 @@ export function reduceTask(state: TaskState, event: TaskEvent): TaskState {
       next.requirement.latest = event.payload.request;
       next.requirement.acceptedAt = event.occurredAt;
       next.status = "active";
+      delete next.pendingQuestion;
       revokeStaleApprovals(next);
+      break;
+
+    case "task.clarification.requested":
+      ensureNotTerminal(state);
+      if (event.payload.revision !== state.revision || event.payload.controlGeneration !== state.controlGeneration) {
+        throw new TaskTransitionError("clarification must target the current task revision and control generation");
+      }
+      next.pendingQuestion = {
+        questionId: event.payload.questionId,
+        question: event.payload.question,
+        revision: event.payload.revision,
+        controlGeneration: event.payload.controlGeneration,
+        askedAt: event.occurredAt,
+      };
+      next.status = "waiting_user";
       break;
 
     case "task.paused":
@@ -96,6 +112,7 @@ export function reduceTask(state: TaskState, event: TaskEvent): TaskState {
       if (TERMINAL_TASK_STATUSES.has(state.status)) return next;
       next.status = event.payload.status;
       next.lastOutcome = event.payload.reason;
+      if (event.payload.result !== undefined) next.lastResult = structuredClone(event.payload.result);
       revokePendingApprovals(next, event.payload.reason);
       for (const work of Object.values(next.work)) {
         if (work.status === "ready" || work.status === "claimed" || work.status === "waiting") {
@@ -268,9 +285,26 @@ export function reduceTask(state: TaskState, event: TaskEvent): TaskState {
         const allSettled = Object.values(next.operations).every((entry) =>
           ["verified", "not_dispatched", "rejected", "cancelled"].includes(entry.status),
         );
-        if (allSettled) next.status = "completed";
+        if (allSettled) {
+          next.status = "completed";
+          next.lastResult = {
+            outcome: "succeeded",
+            text: verificationText(event.payload.details, operation.operationId, event.payload.result),
+            checkedAt: event.occurredAt,
+            source: "verifier",
+            operationId: operation.operationId,
+            verified: true,
+          };
+        }
       } else if (event.payload.result === "mismatch") {
         next.status = "failed";
+        next.lastResult = {
+          outcome: "failed",
+          text: verificationText(event.payload.details, operation.operationId, event.payload.result),
+          checkedAt: event.occurredAt,
+          source: "verifier",
+          operationId: operation.operationId,
+        };
       } else {
         next.status = "waiting_verification";
       }
@@ -283,6 +317,8 @@ export function reduceTask(state: TaskState, event: TaskEvent): TaskState {
         kind: event.payload.kind,
         source: event.payload.source,
         payload: structuredClone(event.payload.payload),
+        ...(event.payload.revision === undefined ? {} : { revision: event.payload.revision }),
+        ...(event.payload.controlGeneration === undefined ? {} : { controlGeneration: event.payload.controlGeneration }),
         recordedAt: event.occurredAt,
       });
       break;
@@ -399,6 +435,16 @@ function requireWork(state: TaskState, workItemId: string) {
   const work = state.work[workItemId];
   if (!work) throw new TaskTransitionError(`unknown work item ${workItemId}`);
   return work;
+}
+
+function verificationText(details: unknown, operationId: OperationId, result: "verified" | "mismatch"): string {
+  if (details && typeof details === "object" && !Array.isArray(details)) {
+    const record = details as Record<string, unknown>;
+    for (const key of ["summary", "text", "message", "conclusion", "verificationSummary"]) {
+      if (typeof record[key] === "string" && record[key].trim()) return record[key] as string;
+    }
+  }
+  return result === "verified" ? `已核验操作 ${operationId}` : `操作 ${operationId} 的核验不匹配`;
 }
 
 function assertNever(value: never): never {

@@ -169,7 +169,11 @@ export class HostRuntime {
         this.emit("agent.proposal", taskId, { requestId: response.requestId, kind: response.proposal.kind });
 
         if (response.proposal.kind === "clarify") {
+          const waiting = this.services.task.requestClarification
+            ? await this.services.task.requestClarification(taskId, response.proposal.question)
+            : current;
           this.emit("task.waiting_for_user", taskId, { question: response.proposal.question });
+          await this.publish(waiting);
           return;
         }
         if (response.proposal.kind === "finish") {
@@ -337,8 +341,28 @@ function readFact(result: { observation?: unknown; receipt?: unknown; status: st
     url: typeof record.url === "string" ? record.url : undefined,
     title: typeof record.title === "string" ? record.title.slice(0, 300) : undefined,
     complete: record.complete === true,
+    text: typeof record.text === "string" ? record.text.slice(0, 16_000) : undefined,
+    fields: observationFields(record.elements),
     receipt: redactReadValue(result.receipt),
   };
+}
+
+function observationFields(value: unknown): Record<string, unknown> | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const fields: Record<string, unknown> = {};
+  for (const item of value.slice(0, 160)) {
+    if (!item || typeof item !== "object") continue;
+    const element = item as Record<string, unknown>;
+    const index = typeof element.index === "number" ? element.index : undefined;
+    const fieldValue = typeof element.value === "string" ? element.value.slice(0, 1_000) : undefined;
+    if (index === undefined || fieldValue === undefined || /password|secret|token|cookie|authorization/iu.test(String(element.type ?? ""))) continue;
+    fields[`control:${index}`] = {
+      value: fieldValue,
+      ...(typeof element.role === "string" ? { role: element.role } : {}),
+      ...(typeof element.name === "string" ? { name: element.name } : {}),
+    };
+  }
+  return Object.keys(fields).length ? fields : undefined;
 }
 
 function redactReadValue(value: unknown): unknown {

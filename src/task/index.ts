@@ -1,7 +1,7 @@
 import { join } from "node:path";
 import { newId, asApprovalId, asCommandId, asOperationId, asPairingId, asTaskId, stableOperationId } from "../shared/ids.js";
 import { SqliteStore } from "../store/sqlite.js";
-import type { TaskApprovalCard, TaskCommand, TaskState } from "./types.js";
+import type { TaskApprovalCard, TaskCommand, TaskResult, TaskState } from "./types.js";
 
 type TaskPortContext = {
   config?: { dataDir?: string };
@@ -23,6 +23,7 @@ type TaskView = {
   revision: number;
   controlGeneration: number;
   facts?: readonly { key: string; value: unknown; source?: string }[];
+  pendingQuestion?: { questionId: string; question: string; revision: number; controlGeneration: number };
   pendingApproval?: {
     approvalId: string;
     revision: number;
@@ -37,7 +38,7 @@ type TaskView = {
     speech?: TaskApprovalCard["speech"];
     expiresAt?: number;
   };
-  lastResult?: unknown;
+  lastResult?: TaskResult;
 };
 
 /**
@@ -83,6 +84,21 @@ export function createTaskPort(context: TaskPortContext = {}) {
         payload: { controlGeneration: input.controlGeneration ?? nextGeneration },
       });
       return { accepted: result.accepted, reason: result.reason, view: toView(result.state) };
+    },
+
+    async requestClarification(taskId: string, question: string): Promise<TaskView> {
+      const typedTaskId = asTaskId(taskId);
+      const current = store.getTaskState(typedTaskId);
+      if (!current) throw new Error("unknown task");
+      const trimmed = question.trim();
+      if (!trimmed) throw new Error("clarification question is empty");
+      if (
+        current.pendingQuestion?.question === trimmed &&
+        current.pendingQuestion.revision === current.revision &&
+        current.pendingQuestion.controlGeneration === current.controlGeneration
+      ) return toView(current);
+      const appended = store.recordClarification({ taskId: typedTaskId, question: trimmed });
+      return toView(appended.state);
     },
 
     async command(command: HostCommand): Promise<{ accepted: boolean; view: TaskView; reason?: string }> {
@@ -192,7 +208,12 @@ export function createTaskPort(context: TaskPortContext = {}) {
       value?: unknown,
     ) {
       if (typeof input === "string") return this.recordVerificationFact(input, value);
-      return store.recordVerification({ ...input, taskId: asTaskId(input.taskId), operationId: asOperationId(input.operationId) });
+      return store.recordVerification({
+        ...input,
+        taskId: asTaskId(input.taskId),
+        operationId: asOperationId(input.operationId),
+        ...(input.details === undefined ? {} : { details: redactVerificationDetails(input.details) }),
+      });
     },
 
     /** Host hook adapter for the public verifier result. */
@@ -217,6 +238,7 @@ export function createTaskPort(context: TaskPortContext = {}) {
       evidence?: unknown;
       operationId?: string;
       write?: boolean;
+      result?: TaskResult;
     }) {
       return store.finishTask({
         taskId: asTaskId(input.taskId),
@@ -225,6 +247,7 @@ export function createTaskPort(context: TaskPortContext = {}) {
         ...(input.evidence === undefined ? {} : { evidence: input.evidence }),
         ...(input.write === undefined ? {} : { write: input.write }),
         ...(input.operationId === undefined ? {} : { operationId: asOperationId(input.operationId) }),
+        ...(input.result === undefined ? {} : { result: input.result }),
       });
     },
 
@@ -234,22 +257,33 @@ export function createTaskPort(context: TaskPortContext = {}) {
       const state = store.getTaskState(asTaskId(taskId));
       if (!state) return;
       const explicitEvidence = record.evidence;
-      const persistedReadFact = state.facts.some(
-        (fact) => /^(?:read|observation)\./u.test(fact.kind) && fact.source !== "agent" && fact.source !== "model",
-      );
-      // A model finish message is not evidence. A read can close only after a
-      // browser/application fact was persisted through recordFact, or when an
-      // explicit evidence object accompanies the finish request.
-      if (status === "success" && explicitEvidence === undefined && !persistedReadFact) return;
       const operationId = stringValue(record.operationId);
       const operation = operationId ? state.operations[operationId] : undefined;
+      const summary = (stringValue(record.summary) || stringValue(record.reason) || (status === "success" ? "completed" : "blocked")).slice(0, 2_000);
+      const outcome = status === "success" ? "succeeded" : status === "partial" ? "partial" : status === "blocked" ? "unknown" : "failed";
+      const persistedReadEvidence = state.facts.find((fact) =>
+        /^(?:read|observation)\./u.test(fact.kind) &&
+        fact.revision === state.revision &&
+        fact.controlGeneration === state.controlGeneration &&
+        fact.source !== "agent" &&
+        fact.source !== "model",
+      );
       await this.finishTask({
         taskId,
         status: status === "success" ? "completed" : "failed",
-        reason: stringValue(record.summary) || stringValue(record.reason) || (status === "success" ? "completed" : "blocked"),
-        evidence: explicitEvidence ?? (persistedReadFact ? { source: "persisted-read-fact", factCount: state.facts.length } : undefined),
+        reason: summary,
+        ...(explicitEvidence === undefined && persistedReadEvidence === undefined
+          ? {}
+          : { evidence: explicitEvidence ?? { kind: persistedReadEvidence?.kind, factId: persistedReadEvidence?.factId, source: persistedReadEvidence?.source } }),
         ...(operationId ? { operationId } : {}),
         ...(operation?.kind === "commit" ? { write: true } : {}),
+        result: {
+          outcome,
+          text: summary,
+          checkedAt: Date.now(),
+          source: "agent",
+          ...(operationId ? { operationId: asOperationId(operationId) } : {}),
+        },
       });
     },
 
@@ -305,15 +339,17 @@ export function createTaskPort(context: TaskPortContext = {}) {
       const safe = redactExecutionFact(result);
       store.appendEvent(asTaskId(taskId), {
         type: "fact.recorded",
-        payload: { factId: newId("fact"), kind: "execution", source: "host", payload: safe },
+        payload: { factId: newId("fact"), kind: "execution", source: "host", payload: safe, revision: state.revision, controlGeneration: state.controlGeneration },
         occurredAt: Date.now(),
       });
     },
 
     async recordFact(taskId: string, fact: { kind: string; source: string; payload: unknown }): Promise<void> {
+      const state = store.getTaskState(asTaskId(taskId));
+      if (!state) return;
       store.appendEvent(asTaskId(taskId), {
         type: "fact.recorded",
-        payload: { factId: newId("fact"), kind: fact.kind, source: fact.source, payload: fact.payload },
+        payload: { factId: newId("fact"), kind: fact.kind, source: fact.source, payload: fact.payload, revision: state.revision, controlGeneration: state.controlGeneration },
         occurredAt: Date.now(),
       });
     },
@@ -394,6 +430,7 @@ function toView(state: TaskState | undefined): TaskView {
     revision: state.revision,
     controlGeneration: state.controlGeneration,
     facts: state.facts.map((fact) => ({ key: fact.kind, value: fact.payload, source: fact.source })),
+    ...(state.pendingQuestion === undefined ? {} : { pendingQuestion: structuredClone(state.pendingQuestion) }),
     ...(pending
       ? {
           pendingApproval: {
@@ -414,7 +451,9 @@ function toView(state: TaskState | undefined): TaskView {
           },
         }
       : {}),
-    ...(state.lastOutcome === undefined ? {} : { lastResult: state.lastOutcome }),
+    ...(state.lastResult === undefined
+      ? (state.lastOutcome === undefined ? {} : { lastResult: { outcome: "unknown" as const, text: state.lastOutcome, checkedAt: state.updatedAt, source: "task" } })
+      : { lastResult: structuredClone(state.lastResult) }),
   };
 }
 
@@ -448,6 +487,7 @@ function toTaskApprovalCard(card: TaskApprovalCard): TaskApprovalCard {
       ...(field.changed === undefined ? {} : { changed: field.changed }),
       ...(field.redacted === undefined ? {} : { redacted: field.redacted }),
       ...(field.truncated === undefined ? {} : { truncated: field.truncated }),
+      ...(field.segments === undefined ? {} : { segments: [...field.segments] }),
     })),
     differences: card.differences.map((difference) => ({
       key: difference.key,
@@ -459,6 +499,8 @@ function toTaskApprovalCard(card: TaskApprovalCard): TaskApprovalCard {
       ...(difference.afterRedacted === undefined ? {} : { afterRedacted: difference.afterRedacted }),
       ...(difference.beforeTruncated === undefined ? {} : { beforeTruncated: difference.beforeTruncated }),
       ...(difference.afterTruncated === undefined ? {} : { afterTruncated: difference.afterTruncated }),
+      ...(difference.beforeSegments === undefined ? {} : { beforeSegments: [...difference.beforeSegments] }),
+      ...(difference.afterSegments === undefined ? {} : { afterSegments: [...difference.afterSegments] }),
     })),
     consequences: card.consequences.map((consequence) => ({
       kind: consequence.kind,
@@ -468,6 +510,7 @@ function toTaskApprovalCard(card: TaskApprovalCard): TaskApprovalCard {
       requiresSeparateDecision: consequence.requiresSeparateDecision,
       ...(consequence.redacted === undefined ? {} : { redacted: consequence.redacted }),
       ...(consequence.truncated === undefined ? {} : { truncated: consequence.truncated }),
+      ...(consequence.segments === undefined ? {} : { segments: [...consequence.segments] }),
     })),
     completeness: { complete: card.completeness.complete, missing: [...card.completeness.missing], uncertain: [...card.completeness.uncertain] },
     speech: { text: card.speech.text, segments: [...card.speech.segments], complete: card.speech.complete },
@@ -491,13 +534,33 @@ function redactExecutionFact(result: unknown): Record<string, unknown> {
   const proposal = record.proposal && typeof record.proposal === "object" ? (record.proposal as Record<string, unknown>) : {};
   const execution = record.result && typeof record.result === "object" ? (record.result as Record<string, unknown>) : {};
   const verification = record.verification && typeof record.verification === "object" ? (record.verification as Record<string, unknown>) : {};
+  const verificationResult = verification.result;
+  const verificationText = typeof verificationResult === "string"
+    ? verificationResult
+    : verificationResult && typeof verificationResult === "object" && !Array.isArray(verificationResult)
+      ? stringValue((verificationResult as Record<string, unknown>).summary) || stringValue((verificationResult as Record<string, unknown>).text)
+      : "";
   return {
     operationId: typeof proposal.operationId === "string" ? proposal.operationId : undefined,
     executionStatus: typeof execution.status === "string" ? execution.status : undefined,
     verificationStatus: typeof verification.status === "string" ? verification.status : undefined,
+    ...(verificationText ? { verificationSummary: verificationText.slice(0, 1_000) } : {}),
     reason: typeof execution.reason === "string" ? execution.reason : undefined,
     recordedAt: Date.now(),
   };
+}
+
+function redactVerificationDetails(value: unknown): unknown {
+  if (value === null || typeof value === "boolean" || typeof value === "number") return value;
+  if (typeof value === "string") return value.slice(0, 1_000);
+  if (Array.isArray(value)) return value.slice(0, 40).map(redactVerificationDetails);
+  if (!value || typeof value !== "object") return undefined;
+  const output: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>).slice(0, 80)) {
+    if (/password|secret|token|cookie|authorization|private.?key|raw|screenshot|audio/iu.test(key)) continue;
+    output[key] = redactVerificationDetails(entry);
+  }
+  return output;
 }
 
 function assertNever(value: never): never {

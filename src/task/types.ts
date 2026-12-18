@@ -22,9 +22,9 @@ export interface TaskApprovalCard {
   action: string;
   effect: "commit";
   target: { kind: string; displayName: string };
-  fields: readonly { key: string; label: string; value: string; changed?: boolean; redacted?: boolean; truncated?: boolean }[];
-  differences: readonly { key: string; label: string; kind: "added" | "removed" | "changed" | "unchanged"; before?: string; after?: string; beforeRedacted?: boolean; afterRedacted?: boolean; beforeTruncated?: boolean; afterTruncated?: boolean }[];
-  consequences: readonly { kind: string; label: string; value: string; status: "confirmed" | "possible" | "unknown"; requiresSeparateDecision: boolean; redacted?: boolean; truncated?: boolean }[];
+  fields: readonly { key: string; label: string; value: string; changed?: boolean; redacted?: boolean; truncated?: boolean; segments?: readonly string[] }[];
+  differences: readonly { key: string; label: string; kind: "added" | "removed" | "changed" | "unchanged"; before?: string; after?: string; beforeRedacted?: boolean; afterRedacted?: boolean; beforeTruncated?: boolean; afterTruncated?: boolean; beforeSegments?: readonly string[]; afterSegments?: readonly string[] }[];
+  consequences: readonly { kind: string; label: string; value: string; status: "confirmed" | "possible" | "unknown"; requiresSeparateDecision: boolean; redacted?: boolean; truncated?: boolean; segments?: readonly string[] }[];
   completeness: { complete: boolean; missing: readonly string[]; uncertain: readonly string[] };
   speech: { text: string; segments: readonly string[]; complete: boolean };
 }
@@ -32,6 +32,7 @@ export interface TaskApprovalCard {
 export type TaskLifecycle =
   | "active"
   | "paused"
+  | "waiting_user"
   | "waiting_approval"
   | "waiting_verification"
   | "completed"
@@ -110,7 +111,26 @@ export interface TaskFact {
   kind: string;
   source: string;
   payload: unknown;
+  revision?: number;
+  controlGeneration?: number;
   recordedAt: number;
+}
+
+export interface TaskQuestion {
+  questionId: string;
+  question: string;
+  revision: number;
+  controlGeneration: number;
+  askedAt: number;
+}
+
+export interface TaskResult {
+  outcome: "succeeded" | "partial" | "failed" | "cancelled" | "unknown";
+  text: string;
+  checkedAt: number;
+  source: string;
+  operationId?: OperationId;
+  verified?: boolean;
 }
 
 export interface WorkItem {
@@ -143,6 +163,8 @@ export interface TaskState {
   operations: Record<string, OperationRecord>;
   work: Record<string, WorkItem>;
   facts: TaskFact[];
+  pendingQuestion?: TaskQuestion;
+  lastResult?: TaskResult;
   lastOutcome?: string;
 }
 
@@ -156,9 +178,16 @@ export interface TaskEventBase<TType extends string, TPayload> {
 export type TaskEventInput =
   | TaskEventBase<"task.created", { originalRequest: string; ownerPairingId?: PairingId }>
   | TaskEventBase<"task.requirement.accepted", { request: string; revision: number }>
+  | TaskEventBase<
+      "task.clarification.requested",
+      { questionId: string; question: string; revision: number; controlGeneration: number }
+    >
   | TaskEventBase<"task.paused", { reason: string; controlGeneration: number }>
   | TaskEventBase<"task.resumed", { controlGeneration: number }>
-  | TaskEventBase<"task.terminated", { status: "completed" | "failed" | "cancelled"; reason: string }>
+  | TaskEventBase<
+      "task.terminated",
+      { status: "completed" | "failed" | "cancelled"; reason: string; result?: TaskResult }
+    >
   | TaskEventBase<
       "proposal.recorded",
       {
@@ -225,7 +254,7 @@ export type TaskEventInput =
     >
   | TaskEventBase<
       "fact.recorded",
-      { factId: string; kind: string; source: string; payload: unknown }
+      { factId: string; kind: string; source: string; payload: unknown; revision?: number; controlGeneration?: number }
     >
   | TaskEventBase<
       "work.registered",

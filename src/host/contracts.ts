@@ -29,6 +29,7 @@ export interface TaskView {
   controlGeneration: number;
   userRequest?: string;
   facts?: readonly { key: string; value: unknown; source?: string }[];
+  pendingQuestion?: { questionId: string; question: string; revision: number; controlGeneration: number };
   pendingApproval?: {
     approvalId: string;
     operationId?: string;
@@ -51,6 +52,7 @@ export interface TaskPort {
   create(input: { text: string; pairingId?: string }): Promise<TaskView>;
   view(taskId: string): Promise<TaskView | undefined>;
   command(command: HostCommand): Promise<{ accepted: boolean; view: TaskView; reason?: string }>;
+  requestClarification?(taskId: string, question: string): Promise<TaskView>;
   /** Durable resume transition; optional until the storage adapter exposes it. */
   resume?(input: { taskId: string; commandId: string; pairingId?: string; controlGeneration?: number }): Promise<{ accepted: boolean; view: TaskView; reason?: string }>;
   requestApproval?(taskId: string, approval: { approvalId: string; operationId?: string; summary: string; confirmation?: TaskApprovalCard; expiresAt?: number }): Promise<void>;

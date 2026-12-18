@@ -288,10 +288,56 @@ test("durable resume advances generation, keeps facts, and rejects old approval 
   });
 });
 
+test("clarification question persists across restart and clears only on the revised requirement", () => {
+  const directory = mkdtempSync(join(tmpdir(), "lightspeaker-clarification-restart-"));
+  const path = join(directory, "state.sqlite");
+  const first = new SqliteStore(path, { clock: fixedClock(8_000) });
+  const taskId = asTaskId("task-clarification");
+  try {
+    first.createTask(taskId, "find the official schedule");
+    first.recordClarification({ taskId, question: "Which date should I check?" });
+    assert.equal(first.getTaskState(taskId)?.status, "waiting_user");
+    assert.equal(first.getTaskState(taskId)?.pendingQuestion?.question, "Which date should I check?");
+    first.close();
+    const reopened = new SqliteStore(path, { clock: fixedClock(9_000) });
+    try {
+      const pending = reopened.getTaskState(taskId);
+      assert.equal(pending?.status, "waiting_user");
+      assert.equal(pending?.pendingQuestion?.question, "Which date should I check?");
+      const answered = reopened.appendEvent(taskId, {
+        type: "task.requirement.accepted",
+        payload: { request: "Check the official schedule for 2026-12-20", revision: 1 },
+        occurredAt: 9_001,
+      });
+      assert.equal(answered.state.status, "active");
+      assert.equal(answered.state.revision, 1);
+      assert.equal(answered.state.pendingQuestion, undefined);
+      assert.equal(answered.state.requirement.latest, "Check the official schedule for 2026-12-20");
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    first.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test("read completion persists evidence and closes the task once", () => {
   withStore((store) => {
     const taskId = asTaskId("task-finish");
     store.createTask(taskId, "read a page");
+    store.appendEvent(taskId, {
+      type: "fact.recorded",
+      payload: {
+        factId: "fact-read-finish",
+        kind: "read.observation",
+        source: "browser",
+        payload: { observationId: "obs-1", url: "https://example.test/page", text: "Official page text", complete: true },
+        revision: 0,
+        controlGeneration: 0,
+      },
+      occurredAt: 1_001,
+    });
     const completed = store.finishTask({
       taskId,
       status: "completed",
@@ -309,6 +355,58 @@ test("read completion persists evidence and closes the task once", () => {
     });
     assert.equal(duplicate.accepted, false);
     assert.equal(duplicate.reason, "task_already_terminal");
+  });
+});
+
+test("read completion rejects unrelated, stale, and source-less evidence", () => {
+  withStore((store) => {
+    const unrelated = asTaskId("task-unrelated-evidence");
+    store.createTask(unrelated, "read");
+    store.appendEvent(unrelated, {
+      type: "fact.recorded",
+      payload: {
+        factId: "fact-unrelated",
+        kind: "read.observation",
+        source: "browser",
+        payload: { taskId: "other-task", observationId: "obs-other", url: "https://example.test/other", text: "other", complete: true },
+        revision: 0,
+        controlGeneration: 0,
+      },
+      occurredAt: 1_001,
+    });
+    assert.equal(store.finishTask({ taskId: unrelated, status: "completed", reason: "wrong task", evidence: { observationId: "obs-other" } }).reason, "verifiable_read_evidence_required");
+
+    const stale = asTaskId("task-stale-evidence");
+    store.createTask(stale, "read");
+    store.appendEvent(stale, {
+      type: "fact.recorded",
+      payload: {
+        factId: "fact-stale",
+        kind: "read.observation",
+        source: "browser",
+        payload: { observationId: "obs-stale", url: "https://example.test/stale", text: "stale", complete: true },
+        revision: 1,
+        controlGeneration: 0,
+      },
+      occurredAt: 1_001,
+    });
+    assert.equal(store.finishTask({ taskId: stale, status: "completed", reason: "old revision", evidence: { observationId: "obs-stale" } }).reason, "verifiable_read_evidence_required");
+
+    const noSource = asTaskId("task-no-source");
+    store.createTask(noSource, "read");
+    store.appendEvent(noSource, {
+      type: "fact.recorded",
+      payload: {
+        factId: "fact-no-source",
+        kind: "read.observation",
+        source: "",
+        payload: { observationId: "obs-no-source", url: "https://example.test/no-source", text: "text", complete: true },
+        revision: 0,
+        controlGeneration: 0,
+      },
+      occurredAt: 1_001,
+    });
+    assert.equal(store.finishTask({ taskId: noSource, status: "completed", reason: "missing source", evidence: { observationId: "obs-no-source" } }).reason, "verifiable_read_evidence_required");
   });
 });
 
