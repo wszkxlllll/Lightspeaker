@@ -228,7 +228,7 @@ export class HostRuntime {
     await this.services.task.recordFact?.(taskId, {
       kind: "read.observation",
       source: "browser",
-      payload: readFact(result),
+      payload: readFact(result, taskId),
     });
     this.services.agent.record?.(taskId, { kind: "observe", status: result.status, observation: result.observation, receipt: result.receipt });
     if (result.status === "failed" || result.status === "blocked" || result.status === "uncertain") return "wait";
@@ -271,7 +271,7 @@ export class HostRuntime {
       await this.services.task.recordFact?.(taskId, {
         kind: "read.post_action",
         source: "browser",
-        payload: readFact({ ...result, observation: postObservation }),
+        payload: readFact({ ...result, observation: postObservation }, taskId),
       });
     }
     const verification = await this.services.verifier.verify({ task, proposal: single, execution: result });
@@ -330,11 +330,12 @@ function safeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function readFact(result: { observation?: unknown; receipt?: unknown; status: string }): unknown {
+function readFact(result: { observation?: unknown; receipt?: unknown; status: string }, taskId?: string): unknown {
   const observation = result.observation;
-  if (!observation || typeof observation !== "object") return { status: result.status, receipt: redactReadValue(result.receipt) };
+  if (!observation || typeof observation !== "object") return { ...(taskId === undefined ? {} : { taskId }), status: result.status, receipt: redactReadValue(result.receipt) };
   const record = observation as Record<string, unknown>;
   return {
+    ...(taskId === undefined ? {} : { taskId }),
     status: result.status,
     observationId: typeof record.observationId === "string" ? record.observationId : undefined,
     pageId: typeof record.pageId === "string" ? record.pageId : undefined,
