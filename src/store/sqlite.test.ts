@@ -315,6 +315,7 @@ test("clarification question persists across restart and clears only on the revi
       });
       assert.equal(answered.state.status, "active");
       assert.equal(answered.state.revision, 1);
+      assert.equal(answered.state.controlGeneration, 1);
       assert.equal(answered.state.pendingQuestion, undefined);
       assert.equal(answered.state.requirement.latest, "Check the official schedule for 2026-12-20");
     } finally {
@@ -366,6 +367,7 @@ test("clarification answer command requires the current question id and preserve
     });
     assert.equal(answered.accepted, true);
     assert.equal(answered.state.revision, 1);
+    assert.equal(answered.state.controlGeneration, 1);
     assert.equal(answered.state.requirement.original, "find the official schedule");
     assert.equal(answered.state.requirement.latest, "find the official schedule");
     assert.equal(answered.state.pendingQuestion, undefined);

@@ -92,6 +92,7 @@ test("late proposal is retained as a fact but cannot change current requirement"
   );
   assert.equal(state.requirement.latest, "afternoon");
   assert.equal(state.revision, 1);
+  assert.equal(state.controlGeneration, 1);
   assert.equal(state.facts[0].factId, "late-1");
   assert.equal(isCurrentProposal(state, 0, 0), false);
 });
@@ -102,10 +103,11 @@ test("a clarification answer advances one generation without becoming a rewritte
     event(1, "task.created", { originalRequest: "find the official schedule" }),
     event(2, "fact.recorded", { factId: "fact-before-answer", kind: "read.observation", source: "browser", payload: { complete: true } }),
     event(3, "task.clarification.requested", { questionId: "question-date", question: "Which date?", revision: 0, controlGeneration: 0 }),
-    event(4, "task.clarification.answered", { questionId: "question-date", text: "2026-12-20", factId: "fact-answer", revision: 1, controlGeneration: 0 }),
+    event(4, "task.clarification.answered", { questionId: "question-date", text: "2026-12-20", factId: "fact-answer", revision: 1, controlGeneration: 1 }),
   ]);
   assert.equal(state.status, "active");
   assert.equal(state.revision, 1);
+  assert.equal(state.controlGeneration, 1);
   assert.equal(state.requirement.original, "find the official schedule");
   assert.equal(state.requirement.latest, "find the official schedule");
   assert.equal(state.pendingQuestion, undefined);
@@ -116,11 +118,11 @@ test("a clarification answer advances one generation without becoming a rewritte
     source: "paired-user",
     payload: { questionId: "question-date", text: "2026-12-20" },
     revision: 1,
-    controlGeneration: 0,
+    controlGeneration: 1,
     recordedAt: 4,
   });
   assert.throws(
-    () => reduceTask(state, event(5, "task.clarification.answered", { questionId: "question-date", text: "late", factId: "fact-late", revision: 2, controlGeneration: 0 })),
+    () => reduceTask(state, event(5, "task.clarification.answered", { questionId: "question-date", text: "late", factId: "fact-late", revision: 2, controlGeneration: 2 })),
     /no pending clarification/u,
   );
 });

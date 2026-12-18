@@ -65,6 +65,10 @@ export function reduceTask(state: TaskState, event: TaskEvent): TaskState {
         throw new TaskTransitionError("requirement revision must increase");
       }
       next.revision = event.payload.revision;
+      // Host closes the old execution lane before applying a revise. Advance
+      // the durable control generation in the same transition so the new
+      // model proposal, Review key, and Execution lane share one generation.
+      next.controlGeneration = state.controlGeneration + 1;
       next.requirement.latest = event.payload.request;
       next.requirement.acceptedAt = event.occurredAt;
       if (event.payload.scope !== undefined) {
@@ -103,10 +107,12 @@ export function reduceTask(state: TaskState, event: TaskEvent): TaskState {
         throw new TaskTransitionError("clarification question is stale");
       }
       if (event.payload.revision !== state.revision + 1) throw new TaskTransitionError("clarification answer revision must advance");
+      if (event.payload.controlGeneration !== state.controlGeneration + 1) throw new TaskTransitionError("clarification answer generation must advance");
       const answer = event.payload.text.trim();
       if (!answer) throw new TaskTransitionError("clarification answer is empty");
       if (answer.length > 4_000) throw new TaskTransitionError("clarification answer is too long");
       next.revision = event.payload.revision;
+      next.controlGeneration = event.payload.controlGeneration;
       next.status = "active";
       delete next.pendingQuestion;
       // The answer is a fact attached to the new generation. Keep the

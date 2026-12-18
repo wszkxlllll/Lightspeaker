@@ -131,6 +131,7 @@ test("task port exposes a durable public clarification and revises the same task
       });
       assert.equal(answered.accepted, true);
       assert.equal(answered.view.revision, 1);
+      assert.equal(answered.view.controlGeneration, 1);
       assert.equal(answered.view.status, "active");
       assert.equal(answered.view.pendingQuestion, undefined);
     } finally {
@@ -175,6 +176,7 @@ test("task port binds a clarification answer to its durable question and owner",
     });
     assert.equal(answered.accepted, true);
     assert.equal(answered.view.revision, 1);
+    assert.equal(answered.view.controlGeneration, 1);
     assert.equal(answered.view.status, "active");
     assert.equal(answered.view.userRequest, "find the official schedule");
     assert.equal(answered.view.pendingQuestion, undefined);
@@ -207,6 +209,7 @@ test("task port binds a clarification answer to its durable question and owner",
     try {
       const view = await reopened.view(created.taskId, "pair-answer");
       assert.equal(view?.revision, 1);
+      assert.equal(view?.controlGeneration, 1);
       assert.equal(view?.userRequest, "find the official schedule");
       assert.equal(view?.facts?.some((fact) => fact.key === "clarification.answer"), true);
     } finally {
