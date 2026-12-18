@@ -78,14 +78,15 @@ async function check() {
   for (const relative of ["dist", "scripts/run-host.cjs", "scripts/portable-launch.cjs", "web/index.html"]) {
     if (!fs.existsSync(path.join(root, relative))) problems.push(`缺少包文件: ${relative}`);
   }
-  const config = readConfig();
-  if (!config) problems.push("尚未完成首次设置，请运行 setup.cmd");
-  if (config?.envFile && !fs.existsSync(config.envFile)) problems.push(`.env 路径不存在（未读取内容）: ${config.envFile}`);
+  const storedConfig = readConfig();
+  if (!storedConfig) problems.push("尚未完成首次设置，请运行 setup.cmd");
+  if (storedConfig?.envFile && !fs.existsSync(storedConfig.envFile)) problems.push(`.env 路径不存在（未读取内容）: ${storedConfig.envFile}`);
+  const config = storedConfig ? resolveRuntimeConfig(storedConfig) : undefined;
   if (config?.browserUrl) {
     try { validateTarget(config.browserUrl); } catch (error) { problems.push(error.message); }
   }
-  if (config?.model) {
-    try { validateModel(config.model); } catch (error) { problems.push(error.message); }
+  if (storedConfig?.model) {
+    try { validateModel(storedConfig.model); } catch (error) { problems.push(error.message); }
   }
   if (containsSecretFile(root)) problems.push("包目录发现 .env 或密钥文件；请移出后再分发");
   const edge = findEdge();
@@ -99,7 +100,7 @@ async function check() {
     packageRoot: root,
     configPath,
     envFileConfigured: Boolean(config?.envFile),
-    modelSelection: config?.model ?? "env-file-or-host-default",
+    modelSelection: storedConfig?.model ?? "env-file-or-host-default",
     targetUrl: config?.browserUrl ?? null,
     managementUrl: config ? managementUrl(config) : null,
     host,
@@ -117,7 +118,8 @@ async function start(coreOnly) {
     return;
   }
   if (!readConfig() && !coreOnly) await setup();
-  const config = readConfig() ?? { dataDir: "data" };
+  const storedConfig = readConfig() ?? { dataDir: "data" };
+  const config = resolveRuntimeConfig(storedConfig);
   if (coreOnly) {
     const standalone = path.join(root, "dist", "src", "task", "standalone.js");
     if (!fs.existsSync(standalone)) throw new Error("缺少无驱动核心入口 dist/src/task/standalone.js");
@@ -141,7 +143,10 @@ async function start(coreOnly) {
   if (config.model) args.push("--model", config.model);
   if (config.browserUrl) args.push("--browser-url", config.browserUrl);
   for (const origin of config.approvedOrigins ?? []) args.push("--approved-origin", origin);
-  if (config.phoneOrigin) args.push("--phone-origin", config.phoneOrigin);
+  const transportEnv = readPortableTransportEnv(storedConfig);
+  if (storedConfig.phoneOrigin && transportEnv.LIGHTSPEAKER_PHONE_ORIGIN === undefined && transportEnv.LIGHTSPEAKER_PHONE_MODE !== "lan-https") {
+    args.push("--phone-origin", storedConfig.phoneOrigin);
+  }
   if (config.browserMode === "visible") args.push("--visible");
   if (config.allowCommit === true) args.push("--allow-commit");
   const logFd = fs.openSync(logPath, "a");
@@ -233,6 +238,42 @@ function browseEnvFile(initialPath) {
   }
   const selected = result.stdout.trim();
   return selected || initialPath;
+}
+
+function resolveRuntimeConfig(config) {
+  const transport = readPortableTransportEnv(config);
+  const mode = transport.LIGHTSPEAKER_PHONE_MODE;
+  const port = Number(transport.LIGHTSPEAKER_PORT ?? config.port ?? 4780);
+  const bindHost = transport.LIGHTSPEAKER_BIND_HOST ?? config.host ?? "127.0.0.1";
+  const phoneOrigin = transport.LIGHTSPEAKER_PHONE_ORIGIN
+    ?? (mode === "lan-https" ? `https://${formatOriginHost(bindHost)}:${port}` : config.phoneOrigin ?? `http://127.0.0.1:${port}`);
+  return { ...config, port, phoneOrigin };
+}
+
+function readPortableTransportEnv(config) {
+  const file = config?.envFile;
+  if (!file || !fs.existsSync(file)) return {};
+  const allowed = new Set(["LIGHTSPEAKER_PHONE_MODE", "LIGHTSPEAKER_PHONE_ORIGIN", "LIGHTSPEAKER_BIND_HOST", "LIGHTSPEAKER_PORT"]);
+  const values = {};
+  let text;
+  try { text = fs.readFileSync(file, "utf8"); } catch { return values; }
+  for (const line of text.split(/\r?\n/u)) {
+    const match = /^\s*([A-Z][A-Z0-9_]*)\s*=\s*(.*?)\s*$/u.exec(line);
+    if (!match || !allowed.has(match[1])) continue;
+    const value = stripQuotes(match[2]);
+    if (value) values[match[1]] = value;
+  }
+  return values;
+}
+
+function stripQuotes(value) {
+  return (value.startsWith("\"") && value.endsWith("\"")) || (value.startsWith("'") && value.endsWith("'"))
+    ? value.slice(1, -1)
+    : value;
+}
+
+function formatOriginHost(value) {
+  return value.includes(":") && !value.startsWith("[") ? `[${value}]` : value;
 }
 
 function managementUrl(config) {
