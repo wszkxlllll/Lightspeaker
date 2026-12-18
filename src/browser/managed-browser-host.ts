@@ -293,7 +293,7 @@ export class ManagedBrowserHost {
   private async removeOwnedProfile(): Promise<void> {
     // Edge's launcher can return before its browser child releases the profile
     // lock. Retry the exact directory we created; never broaden this target.
-    for (let attempt = 0; attempt < 40; attempt += 1) {
+    for (let attempt = 0; attempt < 80; attempt += 1) {
       try {
         await rm(this.profileRoot, { recursive: true, force: true });
         if (!(await isFile(this.profileRoot))) return;

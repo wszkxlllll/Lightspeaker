@@ -288,8 +288,13 @@ export class SerialExecutor {
       const afterObservation = receipt.browser?.after;
       if (beforeGeneration !== undefined && afterObservation !== undefined) {
         const afterGeneration = observationGeneration(afterObservation.observationId);
-        if (afterGeneration !== undefined && afterGeneration !== beforeGeneration) return { status: "stopped", receipts, stoppedAfter: action.operationId };
-        if (afterObservation.domMutationVersion !== undefined && receipt.inspection!.domMutationVersion !== undefined && afterObservation.domMutationVersion > receipt.inspection!.domMutationVersion) return { status: "stopped", receipts, stoppedAfter: action.operationId };
+        if (afterGeneration !== undefined && afterGeneration !== beforeGeneration) {
+          if (actions.at(-1) !== action) return { status: "stopped", receipts, stoppedAfter: action.operationId };
+          continue;
+        }
+        if (afterObservation.domMutationVersion !== undefined && receipt.inspection!.domMutationVersion !== undefined && afterObservation.domMutationVersion > receipt.inspection!.domMutationVersion && !inputMutationOnly(action, receipt)) {
+          if (actions.at(-1) !== action) return { status: "stopped", receipts, stoppedAfter: action.operationId };
+        }
       }
     }
     return { status: "completed", receipts };
@@ -385,6 +390,22 @@ export class SerialExecutor {
     }
     return undefined;
   }
+}
+
+function inputMutationOnly(action: ExecutionAction, receipt: ExecutionReceipt): boolean {
+  if (action.kind !== "inputText") return false;
+  const before = receipt.browser?.before;
+  const after = receipt.browser?.after;
+  const targetFingerprint = receipt.inspection?.fingerprint;
+  if (before === undefined || after === undefined || targetFingerprint === undefined) return false;
+  if (before.elements.length !== after.elements.length || before.forms.length !== after.forms.length) return false;
+  for (const afterElement of after.elements) {
+    const beforeElement = before.elements.find((candidate) => candidate.index === afterElement.index);
+    if (beforeElement === undefined || beforeElement.fingerprint !== afterElement.fingerprint) return false;
+    if (afterElement.fingerprint === targetFingerprint) continue;
+    if (beforeElement.value !== afterElement.value || beforeElement.checked !== afterElement.checked || beforeElement.selected !== afterElement.selected || beforeElement.visible !== afterElement.visible || beforeElement.obstructed !== afterElement.obstructed || JSON.stringify(beforeElement.rect) !== JSON.stringify(afterElement.rect)) return false;
+  }
+  return true;
 }
 
 function observationGeneration(observationId: string): number | undefined {

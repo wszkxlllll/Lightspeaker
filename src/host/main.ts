@@ -32,6 +32,7 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
   process.stdout.write(`Computer management: ${managementUrl}\n`);
   process.stdout.write(`Pairing code: ${host.pairingCode}\n`);
   process.stdout.write(`Browser: ${config.browserMode}; model: ${config.model} (${config.apiKey ? "configured" : "not configured"})\n`);
+  process.stdout.write(`Browser profile: ${config.browserProfileRoot ?? "ephemeral isolated profile"}\n`);
   process.stdout.write(`Sensitive isolated-login fields: ${config.allowSensitiveFields === true ? "enabled by explicit opt-in" : "disabled"}\n`);
   process.stdout.write(`Model usage record: ${config.modelUsageFile ?? "disabled (set --model-usage-file for redacted JSONL)"}\n`);
   process.stdout.write(`Agent trace: ${config.agentTraceFile ?? "disabled (set --agent-trace-file for redacted JSONL)"}\n`);
@@ -62,6 +63,7 @@ export async function preflight(config: ReturnType<typeof loadHostConfig>): Prom
     modelConfigured: Boolean(config.apiKey),
     envFile: config.envFile ?? null,
     dataDir: path.resolve(config.dataDir),
+    browserProfile: config.browserProfileRoot ? { configured: true, path: path.resolve(config.browserProfileRoot) } : { configured: false },
     edge: edgePath ? { available: true, path: edgePath } : { available: false },
     note: "Preflight does not contact the model, open a browser, or send email.",
   };

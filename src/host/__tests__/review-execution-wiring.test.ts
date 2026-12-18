@@ -14,7 +14,7 @@ const config: HostConfig = {
   host: "127.0.0.1", port: 4780, model: "test", dataDir: "test-data", browserMode: "headless", maxTurns: 4,
   openBrowser: false, checkOnly: false, approvedOrigins: ["http://form.test"], phoneOrigin: "http://127.0.0.1:4780", secureEntry: createSecureEntry({ mode: "loopback", bindHost: "127.0.0.1", port: 4780, publicOrigin: "http://127.0.0.1:4780" }), browserUrl: "http://form.test", allowCommit: true,
 };
-const task: TaskView = { taskId: "task-wiring", status: "active", revision: 1, controlGeneration: 0 };
+const task: TaskView = { taskId: "task-wiring", status: "active", revision: 1, controlGeneration: 0, scope: { maxEffect: "commit", allowCommit: true, explicit: true } };
 const step = { id: "send-1", operationId: "send-1", action: "click", effect: "commit" as const, arguments: {}, target: { reference: "control:1" } };
 const proposal: ReviewContext["proposal"] = { kind: "act", taskId: task.taskId, revision: 1, generation: 0, action: { steps: [step] } };
 

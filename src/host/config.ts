@@ -17,6 +17,8 @@ export interface HostConfig {
   browserMode: "headless" | "visible";
   /** Explicit opt-in for isolated synthetic login fields; defaults off. */
   allowSensitiveFields?: boolean;
+  /** Optional self-owned managed-browser profile, used for a pre-authenticated isolated session. */
+  browserProfileRoot?: string;
   maxTurns: number;
   openBrowser: boolean;
   checkOnly: boolean;
@@ -41,6 +43,7 @@ const allowedEnvKeys = new Set([
   "LIGHTSPEAKER_PHONE_ALLOWED_ORIGINS",
   "LIGHTSPEAKER_ALLOW_COMMIT",
   "LIGHTSPEAKER_BROWSER_URL",
+  "LIGHTSPEAKER_BROWSER_PROFILE_ROOT",
   "LIGHTSPEAKER_ALLOW_SENSITIVE_FIELDS",
   "LIGHTSPEAKER_PHONE_ORIGIN",
   "LIGHTSPEAKER_PHONE_MODE",
@@ -112,6 +115,7 @@ export function loadHostConfig(args: readonly string[], cwd = process.cwd()): Ho
     dataDir,
     browserMode: values.visible === "true" ? "visible" : "headless",
     allowSensitiveFields: values["allow-sensitive-fields"] === "true" || env("LIGHTSPEAKER_ALLOW_SENSITIVE_FIELDS") === "true",
+    browserProfileRoot: env("LIGHTSPEAKER_BROWSER_PROFILE_ROOT") ? path.resolve(env("LIGHTSPEAKER_BROWSER_PROFILE_ROOT")!) : values["browser-profile-root"] ? path.resolve(values["browser-profile-root"]) : undefined,
     maxTurns: Number(values.maxTurns ?? "80"),
     openBrowser: values.open === "true",
     checkOnly: values.check === "true",
@@ -152,6 +156,7 @@ export function parseArgs(args: readonly string[]): Record<string, string> {
   if (values["approved-origin"] !== undefined) values["approved-origin"] = values["approved-origin"];
   if (values["phone-allowed-origin"] !== undefined) values.LIGHTSPEAKER_PHONE_ALLOWED_ORIGINS = values["phone-allowed-origin"];
   if (values["browser-url"] !== undefined) values["browser-url"] = values["browser-url"];
+  if (values["browser-profile-root"] !== undefined) values["browser-profile-root"] = values["browser-profile-root"];
   if (values["allow-sensitive-fields"] !== undefined) values["allow-sensitive-fields"] = values["allow-sensitive-fields"];
   if (values["phone-origin"] !== undefined) values.LIGHTSPEAKER_PHONE_ORIGIN = values["phone-origin"];
   if (values["phone-mode"] !== undefined) values.LIGHTSPEAKER_PHONE_MODE = values["phone-mode"];

@@ -68,6 +68,8 @@ export interface BrowserElementSnapshot {
   readonly selected?: string;
   /** Observable page markers that may indicate persistence outside submit. */
   readonly autoSaveSignals?: readonly string[];
+  /** Sanitized DOM/application action markers (for example command=form submit). */
+  readonly actionSignals?: readonly string[];
   readonly disabled: boolean;
   readonly editable: boolean;
   readonly rect: BrowserRect;

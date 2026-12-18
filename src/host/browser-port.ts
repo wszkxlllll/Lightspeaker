@@ -18,9 +18,9 @@ export class HostBrowserFacade {
       version: "v2",
       observe: { scopes: ["focused", "page"], supportsText: true, supportsStructured: true, supportsScreenshot: true, screenshotDescription: "The current isolated Edge page only." },
       actions: [
-        { name: "click", description: "Click one currently observed control.", effects: ["read", "draft", "commit", "unknown"], target: "either", inputSchema: { type: "object" } },
-        { name: "type", description: "Replace text in one currently observed editable field.", effects: ["draft", "unknown"], target: "either", inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] } },
-        { name: "press", description: "Press one key on one currently observed target.", effects: ["read", "draft", "commit", "unknown"], target: "either", inputSchema: { type: "object", properties: { key: { type: "string" } }, required: ["key"] } },
+        { name: "click", description: "Click one currently observed control using its reference; temporary anonymous-control references expire after a page rebuild and must be re-observed.", effects: ["read", "draft", "commit", "unknown"], target: "either", inputSchema: { type: "object" } },
+        { name: "type", description: "Replace text in one currently observed editable field using its reference; never use a bare control index across observations.", effects: ["draft", "unknown"], target: "either", inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] } },
+        { name: "press", description: "Press one key on one currently observed target using its current reference; re-observe if the target was rebuilt or obscured.", effects: ["read", "draft", "commit", "unknown"], target: "either", inputSchema: { type: "object", properties: { key: { type: "string" } }, required: ["key"] } },
       ],
     };
   }
@@ -35,7 +35,7 @@ export class HostBrowserFacade {
     const pageText = observation.text ?? "";
     const fields = Object.fromEntries([
       ["page:text", { value: pageText.slice(0, 16_000), visible: true, source: "body.innerText" }],
-      ...observation.elements.slice(0, 160).map((element) => [
+      ...observation.elements.filter((element) => !isSensitiveField(element)).slice(0, 160).map((element) => [
       `control:${element.index}`,
       {
         reference: referenceFor(observation, element),
@@ -113,8 +113,16 @@ function isObservation(value: unknown): value is BrowserObservation {
 }
 
 function referenceFor(observation: BrowserObservation, element: BrowserElementSnapshot): string {
-  if (element.role && element.name) return `role:${element.role}|${element.name}`;
-  if (element.id) return `css:#${element.id}`;
+  const sameRoleName = element.role && element.name
+    ? observation.elements.filter((candidate) => candidate.role === element.role && candidate.name === element.name)
+    : [];
+  const sameId = element.id === undefined ? [] : observation.elements.filter((candidate) => candidate.id === element.id);
+  if (element.id && sameId.length === 1) return `css:#${element.id}`;
+  // A label-derived name on an editable element can change while the user is
+  // typing (rich text is a common case). Prefer the observation-bound token
+  // unless the control also exposes a stable field name; duplicate names are
+  // temporary as well so the executor cannot guess between them.
+  if (element.role && element.name && sameRoleName.length === 1 && (!element.editable || element.fieldName !== undefined)) return `role:${element.role}|${element.name}`;
   const focused = isFocused(observation, element);
   const reference: BrowserControlReference = {
     observationId: observation.observationId,
@@ -153,12 +161,27 @@ function resolveElement(step: any, observation: BrowserObservation): BrowserElem
 }
 
 function isSubmit(step: any, element: BrowserElementSnapshot, form: BrowserObservation["forms"][number] | undefined, observation: BrowserObservation): boolean {
-  if (element.type === "submit") return true;
+  if (element.type === "submit" || hasCommitSignal(element)) return true;
   const key = typeof step.arguments?.key === "string" ? step.arguments.key.toLowerCase() : "";
   if (step.action === "press" && (key === "enter" || key === "return") && form?.method.toLowerCase() === "post") {
     return form.controls.some((index) => observation.elements[index]?.type === "submit");
   }
   return false;
+}
+
+function hasCommitSignal(element: BrowserElementSnapshot): boolean {
+  // This is an observed application command/form action, not a label-only
+  // guess. Review still owns approval; the signal only prevents a real send,
+  // save, publish, or submit control from being treated as an ordinary read.
+  const signals = element.actionSignals ?? [];
+  const commitVerb = /(?:^|[=:\s.'"/])(?:send|share|submit|save|publish|delete|post)(?:$|[\s'"/?#(])/iu;
+  if (signals
+    .filter((signal) => /^(?:command|data-command|data-action|data-event|onclick|formaction|data-content-button)=/iu.test(signal))
+    .some((signal) => commitVerb.test(signal))) return true;
+  // An anchor can be the application's send/share control without a native
+  // submit type. Only an explicit observed href whose path/query names a
+  // write action qualifies; visible text, id, or a generic class never does.
+  return signals.some((signal) => /^href=/iu.test(signal) && /(?:^|[/?#&=_-])(?:send|share|submit|save|publish|delete|post)(?:$|[/?#&=_-])/iu.test(signal.slice("href=".length)));
 }
 
 function isBusinessField(element: BrowserElementSnapshot): boolean {

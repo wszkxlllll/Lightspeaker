@@ -40,3 +40,24 @@ test("browser evidence keeps the full private value for Review segmentation", as
   assert.equal(field?.publicValue, "中文正文".repeat(160));
   assert.equal(field?.publicValue?.length, 640);
 });
+
+test("a locally observed custom send control is a commit boundary even without a native submit type", async () => {
+  const custom = observation();
+  const anchor = { ...custom.elements[1]!, tag: "a", type: "a", role: "button", actionSignals: ["data-content-button=send"] };
+  const execution = { observe: async () => ({ status: "executed" as const, observation: { ...custom, elements: [custom.elements[0]!, anchor] } }) } as unknown as ExecutionPort;
+  const evidence = await new HostBrowserFacade(execution).evidenceFor({ action: "click", effect: "read", target: { reference: "control:1" }, arguments: {} }, task);
+  assert.equal(evidence.facts.observed, "commit");
+  assert.equal(evidence.facts.submitBoundary, "confirmed");
+  assert.equal(evidence.control.kind, "submit");
+});
+
+test("an observed share command or write-action anchor is reviewed as commit, while a label alone is not", async () => {
+  const custom = observation();
+  const share = { ...custom.elements[1]!, tag: "a", type: "a", role: "button", actionSignals: ["onclick=return app.share()"] };
+  const anchor = { ...custom.elements[1]!, tag: "a", type: "a", role: "link", actionSignals: ["href=/_action=send"] };
+  const plain = { ...custom.elements[1]!, tag: "button", type: "button", role: "button", name: "Send", actionSignals: [] };
+  const evidenceFor = async (element: BrowserObservation["elements"][number]) => new HostBrowserFacade({ observe: async () => ({ status: "executed" as const, observation: { ...custom, elements: [custom.elements[0]!, element] } }) } as unknown as ExecutionPort).evidenceFor({ action: "click", effect: "read", target: { reference: "control:1" }, arguments: {} }, task);
+  assert.equal((await evidenceFor(share)).facts.observed, "commit");
+  assert.equal((await evidenceFor(anchor)).facts.observed, "commit");
+  assert.equal((await evidenceFor(plain)).facts.observed, "unknown");
+});
