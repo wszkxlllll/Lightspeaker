@@ -24,26 +24,29 @@ export interface HostStaticAsset {
 }
 
 export async function startHostServer(runtime: HostRuntime, config: HostConfig, interaction?: InteractionPort, staticAsset?: (pathname: string) => HostStaticAsset | undefined): Promise<HostServer> {
-  const secureEntry = config.secureEntry ?? createSecureEntry({ port: config.port, bindHost: config.host, publicOrigin: config.phoneOrigin });
-  const challenge = interaction?.pairing?.createChallenge(secureEntry.pairingOrigin());
-  const handler = createHandler(secureEntry, runtime, config, interaction, staticAsset);
+  let secureEntry = config.secureEntry ?? createSecureEntry({ port: config.port, bindHost: config.host, publicOrigin: config.phoneOrigin });
+  const phonePortWasEphemeral = secureEntry.port === 0;
+  const handler = createHandler(() => secureEntry, () => secureEntry.pairingOrigin(), runtime, config, interaction, staticAsset);
   const server = createListener(secureEntry, handler);
-  await listen(server, secureEntry.port, secureEntry.bindHost);
+  const actualPhonePort = await listen(server, secureEntry.port, secureEntry.bindHost, "phone");
+  if (secureEntry.port === 0) secureEntry = secureEntry.withPort(actualPhonePort);
+  const challenge = interaction?.pairing?.createChallenge(secureEntry.pairingOrigin());
 
   let managementServer: Server | undefined;
   let managementOrigin: string | undefined;
   if (secureEntry.https) {
     try {
-      const managementPort = managementPortFor(secureEntry.port);
-      const managementEntry = createSecureEntry({
+      const requestedManagementPort = phonePortWasEphemeral ? 0 : managementPortFor(secureEntry.port);
+      let managementEntry = createSecureEntry({
         mode: "loopback",
         bindHost: "127.0.0.1",
-        port: managementPort,
-        publicOrigin: `http://127.0.0.1:${managementPort}`,
+        port: requestedManagementPort,
+        publicOrigin: `http://127.0.0.1:${requestedManagementPort}`,
       });
+      managementServer = createListener(managementEntry, createHandler(() => managementEntry, () => secureEntry.pairingOrigin(), runtime, config, interaction, staticAsset));
+      const actualManagementPort = await listen(managementServer, managementEntry.port, "127.0.0.1", "local management");
+      if (managementEntry.port === 0) managementEntry = managementEntry.withPort(actualManagementPort);
       managementOrigin = managementEntry.origin;
-      managementServer = createListener(managementEntry, createHandler(managementEntry, runtime, config, interaction, staticAsset));
-      await listen(managementServer, managementPort, "127.0.0.1");
     } catch (error) {
       await closeServer(server).catch(() => undefined);
       throw error;
@@ -67,13 +70,15 @@ function createListener(entry: SecureEntry, handler: (request: IncomingMessage, 
 }
 
 function createHandler(
-  entry: SecureEntry,
+  entrySource: SecureEntry | (() => SecureEntry),
+  phoneOrigin: () => string,
   runtime: HostRuntime,
   config: HostConfig,
   interaction?: InteractionPort,
   staticAsset?: (pathname: string) => HostStaticAsset | undefined,
 ): (request: IncomingMessage, response: ServerResponse) => void {
   return (request, response) => {
+    const entry = typeof entrySource === "function" ? entrySource() : entrySource;
     const origin = typeof request.headers.origin === "string" ? request.headers.origin : undefined;
     const decision = entry.checkRequest({
       remoteAddress: request.socket.remoteAddress,
@@ -90,7 +95,7 @@ function createHandler(
       return;
     }
     for (const [key, value] of Object.entries(entry.responseHeaders(origin))) response.setHeader(key, value);
-    void route(request, response, runtime, config, interaction, staticAsset, entry).catch((error: unknown) => {
+    void route(request, response, runtime, config, interaction, staticAsset, entry, phoneOrigin()).catch((error: unknown) => {
       writeJson(response, 500, { error: "HOST_INTERNAL_ERROR", message: safeError(error) });
     });
   };
@@ -101,14 +106,25 @@ function managementPortFor(phonePort: number): number {
   return phonePort + 1;
 }
 
-async function listen(server: Server, port: number, host: string): Promise<void> {
+async function listen(server: Server, port: number, host: string, listenerName: "phone" | "local management"): Promise<number> {
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
     server.listen(port, host, () => {
       server.off("error", reject);
       resolve();
     });
-  });
+  }).catch((error: unknown) => { throw normalizeListenError(listenerName, host, port, error); });
+  const address = server.address();
+  if (address === null || typeof address === "string") throw new Error(`Lightspeaker ${listenerName} listener did not expose a TCP address.`);
+  return address.port;
+}
+
+function normalizeListenError(listenerName: "phone" | "local management", host: string, port: number, error: unknown): Error {
+  const code = error && typeof error === "object" && "code" in error ? String((error as { code?: unknown }).code) : undefined;
+  if (code !== "EADDRINUSE" && code !== "EACCES") return error instanceof Error ? error : new Error(String(error));
+  const requested = port === 0 ? "an OS-assigned port" : `${host}:${port}`;
+  const cause = code === "EACCES" ? "in use, reserved by Windows, or not permitted" : "already in use";
+  return new Error(`Lightspeaker ${listenerName} listener could not bind ${requested}: the port is ${cause}. Choose another explicit --port after checking the owning process; no firewall or TLS verification changes were made.`);
 }
 
 async function closeServer(server: Server | undefined): Promise<void> {
@@ -135,6 +151,7 @@ async function route(
   interaction?: InteractionPort,
   staticAsset?: (pathname: string) => HostStaticAsset | undefined,
   entry?: SecureEntry,
+  phoneOrigin?: string,
 ): Promise<void> {
   const url = new URL(request.url ?? "/", `http://${request.headers.host ?? "127.0.0.1"}`);
   if (request.method === "OPTIONS") {
@@ -162,7 +179,7 @@ async function route(
   }
   if (interaction?.phoneApi && (url.pathname.startsWith("/api/phone") || url.pathname.startsWith("/api/pairing") || url.pathname.startsWith("/api/voice"))) {
     const body = request.method === "GET" || request.method === "HEAD" ? undefined : await readJson(request);
-    const result = await interaction.phoneApi.handle({ method: request.method ?? "GET", path: `${url.pathname}${url.search}`, headers: normalizeHeaders(request.headers), body, local: isLoopbackAddress(request.socket.remoteAddress), origin: config.phoneOrigin });
+    const result = await interaction.phoneApi.handle({ method: request.method ?? "GET", path: `${url.pathname}${url.search}`, headers: normalizeHeaders(request.headers), body, local: isLoopbackAddress(request.socket.remoteAddress), origin: phoneOrigin ?? config.phoneOrigin });
     writeJson(response, result.status, result.body, result.headers);
     return;
   }

@@ -3,7 +3,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer as createHttpServer, request as httpRequest } from "node:http";
 import { networkInterfaces, tmpdir } from "node:os";
-import { AddressInfo } from "node:net";
+import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { request as httpsRequest } from "node:https";
 import { test } from "node:test";
@@ -43,12 +43,11 @@ test("LAN HTTPS phone pairing uses the shared PairingService while /manage stays
       "-config", opensslConfigPath,
     ], { stdio: "ignore" });
 
-    const port = await reservePortPair(bindHost);
     const secureEntry = createSecureEntry({
       mode: "lan-https",
-      port,
+      port: 0,
       bindHost,
-      publicOrigin: `https://${bindHost}:${port}`,
+      publicOrigin: `https://${bindHost}:0`,
       tls: { certPath, keyPath },
     });
     const runtime = {
@@ -57,7 +56,7 @@ test("LAN HTTPS phone pairing uses the shared PairingService while /manage stays
     } as unknown as HostRuntime;
     const config = {
       host: bindHost,
-      port,
+      port: 0,
       model: "private-model-name",
       dataDir: root,
       browserMode: "headless" as const,
@@ -75,7 +74,9 @@ test("LAN HTTPS phone pairing uses the shared PairingService while /manage stays
       if (pathname === "/manage.js") return { contentType: "text/javascript; charset=utf-8", body: "export {};" };
       return undefined;
     });
-    assert.equal(host.managementOrigin, `http://127.0.0.1:${port + 1}`);
+    const phoneOrigin = host.secureEntry.origin;
+    const phonePort = new URL(phoneOrigin).port;
+    assert.match(host.managementOrigin ?? "", /^http:\/\/127\.0\.0\.1:\d+$/u);
 
     const managementOrigin = host.managementOrigin!;
     const managePage = await requestText(`${managementOrigin}/manage`, { headers: { Origin: managementOrigin } });
@@ -87,22 +88,22 @@ test("LAN HTTPS phone pairing uses the shared PairingService while /manage stays
     });
     assert.equal(challengeResponse.status, 200);
     const challenge = challengeResponse.body as { pairingUrl: string; code: string };
-    assert.match(challenge.pairingUrl, new RegExp(`^https://${escapeRegExp(bindHost)}:${port}/\\?pair=`, "u"));
+    assert.match(challenge.pairingUrl, new RegExp(`^https://${escapeRegExp(bindHost)}:${phonePort}/\\?pair=`, "u"));
     const pairingToken = new URL(challenge.pairingUrl).searchParams.get("pair");
     assert.ok(pairingToken);
 
     const ca = readFileSync(certPath);
-    const phonePage = await requestText(`${secureEntry.origin}/?pair=${encodeURIComponent(pairingToken!)}`, { ca });
+    const phonePage = await requestText(`${phoneOrigin}/?pair=${encodeURIComponent(pairingToken!)}`, { ca });
     assert.equal(phonePage.status, 200);
     assert.match(phonePage.body, /光语者|Lightspeaker/u);
 
-    const remoteManagePage = await requestText(`${secureEntry.origin}/manage`, { ca, headers: { Origin: secureEntry.origin } });
+    const remoteManagePage = await requestText(`${phoneOrigin}/manage`, { ca, headers: { Origin: phoneOrigin } });
     assert.equal(remoteManagePage.status, 403);
 
-    const pairingRequest = await requestJson(`${secureEntry.origin}/api/pairing/request`, {
+    const pairingRequest = await requestJson(`${phoneOrigin}/api/pairing/request`, {
       method: "POST",
       ca,
-      headers: { Origin: secureEntry.origin },
+      headers: { Origin: phoneOrigin },
       body: { token: pairingToken, deviceName: "isolated-client" },
     });
     assert.equal(pairingRequest.status, 202);
@@ -112,10 +113,10 @@ test("LAN HTTPS phone pairing uses the shared PairingService while /manage stays
     assert.equal(pending.status, 200);
     assert.equal((pending.body as { pending: readonly unknown[] }).pending.length, 1);
 
-    const remoteApproval = await requestText(`${secureEntry.origin}/api/pairing/requests/${encodeURIComponent(requestId)}`, {
+    const remoteApproval = await requestText(`${phoneOrigin}/api/pairing/requests/${encodeURIComponent(requestId)}`, {
       method: "POST",
       ca,
-      headers: { Origin: secureEntry.origin },
+      headers: { Origin: phoneOrigin },
       body: { action: "approve" },
     });
     assert.equal(remoteApproval.status, 403);
@@ -127,11 +128,11 @@ test("LAN HTTPS phone pairing uses the shared PairingService while /manage stays
     });
     assert.equal(approval.status, 200);
 
-    const status = await requestJson(`${secureEntry.origin}/api/pairing/requests/${encodeURIComponent(requestId)}?token=${encodeURIComponent(pairingToken!)}`, { ca });
+    const status = await requestJson(`${phoneOrigin}/api/pairing/requests/${encodeURIComponent(requestId)}?token=${encodeURIComponent(pairingToken!)}`, { ca });
     assert.equal(status.status, 200);
     assert.ok((status.body as { session?: { sessionToken: string } }).session?.sessionToken);
 
-    const health = await requestJson(`${secureEntry.origin}/api/health`, { ca });
+    const health = await requestJson(`${phoneOrigin}/api/health`, { ca });
     assert.equal(health.status, 200);
     assert.deepEqual(Object.keys(health.body as Record<string, unknown>).sort(), ["capabilities", "ok", "ready"]);
     assert.equal((health.body as { capabilities: { phoneHttps: boolean } }).capabilities.phoneHttps, true);
@@ -146,13 +147,12 @@ test("LAN HTTPS phone pairing uses the shared PairingService while /manage stays
 });
 
 test("default loopback Host still serves the local phone page and sanitized health", async () => {
-  const port = await unusedPort("127.0.0.1");
-  const secureEntry = createSecureEntry({ mode: "loopback", bindHost: "127.0.0.1", port, publicOrigin: `http://127.0.0.1:${port}` });
-  const interaction = createInteractionPort({ config: { phoneOrigin: secureEntry.origin, port } });
+  const secureEntry = createSecureEntry({ mode: "loopback", bindHost: "127.0.0.1", port: 0, publicOrigin: "http://127.0.0.1:0" });
+  const interaction = createInteractionPort({ config: { phoneOrigin: secureEntry.origin, port: 0 } });
   const runtime = { async health() { return { ready: true, pageId: "local-private-page" }; }, events() { return []; } } as unknown as HostRuntime;
   const config = {
     host: "127.0.0.1",
-    port,
+    port: 0,
     model: "local-private-model",
     dataDir: "test-data",
     browserMode: "headless" as const,
@@ -168,9 +168,9 @@ test("default loopback Host still serves the local phone page and sanitized heal
   let host: Awaited<ReturnType<typeof startHostServer>> | undefined;
   try {
     host = await startHostServer(runtime, config, interaction);
-    const page = await requestText(`${secureEntry.origin}/phone`);
+    const page = await requestText(`${host.secureEntry.origin}/phone`);
     assert.equal(page.status, 200);
-    const health = await requestJson(`${secureEntry.origin}/api/health`);
+    const health = await requestJson(`${host.secureEntry.origin}/api/health`);
     assert.equal(health.status, 200);
     assert.equal((health.body as { capabilities: { phoneHttps: boolean } }).capabilities.phoneHttps, false);
     assert.equal(JSON.stringify(health.body).includes("local-private-page"), false);
@@ -181,6 +181,29 @@ test("default loopback Host still serves the local phone page and sanitized heal
   }
 });
 
+test("a specified occupied phone port fails with actionable guidance and does not alter TLS policy", async () => {
+  const occupied = createHttpServer();
+  await new Promise<void>((resolve, reject) => {
+    occupied.once("error", reject);
+    occupied.listen({ host: "127.0.0.1", port: 0, exclusive: true }, () => { occupied.off("error", reject); resolve(); });
+  });
+  const port = (occupied.address() as AddressInfo).port;
+  const secureEntry = createSecureEntry({ mode: "loopback", bindHost: "127.0.0.1", port, publicOrigin: `http://127.0.0.1:${port}` });
+  const interaction = createInteractionPort({ config: { phoneOrigin: secureEntry.origin, port } });
+  const runtime = { async health() { return { ready: true }; }, events() { return []; } } as unknown as HostRuntime;
+  const config = {
+    host: "127.0.0.1", port, model: "test", dataDir: "test-data", browserMode: "headless" as const,
+    maxTurns: 1, openBrowser: false, checkOnly: false, approvedOrigins: [], phoneOrigin: secureEntry.origin,
+    allowCommit: false, secureEntry,
+  } as HostConfig;
+  try {
+    await assert.rejects(startHostServer(runtime, config, interaction), /phone listener could not bind 127\.0\.0\.1:\d+: the port is already in use/u);
+  } finally {
+    interaction.close();
+    await new Promise<void>((resolve) => occupied.close(() => resolve()));
+  }
+});
+
 function findPrivateIpv4(): string | undefined {
   for (const entries of Object.values(networkInterfaces())) {
     for (const entry of entries ?? []) {
@@ -188,40 +211,6 @@ function findPrivateIpv4(): string | undefined {
     }
   }
   return undefined;
-}
-
-async function reservePortPair(host: string): Promise<number> {
-  for (let attempt = 0; attempt < 5; attempt += 1) {
-    const candidate = await unusedPort(host);
-    if (await canListen(candidate + 1, "127.0.0.1")) return candidate;
-  }
-  throw new Error("could not reserve a phone and management port pair");
-}
-
-async function unusedPort(host: string): Promise<number> {
-  const server = createHttpServer();
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(0, host, () => { server.off("error", reject); resolve(); });
-  });
-  const port = (server.address() as AddressInfo).port;
-  await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
-  return port;
-}
-
-async function canListen(port: number, host: string): Promise<boolean> {
-  const server = createHttpServer();
-  try {
-    await new Promise<void>((resolve, reject) => {
-      server.once("error", reject);
-      server.listen(port, host, () => { server.off("error", reject); resolve(); });
-    });
-    return true;
-  } catch {
-    return false;
-  } finally {
-    await new Promise<void>((resolve) => server.close(() => resolve()));
-  }
 }
 
 interface RequestOptions {

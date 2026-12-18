@@ -112,7 +112,7 @@ test("with a temporary self-owned certificate, LAN HTTPS starts, rejects an untr
   const keyPath = join(root, "phone-key.pem");
   const certPath = join(root, "phone-cert.pem");
   const opensslConfigPath = join(root, "openssl.cnf");
-  let entry: SecureEntry | undefined;
+  let entry: SecureEntry;
   let server: ReturnType<typeof createHttpsServer> | undefined;
   try {
     writeFileSync(opensslConfigPath, `[req]\ndistinguished_name = distinguished_name\nprompt = no\nx509_extensions = extensions\n[distinguished_name]\nCN = ${bindHost}\n[extensions]\nsubjectAltName = IP:${bindHost}\n`, "utf8");
@@ -121,17 +121,13 @@ test("with a temporary self-owned certificate, LAN HTTPS starts, rejects an untr
       "-keyout", keyPath, "-out", certPath, "-days", "1",
       "-config", opensslConfigPath,
     ], { stdio: "ignore" });
-    const port = await unusedPort(bindHost);
     entry = createSecureEntry({
       mode: "lan-https",
-      port,
+      port: 0,
       bindHost,
-      publicOrigin: `https://${bindHost}:${port}`,
+      publicOrigin: `https://${bindHost}:0`,
       tls: { certPath, keyPath },
     });
-    assert.equal(entry.https, true);
-    assert.match(entry.certificate?.fingerprint256 ?? "", /^[0-9A-F:]{95}$/u);
-    assert.equal(JSON.stringify(entry).includes("BEGIN PRIVATE KEY"), false);
 
     server = createHttpsServer(entry.tlsOptions(), (request, response) => {
       const decision = entry!.checkRequest({
@@ -150,7 +146,11 @@ test("with a temporary self-owned certificate, LAN HTTPS starts, rejects an untr
       response.writeHead(200, entry!.responseHeaders(request.headers.origin));
       response.end("<title>Lightspeaker phone pairing</title>");
     });
-    await listen(server, port, bindHost);
+    const port = await listen(server, 0, bindHost);
+    entry = entry.withPort(port);
+    assert.equal(entry.https, true);
+    assert.match(entry.certificate?.fingerprint256 ?? "", /^[0-9A-F:]{95}$/u);
+    assert.equal(JSON.stringify(entry).includes("BEGIN PRIVATE KEY"), false);
 
     await assert.rejects(requestHttps(`https://${bindHost}:${port}/phone`, { headers: { Origin: entry.origin } }), /SELF_SIGNED|self-signed|certificate/u);
     const trusted = await requestHttps(`https://${bindHost}:${port}/phone`, { ca: readFileSync(certPath), headers: { Origin: entry.origin } });
@@ -194,22 +194,12 @@ function findPrivateIPv4(): string | undefined {
   return undefined;
 }
 
-async function unusedPort(host: string): Promise<number> {
-  const server = (await import("node:net")).createServer();
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(0, host, () => { server.off("error", reject); resolve(); });
-  });
-  const port = (server.address() as AddressInfo).port;
-  await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
-  return port;
-}
-
-async function listen(server: ReturnType<typeof createHttpsServer>, port: number, host: string): Promise<void> {
+async function listen(server: ReturnType<typeof createHttpsServer>, port: number, host: string): Promise<number> {
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
     server.listen(port, host, () => { server.off("error", reject); resolve(); });
   });
+  return (server.address() as AddressInfo).port;
 }
 
 async function close(server: ReturnType<typeof createHttpsServer>): Promise<void> {

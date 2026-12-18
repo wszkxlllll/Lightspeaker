@@ -30,6 +30,7 @@ export interface CertificateFileOptions {
 export interface SecureEntryOptions {
   /** Defaults to the safe, double-clickable local page. */
   readonly mode?: SecureEntryMode;
+  /** 0 lets the listener ask the OS for a port; normal product config uses an explicit port. */
   readonly port: number;
   /** Loopback defaults to 127.0.0.1. LAN mode requires an explicit private address. */
   readonly bindHost?: string;
@@ -207,6 +208,29 @@ export class SecureEntry {
   }
 
   /**
+   * Rebind the public origin metadata after a listener requested an OS-owned
+   * ephemeral port.  TLS material and the bind policy stay unchanged; only
+   * the configured port in exact origins is replaced.
+   */
+  public withPort(port: number): SecureEntry {
+    if (!Number.isSafeInteger(port) || port < 1 || port > 65_535) throw configuration("INVALID_PORT", "Secure entry port must be between 1 and 65535.");
+    const replacePort = (origin: string): string => {
+      const url = new URL(origin);
+      url.port = String(port);
+      return url.origin;
+    };
+    return new SecureEntry(
+      this.mode,
+      this.bindHost,
+      port,
+      replacePort(this.origin),
+      this.allowedOrigins.map(replacePort),
+      this.#tls,
+      this.certificate,
+    );
+  }
+
+  /**
    * Check raw listener metadata before handing a request to the Host router.
    * The request's Host header is compared to configured origins and is never
    * used to construct a pairing URL.
@@ -321,8 +345,8 @@ export class SecureEntry {
 export function createSecureEntry(options: SecureEntryOptions): SecureEntry {
   const mode = options.mode ?? "loopback";
   if (mode !== "loopback" && mode !== "lan-https") throw configuration("INVALID_MODE", "Unknown secure entry mode.");
-  if (!Number.isSafeInteger(options.port) || options.port < 1 || options.port > 65_535) {
-    throw configuration("INVALID_PORT", "Secure entry port must be between 1 and 65535.");
+  if (!Number.isSafeInteger(options.port) || options.port < 0 || options.port > 65_535) {
+    throw configuration("INVALID_PORT", "Secure entry port must be 0 (OS-assigned) or between 1 and 65535.");
   }
 
   const bindHost = options.bindHost ?? (mode === "loopback" ? "127.0.0.1" : undefined);
