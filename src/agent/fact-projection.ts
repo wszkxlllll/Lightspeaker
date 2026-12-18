@@ -92,13 +92,14 @@ function cleanUserAnswerPart(value: string, max: number): string {
 function redactAuthorizedAnswer(value: string): string {
   let clean = value.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/gu, " ").trim();
   clean = clean.replace(/-----BEGIN[\s\S]*?-----END[^-]+-----/giu, "[redacted credential]");
-  const naturalAssignment = new RegExp(`(${CREDENTIAL_LABEL_PATTERN}\\s+(?:is|是|为)\\s+(?:Bearer\\s+)?)(?:${QUOTED_CREDENTIAL_VALUE_PATTERN})`, "giu");
-  const explicitAssignment = new RegExp(`(${CREDENTIAL_LABEL_PATTERN}\\s*[:=]\\s*(?:Bearer\\s+)?)(?:${QUOTED_CREDENTIAL_VALUE_PATTERN})`, "giu");
+  const naturalAssignment = new RegExp(`(${CREDENTIAL_LABEL_PATTERN}(?:\\s+is|\\s*是|\\s*为)\\s+)(?:Bearer\\s+)?(?:${QUOTED_CREDENTIAL_VALUE_PATTERN})`, "giu");
+  const explicitAssignment = new RegExp(`(${CREDENTIAL_LABEL_PATTERN}\\s*[:=]\\s*)(?:Bearer\\s+)?(?:${QUOTED_CREDENTIAL_VALUE_PATTERN})`, "giu");
   const bareAssignment = new RegExp(`((?:password|passwd|passcode|token|secret|api[_ -]?key|令牌|密钥|口令)\\s+)(?!(?:is|是|为)(?:\\s|$))(?:Bearer\\s+)?(?:${QUOTED_CREDENTIAL_VALUE_PATTERN})`, "giu");
   clean = clean.replace(naturalAssignment, "$1[redacted]");
   clean = clean.replace(explicitAssignment, "$1[redacted]");
   clean = clean.replace(bareAssignment, "$1[redacted]");
   clean = clean.replace(/(Bearer\s+)[^\s,，;；]+/giu, "$1[redacted]");
+  clean = clean.replace(/((?:authorization|授权码)\s*[:=]\s*)Bearer\s+\[redacted\]/giu, "$1[redacted]");
   return cleanUserAnswerPart(clean, MAX_MODEL_CLARIFICATION_ANSWER_CHARS);
 }
 
