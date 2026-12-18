@@ -6,11 +6,12 @@ import type { HostConfig } from "./config.js";
 import type { HostCommand, HostServices, InteractionPort, TaskView } from "./contracts.js";
 import type { HostRuntime } from "./runtime.js";
 import { createInteractionPort, type InteractionPort as PhoneInteractionPort } from "../interaction/port.js";
-import type { InteractionCallbacks } from "../interaction/protocol.js";
+import type { InteractionCallbacks, TaskScopeSelection } from "../interaction/protocol.js";
 import type { VoiceProvider } from "../phone/audio.js";
 import type { SessionExpiryReason } from "../phone/api.js";
 import { createQwenRealtimeVoiceProvider, type QwenVoiceEnvironment } from "../phone/qwen.js";
 import type { PairingSession } from "../phone/pairing.js";
+import type { TaskScopeInput } from "../task/types.js";
 
 /** Framework-neutral static response for the integration HTTP listener. */
 export interface PhoneStaticAsset {
@@ -21,7 +22,7 @@ export interface PhoneStaticAsset {
 export interface PhoneBridgeOptions {
   readonly runtime: Pick<HostRuntime, "createTask" | "view" | "command">;
   readonly services: HostServices;
-  readonly config: Pick<HostConfig, "phoneOrigin" | "port"> & { readonly envFile?: string };
+  readonly config: Pick<HostConfig, "phoneOrigin" | "port"> & { readonly envFile?: string; readonly allowCommit?: boolean };
   readonly voiceProvider?: VoiceProvider;
   /** Primarily for deterministic Host integration tests; production defaults to 30s. */
   readonly controlLeaseMs?: number;
@@ -55,14 +56,15 @@ export class PhoneBridge {
     composed = createInteractionPort({
       config: { phoneOrigin: options.config.phoneOrigin, port: options.config.port },
       voiceProvider: options.voiceProvider ?? createQwenRealtimeVoiceProvider(readVoiceEnvironment(options.config.envFile)),
+      getPublicBootstrap: () => ({ scope: { maxEffect: options.config.allowCommit === true ? "commit" : "draft", allowCommit: options.config.allowCommit === true, explicit: true } }),
       controlLeaseMs: options.controlLeaseMs ?? 30_000,
       onSessionConnected: (session) => this.handleSessionConnected(session),
       onSessionExpired: (session, reason) => this.handleSessionExpired(session, reason),
       onTaskClaimed: (taskId, deviceId) => this.recordTaskClaim(taskId, deviceId),
       now: options.now,
       interactionCallbacks: (taskId) => this.callbacksFor(taskId),
-      createTaskFromText: async (session, text) => {
-        const view = await this.createTaskFromPhone(session, text);
+      createTaskFromText: async (session, text, scope) => {
+        const view = await this.createTaskFromPhone(session, text, scope);
         composed?.phoneApi.claimTask(view.taskId, session.deviceId);
         return { taskId: view.taskId };
       },
@@ -191,8 +193,9 @@ export class PhoneBridge {
     };
   }
 
-  private async createTaskFromPhone(session: PairingSession, text: string): Promise<TaskView> {
-    const view = await this.runtime.createTask({ text, pairingId: session.deviceId });
+  private async createTaskFromPhone(session: PairingSession, text: string, scope?: TaskScopeSelection): Promise<TaskView> {
+    const taskScope = scope === undefined ? undefined : taskScopeFromSelection(scope);
+    const view = await this.runtime.createTask({ text, pairingId: session.deviceId, ...(taskScope === undefined ? {} : { scope: taskScope }) });
     this.initialTexts.set(view.taskId, text);
     return view;
   }
@@ -283,6 +286,11 @@ export class PhoneBridge {
       // rejection during lease cleanup.
     }
   }
+}
+
+function taskScopeFromSelection(selection: TaskScopeSelection): TaskScopeInput {
+  const maxEffect = selection.mode === "ask_before_commit" ? "commit" : selection.mode;
+  return { maxEffect, allowCommit: selection.allowCommit, explicit: true };
 }
 
 export function createPhoneBridge(options: PhoneBridgeOptions): PhoneBridge {

@@ -70,16 +70,14 @@ function readback(approvalId: string, channel: "button" | "voice" = "button") {
 
 test("email evidence produces an audible complete confirmation while private binding stays private", () => {
   const engine = new ReviewEngine();
-  const evidence = email({ hiddenFields: [{ key: "antiCsrf", value: "secret-token", visibility: "private", hidden: true, required: true }] });
+  const evidence = email();
   const result = engine.prepare(commitInput(evidence));
   assert.equal(result.status, "approval_required");
   if (result.status !== "approval_required") return;
   assert.equal(result.confirmation.completeness.complete, true);
   assert.ok(/person@example\.test/u.test(result.confirmation.speech.text));
   assert.ok(/The meeting is at 15:20/u.test(result.confirmation.speech.text));
-  assert.equal(result.confirmation.fields.find((field) => field.key === "antiCsrf")?.value, "[private value]");
-  assert.equal(JSON.stringify(result.confirmation).includes("secret-token"), false);
-  assert.equal(JSON.stringify(result.privateBinding).includes("secret-token"), true);
+  assert.equal(result.confirmation.speech.complete, true);
 });
 
 test("email confirmation is a Chinese structured card built from live fields and consequences", () => {
@@ -87,7 +85,7 @@ test("email confirmation is a Chinese structured card built from live fields and
   const previous = email({ body: "旧正文" });
   const evidence = email({
     body: "新正文",
-    hiddenFields: [{ key: "apiToken", label: "API token", value: "secret-token", visibility: "private", hidden: true, required: true }],
+    hiddenFields: [],
     consequences: [{ key: "notify", kind: "notification", label: "notify participants", value: true, publicValue: "参与者会收到通知", source: "application", status: "confirmed" }],
   });
   const result = engine.prepare({ ...commitInput(evidence), previousEvidence: previous });
@@ -98,17 +96,14 @@ test("email confirmation is a Chinese structured card built from live fields and
   assert.match(card.target.displayName, /邮件/u);
   assert.equal(card.fields.find((field) => field.key === "recipients")?.label, "收件人");
   assert.equal(card.fields.find((field) => field.key === "subject")?.label, "主题");
-  assert.equal(card.fields.find((field) => field.key === "apiToken")?.redacted, true);
   assert.equal(card.differences.find((difference) => difference.key === "body")?.kind, "changed");
   assert.equal(card.consequences[0]?.status, "confirmed");
   assert.ok(card.speech.segments.some((segment) => segment.includes("变化")));
   assert.ok(card.speech.segments.some((segment) => segment.includes("附带后果")));
-  assert.equal(card.speech.complete, false, "a redacted field must not be marked as fully read back");
-  assert.equal(JSON.stringify(card).includes("secret-token"), false);
-  assert.equal(JSON.stringify(result.privateBinding).includes("secret-token"), true);
+  assert.equal(card.speech.complete, true);
 });
 
-test("generic form confirmation marks a shortened public value as incomplete playback", () => {
+test("generic form confirmation splits a long public value into complete playback segments", () => {
   const engine = new ReviewEngine();
   const longBody = "正文".repeat(220);
   const evidence = adaptFormEvidence({
@@ -126,9 +121,29 @@ test("generic form confirmation marks a shortened public value as incomplete pla
   assert.equal(result.status, "approval_required");
   if (result.status !== "approval_required") return;
   const body = result.confirmation.fields.find((field) => field.key === "body");
-  assert.equal(body?.truncated, true);
-  assert.equal(result.confirmation.speech.complete, false);
-  assert.match(result.confirmation.speech.text, /未完整朗读/u);
+  assert.equal(body?.truncated, undefined);
+  assert.equal((body?.segments?.length ?? 0) > 1, true);
+  assert.equal(result.confirmation.speech.complete, true);
+  assert.match(result.confirmation.speech.text, /第1段/u);
+});
+
+test("a browser preview marked truncated is recovered from private evidence before approval", () => {
+  const engine = new ReviewEngine();
+  const longBody = "正文".repeat(220);
+  const evidence = adaptFormEvidence({
+    surface: { ...surface, path: "/browser-preview" },
+    target: { kind: "record-form", identity: "record-preview", proof: "stable-record", displayName: "客户记录" },
+    fields: [{ key: "body", label: "body", value: longBody, publicValue: longBody.slice(0, 300), publicValueTruncated: true, visibility: "public", required: true }],
+    facts: { observed: "commit", submitBoundary: "confirmed", automaticPersistence: "absent", consequences: [] },
+    control: { kind: "submit", enabled: true, located: true },
+    source: { kind: "dom", direct: true, authoritative: true },
+  });
+  const result = engine.prepare(commitInput(evidence, { proposal: proposal({ operationId: "preview-recovered" }) }));
+  assert.equal(result.status, "approval_required");
+  if (result.status !== "approval_required") return;
+  assert.equal(result.confirmation.fields[0]?.truncated, undefined);
+  assert.equal((result.confirmation.fields[0]?.segments?.length ?? 0) > 1, true);
+  assert.equal(result.confirmation.speech.complete, true);
 });
 
 test("a model read label cannot lower a commit boundary, while ordinary read and draft remain allowed", () => {
@@ -185,6 +200,13 @@ test("a model read label cannot lower a commit boundary, while ordinary read and
   assert.equal(currentControlDraftResult.status, "allowed");
 });
 
+test("a read-only task scope blocks a commit even when the Host system switch is on", () => {
+  const engine = new ReviewEngine();
+  const result = engine.prepare(commitInput(email(), { scope: { allowCommit: true, maxEffect: "read" } }));
+  assert.equal(result.status, "blocked");
+  if (result.status === "blocked") assert.equal(result.reasons.some((item) => item.code === "out_of_scope"), true);
+});
+
 test("an adapter without explicit live provenance cannot authorize even a draft", () => {
   const evidence = adaptFormEvidence({
     surface: { ...surface, path: "/draft-no-provenance" },
@@ -204,6 +226,12 @@ test("missing hidden fields, auto-save, and follow-up consequences fail closed",
   const missing = engine.prepare(commitInput(email({ hiddenFields: [{ key: "serverFlag", value: undefined, visibility: "private", hidden: true, required: true }] })));
   assert.equal(missing.status, "needs_evidence");
   if (missing.status === "needs_evidence") assert.equal(missing.reasons.some((item) => item.code === "missing_required_field" && item.field === "serverFlag"), true);
+  const hiddenAttached = engine.prepare(commitInput(email({ hiddenFields: [{ key: "antiCsrf", value: "secret-token", visibility: "private", hidden: true, required: true }] })));
+  assert.equal(hiddenAttached.status, "needs_evidence");
+  if (hiddenAttached.status === "needs_evidence") {
+    assert.equal(hiddenAttached.reasons.some((item) => item.code === "uncertain_field" && item.field === "antiCsrf"), true);
+    assert.equal(JSON.stringify(hiddenAttached).includes("secret-token"), false);
+  }
 
   const autoSaved = engine.prepare({ ...commitInput(email({ observed: "draft", submitBoundary: "absent", automaticPersistence: "confirmed", control: { kind: "draft", enabled: true, located: true } })), proposal: proposal({ operationId: "auto-save", modelEffect: "draft", requestedOperation: "edit" }) });
   assert.equal(autoSaved.status, "approval_required");

@@ -25,6 +25,10 @@ function withStore(callback: (store: SqliteStore, path: string) => void): void {
   }
 }
 
+function createWriteTask(store: SqliteStore, taskId: import("../shared/ids.js").TaskId, request: string): void {
+  store.createTask(taskId, request, undefined, { maxEffect: "commit" });
+}
+
 test("command dedupe returns first result and rejects content reuse", () => {
   withStore((store) => {
     const taskId = asTaskId("task-command");
@@ -54,7 +58,7 @@ test("approved write intent is occupied once and unknown receipt survives restar
     const operationId = asOperationId("op-write");
     const approvalId = asApprovalId("approval-write");
     const pairingId = asPairingId("pairing-write");
-    store.createTask(taskId, "send a test message");
+    createWriteTask(store, taskId, "send a test message");
     store.createOperation({
       taskId,
       operationId,
@@ -118,7 +122,7 @@ test("two store handles cannot create a second intent for one approval", () => {
     const taskId = asTaskId("task-race");
     const operationId = asOperationId("op-race");
     const approvalId = asApprovalId("approval-race");
-    first.createTask(taskId, "send once");
+    createWriteTask(first, taskId, "send once");
     first.createOperation({
       taskId,
       operationId,
@@ -173,7 +177,7 @@ test("stale approval and termination commands cannot revive a task", () => {
     const pairingId = asPairingId("pairing-stop");
     const operationId = asOperationId("op-stop");
     const approvalId = asApprovalId("approval-stop");
-    store.createTask(taskId, "prepare then stop");
+    createWriteTask(store, taskId, "prepare then stop");
     store.createOperation({ taskId, operationId, kind: "send", targetKey: "message:stop", revision: 0, controlGeneration: 0 });
     store.issueApproval({ taskId, approvalId, operationId, revision: 0, controlGeneration: 0, summary: "send" });
     const pause = store.recordCommand({
@@ -222,7 +226,7 @@ test("durable resume advances generation, keeps facts, and rejects old approval 
     const pairingId = asPairingId("pairing-resume");
     const operationId = asOperationId("op-resume");
     const approvalId = asApprovalId("approval-resume");
-    store.createTask(taskId, "resume after a short lease");
+    createWriteTask(store, taskId, "resume after a short lease");
     store.appendEvent(taskId, {
       type: "fact.recorded",
       payload: { factId: "fact-resume", kind: "read.observation", source: "browser", payload: { complete: true } },
@@ -433,7 +437,7 @@ test("restart revokes an unconsumed approval and keeps it out of executable work
   const taskId = asTaskId("task-approval-restart");
   const operationId = asOperationId("op-approval-restart");
   const approvalId = asApprovalId("approval-restart");
-  first.createTask(taskId, "restart before approval");
+    createWriteTask(first, taskId, "restart before approval");
   first.createOperation({ taskId, operationId, kind: "send", targetKey: "message:restart", revision: 0, controlGeneration: 0 });
   first.issueApproval({ taskId, approvalId, operationId, revision: 0, controlGeneration: 0, summary: "send" });
   first.close();

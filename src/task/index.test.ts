@@ -8,6 +8,8 @@ import type { TaskApprovalCard } from "./types.js";
 import { SqliteStore } from "../store/sqlite.js";
 import { asTaskId } from "../shared/ids.js";
 
+const commitScope = { maxEffect: "commit" as const };
+
 test("task owner pairing is persisted and gates views and commands", async () => {
   const directory = mkdtempSync(join(tmpdir(), "lightspeaker-task-owner-"));
   const port = createTaskPort({ config: { dataDir: directory } });
@@ -174,9 +176,9 @@ test("task port exposes write boundary and finish gate without retrying unknown 
 
 test("replay records a read-only request without consuming the approval", async () => {
   const directory = mkdtempSync(join(tmpdir(), "lightspeaker-task-replay-"));
-  const port = createTaskPort({ config: { dataDir: directory } });
+  const port = createTaskPort({ config: { dataDir: directory, allowCommit: true } });
   try {
-    const created = await port.create({ text: "read confirmation again", pairingId: "pair-a" });
+    const created = await port.create({ text: "read confirmation again", pairingId: "pair-a", scope: commitScope });
     await port.requestApproval(created.taskId, {
       approvalId: "approval-replay",
       operationId: "operation-replay",
@@ -200,9 +202,9 @@ test("replay records a read-only request without consuming the approval", async 
 
 test("task public view preserves the structured approval card without Review private binding", async () => {
   const directory = mkdtempSync(join(tmpdir(), "lightspeaker-task-card-"));
-  const port = createTaskPort({ config: { dataDir: directory } });
+  const port = createTaskPort({ config: { dataDir: directory, allowCommit: true } });
   try {
-    const created = await port.create({ text: "send one structured card", pairingId: "pair-a" });
+    const created = await port.create({ text: "send one structured card", pairingId: "pair-a", scope: commitScope });
     const card: TaskApprovalCard = {
       approvalId: "approval-card",
       operationId: "operation-card",
@@ -237,9 +239,9 @@ test("task public view preserves the structured approval card without Review pri
 
 test("Host-shaped intent, receipt, and verification hooks use one durable operation", async () => {
   const directory = mkdtempSync(join(tmpdir(), "lightspeaker-task-hooks-"));
-  const port = createTaskPort({ config: { dataDir: directory } });
+  const port = createTaskPort({ config: { dataDir: directory, allowCommit: true } });
   try {
-    const created = await port.create({ text: "commit one test operation", pairingId: "pair-a" });
+    const created = await port.create({ text: "commit one test operation", pairingId: "pair-a", scope: commitScope });
     await port.requestApproval(created.taskId, {
       approvalId: "approval-hook",
       operationId: "operation-hook",
@@ -329,10 +331,10 @@ test("partial finish is failed durably while retaining an honest partial result"
 
 test("verification evidence is bounded before restart while its business conclusion survives", async () => {
   const directory = mkdtempSync(join(tmpdir(), "lightspeaker-task-verification-redaction-"));
-  const port = createTaskPort({ config: { dataDir: directory } });
+  const port = createTaskPort({ config: { dataDir: directory, allowCommit: true } });
   let taskId = "";
   try {
-    const created = await port.create({ text: "send one verified operation", pairingId: "pair-verify" });
+    const created = await port.create({ text: "send one verified operation", pairingId: "pair-verify", scope: commitScope });
     taskId = created.taskId;
     await port.requestApproval(taskId, { approvalId: "approval-redaction", operationId: "operation-redaction", summary: "send" });
     await port.command({ type: "approve", taskId, commandId: "approve-redaction", pairingId: "pair-verify", approvalId: "approval-redaction" });
@@ -352,6 +354,55 @@ test("verification evidence is bounded before restart while its business conclus
     } finally {
       reopened.close();
     }
+  } finally {
+    port.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("task scope defaults to read, persists, and cannot be widened by a revision", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "lightspeaker-task-scope-"));
+  const port = createTaskPort({ config: { dataDir: directory, allowCommit: true } });
+  try {
+    const readTask = await port.create({ text: "只查不要发送", pairingId: "pair-scope" });
+    assert.equal(readTask.scope.maxEffect, "read");
+    await assert.rejects(() => port.requestApproval(readTask.taskId, { approvalId: "approval-read", operationId: "operation-read", summary: "send" }), /TASK_SCOPE_FORBIDS_COMMIT/u);
+    const deniedIntent = await port.recordIntent(readTask.taskId, { operationId: "operation-read", approvalId: "approval-read", effect: "commit" });
+    assert.deepEqual(deniedIntent, { accepted: false, reason: "task_scope_forbids_commit" });
+    const widened = await port.command({ type: "revise", taskId: readTask.taskId, commandId: "scope-expand", pairingId: "pair-scope", text: "改成发送", scope: { maxEffect: "commit" } });
+    assert.equal(widened.accepted, false);
+    assert.match(widened.reason ?? "", /cannot expand task operation scope/u);
+    const reopened = createTaskPort({ config: { dataDir: directory, allowCommit: true } });
+    try { assert.equal((await reopened.view(readTask.taskId, "pair-scope"))?.scope.maxEffect, "read"); } finally { reopened.close(); }
+  } finally {
+    port.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("explicit task scope allows draft or commit only within the system cap", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "lightspeaker-task-scope-explicit-"));
+  const port = createTaskPort({ config: { dataDir: directory, allowCommit: true } });
+  try {
+    const task = await port.create({ text: "允许提交但仍需逐项审批", pairingId: "pair-scope", scope: { maxEffect: "commit" } });
+    assert.equal(task.scope.maxEffect, "commit");
+    const narrowed = await port.command({ type: "revise", taskId: task.taskId, commandId: "scope-narrow", pairingId: "pair-scope", text: "只保留草稿", scope: { maxEffect: "draft" } });
+    assert.equal(narrowed.accepted, true);
+    assert.equal(narrowed.view.scope.maxEffect, "draft");
+    const widened = await port.command({ type: "revise", taskId: task.taskId, commandId: "scope-reexpand", pairingId: "pair-scope", text: "再次发送", scope: { maxEffect: "commit" } });
+    assert.equal(widened.accepted, false);
+    assert.match(widened.reason ?? "", /cannot expand task operation scope/u);
+  } finally {
+    port.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("system write cap rejects an explicit commit task before persistence", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "lightspeaker-task-scope-system-cap-"));
+  const port = createTaskPort({ config: { dataDir: directory, allowCommit: false } });
+  try {
+    await assert.rejects(() => port.create({ text: "提交测试", pairingId: "pair-scope", scope: { maxEffect: "commit" } }), /TASK_SCOPE_EXCEEDS_SYSTEM_LIMIT/u);
   } finally {
     port.close();
     rmSync(directory, { recursive: true, force: true });

@@ -1,6 +1,6 @@
 import type { Clock } from "../shared/clock.js";
 import type { PublicConfirmation } from "../review/contracts.js";
-import type { TaskApprovalCard } from "../task/types.js";
+import type { TaskApprovalCard, TaskScope, TaskScopeInput } from "../task/types.js";
 
 /**
  * The Host owns composition only.  These ports intentionally describe one
@@ -12,7 +12,7 @@ export type HostCommand =
   | { type: "pause"; taskId: string; commandId: string; pairingId?: string }
   | { type: "resume"; taskId: string; commandId: string; pairingId?: string; controlGeneration?: number }
   | { type: "cancel"; taskId: string; commandId: string; pairingId?: string }
-  | { type: "revise"; taskId: string; commandId: string; text: string; pairingId?: string }
+  | { type: "revise"; taskId: string; commandId: string; text: string; pairingId?: string; scope?: TaskScopeInput }
   | { type: "approve"; taskId: string; commandId: string; approvalId: string; pairingId?: string; decisionChannel?: "button" | "voice" | "text"; readback?: DecisionReadback }
   | { type: "reject"; taskId: string; commandId: string; approvalId: string; pairingId?: string; decisionChannel?: "button" | "voice" | "text"; readback?: DecisionReadback }
   | { type: "replay"; taskId: string; commandId: string; approvalId: string; pairingId?: string };
@@ -22,11 +22,14 @@ export interface DecisionReadback {
   readonly completed: boolean;
   readonly voiceEligible?: boolean;
 }
+
 export interface TaskView {
   taskId: string;
   status: string;
   revision: number;
   controlGeneration: number;
+  /** Supplied by Task state, never inferred from the model request. */
+  scope?: TaskScope;
   userRequest?: string;
   facts?: readonly { key: string; value: unknown; source?: string }[];
   pendingQuestion?: { questionId: string; question: string; revision: number; controlGeneration: number };
@@ -49,7 +52,7 @@ export interface TaskView {
 }
 
 export interface TaskPort {
-  create(input: { text: string; pairingId?: string }): Promise<TaskView>;
+  create(input: { text: string; pairingId?: string; scope?: TaskScopeInput }): Promise<TaskView>;
   view(taskId: string): Promise<TaskView | undefined>;
   command(command: HostCommand): Promise<{ accepted: boolean; view: TaskView; reason?: string }>;
   requestClarification?(taskId: string, question: string): Promise<TaskView>;

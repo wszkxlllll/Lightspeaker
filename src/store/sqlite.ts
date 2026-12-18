@@ -19,6 +19,7 @@ import {
   type TaskId,
 } from "../shared/ids.js";
 import { emptyTaskState, TaskTransitionError, reduceTask } from "../task/reducer.js";
+import { DEFAULT_TASK_SCOPE, normalizeTaskScope, taskEffectAllowed } from "../task/types.js";
 import type {
   ApprovalRecord,
   TaskCommand,
@@ -29,6 +30,8 @@ import type {
   OperationRecord,
   TaskApprovalCard,
   TaskResult,
+  TaskScope,
+  TaskScopeInput,
   WorkItem,
 } from "../task/types.js";
 
@@ -91,16 +94,16 @@ export class SqliteStore {
     }
   }
 
-  createTask(taskId: TaskId, originalRequest: string, at = this.clock.now()): AppendedEvent {
-    return this.createOwnedTask(taskId, originalRequest, asPairingId("local-host"), at);
+  createTask(taskId: TaskId, originalRequest: string, at = this.clock.now(), scope: TaskScopeInput = DEFAULT_TASK_SCOPE): AppendedEvent {
+    return this.createOwnedTask(taskId, originalRequest, asPairingId("local-host"), at, scope);
   }
 
-  createOwnedTask(taskId: TaskId, originalRequest: string, ownerPairingId: PairingId, at = this.clock.now()): AppendedEvent {
+  createOwnedTask(taskId: TaskId, originalRequest: string, ownerPairingId: PairingId, at = this.clock.now(), scope: TaskScopeInput = DEFAULT_TASK_SCOPE): AppendedEvent {
     return this.withTransaction(() => {
       if (this.readTaskRow(taskId)) throw new Error(`task ${taskId} already exists`);
       return this.appendEventTx(taskId, {
         type: "task.created",
-        payload: { originalRequest, ownerPairingId },
+        payload: { originalRequest, ownerPairingId, scope: normalizeTaskScope(scope) },
         occurredAt: at,
         eventId: asEventId(newId("evt")),
       });
@@ -114,6 +117,7 @@ export class SqliteStore {
     // Older snapshots did not carry an owner. Treat them as unbound rather
     // than silently assigning a new pairing and granting cross-device access.
     if (!state.ownerPairingId) state.ownerPairingId = asPairingId("unbound");
+    state.scope = normalizeTaskScope(state.scope);
     return state;
   }
 
@@ -239,6 +243,8 @@ export class SqliteStore {
     confirmation?: TaskApprovalCard;
     expiresAt?: number;
   }): AppendedEvent {
+    const state = this.requireTask(input.taskId);
+    if (!taskEffectAllowed(state.scope, "commit")) throw new TaskTransitionError("task scope does not permit a business write");
     return this.appendEvent(input.taskId, {
       type: "approval.issued",
       payload: input,
@@ -256,6 +262,8 @@ export class SqliteStore {
     controlGeneration: number;
     approvalId?: ApprovalId;
   }): AppendedEvent {
+    const state = this.requireTask(input.taskId);
+    if (!isNonWriteOperation(input.kind) && !taskEffectAllowed(state.scope, "commit")) throw new TaskTransitionError("task scope does not permit a business write");
     return this.appendEvent(input.taskId, {
       type: "operation.created",
       payload: input,
@@ -277,6 +285,7 @@ export class SqliteStore {
   }): { accepted: boolean; reason?: string; state: TaskState; events: TaskEvent[] } {
     return this.withTransaction(() => {
       const state = this.requireTask(input.taskId);
+      if (!taskEffectAllowed(state.scope, "commit")) return this.rejectedIntent(state, "task_scope_forbids_commit");
       const operation = state.operations[input.operationId];
       const approval = state.approvals[input.approvalId];
       if (!operation) return this.rejectedIntent(state, "unknown_operation");
@@ -395,6 +404,7 @@ export class SqliteStore {
         return { accepted: false, reason: "task_already_terminal", state, events: [] };
       }
       if (input.status === "completed") {
+        if (input.write && !taskEffectAllowed(state.scope, "commit")) return { accepted: false, reason: "task_scope_forbids_commit", state, events: [] };
         if (input.evidence === undefined) return { accepted: false, reason: "completion_evidence_required", state, events: [] };
         if (!input.write && !hasCurrentReadEvidence(state)) {
           return { accepted: false, reason: "verifiable_read_evidence_required", state, events: [] };
@@ -616,6 +626,7 @@ export class SqliteStore {
     if (row) {
       state = parseJson<TaskState>(row.snapshot_json);
       if (!state.ownerPairingId) state.ownerPairingId = asPairingId("unbound");
+      state.scope = normalizeTaskScope(state.scope);
     } else {
       if (input.type !== "task.created") throw new Error(`task ${taskId} does not exist`);
       state = emptyTaskState(
@@ -764,7 +775,7 @@ export class SqliteStore {
       case "accept_requirement":
         return {
           type: "task.requirement.accepted",
-          payload: { request: command.payload.request, revision: state.revision + 1 },
+          payload: { request: command.payload.request, revision: state.revision + 1, ...(command.payload.scope === undefined ? {} : { scope: command.payload.scope }) },
           occurredAt,
           eventId: asEventId(newId("evt")),
         };
@@ -857,6 +868,10 @@ export class SqliteStore {
 
 function parseJson<T = unknown>(value: unknown): T {
   return JSON.parse(String(value)) as T;
+}
+
+function isNonWriteOperation(kind: string): boolean {
+  return /^(?:read|draft|edit)(?:[.:_-]|$)/iu.test(kind.trim());
 }
 
 function hasCurrentReadEvidence(state: TaskState): boolean {

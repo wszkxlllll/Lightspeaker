@@ -7,6 +7,7 @@ import type {
   ReviewDecision,
   TaskView,
 } from "./contracts.js";
+import type { TaskScopeInput } from "../task/types.js";
 
 type Listener = (event: HostEvent) => void;
 
@@ -44,7 +45,7 @@ export class HostRuntime {
 
   private readonly eventLog: HostEvent[] = [];
 
-  async createTask(input: { text: string; pairingId?: string }): Promise<TaskView> {
+  async createTask(input: { text: string; pairingId?: string; scope?: TaskScopeInput }): Promise<TaskView> {
     this.ensureOpen();
     const view = await this.services.task.create(input);
     this.emit("task.created", view.taskId, { status: view.status, revision: view.revision });

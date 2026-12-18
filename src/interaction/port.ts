@@ -1,4 +1,4 @@
-import { InteractionController, type ApprovalConsequence, type ApprovalDifference, type ApprovalField, type InteractionCallbacks, type PendingQuestionView } from "./protocol.js";
+import { InteractionController, type ApprovalConsequence, type ApprovalDifference, type ApprovalField, type InteractionCallbacks, type PendingQuestionView, type TaskScopeSelection, type TaskScopeView } from "./protocol.js";
 import { PhoneApi, type SessionExpiryReason } from "../phone/api.js";
 import { UnavailableVoiceProvider, VoiceSessionManager, type VoiceProvider } from "../phone/audio.js";
 import { PairingService, type PairingSession } from "../phone/pairing.js";
@@ -8,6 +8,7 @@ interface PublicTaskView {
   readonly status?: string;
   readonly revision?: number;
   readonly controlGeneration?: number;
+  readonly scope?: TaskScopeView;
   readonly pendingQuestion?: PendingQuestionView;
   readonly pendingApproval?: {
     readonly approvalId: string;
@@ -21,6 +22,13 @@ interface PublicTaskView {
     readonly differences?: readonly ApprovalDifference[];
     readonly consequences?: readonly ApprovalConsequence[];
     readonly speech?: { readonly text: string; readonly segments?: readonly string[]; readonly complete?: boolean };
+    readonly completeness?: { readonly complete: boolean; readonly missing: readonly string[]; readonly uncertain: readonly string[] };
+    readonly confirmation?: {
+      readonly completeness?: { readonly complete: boolean; readonly missing: readonly string[]; readonly uncertain: readonly string[] };
+      readonly fields?: readonly ApprovalField[];
+      readonly differences?: readonly ApprovalDifference[];
+      readonly consequences?: readonly ApprovalConsequence[];
+    };
   };
   readonly lastResult?: unknown;
 }
@@ -40,9 +48,10 @@ export interface PhonePortContext {
   readonly config?: { readonly port?: number; readonly phoneOrigin?: string };
   readonly interactionCallbacks?: (taskId: string) => InteractionCallbacks | undefined;
   readonly createTask?: (session: PairingSession) => Promise<{ readonly taskId: string; readonly snapshot?: unknown }>;
-  readonly createTaskFromText?: (session: PairingSession, text: string) => Promise<{ readonly taskId: string }>;
+  readonly createTaskFromText?: (session: PairingSession, text: string, scope?: TaskScopeSelection) => Promise<{ readonly taskId: string }>;
   readonly voiceProvider?: VoiceProvider;
   readonly pairingService?: PairingService;
+  readonly getPublicBootstrap?: (session?: PairingSession) => Readonly<Record<string, unknown>>;
   readonly controlLeaseMs?: number;
   readonly onSessionConnected?: (session: PairingSession) => void;
   readonly onSessionExpired?: (session: PairingSession, reason: SessionExpiryReason) => void;
@@ -88,6 +97,7 @@ export function createInteractionPort(context: PhonePortContext = {}): Interacti
     pairing,
     voice,
     getInteraction: (session, taskId) => getController(session, taskId),
+    getPublicBootstrap: context.getPublicBootstrap,
     createTask: context.createTask,
     createTaskFromText: context.createTaskFromText,
     controlLeaseMs: context.controlLeaseMs,

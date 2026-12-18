@@ -39,6 +39,45 @@ export type TaskLifecycle =
   | "failed"
   | "cancelled";
 
+/**
+ * Durable ceiling for one task's requested operation.  This is narrower than
+ * the Host/system capability and is never inferred from natural-language
+ * task text.  A missing value in an old event/snapshot is read-only.
+ */
+export type TaskOperationEffect = "read" | "draft" | "commit";
+
+export interface TaskScope {
+  readonly maxEffect: TaskOperationEffect;
+  readonly allowedTargetKinds?: readonly string[];
+  /** Compatibility projection for Host/Review; maxEffect is authoritative. */
+  readonly allowCommit: boolean;
+  readonly explicit?: boolean;
+}
+
+export type TaskScopeInput = Partial<Pick<TaskScope, "maxEffect" | "allowCommit" | "explicit">> & Pick<TaskScope, "allowedTargetKinds">;
+
+export const DEFAULT_TASK_SCOPE: TaskScope = Object.freeze({ maxEffect: "read", allowCommit: false, explicit: true });
+
+export function normalizeTaskScope(value: unknown): TaskScope {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return DEFAULT_TASK_SCOPE;
+  const record = value as { maxEffect?: unknown; allowedTargetKinds?: unknown };
+  const maxEffect: TaskOperationEffect = record.maxEffect === "commit" || record.maxEffect === "draft" || record.maxEffect === "read" ? record.maxEffect : "read";
+  const allowedTargetKinds = Array.isArray(record.allowedTargetKinds)
+    ? [...new Set(record.allowedTargetKinds.filter((item): item is string => typeof item === "string" && item.trim().length > 0).map((item) => item.trim()))]
+    : undefined;
+  return {
+    maxEffect,
+    allowCommit: maxEffect === "commit",
+    explicit: true,
+    ...(allowedTargetKinds === undefined ? {} : { allowedTargetKinds }),
+  };
+}
+
+export function taskEffectAllowed(scope: TaskScope, effect: "read" | "draft" | "commit"): boolean {
+  const rank = { read: 0, draft: 1, commit: 2 } as const;
+  return rank[effect] <= rank[scope.maxEffect];
+}
+
 export type ApprovalStatus = "pending" | "approved" | "rejected" | "revoked";
 
 export type OperationLifecycle =
@@ -152,6 +191,7 @@ export interface TaskState {
   taskId: TaskId;
   /** Pairing/session that created the task; kept private to Host/Task. */
   ownerPairingId: PairingId;
+  scope: TaskScope;
   createdAt: number;
   updatedAt: number;
   sequence: number;
@@ -176,8 +216,8 @@ export interface TaskEventBase<TType extends string, TPayload> {
 }
 
 export type TaskEventInput =
-  | TaskEventBase<"task.created", { originalRequest: string; ownerPairingId?: PairingId }>
-  | TaskEventBase<"task.requirement.accepted", { request: string; revision: number }>
+  | TaskEventBase<"task.created", { originalRequest: string; ownerPairingId?: PairingId; scope?: TaskScope }>
+  | TaskEventBase<"task.requirement.accepted", { request: string; revision: number; scope?: TaskScope }>
   | TaskEventBase<
       "task.clarification.requested",
       { questionId: string; question: string; revision: number; controlGeneration: number }
@@ -299,7 +339,7 @@ export interface TaskCommandBase<TType extends string, TPayload> {
 export type TaskCommand =
   | TaskCommandBase<"pause", { reason: string }>
   | TaskCommandBase<"resume", { controlGeneration: number }>
-  | TaskCommandBase<"accept_requirement", { request: string }>
+  | TaskCommandBase<"accept_requirement", { request: string; scope?: TaskScope }>
   | TaskCommandBase<
       "decide_approval",
       {

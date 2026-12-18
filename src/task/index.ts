@@ -1,10 +1,10 @@
 import { join } from "node:path";
 import { newId, asApprovalId, asCommandId, asOperationId, asPairingId, asTaskId, stableOperationId } from "../shared/ids.js";
 import { SqliteStore } from "../store/sqlite.js";
-import type { TaskApprovalCard, TaskCommand, TaskResult, TaskState } from "./types.js";
+import { DEFAULT_TASK_SCOPE, normalizeTaskScope, taskEffectAllowed, type TaskApprovalCard, type TaskCommand, type TaskResult, type TaskScope, type TaskScopeInput, type TaskState } from "./types.js";
 
 type TaskPortContext = {
-  config?: { dataDir?: string };
+  config?: { dataDir?: string; allowCommit?: boolean };
 };
 
 type HostCommand = {
@@ -13,6 +13,7 @@ type HostCommand = {
   commandId: string;
   pairingId?: string;
   controlGeneration?: number;
+  scope?: TaskScopeInput;
   text?: string;
   approvalId?: string;
 };
@@ -39,6 +40,7 @@ type TaskView = {
     expiresAt?: number;
   };
   lastResult?: TaskResult;
+  scope: TaskScope;
 };
 
 /**
@@ -53,9 +55,10 @@ export function createTaskPort(context: TaskPortContext = {}) {
   store.recover();
 
   return {
-    async create(input: { text: string; pairingId?: string }): Promise<TaskView> {
+    async create(input: { text: string; pairingId?: string; scope?: TaskScopeInput }): Promise<TaskView> {
       const taskId = asTaskId(newId("task"));
-      store.createOwnedTask(taskId, input.text, asPairingId(input.pairingId ?? "local-host"));
+      const scope = requestedTaskScope(input.scope, context.config?.allowCommit === true);
+      store.createOwnedTask(taskId, input.text, asPairingId(input.pairingId ?? "local-host"), undefined, scope);
       return toView(store.getTaskState(taskId));
     },
 
@@ -109,6 +112,9 @@ export function createTaskPort(context: TaskPortContext = {}) {
       if (current.ownerPairingId !== command.pairingId) {
         return { accepted: false, reason: "TASK_OWNER_MISMATCH", view: forbiddenView(taskId) };
       }
+      if (command.scope !== undefined && command.scope.maxEffect === "commit" && context.config?.allowCommit !== true) {
+        return { accepted: false, reason: "TASK_SCOPE_EXCEEDS_SYSTEM_LIMIT", view: toView(current) };
+      }
       const taskCommand = toTaskCommand(command, current);
       const result = store.recordCommand(taskCommand);
       return { accepted: result.accepted, reason: result.reason, view: toView(result.state) };
@@ -133,6 +139,9 @@ export function createTaskPort(context: TaskPortContext = {}) {
       const record = objectRecord(intent);
       const effect = stringValue(record.effect);
       if (effect === "read" || effect === "draft") return { accepted: true };
+      const state = store.getTaskState(asTaskId(taskId));
+      if (!state) return { accepted: false, reason: "unknown_task" };
+      if (!taskEffectAllowed(state.scope, "commit")) return { accepted: false, reason: "task_scope_forbids_commit" };
       const operationId = stringValue(record.operationId);
       const approvalId = stringValue(record.approvalId);
       if (!operationId || !approvalId) return { accepted: false, reason: "protected_intent_requires_operation_and_approval" };
@@ -302,6 +311,7 @@ export function createTaskPort(context: TaskPortContext = {}) {
       const typedTaskId = asTaskId(taskId);
       const state = store.getTaskState(typedTaskId);
       if (!state) throw new Error(`unknown task ${taskId}`);
+      if (!taskEffectAllowed(state.scope, "commit")) throw new Error("TASK_SCOPE_FORBIDS_COMMIT");
       const approvalId = asApprovalId(approval.approvalId);
       const operationId = asOperationId(
         approval.operationId ?? stableOperationId(typedTaskId, `approval:${approval.approvalId}`),
@@ -382,7 +392,7 @@ function toTaskCommand(command: HostCommand, state: TaskState): TaskCommand {
     case "cancel":
       return { ...base, type: "terminate", payload: { reason: "user cancelled task" } };
     case "revise":
-      return { ...base, type: "accept_requirement", payload: { request: command.text ?? "" } };
+      return { ...base, type: "accept_requirement", payload: { request: command.text ?? "", ...(command.scope === undefined ? {} : { scope: normalizeTaskScope(command.scope) }) } };
     case "approve":
       return {
         ...base,
@@ -429,6 +439,7 @@ function toView(state: TaskState | undefined): TaskView {
     status: state.status === "completed" ? "succeeded" : state.status,
     revision: state.revision,
     controlGeneration: state.controlGeneration,
+    scope: structuredClone(state.scope),
     facts: state.facts.map((fact) => ({ key: fact.kind, value: fact.payload, source: fact.source })),
     ...(state.pendingQuestion === undefined ? {} : { pendingQuestion: structuredClone(state.pendingQuestion) }),
     ...(pending
@@ -458,7 +469,13 @@ function toView(state: TaskState | undefined): TaskView {
 }
 
 function forbiddenView(taskId: TaskState["taskId"]): TaskView {
-  return { taskId, status: "forbidden", revision: 0, controlGeneration: 0, facts: [] };
+  return { taskId, status: "forbidden", revision: 0, controlGeneration: 0, scope: DEFAULT_TASK_SCOPE, facts: [] };
+}
+
+function requestedTaskScope(value: TaskScopeInput | undefined, systemAllowsCommit: boolean): TaskScope {
+  const scope = normalizeTaskScope(value);
+  if (scope.maxEffect === "commit" && !systemAllowsCommit) throw new Error("TASK_SCOPE_EXCEEDS_SYSTEM_LIMIT");
+  return scope;
 }
 
 function summaryText(summary: unknown): string {

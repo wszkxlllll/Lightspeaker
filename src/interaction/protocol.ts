@@ -25,10 +25,14 @@ export type PlaybackState = "queued" | "started" | "ended" | "stopped" | "invali
 export type DecisionKind = "approve" | "reject" | "revise";
 
 export interface ApprovalField {
+  readonly key?: string;
   readonly label: string;
   readonly value: string;
   readonly changed?: boolean;
   readonly required?: boolean;
+  readonly redacted?: boolean;
+  readonly truncated?: boolean;
+  readonly segments?: readonly string[];
 }
 
 export interface ApprovalDifference {
@@ -39,6 +43,10 @@ export interface ApprovalDifference {
   readonly after?: string;
   readonly beforeRedacted?: boolean;
   readonly afterRedacted?: boolean;
+  readonly beforeTruncated?: boolean;
+  readonly afterTruncated?: boolean;
+  readonly beforeSegments?: readonly string[];
+  readonly afterSegments?: readonly string[];
 }
 
 export interface ApprovalConsequence {
@@ -47,6 +55,9 @@ export interface ApprovalConsequence {
   readonly value: string;
   readonly status?: "confirmed" | "possible" | "unknown";
   readonly requiresSeparateDecision?: boolean;
+  readonly redacted?: boolean;
+  readonly truncated?: boolean;
+  readonly segments?: readonly string[];
 }
 
 export interface ApprovalView {
@@ -62,12 +73,35 @@ export interface ApprovalView {
   readonly consequences?: readonly ApprovalConsequence[];
   readonly speechSegments?: readonly string[];
   readonly speechComplete?: boolean;
+  /** Public confirmation completeness from Review/Task. */
+  readonly completeness?: {
+    readonly complete: boolean;
+    readonly missing: readonly string[];
+    readonly uncertain: readonly string[];
+  };
   readonly speakText: string;
   readonly expiresAt: number;
   /** Buttons are an explicit, accessible decision channel. */
   readonly buttonAvailable: boolean;
   /** Voice requires a completed playback bound to this approval. */
   readonly voiceAvailable: boolean;
+}
+
+export type TaskScopeMode = "read" | "draft" | "ask_before_commit";
+
+/** User-selected task ceiling. Host Task remains the source of persistence. */
+export interface TaskScopeSelection {
+  readonly mode: TaskScopeMode;
+  readonly allowCommit: boolean;
+  readonly explicit: true;
+}
+
+export interface TaskScopeView {
+  readonly mode?: TaskScopeMode;
+  readonly maxEffect?: "read" | "draft" | "commit";
+  readonly allowCommit: boolean;
+  readonly allowedTargetKinds?: readonly string[];
+  readonly explicit?: boolean;
 }
 
 export interface PlaybackView {
@@ -119,6 +153,7 @@ export interface PublicInteractionSnapshot {
   readonly playback?: PlaybackView;
   readonly transcript?: TranscriptView;
   readonly question?: PendingQuestionView;
+  readonly scope?: TaskScopeView;
   readonly result?: ResultView;
   readonly eventSequence: number;
 }
@@ -153,6 +188,7 @@ export interface InteractionCommand {
   readonly playbackId?: string;
   readonly utteranceId?: string;
   readonly text?: string;
+  readonly scope?: TaskScopeSelection;
 }
 
 export type InteractionEventType =
@@ -358,7 +394,15 @@ export class InteractionController {
       readonly differences?: readonly ApprovalDifference[];
       readonly consequences?: readonly ApprovalConsequence[];
       readonly speech?: { readonly text: string; readonly segments?: readonly string[]; readonly complete?: boolean };
+      readonly completeness?: { readonly complete: boolean; readonly missing: readonly string[]; readonly uncertain: readonly string[] };
+      readonly confirmation?: {
+        readonly completeness?: { readonly complete: boolean; readonly missing: readonly string[]; readonly uncertain: readonly string[] };
+        readonly fields?: readonly ApprovalField[];
+        readonly differences?: readonly ApprovalDifference[];
+        readonly consequences?: readonly ApprovalConsequence[];
+      };
     };
+    readonly scope?: TaskScopeView;
     readonly lastResult?: unknown;
   }): void {
     if (view.taskId !== this.taskId) throw new Error("task view belongs to another interaction task");
@@ -377,6 +421,7 @@ export class InteractionController {
       revision: this.revisionValue,
       controlGeneration: this.generationValue,
       status,
+      ...(view.scope === undefined ? {} : { scope: normalizeTaskScope(view.scope) }),
       ...(status === "waiting_user" && view.pendingQuestion?.question
         ? { question: { question: view.pendingQuestion.question, revision: this.revisionValue, controlGeneration: this.generationValue }, latestNotice: view.pendingQuestion.question }
         : status === "waiting_user" ? {} : { question: undefined }),
@@ -388,22 +433,27 @@ export class InteractionController {
       const pending = view.pendingApproval;
       const consequence = pending.summary || pending.consequences?.map((item) => `${item.label}：${item.value}`).join("；") || "请核对当前操作的对象和后果。";
       const speakText = pending.speech?.text || consequence;
+      const completeness = pending.completeness ?? pending.confirmation?.completeness;
+      const fields = pending.fields ?? pending.confirmation?.fields;
+      const differences = pending.differences ?? pending.confirmation?.differences;
+      const consequences = pending.consequences ?? pending.confirmation?.consequences;
       const accepted = this.presentApproval({
         approvalId: pending.approvalId,
         operationId: pending.operationId ?? `operation:${pending.approvalId}`,
         revision: this.revisionValue,
         title: pending.title ?? "请确认当前操作",
         consequence,
-        fields: pending.fields ?? [{ label: "操作", value: consequence, required: true }],
+        fields: fields ?? [{ label: "操作", value: consequence, required: true }],
         ...(pending.action === undefined ? {} : { action: pending.action }),
         ...(pending.target === undefined ? {} : { target: pending.target }),
-        ...(pending.differences === undefined ? {} : { differences: pending.differences }),
-        ...(pending.consequences === undefined ? {} : { consequences: pending.consequences }),
+        ...(differences === undefined ? {} : { differences }),
+        ...(consequences === undefined ? {} : { consequences }),
         ...(pending.speech?.segments === undefined ? {} : { speechSegments: pending.speech.segments }),
         ...(pending.speech?.complete === undefined ? {} : { speechComplete: pending.speech.complete }),
+        ...(completeness === undefined ? {} : { completeness }),
         speakText,
         expiresAt: pending.expiresAt ?? this.now() + 5 * 60_000,
-        buttonAvailable: true,
+        buttonAvailable: publicApprovalAllowsButton({ completeness, fields, differences, consequences }),
         voiceAvailable: false,
       });
       if (accepted && this.playbackValue === undefined) this.queuePlayback(speakText, pending.approvalId);
@@ -468,7 +518,10 @@ export class InteractionController {
     if (approval.revision !== this.revisionValue || approval.expiresAt <= this.now()) return false;
     if (!isSafeId(approval.approvalId) || !isSafeId(approval.operationId)) return false;
     if (this.approvalValue?.approvalId === approval.approvalId && this.approvalValue.revision === approval.revision) return true;
-    this.approvalValue = structuredClone(approval);
+    const normalizedApproval = publicApprovalAllowsButton(approval) || !approval.buttonAvailable
+      ? approval
+      : { ...approval, buttonAvailable: false, voiceAvailable: false };
+    this.approvalValue = structuredClone(normalizedApproval);
     this.playbackValue = undefined;
     this.transcriptValue = undefined;
     this.speechOnsetValue = undefined;
@@ -531,7 +584,7 @@ export class InteractionController {
       // A playback end callback is necessary but not sufficient. Review must
       // have supplied a complete public speech plan; legacy/summary-only cards
       // never become voice-eligible merely because a browser fired `ended`.
-      this.approvalValue = { ...this.approvalValue, voiceAvailable: this.approvalValue.speechComplete === true };
+      this.approvalValue = { ...this.approvalValue, voiceAvailable: this.approvalValue.buttonAvailable && this.approvalValue.speechComplete === true };
       this.snapshotValue = { ...this.snapshotValue, approval: this.approvalValue };
     }
     this.emit("playback.ended", { playbackId });
@@ -791,6 +844,7 @@ export class InteractionController {
     if (approval === undefined || approval.approvalId !== command.approvalId || approval.revision !== this.revisionValue) return this.rejected(command.commandId, "这张确认单已失效，请等待新的内容。", "approval_stale");
     if (!this.commandMatchesCurrent(command)) return this.rejected(command.commandId, "手机上的旧确认已失效，请刷新当前内容。", "approval_stale");
     if (approval.expiresAt <= this.now()) return this.expireApproval(command.commandId);
+    if (kind === "approve" && !approval.buttonAvailable) return this.rejected(command.commandId, "确认单有内容未完整显示，不能批准；请让 Host 补齐后再决定。", "approval_incomplete");
     if (source === "voice" && (!approval.voiceAvailable || !this.isEligibleVoiceDecision(command))) return this.rejected(command.commandId, "语音决定没有绑定到完整听取的当前确认单。", "voice_not_eligible");
     if (!this.callbacks.onDecision) return this.unknown(command.commandId, "Host 尚未接入审批入口，本次决定没有记录。" );
     try {
@@ -921,4 +975,24 @@ function normalizeStatus(value: string | undefined, fallback: InteractionStatus)
   if (value === "failed" || value === "error") return "error";
   if (value === "cancelled") return "cancelled";
   return fallback;
+}
+
+function normalizeTaskScope(value: TaskScopeView): TaskScopeView {
+  const maxEffect = value.maxEffect ?? (value.mode === "ask_before_commit" ? "commit" : value.mode ?? (value.allowCommit ? "commit" : "read"));
+  const mode = value.mode ?? (maxEffect === "commit" ? "ask_before_commit" : maxEffect);
+  return { ...value, maxEffect, mode, allowCommit: value.allowCommit === true && maxEffect === "commit" };
+}
+
+function publicApprovalAllowsButton(input: {
+  readonly completeness?: { readonly complete: boolean; readonly missing: readonly string[]; readonly uncertain: readonly string[] };
+  readonly fields?: readonly ApprovalField[];
+  readonly differences?: readonly ApprovalDifference[];
+  readonly consequences?: readonly ApprovalConsequence[];
+}): boolean {
+  const completeness = input.completeness;
+  if (completeness !== undefined && (!completeness.complete || completeness.missing.length > 0 || completeness.uncertain.length > 0)) return false;
+  if (input.fields?.some((field) => field.redacted === true || field.truncated === true)) return false;
+  if (input.differences?.some((difference) => difference.beforeRedacted === true || difference.afterRedacted === true || difference.beforeTruncated === true || difference.afterTruncated === true)) return false;
+  if (input.consequences?.some((consequence) => consequence.redacted === true || consequence.truncated === true)) return false;
+  return true;
 }

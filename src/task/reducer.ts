@@ -1,7 +1,7 @@
 import { asPairingId } from "../shared/ids.js";
 import type { OperationId, PairingId, TaskId } from "../shared/ids.js";
 import type { TaskEvent, TaskEventInput, TaskState } from "./types.js";
-import { TERMINAL_TASK_STATUSES } from "./types.js";
+import { DEFAULT_TASK_SCOPE, TERMINAL_TASK_STATUSES, normalizeTaskScope, taskEffectAllowed } from "./types.js";
 
 export class TaskTransitionError extends Error {
   constructor(message: string) {
@@ -20,6 +20,7 @@ export function emptyTaskState(
     schemaVersion: 1,
     taskId,
     ownerPairingId,
+    scope: DEFAULT_TASK_SCOPE,
     createdAt: at,
     updatedAt: at,
     sequence: 0,
@@ -55,6 +56,7 @@ export function reduceTask(state: TaskState, event: TaskEvent): TaskState {
         acceptedAt: event.occurredAt,
       };
       if (event.payload.ownerPairingId !== undefined) next.ownerPairingId = event.payload.ownerPairingId;
+      next.scope = normalizeTaskScope(event.payload.scope);
       break;
 
     case "task.requirement.accepted":
@@ -65,6 +67,13 @@ export function reduceTask(state: TaskState, event: TaskEvent): TaskState {
       next.revision = event.payload.revision;
       next.requirement.latest = event.payload.request;
       next.requirement.acceptedAt = event.occurredAt;
+      if (event.payload.scope !== undefined) {
+        const requestedScope = normalizeTaskScope(event.payload.scope);
+        if (!taskEffectAllowed(state.scope, requestedScope.maxEffect) || !targetKindsCanNarrow(state.scope.allowedTargetKinds, requestedScope.allowedTargetKinds)) {
+          throw new TaskTransitionError("requirement cannot expand task operation scope");
+        }
+        next.scope = requestedScope;
+      }
       next.status = "active";
       delete next.pendingQuestion;
       revokeStaleApprovals(next);
@@ -371,6 +380,13 @@ export function reduceTask(state: TaskState, event: TaskEvent): TaskState {
   }
 
   return next;
+}
+
+function targetKindsCanNarrow(current: readonly string[] | undefined, next: readonly string[] | undefined): boolean {
+  if (current === undefined) return true;
+  if (next === undefined) return false;
+  const allowed = new Set(current);
+  return next.every((kind) => allowed.has(kind));
 }
 
 export function applyTaskEvents(initial: TaskState, events: TaskEvent[]): TaskState {

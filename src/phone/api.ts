@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { InteractionController, INTERACTION_PROTOCOL, type InteractionCommand } from "../interaction/protocol.js";
+import { InteractionController, INTERACTION_PROTOCOL, type InteractionCommand, type TaskScopeSelection } from "../interaction/protocol.js";
 import { PairingError, PairingService, type PairingSession } from "./pairing.js";
 import { VoiceAdapterError, VoiceSessionManager } from "./audio.js";
 
@@ -27,8 +27,8 @@ export interface PhoneApiOptions {
   readonly interaction?: InteractionController;
   readonly getInteraction?: (session: PairingSession, taskId: string) => InteractionController | undefined;
   readonly getPublicBootstrap?: (session?: PairingSession) => Readonly<Record<string, unknown>>;
-  readonly createTask?: (session: PairingSession) => Promise<{ readonly taskId: string; readonly snapshot?: unknown }> | { readonly taskId: string; readonly snapshot?: unknown };
-  readonly createTaskFromText?: (session: PairingSession, text: string) => Promise<{ readonly taskId: string }> | { readonly taskId: string };
+  readonly createTask?: (session: PairingSession, scope?: TaskScopeSelection) => Promise<{ readonly taskId: string; readonly snapshot?: unknown }> | { readonly taskId: string; readonly snapshot?: unknown };
+  readonly createTaskFromText?: (session: PairingSession, text: string, scope?: TaskScopeSelection) => Promise<{ readonly taskId: string }> | { readonly taskId: string };
   /** Short control lease independent from the long-lived pairing session. */
   readonly controlLeaseMs?: number;
   readonly onSessionConnected?: (session: PairingSession) => void;
@@ -62,6 +62,7 @@ export class PhoneApi {
   private readonly leaseUntil = new Map<string, number>();
   private readonly leaseTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly commandTaskIds = new Map<string, string>();
+  private readonly reservedTaskScopes = new Map<string, TaskScopeSelection>();
   private readonly unsubscribePairingExpiry: () => void;
 
   public constructor(options: PhoneApiOptions) {
@@ -92,7 +93,10 @@ export class PhoneApi {
     return true;
   }
 
-  public releaseTask(taskId: string): void { this.taskOwners.delete(taskId); }
+  public releaseTask(taskId: string): void {
+    this.taskOwners.delete(taskId);
+    this.reservedTaskScopes.delete(taskId);
+  }
 
   public close(): void {
     for (const timer of this.leaseTimers.values()) clearTimeout(timer);
@@ -230,6 +234,8 @@ export class PhoneApi {
     const session = this.authorize(request);
     this.requireCsrf(request, session);
     const body = asRecord(request.body);
+    const requestedScope = parseTaskScope(body.scope);
+    if (body.scope !== undefined && requestedScope === undefined) return errorResponse(400, "TASK_SCOPE_INVALID", "权限上限无效，请从手机页面提供的三档范围中选择。" );
     const taskId = stringValue(body.taskId) ?? "default";
     const owner = this.taskOwners.get(taskId);
     if (owner !== undefined && owner !== session.deviceId) return errorResponse(403, "TASK_NOT_OWNED", "这项任务属于另一台已配对设备。");
@@ -239,7 +245,8 @@ export class PhoneApi {
     let controller = taskId.startsWith("pending-") ? undefined : this.controllerFor(session, taskId);
     const initialInput = stringValue(body.kind) === "text" || stringValue(body.kind) === "speech_final";
     if (!controller && this.createTaskFromText && initialInput && stringValue(body.text)) {
-      const created = await this.createTaskFromText(session, stringValue(body.text)!);
+      const scope = requestedScope ?? this.reservedTaskScopes.get(taskId) ?? defaultTaskScope();
+      const created = await this.createTaskFromText(session, stringValue(body.text)!, scope);
       if (created.taskId) {
         if (taskId.startsWith("pending-")) this.releaseTask(taskId);
         this.claimTask(created.taskId, session.deviceId);
@@ -252,7 +259,7 @@ export class PhoneApi {
     this.claimTask(activeTaskId, session.deviceId);
     // Never trust a client-supplied pairing id. The Host bridge uses this
     // authenticated device id for task ownership and audit attribution.
-    const command = { ...body, sessionId: session.sessionId, pairingId: session.deviceId, taskId: activeTaskId, protocol: body.protocol ?? INTERACTION_PROTOCOL } as unknown as InteractionCommand;
+    const command = { ...body, ...(requestedScope === undefined ? {} : { scope: requestedScope }), sessionId: session.sessionId, pairingId: session.deviceId, taskId: activeTaskId, protocol: body.protocol ?? INTERACTION_PROTOCOL } as unknown as InteractionCommand;
     this.commandTaskIds.set(`${session.sessionId}:${command.commandId}`, activeTaskId);
     if (this.commandTaskIds.size > 2_048) this.commandTaskIds.delete(this.commandTaskIds.keys().next().value!);
     const receipt = await controller.handle(command);
@@ -289,7 +296,12 @@ export class PhoneApi {
     const session = this.authorize(request);
     this.requireCsrf(request, session);
     if (!this.createTask) return errorResponse(503, "TASK_CREATE_UNAVAILABLE", "电脑端尚未提供新任务入口，请先在 Host 端开始下一项任务。");
-    return response(201, await this.createTask(session));
+    const body = asRecord(request.body);
+    const scope = body.scope === undefined ? defaultTaskScope() : parseTaskScope(body.scope);
+    if (scope === undefined) return errorResponse(400, "TASK_SCOPE_INVALID", "权限上限无效，请从手机页面提供的三档范围中选择。" );
+    const created = await this.createTask(session, scope);
+    this.reservedTaskScopes.set(created.taskId, scope);
+    return response(201, created);
   }
 
   private async voiceRoute(request: PhoneApiRequest, url: URL, sessionId?: string, action?: string): Promise<PhoneApiResponse> {
@@ -392,6 +404,8 @@ function toErrorResponse(error: unknown): PhoneApiResponse {
     return errorResponse(status, error.code, pairingMessage(error.code));
   }
   if (error instanceof VoiceAdapterError) return errorResponse(error.status, error.code, error.message);
+  if (error instanceof Error && error.message === "TASK_SCOPE_EXCEEDS_SYSTEM_LIMIT") return errorResponse(403, "TASK_SCOPE_EXCEEDS_SYSTEM_LIMIT", "电脑当前系统上限不允许该任务申请提交；请改为只读或草稿范围。" );
+  if (error instanceof Error && error.message === "TASK_SCOPE_FORBIDS_COMMIT") return errorResponse(403, "TASK_SCOPE_FORBIDS_COMMIT", "当前任务范围不允许提交，批准按钮不能扩大任务权限。" );
   return errorResponse(500, "PHONE_API_ERROR", "手机端操作没有完成，请刷新状态后再试。");
 }
 
@@ -444,4 +458,18 @@ function publicPhoneSession(session: PairingSession): Readonly<Record<string, un
 
 function positiveLease(value: number | undefined, fallback: number): number {
   return value !== undefined && Number.isSafeInteger(value) && value >= 1_000 ? value : fallback;
+}
+
+function defaultTaskScope(): TaskScopeSelection {
+  return { mode: "read", allowCommit: false, explicit: true };
+}
+
+function parseTaskScope(value: unknown): TaskScopeSelection | undefined {
+  if (value === undefined) return undefined;
+  const record = asRecord(value);
+  const mode = record.mode;
+  if (mode !== "read" && mode !== "draft" && mode !== "ask_before_commit") return undefined;
+  const allowCommit = mode === "ask_before_commit";
+  if (record.allowCommit !== undefined && record.allowCommit !== allowCommit) return undefined;
+  return { mode, allowCommit, explicit: true };
 }

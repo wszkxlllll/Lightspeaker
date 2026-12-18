@@ -41,8 +41,10 @@ interface PermitState {
 
 interface SafePublicValue {
   readonly value: string;
+  readonly segments: readonly string[];
   readonly redacted: boolean;
   readonly truncated: boolean;
+  readonly segmented: boolean;
 }
 
 const PUBLIC_VALUE_LIMIT = 320;
@@ -97,13 +99,25 @@ function labelOf(field: ObservedField): string {
 
 function safePublicValue(field: ObservedField): SafePublicValue {
   const key = `${field.key} ${field.label ?? ""}`;
-  if (SENSITIVE_KEY.test(key)) return { value: "[private value]", redacted: true, truncated: false };
-  if (field.visibility === "private" && field.publicValue === undefined) return { value: "[private value]", redacted: true, truncated: false };
-  const source = field.publicValue ?? displayValue(field.value);
+  if (SENSITIVE_KEY.test(key) || field.publicValueRedacted === true) return { value: "[private value]", segments: ["[private value]"], redacted: true, truncated: false, segmented: false };
+  if (field.visibility === "private" && field.publicValue === undefined) return { value: "[private value]", segments: ["[private value]"], redacted: true, truncated: false, segmented: false };
+  // Browser adapters may provide a short public preview while retaining the
+  // complete private value. Recover the full value here before presentation;
+  // a preview alone is never treated as a complete confirmation.
+  const source = field.publicValueTruncated === true && typeof field.value === "string"
+    ? field.value
+    : field.publicValue ?? displayValue(field.value);
   const sanitized = source.replace(SENSITIVE_VALUE, "$1[已隐藏]");
   const redacted = sanitized !== source;
-  if (sanitized.length > PUBLIC_VALUE_LIMIT) return { value: `${sanitized.slice(0, PUBLIC_VALUE_LIMIT - 1)}…`, redacted, truncated: true };
-  return { value: sanitized, redacted, truncated: false };
+  if (redacted) return { value: "[private value]", segments: ["[private value]"], redacted: true, truncated: false, segmented: false };
+  const characters = Array.from(sanitized);
+  const segments: string[] = [];
+  for (let index = 0; index < characters.length; index += PUBLIC_VALUE_LIMIT) segments.push(characters.slice(index, index + PUBLIC_VALUE_LIMIT).join(""));
+  const normalizedSegments = segments.length > 0 ? segments : [""];
+  // `publicValueTruncated` is safe only when the adapter retained the full
+  // value. If it did not, the preview is explicitly incomplete.
+  const truncated = field.publicValueTruncated === true && typeof field.value !== "string";
+  return { value: sanitized, segments: normalizedSegments, redacted: false, truncated, segmented: normalizedSegments.length > 1 };
 }
 
 function displayValue(value: unknown): string {
@@ -230,6 +244,28 @@ function missingRequiredFields(evidence: SurfaceEvidence): readonly string[] {
   ])];
 }
 
+function publicPresentationIssues(evidence: SurfaceEvidence): readonly string[] {
+  const issues = evidence.fields
+    .filter((field) => {
+      const value = safePublicValue(field);
+      return value.redacted || value.truncated;
+    })
+    .map((field) => field.key);
+  for (const consequence of evidence.facts.consequences) {
+    const field: ObservedField = {
+      key: consequence.key ?? consequence.label,
+      label: consequence.label,
+      ...(consequence.value === undefined ? {} : { value: consequence.value }),
+      ...(consequence.publicValue === undefined ? {} : { publicValue: consequence.publicValue }),
+      visibility: "public",
+      source: consequence.source,
+    };
+    const value = safePublicValue(field);
+    if (value.redacted || value.truncated) issues.push(`consequence:${consequence.key ?? consequence.label}`);
+  }
+  return [...new Set(issues)];
+}
+
 function effectiveEffect(modelEffect: EffectClass, actual: EffectClass): EffectClass {
   if (actual === "unknown") return "unknown";
   // An explicit structural observation is enough to classify an operation;
@@ -264,11 +300,13 @@ function publicDifferences(before: SurfaceEvidence | undefined, after: SurfaceEv
         before: oldValue.value,
         ...(oldValue.redacted ? { beforeRedacted: true } : {}),
         ...(oldValue.truncated ? { beforeTruncated: true } : {}),
+        ...(oldValue.segmented ? { beforeSegments: oldValue.segments } : {}),
       }),
       ...(newValue === undefined ? {} : {
         after: newValue.value,
         ...(newValue.redacted ? { afterRedacted: true } : {}),
         ...(newValue.truncated ? { afterTruncated: true } : {}),
+        ...(newValue.segmented ? { afterSegments: newValue.segments } : {}),
       }),
     };
   });
@@ -293,6 +331,7 @@ function publicConsequences(evidence: SurfaceEvidence): readonly PublicConsequen
       requiresSeparateDecision: consequence.requiresSeparateDecision === true,
       ...(value.redacted ? { redacted: true } : {}),
       ...(value.truncated ? { truncated: true } : {}),
+      ...(value.segmented ? { segments: value.segments } : {}),
     };
   });
 }
@@ -338,7 +377,13 @@ function confirmationSpeech(
 ): { readonly text: string; readonly segments: readonly string[]; readonly complete: boolean } {
   const fieldSegments = fields.length === 0
     ? ["逐项字段：无。"]
-    : fields.map((field) => `${field.label}：${field.value}${field.redacted ? "（已脱敏，未朗读真实内容）" : field.truncated ? "（内容过长，未完整朗读）" : ""}。`);
+    : fields.flatMap((field) => {
+      const values = field.segments?.length ? field.segments : [field.value];
+      return values.map((value, index) => {
+        const part = values.length > 1 ? `（第${index + 1}段，共${values.length}段）` : "";
+        return `${field.label}${part}：${value}${field.redacted ? "（已脱敏，未朗读真实内容）" : field.truncated ? "（内容过长，未完整朗读）" : ""}。`;
+      });
+    });
   const changed = differences.filter((item) => item.kind !== "unchanged");
   const differenceSegments = changed.length === 0 ? ["变化：无。"] : changed.map(differenceSpeech);
   const consequenceSegments = consequences.length === 0
@@ -395,6 +440,7 @@ function makeConfirmation(input: ReviewInput, binding: PrivateBinding): PublicCo
       ...(input.previousEvidence === undefined ? {} : { changed: differences.some((item) => item.key === field.key && item.kind === "changed") }),
       ...(value.redacted ? { redacted: true } : {}),
       ...(value.truncated ? { truncated: true } : {}),
+      ...(value.segmented ? { segments: value.segments } : {}),
     };
   });
   const consequences = publicConsequences(input.evidence);
@@ -451,6 +497,10 @@ export class ReviewEngine {
 
     const actual = observedEffect(input.evidence);
     const effect = effectiveEffect(proposal.modelEffect, actual);
+    const maxEffect = input.scope.maxEffect ?? (input.scope.allowCommit ? "commit" : "draft");
+    if (effectRank[effect] > effectRank[maxEffect]) {
+      return blockedOutcome(input, effect, [reason("out_of_scope", "The current task scope does not permit this operation effect.")]);
+    }
     if (input.scope.allowedTargetKinds !== undefined && !input.scope.allowedTargetKinds.includes(input.evidence.target.kind)) {
       return blockedOutcome(input, effect, [reason("out_of_scope", "The target kind is outside the current user scope.")]);
     }
@@ -461,6 +511,9 @@ export class ReviewEngine {
     if (effect === "commit" && (input.evidence.target.proof === "unknown" || input.evidence.target.identity === undefined || input.evidence.target.identity.length === 0)) reasons.push(reason("target_unproven", "The business target is not uniquely proven by a stable record, account-record pair, or form instance."));
     for (const field of missingRequiredFields(input.evidence)) reasons.push(reason("missing_required_field", "A required field is missing from the current evidence.", field));
     for (const field of input.evidence.completeness.uncertain) reasons.push(reason("uncertain_field", "A required field is present but its value or effect is uncertain.", field));
+    if (effect === "commit") {
+      for (const field of publicPresentationIssues(input.evidence)) reasons.push(reason("uncertain_field", "A business value cannot be safely presented in full for confirmation.", field));
+    }
     for (const consequence of input.evidence.facts.consequences) {
       if (consequence.status !== "confirmed") reasons.push(reason("uncertain_field", "A business consequence is present but not confirmed by the current evidence.", consequence.key ?? consequence.label));
     }
@@ -529,6 +582,11 @@ export class ReviewEngine {
     if (evidenceFingerprint(currentEvidence) !== state.binding.fingerprint) {
       state.revoked = true;
       return { status: "blocked", operationId: permit.operationId, reasons: [reason("binding_changed", "The account, target, fields, options, or effect changed after approval.")] };
+    }
+    const presentationIssues = publicPresentationIssues(currentEvidence);
+    if (presentationIssues.length > 0) {
+      state.revoked = true;
+      return { status: "blocked", operationId: permit.operationId, reasons: presentationIssues.map((field) => reason("uncertain_field", "A business value cannot be safely presented in full for confirmation.", field)) };
     }
     const actual = observedEffect(currentEvidence);
     if (actual !== "commit" || !hasCommitProof(currentEvidence) || !currentEvidence.source.direct || !currentEvidence.source.authoritative || missingRequiredFields(currentEvidence).length > 0 || currentEvidence.completeness.uncertain.length > 0 || currentEvidence.target.proof === "unknown" || currentEvidence.target.identity === undefined || currentEvidence.target.identity.length === 0) {

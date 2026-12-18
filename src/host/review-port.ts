@@ -3,6 +3,7 @@ import type { ActionProposal, ApprovalPermit, DecisionOutcome, ReviewInput, Surf
 import { newId, stableDigest } from "../shared/ids.js";
 import type { HostConfig } from "./config.js";
 import type { AgentProposal, DecisionReadback, ReviewDecision, ReviewPort, ReviewContext, TaskView } from "./contracts.js";
+import type { TaskScope } from "../task/types.js";
 import type { HostBrowserFacade } from "./browser-port.js";
 
 export class BrowserReviewPort implements ReviewPort {
@@ -22,9 +23,15 @@ export class BrowserReviewPort implements ReviewPort {
     const operationId = operationIdOf(context.task, step);
     this.syncTask(context.task.taskId, context.task.revision, context.task.controlGeneration);
     if (step.action === "navigate" && step.effect === "read") return { kind: "allow", permit: undefined };
+    const scope = effectiveTaskScope(context.task, this.config);
     const reviewKey = keyFor(context.task.taskId, context.task.revision, context.task.controlGeneration, operationId);
     const accepted = this.permits.get(reviewKey);
     if (accepted !== undefined) {
+      if (effectOf(step) === "commit" && !scope.allowCommit) {
+        this.permits.delete(reviewKey);
+        this.engine.revoke(accepted.permit);
+        return { kind: "stop", reason: "TASK_WRITE_SCOPE_NOT_CURRENT" };
+      }
       // The approval callback only records a decision. Execution owns the
       // final gate; it will call authorize() after its own live re-read.
       if (accepted.stepFingerprint !== stableDigest(step)) {
@@ -55,7 +62,7 @@ export class BrowserReviewPort implements ReviewPort {
       revision: context.task.revision,
       proposal,
       evidence,
-      scope: { allowCommit: this.config.allowCommit },
+      scope,
       ...(this.evidenceHistory.has(historyKey(context.task.taskId, operationId))
         ? { previousEvidence: this.evidenceHistory.get(historyKey(context.task.taskId, operationId)) }
         : {}),
@@ -82,6 +89,7 @@ export class BrowserReviewPort implements ReviewPort {
   public async decide(input: { task: TaskView; approvalId: string; decision: "approve" | "reject"; channel?: "button" | "voice" | "text"; readback?: DecisionReadback }): Promise<{ accepted: boolean; permit?: unknown; reason?: string }> {
     const pending = this.pending.get(input.approvalId);
     if (!pending || pending.taskId !== input.task.taskId || pending.revision !== input.task.revision || pending.controlGeneration !== input.task.controlGeneration) return { accepted: false, reason: "APPROVAL_NOT_CURRENT" };
+    if (!effectiveTaskScope(input.task, this.config).allowCommit) return { accepted: false, reason: "TASK_WRITE_SCOPE_NOT_CURRENT" };
     if (input.channel === undefined || input.readback === undefined) return { accepted: false, reason: "DECISION_READBACK_REQUIRED" };
     const result: DecisionOutcome = this.engine.decide({
       taskId: input.task.taskId,
@@ -122,6 +130,12 @@ export class BrowserReviewPort implements ReviewPort {
     const reviewKey = keyFor(input.task.taskId, input.task.revision, input.task.controlGeneration, operationId);
     const accepted = this.permits.get(reviewKey);
     if (accepted === undefined || accepted.permit !== input.permit) return { authorized: false, reason: "APPROVAL_NOT_CURRENT" };
+    const scope = effectiveTaskScope(input.task, this.config);
+    if (!scope.allowCommit || (scope.allowedTargetKinds !== undefined && !scope.allowedTargetKinds.includes((input.evidence as SurfaceEvidence).target.kind))) {
+      this.permits.delete(reviewKey);
+      this.engine.revoke(accepted.permit);
+      return { authorized: false, reason: "TASK_WRITE_SCOPE_NOT_CURRENT" };
+    }
     if (accepted.stepFingerprint !== stableDigest(step)) {
       this.permits.delete(reviewKey);
       this.engine.revoke(accepted.permit);
@@ -185,6 +199,17 @@ function firstStep(proposal: Extract<AgentProposal, { kind: "act" }>): RawStep {
 
 function operationIdOf(task: TaskView, step: RawStep): string {
   return typeof step.operationId === "string" && step.operationId ? step.operationId : `${task.taskId}:${String(step.id ?? "step")}`;
+}
+
+function effectiveTaskScope(task: TaskView, config: HostConfig): { readonly allowCommit: boolean; readonly maxEffect: "read" | "draft" | "commit"; readonly allowedTargetKinds?: readonly string[] } {
+  const taskScope: TaskScope | undefined = task.scope;
+  const hasExplicitScope = taskScope !== undefined && taskScope.explicit !== false;
+  const maxEffect = taskScope?.maxEffect ?? (taskScope?.allowCommit === true ? "commit" : "read");
+  return {
+    allowCommit: config.allowCommit && hasExplicitScope && (taskScope?.allowCommit === true || maxEffect === "commit") && maxEffect === "commit",
+    maxEffect,
+    ...(taskScope?.allowedTargetKinds === undefined ? {} : { allowedTargetKinds: [...taskScope.allowedTargetKinds] }),
+  };
 }
 
 function effectOf(step: RawStep): "read" | "draft" | "commit" | "unknown" {

@@ -9,11 +9,13 @@ function task(taskId: string): TaskView {
 
 test("phone bridge exposes the formal page, pairing, and first text task through one Host path", async () => {
   let createdText = "";
+  let createdScope: unknown;
   const commands: Array<{ type: string; taskId: string }> = [];
   const views = new Map<string, TaskView>();
   const fakeTask = {
-    async create(input: { text: string }) {
+    async create(input: { text: string; scope?: unknown }) {
       createdText = input.text;
+      createdScope = input.scope;
       const view = task("task-phone-1");
       view.userRequest = input.text;
       views.set(view.taskId, view);
@@ -36,7 +38,7 @@ test("phone bridge exposes the formal page, pairing, and first text task through
     verifier: { async verify() { return { status: "unconfirmed" as const }; } },
   } as unknown as HostServices;
   const runtime = {
-    async createTask(input: { text: string; pairingId?: string }) {
+    async createTask(input: { text: string; pairingId?: string; scope?: unknown }) {
       const view = await fakeTask.create(input);
       await services.interaction?.publish(view);
       return view;
@@ -60,7 +62,9 @@ test("phone bridge exposes the formal page, pairing, and first text task through
   const status = await bridge.phoneApi.handle({ method: "GET", path: `/api/pairing/requests/${requestId}?token=${encodeURIComponent(token)}` });
   const session = (status.body as { session: { sessionToken: string; csrfToken: string; deviceId: string } }).session;
   const auth = { authorization: `Bearer ${session.sessionToken}`, "x-csrf-token": session.csrfToken };
-  const reservation = await bridge.phoneApi.handle({ method: "POST", path: "/api/phone/tasks/new", headers: auth, body: {} });
+  const invalidScope = await bridge.phoneApi.handle({ method: "POST", path: "/api/phone/tasks/new", headers: auth, body: { scope: { mode: "read", allowCommit: true } } });
+  assert.equal(invalidScope.status, 400);
+  const reservation = await bridge.phoneApi.handle({ method: "POST", path: "/api/phone/tasks/new", headers: auth, body: { scope: { mode: "draft", allowCommit: false } } });
   assert.equal(reservation.status, 201);
   const reservedTaskId = (reservation.body as { taskId: string }).taskId;
   // Simulate a reconnect/projection race that created a phone-side placeholder;
@@ -75,6 +79,7 @@ test("phone bridge exposes the formal page, pairing, and first text task through
   assert.equal(command.status, 200);
   assert.notEqual((command.body as { receipt: { status: string } }).receipt.status, "outcome_unknown");
   assert.equal(createdText, "查一下东馆安排");
+  assert.deepEqual(createdScope, { maxEffect: "draft", allowCommit: false, explicit: true });
   const urgentStop = await bridge.phoneApi.handle({
     method: "POST",
     path: "/api/phone/commands",

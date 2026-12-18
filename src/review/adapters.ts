@@ -13,6 +13,8 @@ export interface AdapterFieldInput {
   readonly label?: string;
   readonly value?: ReviewValue;
   readonly publicValue?: string;
+  readonly publicValueTruncated?: boolean;
+  readonly publicValueRedacted?: boolean;
   readonly visibility?: "public" | "private";
   readonly source?: EvidenceSource;
   readonly required?: boolean;
@@ -54,6 +56,8 @@ function normalizeFields(fields: readonly AdapterFieldInput[]): SurfaceEvidence[
       ...(field.label === undefined ? {} : { label: field.label }),
       ...(field.value === undefined ? {} : { value: field.value }),
       ...(field.publicValue === undefined ? {} : { publicValue: field.publicValue }),
+      ...(field.publicValueTruncated === undefined ? {} : { publicValueTruncated: field.publicValueTruncated }),
+      ...(field.publicValueRedacted === undefined ? {} : { publicValueRedacted: field.publicValueRedacted }),
       visibility: field.visibility ?? "private",
       source: field.source ?? "application",
       ...(field.required === undefined ? {} : { required: field.required }),

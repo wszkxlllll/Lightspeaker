@@ -45,6 +45,10 @@ export interface ObservedField {
   readonly value?: ReviewValue;
   /** A short, privacy-reviewed value used only in the public confirmation. */
   readonly publicValue?: string;
+  /** The adapter shortened publicValue but retained the full private value. */
+  readonly publicValueTruncated?: boolean;
+  /** The adapter deliberately replaced the public value for privacy. */
+  readonly publicValueRedacted?: boolean;
   readonly visibility: "public" | "private";
   readonly source: EvidenceSource;
   readonly required?: boolean;
@@ -142,6 +146,8 @@ export interface ActionProposal {
 
 export interface ReviewScope {
   readonly allowCommit: boolean;
+  /** Maximum effect permitted by the current durable task scope. */
+  readonly maxEffect?: EffectClass;
   readonly allowedTargetKinds?: readonly string[];
 }
 
@@ -163,6 +169,8 @@ export interface PublicField {
   readonly redacted?: boolean;
   /** The public representation is shortened and therefore cannot be a complete readback. */
   readonly truncated?: boolean;
+  /** Safe public text is split into these ordered segments when it is long. */
+  readonly segments?: readonly string[];
 }
 
 export interface PublicDifference {
@@ -175,6 +183,8 @@ export interface PublicDifference {
   readonly afterRedacted?: boolean;
   readonly beforeTruncated?: boolean;
   readonly afterTruncated?: boolean;
+  readonly beforeSegments?: readonly string[];
+  readonly afterSegments?: readonly string[];
 }
 
 export interface PublicConsequence {
@@ -185,6 +195,7 @@ export interface PublicConsequence {
   readonly requiresSeparateDecision: boolean;
   readonly redacted?: boolean;
   readonly truncated?: boolean;
+  readonly segments?: readonly string[];
 }
 
 export interface PublicConfirmation {
