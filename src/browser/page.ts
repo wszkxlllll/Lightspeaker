@@ -16,9 +16,11 @@ type RawObservation = {
   readonly url: string;
   readonly origin: string;
   readonly title: string;
+  readonly text: string;
   readonly readyState: string;
   readonly viewport: { readonly width: number; readonly height: number; readonly deviceScaleFactor: number; readonly zoom: number };
   readonly scroll: { readonly x: number; readonly y: number };
+  readonly domMutationVersion: number;
   readonly focused?: { readonly tag: string; readonly id?: string; readonly fieldName?: string; readonly value?: string };
   readonly modal?: { readonly type: string; readonly message?: string };
   readonly elements: BrowserElementSnapshot[];
@@ -205,7 +207,7 @@ function snapshotExpression(): string {
     const valueOf = (element) => { if (element instanceof HTMLInputElement) return element.type.toLowerCase() === "password" ? undefined : element.value; if (element instanceof HTMLTextAreaElement) return element.value; if (element instanceof HTMLSelectElement) return Array.from(element.selectedOptions).map((option) => option.textContent?.trim() ?? option.value).join(", "); if (element.isContentEditable) return element.textContent ?? ""; return undefined; };
     const editableOf = (element) => element.isContentEditable || element instanceof HTMLInputElement && !["button","submit","reset","checkbox","radio","file","hidden","password"].includes(element.type.toLowerCase()) || element instanceof HTMLTextAreaElement;
     const one = (element, index) => { const r = element.getBoundingClientRect(); const style = getComputedStyle(element); const visible = r.width > 0 && r.height > 0 && style.visibility !== "hidden" && style.display !== "none" && style.opacity !== "0"; const x = Math.min(Math.max(r.x + r.width/2,0),Math.max(innerWidth-1,0)); const y = Math.min(Math.max(r.y + r.height/2,0),Math.max(innerHeight-1,0)); const hit = document.elementFromPoint(x,y); const topmost = hit === element || hit instanceof Node && element.contains(hit); const role = roleOf(element); const name = nameOf(element); const fieldName = element.getAttribute("name") ?? undefined; const type = element instanceof HTMLInputElement ? element.type.toLowerCase() : element instanceof HTMLButtonElement ? element.type.toLowerCase() : element.tagName.toLowerCase(); const value = valueOf(element); const autoSaveSignals = ["data-autosave","data-auto-save","hx-post","formaction","oninput","onchange"].filter((name) => element.hasAttribute(name)); const fingerprint = JSON.stringify({tag:element.tagName.toLowerCase(),id:element.id||undefined,fieldName,type,role,name,form:element.closest("form")?.id||element.closest("form")?.getAttribute("name")||undefined}); return {index,tag:element.tagName.toLowerCase(),role,...(name?{name}:{}),...(element.id?{id:element.id}:{}),...(fieldName?{fieldName}:{}),...(type?{type}:{}),...(value===undefined?{}:{value}),...(element instanceof HTMLInputElement && ["checkbox","radio"].includes(type)?{checked:element.checked}:{}),...(element instanceof HTMLSelectElement?{selected:value??""}:{}),...(autoSaveSignals.length?{autoSaveSignals}:{}),disabled:element.disabled===true,editable:editableOf(element),rect:{x:r.x,y:r.y,width:r.width,height:r.height},visible,obstructed:visible&&!topmost,...(!topmost&&hit instanceof HTMLElement?{obstruction:{tag:hit.tagName.toLowerCase(),...(hit.id?{id:hit.id}:{}),...(hit.getAttribute("role")?{role:hit.getAttribute("role")}: {})}}:{}),fingerprint}; };
-    const elements = controls.map(one); const forms = Array.from(document.forms).map((form,index) => ({index,...(form.id?{id:form.id}:{}),...(form.getAttribute("name")?{name:form.getAttribute("name")}:{}),action:form.action,method:(form.method||"get").toLowerCase(),controls:Array.from(form.elements).map((element)=>controls.indexOf(element)).filter((item)=>item>=0)})); const active = document.activeElement; const focused = active instanceof HTMLElement ? (() => { const i = controls.indexOf(active); const item = i >= 0 ? elements[i] : undefined; return item === undefined ? {tag:active.tagName.toLowerCase(),...(active.id?{id:active.id}: {})} : {tag:item.tag,...(item.id?{id:item.id}:{}),...(item.fieldName?{fieldName:item.fieldName}:{}),...(item.value===undefined?{}:{value:item.value})}; })() : undefined; const viewport = {width:innerWidth,height:innerHeight,deviceScaleFactor:devicePixelRatio||1,zoom:visualViewport?.scale||1}; return {url:location.href,origin:location.origin,title:document.title,readyState:document.readyState,viewport,scroll:{x:scrollX,y:scrollY},...(focused?{focused}:{}),elements,forms,complete:document.readyState === "complete",pageFingerprint:JSON.stringify({url:location.href,title:document.title,readyState:document.readyState,viewport,scroll:{x:scrollX,y:scrollY},elements:elements.map((item)=>({fingerprint:item.fingerprint,value:item.value,checked:item.checked,selected:item.selected,rect:item.rect,visible:item.visible,obstructed:item.obstructed})),forms})};
+    const elements = controls.map(one); const forms = Array.from(document.forms).map((form,index) => ({index,...(form.id?{id:form.id}:{}),...(form.getAttribute("name")?{name:form.getAttribute("name")}:{}),action:form.action,method:(form.method||"get").toLowerCase(),controls:Array.from(form.elements).map((element)=>controls.indexOf(element)).filter((item)=>item>=0)})); const active = document.activeElement; const focused = active instanceof HTMLElement ? (() => { const i = controls.indexOf(active); const item = i >= 0 ? elements[i] : undefined; return item === undefined ? {tag:active.tagName.toLowerCase(),...(active.id?{id:active.id}: {})} : {tag:item.tag,...(item.id?{id:item.id}:{}),...(item.fieldName?{fieldName:item.fieldName}:{}),...(item.value===undefined?{}:{value:item.value})}; })() : undefined; const viewport = {width:innerWidth,height:innerHeight,deviceScaleFactor:devicePixelRatio||1,zoom:visualViewport?.scale||1}; const text = (document.body?.innerText || "").replace(/\\s+/gu, " ").trim().slice(0, 16000); return {url:location.href,origin:location.origin,title:document.title,text,readyState:document.readyState,viewport,scroll:{x:scrollX,y:scrollY},domMutationVersion:Number(window.__lightspeakerDomMutationVersion||0),...(focused?{focused}:{}),elements,forms,complete:document.readyState === "complete",pageFingerprint:JSON.stringify({url:location.href,title:document.title,readyState:document.readyState,viewport,scroll:{x:scrollX,y:scrollY},elements:elements.map((item)=>({fingerprint:item.fingerprint,value:item.value,checked:item.checked,selected:item.selected,rect:item.rect,visible:item.visible,obstructed:item.obstructed})),forms})};
   })()`;
 }
 
@@ -247,6 +249,7 @@ export interface BrowserPageOptions {
   readonly approvedOrigins: readonly string[];
   readonly cdp: CdpClient;
   readonly initialUrl?: string;
+  readonly allowSensitiveFields?: boolean;
 }
 
 export class BrowserPage implements BrowserBackend {
@@ -288,6 +291,7 @@ export class BrowserPage implements BrowserBackend {
     await this.options.cdp.command("DOM.enable", {}, signal);
     await this.options.cdp.command("Page.setLifecycleEventsEnabled", { enabled: true }, signal).catch(() => undefined);
     await this.options.cdp.command("Page.setDownloadBehavior", { behavior: "deny" }, signal).catch(() => undefined);
+    await this.options.cdp.evaluate(`(() => { if (!Number.isInteger(window.__lightspeakerDomMutationVersion)) { window.__lightspeakerDomMutationVersion = 0; new MutationObserver(() => { window.__lightspeakerDomMutationVersion += 1; }).observe(document, { subtree: true, childList: true, attributes: true }); } return window.__lightspeakerDomMutationVersion; })()`, signal).catch(() => undefined);
     await this.assertAuthorizedPage(signal);
   }
 
@@ -310,9 +314,11 @@ export class BrowserPage implements BrowserBackend {
       url: raw.url,
       origin: raw.origin,
       title: raw.title,
+      text: raw.text,
       readyState: raw.readyState,
       viewport: raw.viewport,
       scroll: raw.scroll,
+      domMutationVersion: raw.domMutationVersion,
       ...(raw.focused === undefined ? {} : { focused: raw.focused }),
       ...(this.modal === undefined ? {} : { modal: this.modal }),
       elements: raw.elements,
@@ -333,6 +339,7 @@ export class BrowserPage implements BrowserBackend {
       observationId: observation.observationId,
       pageId: this.pageId,
       pageGeneration: this.pageGeneration,
+      domMutationVersion: observation.domMutationVersion,
       url: observation.url,
       fingerprint: raw.element.fingerprint,
       element: raw.element,
@@ -374,8 +381,8 @@ export class BrowserPage implements BrowserBackend {
     this.assertTargetContext(target, before);
     const inspection = await this.inspect(target, signal);
     this.assertDispatchable(inspection, target);
-    if (!inspection.element.editable) throw fail("TARGET_NOT_EDITABLE", "browser target is not an editable field");
-    if (inspection.element.type === "password") throw fail("SENSITIVE_FIELD", "password fields are not accepted by the generic browser backend");
+    if (!inspection.element.editable && !(this.options.allowSensitiveFields === true && inspection.element.type === "password")) throw fail("TARGET_NOT_EDITABLE", "browser target is not an editable field");
+    if (inspection.element.type === "password" && this.options.allowSensitiveFields !== true) throw fail("SENSITIVE_FIELD", "password fields require an explicit isolated-login opt-in");
     await this.options.cdp.evaluate(focusExpression(target.locator), signal);
     if (this.pageGeneration !== inspection.pageGeneration) throw fail("TARGET_STALE", "page changed before text input");
     let dispatched = false;

@@ -25,6 +25,8 @@ export interface ManagedBrowserHostOptions {
   readonly startupTimeoutMs?: number;
   readonly commandTimeoutMs?: number;
   readonly environmentId?: string;
+  /** Explicitly opt in only for an isolated synthetic account/login flow. */
+  readonly allowSensitiveFields?: boolean;
 }
 
 export interface ManagedBrowserStatus {
@@ -210,7 +212,7 @@ export class ManagedBrowserHost {
     this.page?.close();
     this.page = undefined;
     if (this.browserCdp !== undefined) {
-      await this.browserCdp.command("Browser.close").catch(() => undefined);
+      await this.requestBrowserShutdown();
       this.browserCdp.close();
       this.browserCdp = undefined;
     }
@@ -267,7 +269,7 @@ export class ManagedBrowserHost {
     if (pageId === undefined || webSocketDebuggerUrl === undefined) throw new Error("browser page target did not expose a websocket endpoint");
     assertLoopbackWebSocket(webSocketDebuggerUrl);
     const pageCdp = await CdpClient.connect(webSocketDebuggerUrl, signal, { timeoutMs: this.options.commandTimeoutMs ?? 10_000 });
-    const page = new BrowserPage({ environmentId: this.environmentId, pageId, approvedOrigins, cdp: pageCdp, initialUrl: requestedUrl });
+    const page = new BrowserPage({ environmentId: this.environmentId, pageId, approvedOrigins, cdp: pageCdp, initialUrl: requestedUrl, allowSensitiveFields: this.options.allowSensitiveFields === true });
     this.page = page;
     await page.initialize(signal);
     if (requestedUrl !== "about:blank") {
@@ -296,6 +298,16 @@ export class ManagedBrowserHost {
         await rm(this.profileRoot, { recursive: true, force: true });
         if (!(await isFile(this.profileRoot))) return;
       } catch { /* retry while the owned Edge child releases its lock */ }
+      await delay(100);
+    }
+  }
+
+  private async requestBrowserShutdown(): Promise<void> {
+    if (this.browserCdp === undefined || this.endpoint === undefined) return;
+    for (let attempt = 0; attempt < 30; attempt += 1) {
+      const alive = await fetch(`http://127.0.0.1:${this.endpoint.port}/json/version`, { signal: AbortSignal.timeout(250) }).then((response) => response.ok).catch(() => false);
+      if (!alive) return;
+      await this.browserCdp.command("Browser.close").catch(() => undefined);
       await delay(100);
     }
   }

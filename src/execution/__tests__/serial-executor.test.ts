@@ -14,6 +14,7 @@ function observation(): BrowserObservation {
     readyState: "complete",
     viewport: { width: 800, height: 600, deviceScaleFactor: 1, zoom: 1 },
     scroll: { x: 0, y: 0 },
+    domMutationVersion: 0,
     elements: [],
     forms: [],
     fingerprint: "page",
@@ -36,6 +37,7 @@ class FakeBackend implements BrowserBackend {
       observationId: "environment:0:1",
       pageId: "page",
       pageGeneration: 0,
+      domMutationVersion: 0,
       url: "http://127.0.0.1/",
       fingerprint: "button",
       element: {

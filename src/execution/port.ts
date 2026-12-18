@@ -27,7 +27,7 @@ export interface ExecutionProposal {
   readonly action: unknown;
 }
 
-export interface ExecutionContext {
+export interface BrowserExecutionContext {
   readonly task: ExecutionTaskView;
   readonly proposal: ExecutionProposal;
   readonly permit?: unknown;
@@ -43,7 +43,7 @@ export interface ExecutionResult {
 
 export interface ExecutionPort {
   observe?(input: { readonly task: ExecutionTaskView; readonly proposal: { readonly kind: "observe"; readonly taskId: string; readonly revision: number; readonly generation: number; readonly request?: unknown }; readonly signal: AbortSignal }): Promise<ExecutionResult>;
-  execute(context: ExecutionContext): Promise<ExecutionResult>;
+  execute(context: BrowserExecutionContext): Promise<ExecutionResult>;
   stop(taskId: string, generation: number): Promise<{ readonly confirmed: boolean; readonly reason?: string }>;
   resume?(generation: number): void;
   health(): Promise<Record<string, unknown>>;
@@ -55,6 +55,7 @@ interface BrowserConfig {
   readonly browserOrigins?: readonly string[];
   readonly browserExecutablePath?: string;
   readonly browserProfileRoot?: string;
+  readonly allowSensitiveFields?: boolean;
 }
 
 interface FactoryContext {
@@ -105,13 +106,16 @@ export class BrowserExecutionPort implements ExecutionPort {
     if (session === undefined) return { status: "blocked", reason: "browser authorization requires an explicit browserUrl and browserOrigins" };
     try {
       const observation = await session.observe(input.signal);
-      return { status: "executed", observation, receipt: { kind: "browser-observation", observationId: observation.observationId, pageId: observation.pageId } };
+      const request = input.proposal.request && typeof input.proposal.request === "object" ? input.proposal.request as { readonly includeScreenshot?: unknown; readonly query?: unknown } : {};
+      const screenshot = request.includeScreenshot === true ? await session.page.screenshot(input.signal) : undefined;
+      const modelObservation = screenshot === undefined ? observation : { ...observation, screenshot: { mediaType: "image/png", dataBase64: Buffer.from(screenshot).toString("base64") } };
+      return { status: "executed", observation: modelObservation, receipt: { kind: "browser-observation", observationId: observation.observationId, pageId: observation.pageId, ...(typeof request.query === "string" ? { query: request.query } : {}), ...(screenshot === undefined ? {} : { screenshot: true }) } };
     } catch (error) {
       return { status: "failed", reason: safeError(error) };
     }
   }
 
-  public async execute(context: ExecutionContext): Promise<ExecutionResult> {
+  public async execute(context: BrowserExecutionContext): Promise<ExecutionResult> {
     if (this.closed) return { status: "blocked", reason: "execution port is closed" };
     this.taskGenerations.set(context.task.taskId, context.task.controlGeneration);
     const session = await this.ensureSession(context.signal);
@@ -132,14 +136,26 @@ export class BrowserExecutionPort implements ExecutionPort {
       taskId: context.task.taskId,
       revision: context.task.revision,
       controlGeneration: context.task.controlGeneration,
-      authorized: context.permit !== undefined || actions.every((item) => item.effect === "read" || item.effect === "draft"),
+      // The per-step final gate enforces approval for commit/unknown actions;
+      // keeping the batch context open lets preceding ordinary draft steps
+      // complete before the first protected step asks for confirmation.
+      authorized: true,
       sessionId: context.task.taskId,
     });
     const last = result.receipts.at(-1);
     if (result.status === "paused") return { status: "blocked", receipt: result, reason: "execution paused before the remaining steps" };
+    if (result.status === "stopped") return { status: "blocked", receipt: result, reason: "the page changed after an earlier step; remaining steps were not dispatched" };
     if (last?.status === "possibly-dispatched") return { status: "uncertain", receipt: result, reason: last.reason ?? "browser dispatch may have occurred" };
     if (last === undefined || last.status !== "performed") return { status: "blocked", receipt: result, reason: last?.reason ?? "browser action was blocked" };
     return { status: "executed", receipt: result };
+  }
+
+  /** Host-owned navigation helper; URL authorization is still enforced by BrowserPage. */
+  public async navigate(url: string, signal?: AbortSignal): Promise<unknown> {
+    if (this.closed) throw new Error("execution port is closed");
+    const session = await this.ensureSession(signal ?? new AbortController().signal);
+    if (session === undefined) throw new Error("browser authorization requires an explicit browserUrl and browserOrigins");
+    return session.navigate(url, signal);
   }
 
   public async stop(taskId: string, generation: number): Promise<{ confirmed: boolean; reason?: string }> {
@@ -163,7 +179,7 @@ export class BrowserExecutionPort implements ExecutionPort {
   public async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
-    this.executor?.pause("execution port closing");
+    this.executor?.shutdown();
     await this.session?.close();
     this.session = undefined;
     this.executor = undefined;
@@ -174,12 +190,13 @@ export class BrowserExecutionPort implements ExecutionPort {
     const url = this.config.browserUrl ?? process.env.LIGHTSPEAKER_BROWSER_URL;
     const envOrigins = process.env.LIGHTSPEAKER_BROWSER_ORIGINS?.split(",").map((item) => item.trim()).filter(Boolean);
     const origins = this.config.browserOrigins ?? envOrigins ?? (url === undefined ? undefined : [new URL(url).origin]);
-    if (url === undefined || origins === undefined || origins.length === 0) return undefined;
+    if (url === undefined || url === "about:blank" || origins === undefined || origins.length === 0) return undefined;
     this.session = await ManagedBrowserHost.start({
       url,
       approvedOrigins: origins,
       executablePath: this.config.browserExecutablePath ?? process.env.LIGHTSPEAKER_EDGE_PATH,
       profileRoot: this.config.browserProfileRoot,
+      allowSensitiveFields: this.config.allowSensitiveFields === true,
       visible: this.config.browserMode === "visible",
     }, signal);
     this.executor = new SerialExecutor(this.session.page, {
@@ -221,7 +238,7 @@ function isStep(value: unknown): value is ExecutionStep {
   return typeof step.id === "string" && typeof step.action === "string" && !!step.arguments && typeof step.arguments === "object" && typeof step.effect === "string" && !!step.target && typeof step.target === "object";
 }
 
-function toExecutionAction(step: ExecutionStep, context: ExecutionContext, permit: unknown): ExecutionAction | undefined {
+function toExecutionAction(step: ExecutionStep, context: BrowserExecutionContext, permit: unknown): ExecutionAction | undefined {
   const locator = toLocator(step.target);
   if (locator === undefined) return undefined;
   const target: BrowserTarget = { locator };
@@ -258,7 +275,7 @@ function stringArgument(args: Record<string, unknown>, key: string): string | un
   return typeof args[key] === "string" ? args[key] : undefined;
 }
 
-function toApproval(value: unknown, context: ExecutionContext): ExecutionApproval | undefined {
+function toApproval(value: unknown, context: BrowserExecutionContext): ExecutionApproval | undefined {
   if (!value || typeof value !== "object") return undefined;
   const permit = value as { readonly approvalId?: unknown; readonly permitId?: unknown; readonly revision?: unknown };
   if (typeof permit.approvalId !== "string" && typeof permit.permitId !== "string") return undefined;

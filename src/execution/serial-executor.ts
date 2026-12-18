@@ -96,6 +96,7 @@ type LaneEntry = {
 
 type LaneState = {
   tail: Promise<unknown>;
+  closed: boolean;
   readonly tasks: Map<string, TaskLane>;
   operations: Map<string, LaneEntry>;
   uncertainKeys: Set<string>;
@@ -116,6 +117,7 @@ function laneFor(environmentId: string): LaneState {
   if (current !== undefined) return current;
   const created: LaneState = {
     tail: Promise.resolve(),
+    closed: false,
     tasks: new Map(),
     operations: new Map(),
     uncertainKeys: new Set(),
@@ -233,6 +235,7 @@ export class SerialExecutor {
   }
 
   public async dispatch(action: ExecutionAction, context: ExecutionContext): Promise<ExecutionReceipt> {
+    if (this.lane.closed) return blockedReceipt(this.environmentId, context, action, "execution environment lease is closed");
     const task = taskLaneFor(this.lane, context.taskId, context.controlGeneration);
     const operationKey = scopedKey(context.taskId, action.operationId);
     const existing = this.lane.operations.get(operationKey);
@@ -260,7 +263,7 @@ export class SerialExecutor {
       let finalReceipt = receipt;
       try {
         const recorded = await this.hooks.onReceipt?.(receipt);
-        if (recorded?.accepted === false) finalReceipt = { ...receipt, status: "possibly-dispatched", dispatched: true, reason: "driver result could not be durably recorded" };
+        if (typeof recorded === "object" && recorded !== null && recorded.accepted === false) finalReceipt = { ...receipt, status: "possibly-dispatched", dispatched: true, reason: "driver result could not be durably recorded" };
       } catch {
         finalReceipt = { ...receipt, status: "possibly-dispatched", dispatched: true, reason: "driver result could not be durably recorded" };
       }
@@ -281,6 +284,13 @@ export class SerialExecutor {
       receipts.push(receipt);
       if (receipt.status !== "performed") return { status: task.paused ? "paused" : "blocked", receipts, stoppedAfter: action.operationId };
       if (task.paused || context.controlGeneration !== task.controlGeneration) return { status: "paused", receipts, stoppedAfter: action.operationId };
+      const beforeGeneration = receipt.inspection?.pageGeneration;
+      const afterObservation = receipt.browser?.after;
+      if (beforeGeneration !== undefined && afterObservation !== undefined) {
+        const afterGeneration = observationGeneration(afterObservation.observationId);
+        if (afterGeneration !== undefined && afterGeneration !== beforeGeneration) return { status: "stopped", receipts, stoppedAfter: action.operationId };
+        if (afterObservation.domMutationVersion !== undefined && receipt.inspection!.domMutationVersion !== undefined && afterObservation.domMutationVersion > receipt.inspection!.domMutationVersion) return { status: "stopped", receipts, stoppedAfter: action.operationId };
+      }
     }
     return { status: "completed", receipts };
   }
@@ -299,6 +309,12 @@ export class SerialExecutor {
   public clearLaneForTests(): void {
     for (const [taskId, task] of this.lane.tasks) if (task.current !== undefined) this.pauseTask(taskId, task.controlGeneration, "test cleanup");
     lanes.delete(this.environmentId);
+  }
+
+  public shutdown(): void {
+    if (this.lane.closed) return;
+    for (const [taskId, task] of this.lane.tasks) if (!task.paused) this.pauseTask(taskId, task.controlGeneration, "execution shutdown");
+    this.lane.closed = true;
   }
 
   private async runOne(action: ExecutionAction, context: ExecutionContext, task: TaskLane): Promise<ExecutionReceipt> {
@@ -357,6 +373,7 @@ export class SerialExecutor {
   private gate(action: ExecutionAction, context: ExecutionContext, task: TaskLane): string | undefined {
     if (!action.operationId.trim()) return "operation id is required";
     if (!(action.effect === "read" || action.effect === "draft" || action.effect === "commit" || action.effect === "unknown")) return "action effect is invalid";
+    if (this.lane.closed) return "execution environment lease is closed";
     if (task.paused) return "execution task lease is paused";
     if (context.authorized === false) return "current task authorization is not active";
     if (context.controlGeneration !== task.controlGeneration) return "execution control generation is stale";
@@ -368,6 +385,13 @@ export class SerialExecutor {
     }
     return undefined;
   }
+}
+
+function observationGeneration(observationId: string): number | undefined {
+  const parts = observationId.split(":");
+  if (parts.length < 2) return undefined;
+  const generation = Number(parts[1]);
+  return Number.isInteger(generation) ? generation : undefined;
 }
 
 function sameObservationGeneration(left: string, right: string): boolean {

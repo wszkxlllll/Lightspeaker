@@ -59,9 +59,13 @@ export interface BrowserObservation {
   readonly url: string;
   readonly origin: string;
   readonly title: string;
+  /** Bounded readable body text from the authorized page. */
+  readonly text?: string;
   readonly readyState: string;
   readonly viewport: { readonly width: number; readonly height: number; readonly deviceScaleFactor: number; readonly zoom: number };
   readonly scroll: { readonly x: number; readonly y: number };
+  /** Monotonic DOM structural mutation counter for one page generation. */
+  readonly domMutationVersion?: number;
   readonly focused?: { readonly tag: string; readonly id?: string; readonly fieldName?: string; readonly value?: string };
   readonly modal?: { readonly type: string; readonly message?: string };
   readonly elements: readonly BrowserElementSnapshot[];
@@ -75,6 +79,7 @@ export interface BrowserInspection {
   readonly observationId: string;
   readonly pageId: string;
   readonly pageGeneration: number;
+  readonly domMutationVersion?: number;
   readonly url: string;
   readonly fingerprint: string;
   readonly element: BrowserElementSnapshot;
