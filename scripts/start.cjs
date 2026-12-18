@@ -4,16 +4,17 @@ const { spawnSync, spawn } = require("node:child_process");
 
 const root = join(__dirname, "..");
 const runtime = process.env.npm_node_execpath || process.env.NODE || process.execPath;
+const runtimeEnv = { ...process.env, NODE_USE_ENV_PROXY: process.env.NODE_USE_ENV_PROXY ?? "1" };
 const compiler = join(root, "node_modules", "typescript", "bin", "tsc");
 if (!existsSync(compiler)) {
   console.error("Lightspeaker is not installed. Run npm install in this product directory first.");
   process.exit(1);
 }
 
-const build = spawnSync(runtime, [compiler, "-p", join(root, "tsconfig.json")], { stdio: "inherit" });
+const build = spawnSync(runtime, [compiler, "-p", join(root, "tsconfig.json")], { env: runtimeEnv, stdio: "inherit" });
 if (build.status !== 0) process.exit(build.status ?? 1);
 
-const check = spawnSync(runtime, [join(root, "scripts", "self-check.cjs")], { stdio: "inherit" });
+const check = spawnSync(runtime, [join(root, "scripts", "self-check.cjs")], { env: runtimeEnv, stdio: "inherit" });
 if (check.status !== 0) process.exit(check.status ?? 1);
 
 // Integration may provide the full Host entry. Until then, the core-only
@@ -35,7 +36,7 @@ const childArgs = entry.includes(`${sep}host${sep}`)
   : [entry, ...args];
 const child = spawn(runtime, childArgs, {
   cwd: root,
-  env: process.env,
+  env: runtimeEnv,
   stdio: "inherit",
 });
 child.on("exit", (code, signal) => {

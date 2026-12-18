@@ -3,7 +3,12 @@ const { join } = require("node:path");
 
 const root = join(__dirname, "..");
 const runtime = process.env.npm_node_execpath || process.env.NODE || process.execPath;
-const env = { ...process.env, npm_node_execpath: runtime, NODE: runtime };
+const env = {
+  ...process.env,
+  npm_node_execpath: runtime,
+  NODE: runtime,
+  NODE_USE_ENV_PROXY: process.env.NODE_USE_ENV_PROXY ?? "1",
+};
 
 function run(args) {
   const result = spawnSync(runtime, args, { cwd: root, env, stdio: "inherit" });

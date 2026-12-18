@@ -6,7 +6,8 @@ if (!script) {
   console.error("Usage: node scripts/with-runtime.cjs <script-or-entry> [...args]");
   process.exit(2);
 }
-const result = spawnSync(runtime, [script, ...args], { stdio: "inherit" });
+const env = { ...process.env, NODE_USE_ENV_PROXY: process.env.NODE_USE_ENV_PROXY ?? "1" };
+const result = spawnSync(runtime, [script, ...args], { env, stdio: "inherit" });
 if (result.error) {
   console.error(`[runtime] ${result.error.message}`);
   process.exit(1);

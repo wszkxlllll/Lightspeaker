@@ -1,0 +1,90 @@
+import type {
+  FinishProposal,
+  GuiBackendCapabilities,
+  GuiProposal,
+  JsonObject,
+  JsonValue,
+  ModelDecision,
+  ModelProvider,
+  ProviderInputItem,
+  ProviderResponse,
+} from "../provider/contracts.js";
+
+export interface AgentFact {
+  readonly key: string;
+  readonly value: JsonValue;
+  readonly source?: string;
+}
+/** Only facts explicitly cleared for model use belong in this snapshot. */
+export interface AgentObservation {
+  readonly id: string;
+  readonly summary: string;
+  readonly complete: boolean;
+  readonly fields?: JsonObject;
+  readonly image?: { readonly mediaType: string; readonly dataBase64: string; readonly width?: number; readonly height?: number };
+}
+
+export interface AgentTaskInput {
+  readonly taskId: string;
+  readonly revision: number;
+  readonly controlGeneration: number;
+  readonly userRequest: string;
+  readonly facts: readonly AgentFact[];
+  readonly observations: readonly AgentObservation[];
+  readonly capabilities: GuiBackendCapabilities;
+  readonly history?: readonly ProviderInputItem[];
+}
+
+export interface ProposalExecutionContext {
+  readonly taskId: string;
+  readonly revision: number;
+  readonly controlGeneration: number;
+  readonly requestId: string;
+  readonly signal: AbortSignal;
+}
+
+export interface ProposalExecutionResult {
+  /** Model-visible, already-redacted result. It is not an independent success claim. */
+  readonly output: JsonValue;
+  readonly progressed?: boolean;
+  readonly progressKey?: string;
+  readonly nextInput?: Partial<AgentTaskInput>;
+}
+
+export interface ProposalExecutor {
+  execute(proposal: GuiProposal, context: ProposalExecutionContext): Promise<ProposalExecutionResult>;
+}
+
+export type AgentLoopState = "idle" | "running" | "paused" | "waiting_user" | "reported" | "blocked" | "failed" | "cancelled";
+
+export interface AgentLoopOptions {
+  readonly provider: ModelProvider;
+  readonly executor: ProposalExecutor;
+  readonly onEvent?: (event: AgentEvent) => void;
+  /** Optional caller-owned budget. Undefined means no hidden turn limit. */
+  readonly maxTurns?: number;
+}
+
+export type AgentEvent =
+  | { readonly type: "started"; readonly taskId: string; readonly requestId: string }
+  | { readonly type: "model.requested"; readonly taskId: string; readonly requestId: string; readonly turn: number }
+  | { readonly type: "proposal.received"; readonly taskId: string; readonly requestId: string; readonly proposal: ModelDecision; readonly responseId?: string }
+  | { readonly type: "proposal.executed"; readonly taskId: string; readonly requestId: string; readonly proposal: GuiProposal; readonly output: JsonValue }
+  | { readonly type: "waiting_user"; readonly taskId: string; readonly question: string }
+  | { readonly type: "reported"; readonly taskId: string; readonly report: FinishProposal }
+  | { readonly type: "paused"; readonly taskId: string; readonly reason: string }
+  | { readonly type: "stale.response"; readonly taskId: string; readonly requestId: string }
+  | { readonly type: "error"; readonly taskId: string; readonly code: string; readonly message: string; readonly retryable: boolean }
+  | { readonly type: "blocked"; readonly taskId: string; readonly reason: string };
+
+export interface AgentRunResult {
+  readonly status: Exclude<AgentLoopState, "idle" | "running">;
+  readonly taskId: string;
+  readonly turns: number;
+  readonly proposal?: GuiProposal;
+  readonly report?: FinishProposal;
+  readonly question?: string;
+  readonly reason?: string;
+  readonly response?: ProviderResponse;
+}
+
