@@ -71,7 +71,7 @@ export function reduceTask(state: TaskState, event: TaskEvent): TaskState {
 
     case "task.paused":
       ensureNotTerminal(state);
-      if (event.payload.controlGeneration <= state.controlGeneration) {
+      if (event.payload.controlGeneration !== state.controlGeneration + 1) {
         throw new TaskTransitionError("pause must advance control generation");
       }
       next.controlGeneration = event.payload.controlGeneration;
@@ -82,9 +82,13 @@ export function reduceTask(state: TaskState, event: TaskEvent): TaskState {
 
     case "task.resumed":
       ensureNotTerminal(state);
-      if (event.payload.controlGeneration !== state.controlGeneration) {
-        throw new TaskTransitionError("resume must use the current control generation");
+      if (state.status !== "paused") {
+        throw new TaskTransitionError("task must be paused before it can resume");
       }
+      if (event.payload.controlGeneration !== state.controlGeneration + 1) {
+        throw new TaskTransitionError("resume must advance control generation");
+      }
+      next.controlGeneration = event.payload.controlGeneration;
       next.status = "active";
       break;
 
@@ -130,6 +134,7 @@ export function reduceTask(state: TaskState, event: TaskEvent): TaskState {
         revision: event.payload.revision,
         controlGeneration: event.payload.controlGeneration,
         summary: structuredClone(event.payload.summary),
+        ...(event.payload.confirmation === undefined ? {} : { confirmation: structuredClone(event.payload.confirmation) }),
         status: "pending",
         issuedAt: event.occurredAt,
         expiresAt: event.payload.expiresAt,
@@ -170,6 +175,9 @@ export function reduceTask(state: TaskState, event: TaskEvent): TaskState {
 
     case "operation.created":
       ensureNotTerminal(state);
+      if (event.payload.revision !== state.revision || event.payload.controlGeneration !== state.controlGeneration || state.status === "paused") {
+        throw new TaskTransitionError("operation belongs to a stale task generation");
+      }
       if (next.operations[event.payload.operationId]) {
         throw new TaskTransitionError(`operation ${event.payload.operationId} already exists`);
       }
@@ -281,6 +289,9 @@ export function reduceTask(state: TaskState, event: TaskEvent): TaskState {
 
     case "work.registered":
       ensureNotTerminal(state);
+      if (event.payload.revision !== state.revision || event.payload.controlGeneration !== state.controlGeneration || state.status === "paused") {
+        throw new TaskTransitionError("work belongs to a stale task generation");
+      }
       if (next.work[event.payload.workItemId]) throw new TaskTransitionError("work item already exists");
       next.work[event.payload.workItemId] = {
         workItemId: event.payload.workItemId,
@@ -340,13 +351,35 @@ function ensureNotTerminal(state: TaskState): void {
 
 function revokePendingApprovals(state: TaskState, _reason: string): void {
   for (const approval of Object.values(state.approvals)) {
-    if (approval.status === "pending") approval.status = "revoked";
+    if ((approval.status === "pending" || approval.status === "approved") && approval.consumedAt === undefined) {
+      approval.status = "revoked";
+      const operation = state.operations[approval.operationId];
+      if (operation?.status === "planned") operation.status = "cancelled";
+      for (const work of Object.values(state.work)) {
+        if (work.operationId === approval.operationId && ["ready", "claimed", "waiting"].includes(work.status)) {
+          work.status = "cancelled";
+        }
+      }
+    }
   }
 }
 
 function revokeStaleApprovals(state: TaskState): void {
   for (const approval of Object.values(state.approvals)) {
-    if (approval.status === "pending" && approval.revision !== state.revision) approval.status = "revoked";
+    if (
+      (approval.status === "pending" || approval.status === "approved") &&
+      approval.consumedAt === undefined &&
+      approval.revision !== state.revision
+    ) {
+      approval.status = "revoked";
+      const operation = state.operations[approval.operationId];
+      if (operation?.status === "planned") operation.status = "cancelled";
+      for (const work of Object.values(state.work)) {
+        if (work.operationId === approval.operationId && ["ready", "claimed", "waiting"].includes(work.status)) {
+          work.status = "cancelled";
+        }
+      }
+    }
   }
 }
 

@@ -1,17 +1,18 @@
 import { join } from "node:path";
 import { newId, asApprovalId, asCommandId, asOperationId, asPairingId, asTaskId, stableOperationId } from "../shared/ids.js";
 import { SqliteStore } from "../store/sqlite.js";
-import type { TaskCommand, TaskState } from "./types.js";
+import type { TaskApprovalCard, TaskCommand, TaskState } from "./types.js";
 
 type TaskPortContext = {
   config?: { dataDir?: string };
 };
 
 type HostCommand = {
-  type: "pause" | "cancel" | "revise" | "approve" | "reject" | "replay";
+  type: "pause" | "resume" | "cancel" | "revise" | "approve" | "reject" | "replay";
   taskId: string;
   commandId: string;
   pairingId?: string;
+  controlGeneration?: number;
   text?: string;
   approvalId?: string;
 };
@@ -21,10 +22,19 @@ type TaskView = {
   status: string;
   revision: number;
   controlGeneration: number;
+  facts?: readonly { key: string; value: unknown; source?: string }[];
   pendingApproval?: {
     approvalId: string;
     revision: number;
     summary: string;
+    confirmation?: TaskApprovalCard;
+    title?: string;
+    action?: string;
+    target?: TaskApprovalCard["target"];
+    fields?: TaskApprovalCard["fields"];
+    differences?: TaskApprovalCard["differences"];
+    consequences?: TaskApprovalCard["consequences"];
+    speech?: TaskApprovalCard["speech"];
     expiresAt?: number;
   };
   lastResult?: unknown;
@@ -52,6 +62,27 @@ export function createTaskPort(context: TaskPortContext = {}) {
       const state = store.getTaskState(asTaskId(taskId));
       if (state && pairingId !== undefined && state.ownerPairingId !== pairingId) return undefined;
       return state ? toView(state) : undefined;
+    },
+
+    async resume(input: { taskId: string; commandId: string; pairingId?: string; controlGeneration?: number }): Promise<{ accepted: boolean; view: TaskView; reason?: string }> {
+      const taskId = asTaskId(input.taskId);
+      const current = store.getTaskState(taskId);
+      if (!current) throw new Error(`unknown task ${input.taskId}`);
+      if (!input.pairingId) return { accepted: false, reason: "PAIRING_REQUIRED", view: toView(current) };
+      if (current.ownerPairingId !== input.pairingId) {
+        return { accepted: false, reason: "TASK_OWNER_MISMATCH", view: toView(current) };
+      }
+      const nextGeneration = current.controlGeneration + 1;
+      const result = store.recordCommand({
+        commandId: asCommandId(input.commandId),
+        pairingId: asPairingId(input.pairingId),
+        taskId,
+        type: "resume",
+        targetRevision: current.revision,
+        targetControlGeneration: current.controlGeneration,
+        payload: { controlGeneration: input.controlGeneration ?? nextGeneration },
+      });
+      return { accepted: result.accepted, reason: result.reason, view: toView(result.state) };
     },
 
     async command(command: HostCommand): Promise<{ accepted: boolean; view: TaskView; reason?: string }> {
@@ -232,7 +263,7 @@ export function createTaskPort(context: TaskPortContext = {}) {
 
     async requestApproval(
       taskId: string,
-      approval: { approvalId: string; summary: string; expiresAt?: number; operationId?: string },
+      approval: { approvalId: string; summary: string; expiresAt?: number; operationId?: string; confirmation?: TaskApprovalCard },
     ): Promise<void> {
       const typedTaskId = asTaskId(taskId);
       const state = store.getTaskState(typedTaskId);
@@ -262,6 +293,7 @@ export function createTaskPort(context: TaskPortContext = {}) {
           revision: latest.revision,
           controlGeneration: latest.controlGeneration,
           summary: approval.summary,
+          ...(approval.confirmation === undefined ? {} : { confirmation: toTaskApprovalCard(approval.confirmation) }),
           expiresAt: approval.expiresAt,
         });
       }
@@ -305,6 +337,12 @@ function toTaskCommand(command: HostCommand, state: TaskState): TaskCommand {
   switch (command.type) {
     case "pause":
       return { ...base, type: "pause", payload: { reason: "user requested pause" } };
+    case "resume":
+      return {
+        ...base,
+        type: "resume",
+        payload: { controlGeneration: command.controlGeneration ?? state.controlGeneration + 1 },
+      };
     case "cancel":
       return { ...base, type: "terminate", payload: { reason: "user cancelled task" } };
     case "revise":
@@ -355,12 +393,23 @@ function toView(state: TaskState | undefined): TaskView {
     status: state.status === "completed" ? "succeeded" : state.status,
     revision: state.revision,
     controlGeneration: state.controlGeneration,
+    facts: state.facts.map((fact) => ({ key: fact.kind, value: fact.payload, source: fact.source })),
     ...(pending
       ? {
           pendingApproval: {
             approvalId: pending.approvalId,
             revision: pending.revision,
             summary: summaryText(pending.summary),
+            ...(pending.confirmation === undefined ? {} : { confirmation: pending.confirmation }),
+            ...(pending.confirmation === undefined ? {} : {
+              title: pending.confirmation.title,
+              action: pending.confirmation.action,
+              target: pending.confirmation.target,
+              fields: pending.confirmation.fields,
+              differences: pending.confirmation.differences,
+              consequences: pending.confirmation.consequences,
+              speech: pending.confirmation.speech,
+            }),
             ...(pending.expiresAt === undefined ? {} : { expiresAt: pending.expiresAt }),
           },
         }
@@ -376,6 +425,49 @@ function summaryText(summary: unknown): string {
   } catch {
     return "当前操作需要确认";
   }
+}
+
+function toTaskApprovalCard(card: TaskApprovalCard): TaskApprovalCard {
+  return {
+    approvalId: card.approvalId,
+    operationId: card.operationId,
+    taskId: card.taskId,
+    revision: card.revision,
+    title: card.title,
+    action: card.action,
+    effect: card.effect,
+    target: { kind: card.target.kind, displayName: card.target.displayName },
+    fields: card.fields.map((field) => ({
+      key: field.key,
+      label: field.label,
+      value: field.value,
+      ...(field.changed === undefined ? {} : { changed: field.changed }),
+      ...(field.redacted === undefined ? {} : { redacted: field.redacted }),
+      ...(field.truncated === undefined ? {} : { truncated: field.truncated }),
+    })),
+    differences: card.differences.map((difference) => ({
+      key: difference.key,
+      label: difference.label,
+      kind: difference.kind,
+      ...(difference.before === undefined ? {} : { before: difference.before }),
+      ...(difference.after === undefined ? {} : { after: difference.after }),
+      ...(difference.beforeRedacted === undefined ? {} : { beforeRedacted: difference.beforeRedacted }),
+      ...(difference.afterRedacted === undefined ? {} : { afterRedacted: difference.afterRedacted }),
+      ...(difference.beforeTruncated === undefined ? {} : { beforeTruncated: difference.beforeTruncated }),
+      ...(difference.afterTruncated === undefined ? {} : { afterTruncated: difference.afterTruncated }),
+    })),
+    consequences: card.consequences.map((consequence) => ({
+      kind: consequence.kind,
+      label: consequence.label,
+      value: consequence.value,
+      status: consequence.status,
+      requiresSeparateDecision: consequence.requiresSeparateDecision,
+      ...(consequence.redacted === undefined ? {} : { redacted: consequence.redacted }),
+      ...(consequence.truncated === undefined ? {} : { truncated: consequence.truncated }),
+    })),
+    completeness: { complete: card.completeness.complete, missing: [...card.completeness.missing], uncertain: [...card.completeness.uncertain] },
+    speech: { text: card.speech.text, segments: [...card.speech.segments], complete: card.speech.complete },
+  };
 }
 
 function objectRecord(value: unknown): Record<string, unknown> {

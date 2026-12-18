@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { createTaskPort } from "./index.js";
+import type { TaskApprovalCard } from "./types.js";
 
 test("task owner pairing is persisted and gates views and commands", async () => {
   const directory = mkdtempSync(join(tmpdir(), "lightspeaker-task-owner-"));
@@ -34,6 +35,64 @@ test("task owner pairing is persisted and gates views and commands", async () =>
     });
     assert.equal(accepted.accepted, true);
     assert.equal(accepted.view.status, "paused");
+  } finally {
+    port.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("task port persists pause/resume generation and rejects stale continuation", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "lightspeaker-task-resume-"));
+  const port = createTaskPort({ config: { dataDir: directory } });
+  try {
+    const created = await port.create({ text: "resume after a short lease", pairingId: "pair-resume" });
+    await port.recordFact(created.taskId, { kind: "read.observation", source: "browser", payload: { complete: true } });
+    const paused = await port.command({
+      type: "pause",
+      taskId: created.taskId,
+      commandId: "pause-resume",
+      pairingId: "pair-resume",
+    });
+    assert.equal(paused.accepted, true);
+    assert.equal(paused.view.status, "paused");
+    assert.equal(paused.view.controlGeneration, 1);
+
+    const stale = await port.resume({
+      taskId: created.taskId,
+      commandId: "resume-stale",
+      pairingId: "pair-resume",
+      controlGeneration: 3,
+    });
+    assert.equal(stale.accepted, false);
+    assert.equal(stale.reason, "RESUME_GENERATION_STALE");
+    assert.equal(stale.view.status, "paused");
+
+    const resumed = await port.resume({
+      taskId: created.taskId,
+      commandId: "resume-current",
+      pairingId: "pair-resume",
+      controlGeneration: 2,
+    });
+    assert.equal(resumed.accepted, true);
+    assert.equal(resumed.view.status, "active");
+    assert.equal(resumed.view.controlGeneration, 2);
+    const duplicate = await port.resume({
+      taskId: created.taskId,
+      commandId: "resume-current",
+      pairingId: "pair-resume",
+      controlGeneration: 2,
+    });
+    assert.deepEqual(duplicate, resumed);
+
+    const reopened = createTaskPort({ config: { dataDir: directory } });
+    try {
+      const view = await reopened.view(created.taskId, "pair-resume");
+      assert.equal(view?.status, "active");
+      assert.equal(view?.controlGeneration, 2);
+      assert.equal(view?.facts?.some((fact) => fact.key === "read.observation"), true);
+    } finally {
+      reopened.close();
+    }
   } finally {
     port.close();
     rmSync(directory, { recursive: true, force: true });
@@ -87,6 +146,43 @@ test("replay records a read-only request without consuming the approval", async 
     assert.equal(replay.accepted, true);
     assert.equal(replay.view.pendingApproval?.approvalId, "approval-replay");
     assert.equal(replay.view.status, "waiting_approval");
+  } finally {
+    port.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("task public view preserves the structured approval card without Review private binding", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "lightspeaker-task-card-"));
+  const port = createTaskPort({ config: { dataDir: directory } });
+  try {
+    const created = await port.create({ text: "send one structured card", pairingId: "pair-a" });
+    const card: TaskApprovalCard = {
+      approvalId: "approval-card",
+      operationId: "operation-card",
+      taskId: created.taskId,
+      revision: created.revision,
+      title: "请确认发送操作",
+      action: "发送",
+      effect: "commit",
+      target: { kind: "mail-compose", displayName: "邮件编辑（草稿）" },
+      fields: [
+        { key: "recipients", label: "收件人", value: "person@example.test", changed: true },
+        { key: "subject", label: "主题", value: "安排" },
+      ],
+      differences: [{ key: "subject", label: "主题", kind: "changed", before: "旧安排", after: "安排" }],
+      consequences: [{ kind: "notification", label: "通知", value: "收件人会收到邮件", status: "confirmed", requiresSeparateDecision: false }],
+      completeness: { complete: true, missing: [], uncertain: [] },
+      speech: { text: "请确认发送操作。", segments: ["请确认发送操作。"], complete: true },
+    };
+    await port.requestApproval(created.taskId, { approvalId: card.approvalId, operationId: card.operationId, summary: card.speech.text, confirmation: card });
+    const view = await port.view(created.taskId, "pair-a");
+    assert.deepEqual(view?.pendingApproval?.title, card.title);
+    assert.deepEqual(view?.pendingApproval?.fields, card.fields);
+    assert.deepEqual(view?.pendingApproval?.differences, card.differences);
+    assert.deepEqual(view?.pendingApproval?.consequences, card.consequences);
+    assert.deepEqual(view?.pendingApproval?.speech, card.speech);
+    assert.equal("privateBindingId" in (view?.pendingApproval?.confirmation ?? {}), false);
   } finally {
     port.close();
     rmSync(directory, { recursive: true, force: true });

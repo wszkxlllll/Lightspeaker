@@ -8,6 +8,27 @@ import type {
   WorkItemId,
 } from "../shared/ids.js";
 
+/**
+ * Public-only approval card persisted with a task.  It deliberately omits
+ * Review's private binding reference; Task never needs that capability to
+ * render or recover the phone-facing card.
+ */
+export interface TaskApprovalCard {
+  approvalId: string;
+  operationId: string;
+  taskId: string;
+  revision: number;
+  title: string;
+  action: string;
+  effect: "commit";
+  target: { kind: string; displayName: string };
+  fields: readonly { key: string; label: string; value: string; changed?: boolean; redacted?: boolean; truncated?: boolean }[];
+  differences: readonly { key: string; label: string; kind: "added" | "removed" | "changed" | "unchanged"; before?: string; after?: string; beforeRedacted?: boolean; afterRedacted?: boolean; beforeTruncated?: boolean; afterTruncated?: boolean }[];
+  consequences: readonly { kind: string; label: string; value: string; status: "confirmed" | "possible" | "unknown"; requiresSeparateDecision: boolean; redacted?: boolean; truncated?: boolean }[];
+  completeness: { complete: boolean; missing: readonly string[]; uncertain: readonly string[] };
+  speech: { text: string; segments: readonly string[]; complete: boolean };
+}
+
 export type TaskLifecycle =
   | "active"
   | "paused"
@@ -45,6 +66,7 @@ export interface ApprovalRecord {
   revision: number;
   controlGeneration: number;
   summary: unknown;
+  confirmation?: TaskApprovalCard;
   status: ApprovalStatus;
   issuedAt: number;
   expiresAt?: number;
@@ -155,6 +177,7 @@ export type TaskEventInput =
         revision: number;
         controlGeneration: number;
         summary: unknown;
+        confirmation?: TaskApprovalCard;
         expiresAt?: number;
       }
     >
@@ -246,7 +269,7 @@ export interface TaskCommandBase<TType extends string, TPayload> {
 
 export type TaskCommand =
   | TaskCommandBase<"pause", { reason: string }>
-  | TaskCommandBase<"resume", Record<string, never>>
+  | TaskCommandBase<"resume", { controlGeneration: number }>
   | TaskCommandBase<"accept_requirement", { request: string }>
   | TaskCommandBase<
       "decide_approval",

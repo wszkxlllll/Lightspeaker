@@ -17,7 +17,7 @@ function event(sequence: number, type: TaskEvent["type"], payload: unknown, occu
   } as TaskEvent;
 }
 
-test("pause advances control generation and preserves operations while revoking approval", () => {
+test("pause advances control generation and revokes unconsumed approval work", () => {
   let state = emptyTaskState(taskId, "prepare a message", 0);
   const operationId = asOperationId("op-message");
   const approvalId = asApprovalId("approval-message");
@@ -43,8 +43,36 @@ test("pause advances control generation and preserves operations while revoking 
   assert.equal(state.status, "paused");
   assert.equal(state.controlGeneration, 1);
   assert.equal(state.approvals[approvalId].status, "revoked");
-  assert.equal(state.operations[operationId].status, "planned");
+  assert.equal(state.operations[operationId].status, "cancelled");
   assert.equal(isCurrentProposal(state, 0, 0), false);
+});
+
+test("resume advances a fresh generation, preserves facts, and never revives an unconsumed approval", () => {
+  let state = emptyTaskState(taskId, "send once", 0);
+  const operationId = asOperationId("op-resume");
+  const approvalId = asApprovalId("approval-resume");
+  state = applyTaskEvents(state, [
+    event(1, "task.created", { originalRequest: "send once" }),
+    event(2, "fact.recorded", { factId: "fact-before-pause", kind: "read.observation", source: "browser", payload: { complete: true } }),
+    event(3, "operation.created", { operationId, kind: "send", targetKey: "message:resume", revision: 0, controlGeneration: 0 }),
+    event(4, "approval.issued", { approvalId, operationId, revision: 0, controlGeneration: 0, summary: "send" }),
+    event(5, "approval.decided", { approvalId, decisionId: "decision-resume", decision: "approved", channel: "button" }),
+    event(6, "work.registered", { workItemId: "work-resume", kind: "approved-operation", operationId, revision: 0, controlGeneration: 0 }),
+    event(7, "task.paused", { reason: "control lease expired", controlGeneration: 1 }),
+  ]);
+  assert.equal(state.approvals[approvalId].status, "revoked");
+  assert.equal(state.operations[operationId].status, "cancelled");
+  assert.equal(state.work["work-resume"].status, "cancelled");
+  assert.equal(state.facts[0]?.factId, "fact-before-pause");
+
+  state = reduceTask(state, event(8, "task.resumed", { controlGeneration: 2 }));
+  assert.equal(state.status, "active");
+  assert.equal(state.controlGeneration, 2);
+  assert.equal(state.facts[0]?.factId, "fact-before-pause");
+  assert.throws(
+    () => reduceTask(state, event(9, "approval.decided", { approvalId, decisionId: "late", decision: "approved", channel: "button" })),
+    /no longer pending|stale/u,
+  );
 });
 
 test("late proposal is retained as a fact but cannot change current requirement", () => {

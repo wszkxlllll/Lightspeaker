@@ -209,10 +209,82 @@ test("stale approval and termination commands cannot revive a task", () => {
       pairingId,
       taskId,
       type: "resume",
-      payload: {},
+      payload: { controlGeneration: 2 },
     });
     assert.equal(resume.accepted, false);
     assert.equal(resume.state.status, "cancelled");
+  });
+});
+
+test("durable resume advances generation, keeps facts, and rejects old approval work", () => {
+  withStore((store) => {
+    const taskId = asTaskId("task-resume");
+    const pairingId = asPairingId("pairing-resume");
+    const operationId = asOperationId("op-resume");
+    const approvalId = asApprovalId("approval-resume");
+    store.createTask(taskId, "resume after a short lease");
+    store.appendEvent(taskId, {
+      type: "fact.recorded",
+      payload: { factId: "fact-resume", kind: "read.observation", source: "browser", payload: { complete: true } },
+      occurredAt: 1_001,
+    });
+    store.createOperation({ taskId, operationId, kind: "send", targetKey: "message:resume", revision: 0, controlGeneration: 0 });
+    store.issueApproval({ taskId, approvalId, operationId, revision: 0, controlGeneration: 0, summary: "send" });
+    const approved = store.recordCommand({
+      commandId: asCommandId("decision-resume"),
+      pairingId,
+      taskId,
+      type: "decide_approval",
+      payload: { approvalId, decisionId: "decision-resume", decision: "approved", channel: "button" },
+    });
+    assert.equal(approved.accepted, true);
+    assert.equal(approved.state.work["work:approval-resume"].status, "ready");
+
+    const paused = store.recordCommand({
+      commandId: asCommandId("pause-resume"),
+      pairingId,
+      taskId,
+      type: "pause",
+      payload: { reason: "short lease expired" },
+    });
+    assert.equal(paused.accepted, true);
+    assert.equal(paused.state.controlGeneration, 1);
+    assert.equal(paused.state.approvals[approvalId].status, "revoked");
+    assert.equal(paused.state.work["work:approval-resume"].status, "cancelled");
+
+    const resumed = store.recordCommand({
+      commandId: asCommandId("resume-resume"),
+      pairingId,
+      taskId,
+      type: "resume",
+      targetRevision: 0,
+      targetControlGeneration: 1,
+      payload: { controlGeneration: 2 },
+    });
+    assert.equal(resumed.accepted, true);
+    assert.equal(resumed.state.status, "active");
+    assert.equal(resumed.state.controlGeneration, 2);
+    assert.equal(resumed.state.facts.some((fact) => fact.factId === "fact-resume"), true);
+    assert.deepEqual(store.recordCommand({
+      commandId: asCommandId("resume-resume"),
+      pairingId,
+      taskId,
+      type: "resume",
+      targetRevision: 0,
+      targetControlGeneration: 1,
+      payload: { controlGeneration: 2 },
+    }), resumed);
+    const late = store.recordCommand({
+      commandId: asCommandId("late-approval-resume"),
+      pairingId,
+      taskId,
+      type: "decide_approval",
+      targetRevision: 0,
+      targetControlGeneration: 1,
+      payload: { approvalId, decisionId: "late", decision: "approved", channel: "button" },
+    });
+    assert.equal(late.accepted, false);
+    assert.equal(store.getTaskState(taskId)?.approvals[approvalId].status, "revoked");
   });
 });
 

@@ -27,6 +27,7 @@ import type {
   TaskState,
   StoredCommandResult,
   OperationRecord,
+  TaskApprovalCard,
   WorkItem,
 } from "../task/types.js";
 
@@ -147,8 +148,13 @@ export class SqliteStore {
         taskId: command.taskId,
         type: command.type,
         payload: command.payload,
-        targetRevision: command.targetRevision,
-        targetControlGeneration: command.targetControlGeneration,
+        // Resume targets are derived from the paused snapshot. Once the first
+        // transition succeeds, a duplicate must still return that result even
+        // though the current snapshot has advanced to the resumed generation.
+        ...(command.type === "resume" ? {} : {
+          targetRevision: command.targetRevision,
+          targetControlGeneration: command.targetControlGeneration,
+        }),
       });
       const existing = this.db
         .prepare("SELECT body_hash, result_json FROM commands WHERE pairing_id = ? AND command_id = ?")
@@ -229,6 +235,7 @@ export class SqliteStore {
     revision: number;
     controlGeneration: number;
     summary: unknown;
+    confirmation?: TaskApprovalCard;
     expiresAt?: number;
   }): AppendedEvent {
     return this.appendEvent(input.taskId, {
@@ -726,7 +733,7 @@ export class SqliteStore {
       case "resume":
         return {
           type: "task.resumed",
-          payload: { controlGeneration: state.controlGeneration },
+          payload: { controlGeneration: command.payload.controlGeneration },
           occurredAt,
           eventId: asEventId(newId("evt")),
         };
@@ -785,7 +792,12 @@ export class SqliteStore {
     if (command.type !== "pause" && command.targetControlGeneration !== undefined && command.targetControlGeneration !== state.controlGeneration) {
       throw new TaskTransitionError("command targets a stale control generation");
     }
-    if (command.type === "resume" && state.status !== "paused") throw new TaskTransitionError("task is not paused");
+    if (command.type === "resume") {
+      if (state.status !== "paused") throw new TaskTransitionError("task is not paused");
+      if (command.payload.controlGeneration !== state.controlGeneration + 1) {
+        throw new TaskTransitionError("RESUME_GENERATION_STALE");
+      }
+    }
   }
 
   private rejectedIntent(state: TaskState, reason: string) {
