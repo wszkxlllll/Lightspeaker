@@ -88,28 +88,20 @@ function alignmentPositions(version, size) {
 function makeFunctionMask(version, size) {
   const mask = Array.from({ length: size }, () => Array(size).fill(false));
   const mark = (row, col) => { if (0 <= row && row < size && 0 <= col && col < size) mask[row][col] = true; };
-  const markFinder = (row, col) => {
-    for (let r = -1; r <= 7; r += 1) for (let c = -1; c <= 7; c += 1) mark(row + r, col + c);
+  const markRegion = (row, col, height, width) => {
+    for (let r = 0; r < height; r += 1) for (let c = 0; c < width; c += 1) mark(row + r, col + c);
   };
-  markFinder(0, 0); markFinder(size - 7, 0); markFinder(0, size - 7);
+  markRegion(0, 0, 9, 9);
+  markRegion(0, size - 8, 9, 8);
+  markRegion(size - 8, 0, 8, 9);
   for (const row of alignmentPositions(version, size)) for (const col of alignmentPositions(version, size)) {
-    if (mask[row][col]) continue;
-    for (let r = -2; r <= 2; r += 1) for (let c = -2; c <= 2; c += 1) mark(row + r, col + c);
+    if (!(row === 6 && col === 6 || row === 6 && col === size - 7 || row === size - 7 && col === 6)) markRegion(row - 2, col - 2, 5, 5);
   }
-  for (let i = 8; i < size - 8; i += 1) {
-    if (!mask[6][i]) mark(6, i);
-    if (!mask[i][6]) mark(i, 6);
-  }
-  for (let i = 0; i < 15; i += 1) {
-    const row = i < 6 ? i : i < 8 ? i + 1 : size - 15 + i;
-    mark(row, 8);
-    const col = i < 8 ? size - i - 1 : i === 8 ? 7 : 15 - i - 1;
-    mark(8, col);
-  }
-  mark(size - 8, 8);
-  if (version >= 7) for (let i = 0; i < 18; i += 1) {
-    mark(Math.floor(i / 3), i % 3 + size - 8 - 3);
-    mark(i % 3 + size - 8 - 3, Math.floor(i / 3));
+  markRegion(9, 6, size - 17, 1);
+  markRegion(6, 9, 1, size - 17);
+  if (version > 6) {
+    markRegion(0, size - 11, 6, 3);
+    markRegion(size - 11, 0, 3, 6);
   }
   return mask;
 }
@@ -131,11 +123,9 @@ function decodeQrMatrix(matrix) {
   const size = matrix.length;
   const version = (size - 17) / 4;
   if (!Number.isInteger(version) || version < 1 || version > 40) throw new Error("unexpected QR version");
-  let format;
-  for (let i = 0; i < 15; i += 1) {
-    const row = i < 6 ? i : i < 8 ? i + 1 : size - 15 + i;
-    if (matrix[row][8]) format = (format ?? 0) | (1 << i);
-  }
+  let format = 0;
+  for (let col = 0; col <= 8; col += 1) if (col !== 6) format = (format << 1) | (matrix[8][col] ? 1 : 0);
+  for (let row = 7; row >= 0; row -= 1) if (row !== 6) format = (format << 1) | (matrix[row][8] ? 1 : 0);
   let errorCorrection;
   let maskPattern;
   for (const candidateErrorCorrection of [0, 1, 2, 3]) for (let candidateMask = 0; candidateMask < 8; candidateMask += 1) {
@@ -145,11 +135,8 @@ function decodeQrMatrix(matrix) {
     }
   }
   if (maskPattern === undefined || errorCorrection === undefined) throw new Error("QR format information did not match");
-  if (process.env.QR_MASK !== undefined) maskPattern = Number(process.env.QR_MASK);
   const functionMask = makeFunctionMask(version, size);
-  console.log(JSON.stringify({ functionModules: functionMask.flat().filter(Boolean).length, totalModules: size * size }));
   const bits = [];
-  const bitPositions = [];
   let row = size - 1;
   let direction = -1;
   for (let col = size - 1; col > 0; col -= 2) {
@@ -159,24 +146,36 @@ function decodeQrMatrix(matrix) {
         const currentCol = col - offset;
         if (!functionMask[row][currentCol]) {
           bits.push(matrix[row][currentCol] !== maskBit(maskPattern, row, currentCol));
-          bitPositions.push([row, currentCol]);
         }
       }
       row += direction;
       if (row < 0 || row >= size) { row -= direction; direction = -direction; break; }
     }
   }
+  const rawCodewords = [];
+  for (let offset = 0; offset + 8 <= bits.length; offset += 8) {
+    let value = 0;
+    for (let i = 0; i < 8; i += 1) value = (value << 1) | (bits[offset + i] ? 1 : 0);
+    rawCodewords.push(value);
+  }
+  const dataCodewords = [];
+  if (version === 4 && errorCorrection === 0) {
+    const blockCount = 2;
+    const dataPerBlock = 32;
+    for (let block = 0; block < blockCount; block += 1) for (let index = 0; index < dataPerBlock; index += 1) dataCodewords.push(rawCodewords[index * blockCount + block]);
+  } else {
+    dataCodewords.push(...rawCodewords);
+  }
+  const payloadBits = dataCodewords.flatMap((value) => Array.from({ length: 8 }, (_, index) => (value & (1 << (7 - index))) !== 0));
   let cursor = 0;
   const read = (length) => {
     let value = 0;
-    for (let i = 0; i < length; i += 1) value = (value << 1) | (bits[cursor++] ? 1 : 0);
+    for (let i = 0; i < length; i += 1) value = (value << 1) | (payloadBits[cursor++] ? 1 : 0);
     return value;
   };
-  console.log(JSON.stringify({ firstBits: bits.slice(0, 20).map((bit) => bit ? 1 : 0).join(""), bitPositions: bitPositions.slice(0, 20) }));
   const mode = read(4);
   if (mode !== 4) throw new Error(`expected byte mode, received ${mode}; version=${version}; format=${format}; mask=${maskPattern}`);
   const length = read(version < 10 ? 8 : 16);
-  console.log(JSON.stringify({ decoderVersion: version, format, maskPattern, byteLength: length }));
   const bytes = [];
   for (let i = 0; i < length; i += 1) bytes.push(read(8));
   return String.fromCharCode(...bytes);
@@ -210,7 +209,6 @@ try {
     loopbackHidden: document.querySelector('#phoneEntryMode')?.textContent.includes('局域网 HTTPS')
   }))()`);
   const svg = await evaluate(browser.page.options.cdp, "document.querySelector('#challengeQr svg')?.outerHTML || ''");
-  await writeFile(join(outputDir, "qr-debug.svg"), svg, "utf8");
   const decoded = { available: true, values: [decodeQrSvg(svg)] };
   const managerImage = await browser.page.screenshot();
   await writeFile(join(outputDir, "qr-lan-visible.png"), managerImage);

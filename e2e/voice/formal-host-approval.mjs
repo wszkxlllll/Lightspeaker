@@ -22,17 +22,18 @@ const { createSecureEntry } = await import("../../dist/src/host/secure-entry.js"
 
 const views = new Map();
 const commands = [];
+let createdScope;
 const taskId = "task-controlled-card";
 const baseView = (status = "active", revision = 0, controlGeneration = 0) => ({ taskId, status, revision, controlGeneration, userRequest: "controlled approval card" });
 views.set(taskId, baseView());
 
 const fakeTask = {
-  async create(input) { const view = { ...baseView(), userRequest: input.text }; views.set(taskId, view); return view; },
+  async create(input) { createdScope = input.scope; const view = { ...baseView(), userRequest: input.text, ...(input.scope === undefined ? {} : { scope: input.scope }) }; views.set(taskId, view); return view; },
   async view(id) { return views.get(id); },
   async command(command) {
     commands.push({ type: command.type, taskId: command.taskId, pairingId: command.pairingId });
     const current = views.get(command.taskId) || baseView();
-    const next = { ...current, status: command.type === "approve" ? "completed" : command.type === "reject" ? "paused" : command.type === "cancel" ? "cancelled" : current.status };
+    const next = { ...current, status: command.type === "approve" ? "completed" : command.type === "reject" ? "paused" : command.type === "pause" ? "paused" : command.type === "resume" ? "active" : command.type === "cancel" ? "cancelled" : current.status };
     views.set(command.taskId, next);
     return { accepted: true, view: next };
   },
@@ -75,8 +76,16 @@ try {
   const pairingRequest = await waitForPairingRequest();
   await request(`${baseUrl}/api/pairing/requests/${encodeURIComponent(pairingRequest)}`, { method: "POST", headers: { origin: baseUrl }, body: { action: "approve" } });
   await waitForDom(cdp, "document.querySelector('#taskCard') && !document.querySelector('#taskCard').classList.contains('hidden')", 15_000);
-  await evaluate(cdp, "document.querySelector('#taskInput').value='受控确认卡片测试'; document.querySelector('#taskForm').requestSubmit()");
+  await evaluate(cdp, "document.querySelector('#taskScope').value='draft'; document.querySelector('#taskInput').value='受控确认卡片测试'; document.querySelector('#taskForm').requestSubmit()");
   await waitForDom(cdp, `sessionStorage.getItem('lightspeaker.phone.task.v1') === '${taskId}'`, 15_000);
+  const selectedScope = await evaluate(cdp, "({ value: document.querySelector('#taskScope')?.value || '', disabled: document.querySelector('#taskScope')?.disabled })");
+  await evaluate(cdp, "document.querySelector('#stopButton').click()");
+  await waitForDom(cdp, "document.querySelector('#taskStatus')?.textContent.includes('已暂停')", 15_000);
+  const pausedText = await evaluate(cdp, "document.querySelector('#taskStatus')?.textContent || ''");
+  await waitForDom(cdp, "!document.querySelector('#resumeButton')?.classList.contains('hidden') && !document.querySelector('#resumeButton')?.disabled", 15_000);
+  await evaluate(cdp, "document.querySelector('#resumeButton').click()");
+  await waitForDom(cdp, "document.querySelector('#taskStatus')?.textContent.includes('电脑正在处理')", 15_000);
+  const resumedText = await evaluate(cdp, "document.querySelector('#taskStatus')?.textContent || ''");
 
   await bridge.interaction.publish({ taskId, status: "waiting_approval", revision: 1, controlGeneration: 1, pendingApproval: richApproval("approval-card-1", 1, 1) });
   await waitForDom(cdp, "document.querySelector('#approvalCard') && !document.querySelector('#approvalCard').classList.contains('hidden')", 15_000);
@@ -91,14 +100,21 @@ try {
   await waitForDom(cdp, "document.querySelector('#approvalTitle').textContent.includes('第二张')", 15_000);
   await evaluate(cdp, "document.querySelector('#rejectButton').click()");
   await waitFor(() => commands.some((item) => item.type === "reject"), Boolean, 5_000, "button rejection");
-  await bridge.interaction.publish({ taskId, status: "waiting_user", revision: 3, controlGeneration: 2, pendingQuestion: { question: "要查上午场还是下午场？" } });
+  await bridge.interaction.publish({ taskId, status: "waiting_approval", revision: 3, controlGeneration: 2, pendingApproval: richApproval("approval-card-incomplete", 3, 2, "不完整", false) });
+  await waitForDom(cdp, "document.querySelector('#approvalTitle')?.textContent.includes('不完整')", 15_000);
+  const decisionsBeforeIncompleteApprove = commands.filter((item) => item.type === "approve").length;
+  const incompleteCard = await evaluate(cdp, "({ approveDisabled: document.querySelector('#approveButton')?.disabled, availability: document.querySelector('#approvalAvailability')?.textContent || '' })");
+  await evaluate(cdp, "document.querySelector('#approveButton').click()");
+  await sleep(250);
+  const incompleteApproveBlocked = commands.filter((item) => item.type === "approve").length === decisionsBeforeIncompleteApprove;
+  await bridge.interaction.publish({ taskId, status: "waiting_user", revision: 4, controlGeneration: 2, pendingQuestion: { question: "要查上午场还是下午场？" } });
   await waitForDom(cdp, "document.querySelector('#taskStatus')?.textContent.includes('上午场')", 15_000);
   const questionText = await evaluate(cdp, "document.querySelector('#taskStatus')?.textContent || ''");
   await bridge.interaction.publish({ taskId, status: "completed", revision: 3, controlGeneration: 2, lastResult: { status: "verified", outcome: "succeeded", text: "受控结果已核验", source: "verifier" } });
   await waitForDom(cdp, "document.querySelector('#resultCard') && !document.querySelector('#resultCard').classList.contains('hidden') && document.querySelector('#resultText')?.textContent.includes('已核验')", 15_000);
   const verifiedResult = await evaluate(cdp, "document.querySelector('#resultText')?.textContent || ''");
   const replayQueued = bridge.interaction.controller(taskId).events().filter((event) => event.type === "playback.queued").length;
-  console.log(JSON.stringify({ controlledEvidence: true, paired: true, card, replayVisible, replayQueued, questionText, verifiedResult, decisions: commands.filter((item) => item.type === "approve" || item.type === "reject"), externalWrite: false }));
+  console.log(JSON.stringify({ controlledEvidence: true, paired: true, selectedScope, createdScope, pausedText, resumedText, card, replayVisible, replayQueued, incompleteCard, incompleteApproveBlocked, questionText, verifiedResult, decisions: commands.filter((item) => item.type === "approve" || item.type === "reject"), externalWrite: false }));
 } finally {
   cdp?.close();
   if (child && child.exitCode === null) { child.kill(); await once(child, "exit").catch(() => undefined); }
@@ -107,13 +123,14 @@ try {
   await bridge.close().catch(() => undefined);
 }
 
-function richApproval(approvalId, revision, controlGeneration, suffix = "") {
+function richApproval(approvalId, revision, controlGeneration, suffix = "", complete = true) {
   return {
     approvalId, operationId: `operation-${approvalId}`, title: `确认发送${suffix}通知`, action: "发送",
     target: { kind: "mail-compose", displayName: "隔离测试联系人" },
-    fields: [{ key: "recipient", label: "收件人", value: "隔离测试联系人" }, { key: "subject", label: "主题", value: "受控安排", changed: true }],
+    fields: [{ key: "recipient", label: "收件人", value: complete ? "隔离测试联系人" : "[已隐藏]", ...(complete ? {} : { redacted: true }) }, { key: "subject", label: "主题", value: "受控安排", changed: true }],
     differences: [{ key: "subject", label: "主题", kind: "changed", before: "旧安排", after: "受控安排" }],
     consequences: [{ kind: "notification", label: "通知", value: "仅受控证据，不会外发", status: "possible", requiresSeparateDecision: false }],
+    completeness: { complete, missing: complete ? [] : ["收件人"], uncertain: [] },
     speech: { text: "请确认发送受控安排", segments: ["请确认", "发送受控安排"], complete: true },
     summary: "请确认发送受控安排", revision, controlGeneration,
   };

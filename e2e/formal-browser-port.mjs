@@ -25,7 +25,7 @@ const server = createServer((request, response) => {
 server.listen(0, "127.0.0.1");
 await once(server, "listening");
 const origin = `http://127.0.0.1:${server.address().port}`;
-const task = { taskId: "formal-task", status: "running", revision: 0, controlGeneration: 0, userRequest: "edit and send" };
+const task = { taskId: "formal-task", status: "running", revision: 0, controlGeneration: 0, scope: { maxEffect: "commit", allowCommit: true, explicit: true }, userRequest: "edit and send" };
 const visible = process.argv.includes("--visible");
 const config = { browserMode: visible ? "visible" : "headless", browserUrl: `${origin}/`, approvedOrigins: [origin], allowCommit: true, phoneOrigin: origin };
 const execution = new BrowserExecutionPort(config, {

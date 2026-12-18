@@ -130,6 +130,7 @@ try {
   const pairingUrl = await evaluate(browser.page.options.cdp, "document.querySelector('#challengeUrl')?.value || ''");
   const pairingOrigin = new URL(pairingUrl).origin;
   checks.push({ name: "challenge-is-loopback-and-short-lived", passed: pairingOrigin === origin && await evaluate(browser.page.options.cdp, "document.querySelector('#challengeExpiry')?.textContent.includes('只可使用一次')") });
+  checks.push({ name: "loopback-qr-is-hidden", passed: await evaluate(browser.page.options.cdp, "document.querySelector('#challengeQr')?.classList.contains('hidden') === true") });
   const managerLinkPath = join(outputDir, "real-pairing-manager-link.png");
   await capture(browser.page.options.cdp, managerLinkPath);
   screenshots.push("E:/Lightspeaker-Acceptance-20261219/ux/real-pairing-manager-link.png");

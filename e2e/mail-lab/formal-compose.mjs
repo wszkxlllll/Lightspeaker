@@ -3,6 +3,7 @@
 // Real Roundcube compose observation/fill through the formal BrowserExecutionPort.
 // This script never clicks Send and uses only the synthetic loopback mail lab.
 import { BrowserExecutionPort } from "../../dist/src/execution/port.js";
+import { HostBrowserFacade } from "../../dist/src/host/browser-port.js";
 
 const origin = process.env.MAIL_WEB_ORIGIN ?? "http://127.0.0.1:15180/";
 const password = process.env.MAIL_LAB_PASSWORD;
@@ -14,6 +15,7 @@ const execution = new BrowserExecutionPort({
   browserOrigins: [new URL(origin).origin],
   allowSensitiveFields: true,
 });
+const facade = new HostBrowserFacade(execution);
 const task = { taskId: "mail-lab-compose", status: "running", revision: 0, controlGeneration: 0, userRequest: "fill the isolated compose form without sending" };
 const signal = new AbortController().signal;
 
@@ -21,7 +23,12 @@ function proposal(steps) {
   return { kind: "act", taskId: task.taskId, revision: task.revision, generation: task.controlGeneration, action: { steps } };
 }
 function inputStep(id, selector, text) {
-  return { id, action: "input_text", effect: "draft", arguments: { text }, target: { reference: selector.startsWith("role:") ? selector : `css:${selector}` } };
+  const reference = selector.startsWith("role:") || selector.startsWith("control-ref:") ? selector : `css:${selector}`;
+  return { id, action: "input_text", effect: "draft", arguments: { text }, target: { reference } };
+}
+function pressStep(id, selector, key) {
+  const reference = selector.startsWith("role:") || selector.startsWith("control-ref:") ? selector : `css:${selector}`;
+  return { id, action: "press", effect: "draft", arguments: { key }, target: { reference } };
 }
 function find(observation, predicate) {
   return observation.elements.find(predicate);
@@ -39,8 +46,12 @@ try {
   const user = find(current, (item) => item.fieldName === "_user" || item.id === "rcmloginuser");
   const pass = find(current, (item) => item.fieldName === "_pass" || item.id === "rcmloginpwd");
   if (!user?.id || !pass?.id) throw new Error(`Roundcube login controls unavailable: ${JSON.stringify(current.elements.slice(0, 40))}`);
+  const loginProjection = facade.projectObservation(current);
+  if (Object.values(loginProjection.fields).some((field) => field && typeof field === "object" && field.type === "password")) throw new Error("password control was exposed to the model projection");
   const login = await execution.execute({ task, proposal: proposal([inputStep("login-user", `#${user.id}`, "sender@exhibit.test"), inputStep("login-pass", `#${pass.id}`, password)]), signal });
   if (login.status !== "executed") throw new Error(`login fields were not filled: ${JSON.stringify(login)}`);
+  const loginEvidence = await facade.evidenceFor({ action: "click", effect: "commit", arguments: {}, target: { reference: "css:#rcmloginsubmit" } }, task);
+  if (loginEvidence.fields.some((field) => /password|密码|pass/iu.test(`${field.key} ${field.label ?? ""}`)) || loginEvidence.completeness.required.some((key) => /password|密码|pass|control:7/iu.test(key))) throw new Error("credential entered the business evidence or required-field set");
   const submit = find(current, (item) => item.id === "rcmloginsubmit" || item.type === "submit");
   if (!submit?.id) throw new Error("Roundcube login submit control unavailable");
   const loginClick = await execution.execute({ task, proposal: proposal([{ id: "login-submit", action: "click", effect: "read", arguments: {}, target: { reference: `css:#${submit.id}` } }]), signal });
@@ -54,18 +65,34 @@ try {
   current = await observe();
 
   const to = find(current, (item) => item.visible && (item.fieldName === "_to" || item.id === "_to"))
-    ?? find(current, (item) => item.visible && item.editable && item.role === "combobox");
+    ?? find(current, (item) => item.visible && item.editable && item.role === "combobox" && item.tag === "input" && !item.name);
   const subject = find(current, (item) => item.visible && (item.fieldName === "_subject" || item.id === "_subject"));
   const message = find(current, (item) => item.visible && (item.fieldName === "_message" || item.id === "_message"));
   if (!to || !subject?.id || !message?.id) throw new Error(`Roundcube compose controls unavailable: ${JSON.stringify(current.elements.slice(0, 100))}`);
-  const toSelector = to.id ? `#${to.id}` : "role:combobox|";
+  const projectedCompose = facade.projectObservation(current);
+  const projectedTo = projectedCompose.fields[`control:${to.index}`];
+  const toSelector = typeof projectedTo?.reference === "string" ? projectedTo.reference : to.id ? `#${to.id}` : "role:combobox|";
+  if (!to.id && !toSelector.startsWith("control-ref:")) throw new Error(`anonymous recipient did not receive a temporary observation reference: ${JSON.stringify(projectedTo)}`);
   const all = [
     inputStep("compose-to", toSelector, "lin@exhibit.test"),
     inputStep("compose-subject", `#${subject.id}`, "隔离演练主题"),
     inputStep("compose-body", `#${message.id}`, "这是通过正式浏览器执行器填入的隔离正文。"),
   ];
   const receipts = [];
-  let remaining = all.slice();
+  const recipientResult = await execution.execute({ task, proposal: proposal([all[0]]), signal });
+  receipts.push(...(recipientResult.receipt?.receipts ?? []));
+  if (recipientResult.status !== "executed") throw new Error(`recipient fill did not execute: ${JSON.stringify(recipientResult)}`);
+  current = await observe();
+  const recipientAfter = find(current, (item) => item.visible && item.editable && item.role === "combobox" && item.tag === "input" && !item.name);
+  if (!recipientAfter) throw new Error("recipient combobox disappeared before candidate selection");
+  const recipientAfterProjection = facade.projectObservation(current).fields[`control:${recipientAfter.index}`];
+  const recipientAfterReference = typeof recipientAfterProjection?.reference === "string" ? recipientAfterProjection.reference : undefined;
+  if (!recipientAfterReference) throw new Error("recipient candidate selection lost its current temporary reference");
+  const enterResult = await execution.execute({ task, proposal: proposal([pressStep("compose-to-select", recipientAfterReference, "Enter")]), signal });
+  receipts.push(...(enterResult.receipt?.receipts ?? []));
+  if (enterResult.status !== "executed") throw new Error(`recipient candidate selection did not execute: ${JSON.stringify(enterResult)}`);
+  let remaining = all.slice(1);
+  const initialRemainingCount = remaining.length;
   while (remaining.length) {
     const result = await execution.execute({ task, proposal: proposal(remaining), signal });
     const batch = result.receipt?.receipts ?? [];
@@ -73,21 +100,32 @@ try {
     const done = new Set(batch.filter((item) => item.status === "performed").map((item) => item.operationId));
     remaining = remaining.filter((step) => !done.has(`${task.taskId}:${step.id}`));
     if (result.status === "executed") break;
-    if (!batch.length || remaining.length === all.length) throw new Error(`compose batch made no progress: ${JSON.stringify(result)}`);
+    if (!batch.length || remaining.length === initialRemainingCount) throw new Error(`compose batch made no progress: ${JSON.stringify(result)}`);
   }
   current = await observe();
+  const recipientReceipt = receipts.find((item) => typeof item.browser?.actualValue === "string" && item.browser.actualValue.includes("@"));
   const values = {
     // Roundcube renders the tokenized recipient input visibly but keeps the
     // authoritative `_to` textarea hidden; read the latter first and retain
     // the visible fallback for other generic form implementations.
     to: current.elements.find((candidate) => candidate.id === "_to" || candidate.fieldName === "_to")?.value
       ?? current.elements.find((candidate) => candidate.visible && candidate.editable && candidate.role === "combobox" && candidate.name === "")?.value
+      ?? recipientReceipt?.browser?.actualValue
       ?? null,
     subject: current.elements.find((candidate) => candidate.id === subject.id)?.value ?? null,
     body: current.elements.find((candidate) => candidate.id === message.id)?.value ?? null,
   };
-  const send = current.elements.find((item) => item.id === "_send" || item.name?.toLowerCase() === "send");
-  console.log(JSON.stringify({ mode, url: current.url, textPreview: current.text?.slice(0, 240), values, comboboxReadback: current.elements.filter((item) => item.role === "combobox").map((item) => ({ id: item.id, fieldName: item.fieldName, visible: item.visible, value: item.value, name: item.name })), receiptStatuses: receipts.map((item) => item.status), sendClicked: false, sendControlObserved: Boolean(send) }));
+  const finalProjection = facade.projectObservation(current);
+  const sendCandidates = current.elements.filter((item) => item.visible && (item.role === "button" || item.role === "link" || item.type === "submit") && /send|submit|发送|投递/iu.test(`${item.id ?? ""} ${item.fieldName ?? ""} ${item.name ?? ""} ${item.type ?? ""}`));
+  const sendEvidence = [];
+  for (const candidate of sendCandidates) {
+    const projected = finalProjection.fields[`control:${candidate.index}`];
+    if (typeof projected?.reference !== "string") continue;
+    const evidence = await facade.evidenceFor({ action: "click", effect: "read", arguments: {}, target: { reference: projected.reference } }, task);
+    sendEvidence.push({ id: candidate.id, fieldName: candidate.fieldName, tag: candidate.tag, role: candidate.role, name: candidate.name, type: candidate.type, observed: evidence.facts.observed, submitBoundary: evidence.facts.submitBoundary, controlKind: evidence.control.kind });
+  }
+  if (sendEvidence.length > 0 && sendEvidence.some((evidence) => evidence.observed !== "commit" || evidence.submitBoundary !== "confirmed" || evidence.controlKind !== "submit")) throw new Error(`send control was not classified as a reviewed commit boundary: ${JSON.stringify(sendEvidence)}`);
+  console.log(JSON.stringify({ mode, url: current.url, textPreview: current.text?.slice(0, 240), values, credentialEvidenceSafe: true, comboboxReadback: current.elements.filter((item) => item.role === "combobox").map((item) => ({ id: item.id, fieldName: item.fieldName, visible: item.visible, value: item.value, name: item.name })), receiptStatuses: receipts.map((item) => item.status), recipientReferenceKind: toSelector.startsWith("control-ref:") ? "temporary" : toSelector, candidateSelection: { status: enterResult.status, key: "Enter" }, recipientReceipts: receipts.map((item) => ({ status: item.status, actualValue: item.browser?.actualValue, comboboxes: item.browser?.after?.elements?.filter((candidate) => candidate.role === "combobox").map((candidate) => ({ id: candidate.id, fieldName: candidate.fieldName, visible: candidate.visible, value: candidate.value, name: candidate.name })) })), sendClicked: false, sendControls: sendCandidates.map((item) => ({ id: item.id, fieldName: item.fieldName, tag: item.tag, role: item.role, name: item.name, type: item.type, actionSignals: item.actionSignals })), sendEvidence }));
 } finally {
   await execution.close();
 }
