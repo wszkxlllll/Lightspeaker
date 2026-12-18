@@ -361,21 +361,18 @@ export class SqliteStore {
     return this.withTransaction(() => {
       // A crashed worker may leave planning work claimed. Re-queueing it is
       // safe: an actual write must still have a persisted intent and is never
-      // dispatched from this recovery operation. Keep the JSON projection in
-      // sync so a caller cannot mistake stale claimed data for a live lease.
+      // dispatched from this recovery operation. The recovery is an event so
+      // the snapshot and event log remain replay-equivalent.
       const claimedRows = this.db
-        .prepare("SELECT work_item_id, work_item_json FROM work_items WHERE status = 'claimed'")
+        .prepare("SELECT task_id, work_item_id FROM work_items WHERE status = 'claimed' ORDER BY task_id, work_item_id")
         .all() as SqlRow[];
       for (const row of claimedRows) {
-        const work = parseJson<WorkItem>(row.work_item_json);
-        work.status = "ready";
-        delete work.claimedBy;
-        delete work.claimedAt;
-        this.db
-          .prepare(
-            "UPDATE work_items SET status = 'ready', claimed_by = NULL, claimed_at = NULL, work_item_json = ? WHERE work_item_id = ?",
-          )
-          .run(stableJson(work), row.work_item_id);
+        this.appendEventTx(asTaskId(String(row.task_id)), {
+          type: "work.recovered",
+          payload: { workItemId: asWorkItemId(String(row.work_item_id)), reason: "host restarted" },
+          occurredAt: this.clock.now(),
+          eventId: asEventId(newId("evt")),
+        });
       }
       const taskRows = this.db.prepare("SELECT snapshot_json FROM tasks ORDER BY task_id").all() as SqlRow[];
       const tasks = taskRows.map((row) => parseJson<TaskState>(row.snapshot_json));
@@ -572,7 +569,12 @@ export class SqliteStore {
       }
     }
 
-    if (event.type === "work.registered" || event.type === "work.claimed" || event.type === "work.completed") {
+    if (
+      event.type === "work.registered" ||
+      event.type === "work.claimed" ||
+      event.type === "work.recovered" ||
+      event.type === "work.completed"
+    ) {
       const workItemId = event.payload.workItemId;
       const work = state.work[workItemId];
       this.db

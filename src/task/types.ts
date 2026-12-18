@@ -215,6 +215,7 @@ export type TaskEventInput =
       }
     >
   | TaskEventBase<"work.claimed", { workItemId: WorkItemId; workerId: string }>
+  | TaskEventBase<"work.recovered", { workItemId: WorkItemId; reason: string }>
   | TaskEventBase<"work.completed", { workItemId: WorkItemId; outcome: "completed" | "waiting" | "cancelled" }>;
 
 export type TaskEvent = TaskEventInput extends infer TEvent

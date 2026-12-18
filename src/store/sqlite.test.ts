@@ -144,3 +144,23 @@ test("two store handles cannot create a second intent for one approval", () => {
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test("recovery re-queues claimed planning work through an event", () => {
+  withStore((store) => {
+    const taskId = asTaskId("task-work-recovery");
+    const workItemId = "work-recovery" as import("../shared/ids.js").WorkItemId;
+    store.createTask(taskId, "read a page");
+    store.registerWork({ taskId, workItemId, kind: "observe", revision: 0, controlGeneration: 0 });
+    const claimed = store.claimNextWork(taskId, "worker-a");
+    assert.ok(claimed);
+    if (!claimed) throw new Error("work was not claimed");
+    assert.equal(claimed.item.status, "claimed");
+    const recovery = store.recover();
+    assert.equal(recovery.readyWork.some((item) => item.workItemId === workItemId && item.status === "ready"), true);
+    const state = store.getTaskState(taskId);
+    assert.ok(state);
+    if (!state) throw new Error("task state was not restored");
+    assert.equal(state.work[workItemId].status, "ready");
+    assert.equal(store.getTaskEvents(taskId).some((item) => item.type === "work.recovered"), true);
+  });
+});

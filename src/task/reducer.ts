@@ -286,6 +286,15 @@ export function reduceTask(state: TaskState, event: TaskEvent): TaskState {
       break;
     }
 
+    case "work.recovered": {
+      const work = requireWork(next, event.payload.workItemId);
+      if (work.status !== "claimed") throw new TaskTransitionError("only claimed work can be recovered");
+      work.status = "ready";
+      delete work.claimedBy;
+      delete work.claimedAt;
+      break;
+    }
+
     case "work.completed": {
       const work = requireWork(next, event.payload.workItemId);
       work.status = event.payload.outcome;
