@@ -2,6 +2,7 @@ param(
   [string]$OutputRoot = 'E:\Lightspeaker-Preview',
   [string]$VersionLabel = '',
   [Parameter(Mandatory = $true)][string]$NodeRuntime,
+  [string]$SourceCommit = '',
   [switch]$SkipBuild
 )
 
@@ -95,8 +96,17 @@ foreach ($commandName in @('setup','check','start','core','stop','restart')) {
   [IO.File]::WriteAllText((Join-Path $target "$commandName.cmd"), ($cmdTemplate -f $commandName), [Text.UTF8Encoding]::new($false))
 }
 
-$commit = (& git -C $repoRoot rev-parse HEAD).Trim()
-$dirty = [bool]((& git -C $repoRoot status --porcelain) -join '')
+$gitRoot = Join-Path $repoRoot '.git'
+$hasGitMetadata = Test-Path -LiteralPath $gitRoot
+if ($SourceCommit) {
+  $commit = $SourceCommit.Trim()
+} elseif ($hasGitMetadata) {
+  $commit = (& git -C $repoRoot rev-parse HEAD).Trim()
+} else {
+  throw 'SourceCommit is required when packaging a git archive without .git metadata'
+}
+if ($commit -notmatch '^[0-9a-fA-F]{7,64}$') { throw "Invalid source commit: $commit" }
+$dirty = if ($hasGitMetadata) { [bool]((& git -C $repoRoot status --porcelain) -join '') } else { $false }
 $manifest = [ordered]@{
   product = 'Lightspeaker V2 portable preview'
   version = $version
@@ -128,6 +138,7 @@ Lightspeaker V2 portable preview
 5. core.cmd runs the driver-free task/storage smoke entry.
 
 The package uses only runtime/node/node.exe. npm, the source repository, and DeskLatch are not runtime prerequisites.
+The selected .env path is private local configuration: it may contain the model/provider settings and, when voice is enabled, the ASR endpoint/model and its credential. The package stores only that path and never copies or prints the .env contents. Keep ASR credentials in the user-owned .env; an absent ASR configuration is reported as an actionable setup warning.
 The default listener is local-only HTTP. On the same computer, open the printed http://127.0.0.1:<port>/phone (or let /manage generate a pairing link); no certificate is needed for this loopback path. A real phone must use the separately configured LAN HTTPS entry, with a user-owned certificate whose SAN covers the exact private address. Never ignore a phone TLS warning, copy the private key to the phone, install a certificate automatically, or expose the service publicly.
 In LAN HTTPS mode the phone listener and the computer management page are deliberately separate: the phone uses https://<private-host>:<port>/phone, while the computer page uses http://127.0.0.1:<port+1>/manage. The actual addresses are printed by start.cmd and check.cmd.
 The package includes scripts/phone-access/check.mjs for checking a public certificate fingerprint, validity and SAN with the bundled Node runtime; it never prints private-key contents. It does not generate or install certificates.
