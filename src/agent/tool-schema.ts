@@ -186,9 +186,11 @@ function validateCapabilities(capabilities: GuiBackendCapabilities): void {
 function validateTarget(target: ActProposal["steps"][number]["target"], capability: GuiActionCapability, index: number): string | undefined {
   const hasReference = typeof target.reference === "string" && Boolean(target.reference.trim());
   const hasCoordinates = Array.isArray(target.coordinates) && target.coordinates.length === 2 && target.coordinates.every((value) => Number.isFinite(value));
-  if (capability.target === "none") return undefined;
+  if (capability.target === "none") return hasReference || hasCoordinates ? `step ${index + 1} must not include a target for ${capability.name}` : undefined;
   if (capability.target === "reference" && !hasReference) return `step ${index + 1} needs the backend reference target`;
+  if (capability.target === "reference" && hasCoordinates) return `step ${index + 1} must not include coordinates for ${capability.name}`;
   if (capability.target === "coordinates" && !hasCoordinates) return `step ${index + 1} needs finite coordinate target`;
+  if (capability.target === "coordinates" && hasReference) return `step ${index + 1} must not include a reference for ${capability.name}`;
   if (capability.target === "either" && !hasReference && !hasCoordinates) return `step ${index + 1} needs a reference or coordinate target`;
   return undefined;
 }

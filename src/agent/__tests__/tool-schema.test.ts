@@ -29,3 +29,13 @@ test("GUI act schema and validator enforce each capability's argument contract",
   assert.equal(extra.ok, false);
   if (!extra.ok) assert.match(extra.reason, /not declared/u);
 });
+
+test("GUI act validation rejects targets that exceed the capability target mode", () => {
+  const noTargetCapabilities: GuiBackendCapabilities = {
+    observe: capabilities.observe,
+    actions: [{ name: "wait", description: "wait", inputSchema: { type: "object" }, effects: ["read"], target: "none" }],
+  };
+  const invalid = validateActProposal({ kind: "act", steps: [{ id: "wait-1", action: "wait", arguments: {}, effect: "read", target: { reference: "stale-control" } }] }, noTargetCapabilities);
+  assert.equal(invalid.ok, false);
+  if (!invalid.ok) assert.match(invalid.reason, /must not include a target/u);
+});

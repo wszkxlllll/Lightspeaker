@@ -60,6 +60,16 @@
         <div class="task-status" id="taskStatus" role="status" aria-live="polite">已连接，等待你的委托。</div>
         <form id="taskForm" class="task-form">
           <label class="sr-only" for="taskInput">任务或修改要求</label>
+          <div class="scope-choice">
+            <label for="taskScope">这项委托的权限上限</label>
+            <select id="taskScope" aria-describedby="taskScopeHelp taskScopeStatus">
+              <option value="read">只查看：只读取和整理信息</option>
+              <option value="draft">可编辑草稿：可以改临时内容，但不提交</option>
+              <option value="ask_before_commit">提交前问我：每次提交前都要展示确认单</option>
+            </select>
+            <p class="help-text" id="taskScopeHelp">这是整项任务的上限，不等于某个动作的批准；“提交前问我”也不会跳过确认单。</p>
+            <p class="help-text" id="taskScopeStatus" role="status" aria-live="polite">默认只查看。开始任务后由电脑保存并回报当前范围。</p>
+          </div>
           <textarea id="taskInput" rows="4" maxlength="2000" placeholder="例如：查一下东馆今天的参观安排；或者：等一下，改查下午场。"></textarea>
           <div class="composer-actions">
             <button class="button button-primary" id="sendTaskButton" type="submit">发送委托</button>
@@ -90,6 +100,7 @@
         </div>
         <p id="approvalConsequence" class="consequence"></p>
         <dl class="approval-fields" id="approvalFields"></dl>
+        <p class="help-text" id="approvalAvailability" role="status" aria-live="polite"></p>
         <div class="playback-row" id="playbackRow" role="status" aria-live="polite">
           <span class="playback-icon" aria-hidden="true">◉</span>
           <span id="playbackText">正在准备朗读……</span>

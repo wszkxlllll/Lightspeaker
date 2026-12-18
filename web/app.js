@@ -40,6 +40,8 @@ const dom = {
   newTaskButton: document.querySelector("#newTaskButton"),
   nextTaskButton: document.querySelector("#nextTaskButton"),
   taskStatus: document.querySelector("#taskStatus"),
+  taskScope: document.querySelector("#taskScope"),
+  taskScopeStatus: document.querySelector("#taskScopeStatus"),
   voiceStrip: document.querySelector("#voiceStrip"),
   voiceStatus: document.querySelector("#voiceStatus"),
   voiceDisclosure: document.querySelector("#voiceDisclosure"),
@@ -49,6 +51,7 @@ const dom = {
   approvalTitle: document.querySelector("#approvalTitle"),
   approvalConsequence: document.querySelector("#approvalConsequence"),
   approvalFields: document.querySelector("#approvalFields"),
+  approvalAvailability: document.querySelector("#approvalAvailability"),
   playbackRow: document.querySelector("#playbackRow"),
   playbackText: document.querySelector("#playbackText"),
   replayButton: document.querySelector("#replayButton"),
@@ -95,6 +98,9 @@ const state = {
   lastPlaybackId: undefined,
   sending: false,
   taskStarting: false,
+  scopeMode: "read",
+  scopeLocked: false,
+  scopeMaxEffect: "read",
   voiceMetrics: {
     source: new URLSearchParams(location.search).get("voiceSource") === "synthetic" ? "synthetic" : "microphone",
     latencyBoundary: "同一页面 performance.now 的检测回调到本机停播调用间隔；不是用户感知延迟，也不与 Host 时钟相减",
@@ -208,6 +214,74 @@ function statusText(snapshot) {
   return "已连接，等待你的委托。";
 }
 
+const TASK_SCOPE_COPY = {
+  read: "当前范围：只查看。电脑只能读取和整理信息。",
+  draft: "当前范围：可编辑草稿。电脑不能提交或对外生效。",
+  ask_before_commit: "当前范围：提交前问我。每次提交仍要展示确认单并由你决定。",
+};
+
+function taskScopeStatus(mode) {
+  const limit = state.scopeMaxEffect === "commit" ? "提交前问我" : state.scopeMaxEffect === "draft" ? "可编辑草稿" : "只查看";
+  return `${TASK_SCOPE_COPY[mode]} Host 可用上限：${limit}。`;
+}
+
+function selectedTaskScope() {
+  const requested = dom.taskScope?.value === "draft" || dom.taskScope?.value === "ask_before_commit" ? dom.taskScope.value : "read";
+  const rank = { read: 0, draft: 1, ask_before_commit: 2 };
+  const maxRank = state.scopeMaxEffect === "commit" ? 2 : state.scopeMaxEffect === "draft" ? 1 : 0;
+  const mode = rank[requested] <= maxRank ? requested : maxRank === 1 ? "draft" : "read";
+  state.scopeMode = mode;
+  return { mode, allowCommit: mode === "ask_before_commit", explicit: true };
+}
+
+function applyScopeCapability(scope) {
+  const maxEffect = scope?.maxEffect === "commit" || scope?.allowCommit === true
+    ? "commit"
+    : scope?.maxEffect === "draft" ? "draft" : "read";
+  state.scopeMaxEffect = maxEffect;
+  if (!dom.taskScope) return;
+  const rank = { read: 0, draft: 1, ask_before_commit: 2 };
+  const maxRank = maxEffect === "commit" ? 2 : maxEffect === "draft" ? 1 : 0;
+  [...dom.taskScope.options].forEach((option) => { option.disabled = rank[option.value] > maxRank; });
+  if (rank[state.scopeMode] > maxRank) state.scopeMode = maxRank === 1 ? "draft" : "read";
+  if (!state.scopeLocked) dom.taskScope.value = state.scopeMode;
+}
+
+function isInitialTaskInput() {
+  return state.taskId === "default" || state.pendingTask;
+}
+
+function renderTaskScope(snapshot) {
+  if (!dom.taskScope) return;
+  const saved = snapshot?.scope;
+  if (saved) {
+    const mode = saved.mode === "draft" || saved.mode === "ask_before_commit" || saved.mode === "read"
+      ? saved.mode
+      : saved.maxEffect === "draft" ? "draft" : saved.maxEffect === "commit" || saved.allowCommit === true ? "ask_before_commit" : "read";
+    state.scopeMode = mode;
+    applyScopeCapability(saved);
+    state.scopeLocked = true;
+    dom.taskScope.value = mode;
+    dom.taskScope.disabled = true;
+    dom.taskScopeStatus.textContent = taskScopeStatus(mode);
+    return;
+  }
+  const existingTask = snapshot && snapshot.taskId !== "default" && !state.pendingTask;
+  if (existingTask) {
+    state.scopeMode = "read";
+    state.scopeLocked = true;
+    dom.taskScope.value = "read";
+    dom.taskScope.disabled = true;
+    dom.taskScopeStatus.textContent = "电脑没有回报这项旧任务的权限范围，已安全降级为只查看；不会在手机端自行提权。";
+    return;
+  }
+  state.scopeLocked = false;
+  applyScopeCapability({ maxEffect: state.scopeMaxEffect, allowCommit: state.scopeMaxEffect === "commit" });
+  dom.taskScope.disabled = false;
+  dom.taskScope.value = state.scopeMode;
+  dom.taskScopeStatus.textContent = taskScopeStatus(state.scopeMode);
+}
+
 function eventText(event) {
   const data = event.data || {};
   if (event.type === "control.requested") return "已发出暂停请求，正在阻止后续输入。";
@@ -243,6 +317,7 @@ function addTimeline(event) {
 function renderApproval(approval) {
   if (!approval) {
     dom.approvalCard.classList.add("hidden");
+    if (dom.approvalAvailability) dom.approvalAvailability.textContent = "";
     dom.approvalCard.removeAttribute("data-speech-complete");
     dom.playbackRow.removeAttribute("data-state");
     return;
@@ -250,6 +325,13 @@ function renderApproval(approval) {
   dom.approvalCard.classList.remove("hidden");
   dom.approvalTitle.textContent = approval.title || "确认这一步";
   dom.approvalConsequence.textContent = approval.consequence || "请核对这次操作的对象和后果。";
+  if (dom.approvalAvailability) {
+    dom.approvalAvailability.textContent = approval.buttonAvailable
+      ? approval.speechComplete === true
+        ? ""
+        : "确认单文字内容完整；自动朗读证据不足时，仍可阅读后使用下方按钮决定。"
+      : "确认单有内容未完整显示或仍待核实；批准按钮已关闭，请让电脑补齐内容，或先退出/修改。";
+  }
   dom.approvalFields.replaceChildren();
   if (approval.target) {
     const target = document.createElement("div");
@@ -313,6 +395,7 @@ function renderSnapshot(snapshot) {
   else if (snapshot.connection === "reconnecting") setConnection("reconnecting", "暂停尚未确认");
   else if (snapshot.connection === "connected") setConnection("connected", "已连接");
   dom.taskStatus.textContent = statusText(snapshot);
+  renderTaskScope(snapshot);
   const canResume = snapshot.connection === "connected" && snapshot.status === "paused" && !snapshot.controlPending;
   dom.resumeButton.classList.toggle("hidden", !canResume);
   dom.resumeButton.disabled = !canResume;
@@ -475,7 +558,7 @@ function pendingCommandKind(kind) {
 
 function commandKeyFor(taskId, kind, extras) {
   const stable = {};
-  for (const key of ["approvalId", "revision", "controlGeneration", "playbackId", "utteranceId", "text"]) {
+  for (const key of ["approvalId", "revision", "controlGeneration", "playbackId", "utteranceId", "text", "scope"]) {
     if (extras[key] !== undefined) stable[key] = extras[key];
   }
   return JSON.stringify({ taskId, kind, ...stable });
@@ -552,7 +635,7 @@ async function submitTask(event) {
   if (!text) { dom.taskInput.focus(); return; }
   state.sending = true;
   dom.sendTaskButton.disabled = true;
-  await sendCommand("text", { text });
+  await sendCommand("text", { text, ...(isInitialTaskInput() ? { scope: selectedTaskScope() } : {}) });
   state.sending = false;
   dom.sendTaskButton.disabled = false;
   dom.taskInput.focus();
@@ -665,7 +748,7 @@ async function submitSpeechTranscript(text) {
       showNotice("没有有效的语音开始记录，本次内容不能批准当前确认单。请重听后再说，或用按钮决定。", "warning");
     } else {
       setVoiceStatus("已转写，但没有确认语音开始；正在按普通文字委托处理。", "error");
-      await sendCommand("text", { text });
+      await sendCommand("text", { text, ...(isInitialTaskInput() ? { scope: selectedTaskScope() } : {}) });
     }
     clearVoiceOnset();
     return;
@@ -675,6 +758,7 @@ async function submitSpeechTranscript(text) {
   await sendCommand("speech_final", {
     utteranceId: onset.utteranceId,
     text,
+    ...(isInitialTaskInput() ? { scope: selectedTaskScope() } : {}),
     ...(approval ? { approvalId: approval.approvalId, revision: approval.revision } : {}),
     ...(playback ? { playbackId: playback.playbackId } : {}),
   });
@@ -993,6 +1077,9 @@ function toggleVoice() {
 
 async function enterPairing(message) {
   clearSession();
+  state.scopeMode = "read";
+  state.scopeLocked = false;
+  state.scopeMaxEffect = "read";
   if (state.voiceMode === "server") void cancelServerVoice();
   else stopRecognition();
   dom.taskCard.classList.add("hidden");
@@ -1057,6 +1144,7 @@ async function enterTaskView() {
     state.pendingTask = false;
     setConnection("connected", "已连接");
     state.voiceCapabilities = bootstrap.voice;
+    applyScopeCapability(bootstrap.scope);
     state.voiceDisclosureAccepted = false;
     updateVoiceDisclosure(bootstrap.voice);
     if (!bootstrap.voice?.available) setVoiceStatus("电脑端没有配置语音识别；可以直接输入文字，或尝试浏览器自身语音入口。", "idle");
@@ -1079,7 +1167,7 @@ async function startNextTask() {
   dom.newTaskButton.disabled = true;
   dom.nextTaskButton.disabled = true;
   try {
-    const result = await requestJson("/api/phone/tasks/new", { method: "POST", mutating: true, body: JSON.stringify({}) });
+    const result = await requestJson("/api/phone/tasks/new", { method: "POST", mutating: true, body: JSON.stringify({ scope: selectedTaskScope() }) });
     if (result.taskId) {
       state.taskId = result.taskId;
       state.pendingTask = true;
@@ -1104,6 +1192,7 @@ async function startNextTask() {
 }
 
 dom.taskForm.addEventListener("submit", submitTask);
+dom.taskScope?.addEventListener("change", () => { state.scopeMode = selectedTaskScope().mode; if (dom.taskScopeStatus) dom.taskScopeStatus.textContent = taskScopeStatus(state.scopeMode); });
 dom.approveButton.addEventListener("click", () => void approve());
 dom.rejectButton.addEventListener("click", () => void reject());
 dom.replayButton.addEventListener("click", () => void replay());

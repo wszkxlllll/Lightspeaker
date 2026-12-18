@@ -126,6 +126,56 @@ test("incomplete or absent speech proof never becomes voice-eligible on playback
   assert.equal(noPlayback.status, "rejected");
 });
 
+test("incomplete public confirmation closes approval but keeps safe rejection available", async () => {
+  const decisions: string[] = [];
+  const controller = new InteractionController("task-incomplete-card", { onDecision: ({ kind }) => { decisions.push(kind); } });
+  controller.syncTaskView({
+    taskId: "task-incomplete-card",
+    status: "waiting_approval",
+    pendingApproval: {
+      approvalId: "approval-incomplete-card",
+      operationId: "operation-incomplete-card",
+      summary: "准备提交",
+      confirmation: {
+        fields: [{ label: "收件人", value: "[private value]", redacted: true }],
+        completeness: { complete: false, missing: ["收件人"], uncertain: [] },
+      },
+      speech: { text: "准备提交", complete: true },
+    },
+  });
+  assert.equal(controller.snapshot().approval?.buttonAvailable, false);
+  const playback = controller.queuePlayback("准备提交", "approval-incomplete-card");
+  controller.markPlaybackStarted(playback.playbackId);
+  controller.markPlaybackEnded(playback.playbackId);
+  assert.equal(controller.snapshot().approval?.voiceAvailable, false);
+  const approve = await controller.handle(command("task-incomplete-card", "approve-incomplete-card", "approve", { approvalId: "approval-incomplete-card" }));
+  assert.equal(approve.status, "rejected");
+  assert.deepEqual(decisions, []);
+});
+
+test("complete text stays button-available when only speech playback is unavailable", async () => {
+  const decisions: string[] = [];
+  const controller = new InteractionController("task-text-complete", { onDecision: ({ kind }) => { decisions.push(kind); } });
+  controller.syncTaskView({
+    taskId: "task-text-complete",
+    status: "waiting_approval",
+    pendingApproval: {
+      approvalId: "approval-text-complete",
+      operationId: "operation-text-complete",
+      summary: "准备提交",
+      confirmation: {
+        fields: [{ label: "主题", value: "完整可见" }],
+        completeness: { complete: true, missing: [], uncertain: [] },
+      },
+      speech: { text: "准备提交", complete: false },
+    },
+  });
+  assert.equal(controller.snapshot().approval?.buttonAvailable, true);
+  const approve = await controller.handle(command("task-text-complete", "approve-text-complete", "approve", { approvalId: "approval-text-complete" }));
+  assert.equal(approve.status, "applied");
+  assert.deepEqual(decisions, ["approve"]);
+});
+
 test("same command is idempotent and conflicting reuse is rejected", async () => {
   const controller = new InteractionController("task-3");
   const first = await controller.handle(command("task-3", "same", "text", { text: "查询东馆" }));
