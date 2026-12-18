@@ -69,7 +69,12 @@ export function createReviewPort(_context: unknown = {}): {
       if (proposal === undefined || typeof task.taskId !== "string" || typeof task.revision !== "number") return { kind: "stop", reason: "Review input is incomplete." };
       if (evidence === undefined) return { kind: "observe", reason: "A fresh structured interface observation is required before this action can be reviewed." };
       const scope = isRecord(record.scope) ? record.scope : isRecord(task.scope) ? task.scope : undefined;
-      const result = engine.prepare({ taskId: task.taskId, revision: task.revision, proposal, evidence, scope: { allowCommit: scope?.allowCommit === true, ...(Array.isArray(scope?.allowedTargetKinds) ? { allowedTargetKinds: scope.allowedTargetKinds.filter((item): item is string => typeof item === "string") } : {}) } });
+      const maxEffect = scope?.maxEffect === "read" || scope?.maxEffect === "draft" || scope?.maxEffect === "commit" ? scope.maxEffect : undefined;
+      const result = engine.prepare({ taskId: task.taskId, revision: task.revision, proposal, evidence, scope: {
+        allowCommit: scope?.allowCommit === true,
+        ...(maxEffect === undefined ? {} : { maxEffect }),
+        ...(Array.isArray(scope?.allowedTargetKinds) ? { allowedTargetKinds: scope.allowedTargetKinds.filter((item): item is string => typeof item === "string") } : {}),
+      } });
       if (result.status === "allowed") return { kind: "allow", permit: result };
       if (result.status === "approval_required") return {
         kind: "approval",
