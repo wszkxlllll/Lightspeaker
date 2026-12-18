@@ -5,6 +5,9 @@ export const MAX_MODEL_FACTS = 24;
 export const MAX_MODEL_FACT_EXCERPTS = 3;
 export const MAX_MODEL_FACT_EXCERPT_CHARS = 360;
 export const MAX_MODEL_FACT_FIELDS = 16;
+const MAX_MODEL_CLARIFICATION_ANSWER_CHARS = 2_000;
+
+const TRUSTED_CLARIFICATION_SOURCES = new Set(["paired-user", "user", "trusted-user"]);
 
 const SAFE_FACT_KEYS = new Set([
   "kind", "status", "source", "taskId", "revision", "controlGeneration", "generation", "observationId", "pageId", "url", "sourceUrl", "title", "complete", "relevant", "fieldCount", "elementCount", "formCount", "textLength", "outcome", "executionStatus", "verificationStatus", "businessVerified", "operationId", "actionKind", "dispatched", "uncertain", "reason", "message", "scope", "query", "observationMode", "domMutationVersion", "fingerprint", "targetIsTopmost", "pageComplete", "sourceExcerpts", "excerpts", "objectiveClaims", "relatedFields", "fields", "receipt",
@@ -12,8 +15,17 @@ const SAFE_FACT_KEYS = new Set([
 
 /** Model-only fact projection. The durable Task fact remains untouched. */
 export function projectFactsForModel(facts: readonly AgentFact[]): readonly JsonObject[] {
+  // Clarification answers are the one user-originated value that is both
+  // allowed to contain task data (for example a date or recipient email) and
+  // required for the next model turn.  Keep only the newest valid answer and
+  // reserve a slot for it below the ordinary fact budget.  In particular, do
+  // not let a stale answer survive merely because it was marked critical.
+  const latestClarification = latestTrustedClarification(facts);
   const recentStart = Math.max(0, facts.length - MAX_MODEL_FACTS);
-  const candidates = [...facts.slice(0, recentStart).filter(isCriticalFact).slice(-8), ...facts.slice(recentStart)];
+  const candidates = [
+    ...facts.slice(0, recentStart).filter((fact) => isCriticalFact(fact) && !isClarificationAnswerKey(fact.key)).slice(-8),
+    ...facts.slice(recentStart).filter((fact) => !isClarificationAnswerKey(fact.key)),
+  ];
   const seen = new Set<string>();
   const projected: JsonObject[] = [];
   for (const fact of candidates) {
@@ -25,7 +37,62 @@ export function projectFactsForModel(facts: readonly AgentFact[]): readonly Json
     seen.add(identity);
     projected.push({ key, ...(fact.source === undefined ? {} : { source: safeString(fact.source, 80) }), value });
   }
-  return projected.slice(-MAX_MODEL_FACTS);
+  const ordinaryBudget = latestClarification === undefined ? MAX_MODEL_FACTS : MAX_MODEL_FACTS - 1;
+  const bounded = projected.slice(-ordinaryBudget);
+  if (latestClarification === undefined) return bounded;
+  return [...bounded, {
+    key: "clarification.answer",
+    source: latestClarification.fact.source,
+    value: latestClarification.value,
+  }];
+}
+
+interface ProjectedClarification {
+  readonly fact: AgentFact & { readonly source: string };
+  readonly value: JsonObject;
+}
+
+function latestTrustedClarification(facts: readonly AgentFact[]): ProjectedClarification | undefined {
+  for (let index = facts.length - 1; index >= 0; index -= 1) {
+    const fact = facts[index];
+    if (!isClarificationAnswerKey(fact.key)) continue;
+    const projected = projectClarificationAnswer(fact);
+    if (projected !== undefined) return { fact: fact as AgentFact & { readonly source: string }, value: projected };
+  }
+  return undefined;
+}
+
+function isClarificationAnswerKey(key: string): boolean {
+  return key === "clarification.answer";
+}
+
+function projectClarificationAnswer(fact: AgentFact): JsonObject | undefined {
+  if (fact.source === undefined || !TRUSTED_CLARIFICATION_SOURCES.has(fact.source) || !isJsonObject(fact.value)) return undefined;
+  const questionId = fact.value.questionId;
+  const text = fact.value.text;
+  if (typeof questionId !== "string" || typeof text !== "string") return undefined;
+  const cleanQuestionId = cleanUserAnswerPart(questionId, 180);
+  const cleanText = redactAuthorizedAnswer(text);
+  if (!cleanQuestionId || !cleanText) return undefined;
+  return { questionId: cleanQuestionId, text: cleanText };
+}
+
+function cleanUserAnswerPart(value: string, max: number): string {
+  const clean = value.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/gu, " ").trim();
+  return clean.length > max ? `${clean.slice(0, max)}…` : clean;
+}
+
+/**
+ * User answers may intentionally contain an email address.  Unlike generic
+ * facts, do not redact every `@`; redact only credential-shaped material and
+ * keep the answer bounded for the model request.
+ */
+function redactAuthorizedAnswer(value: string): string {
+  let clean = cleanUserAnswerPart(value, MAX_MODEL_CLARIFICATION_ANSWER_CHARS);
+  clean = clean.replace(/-----BEGIN[\s\S]*?-----END[^-]+-----/giu, "[redacted credential]");
+  clean = clean.replace(/((?:password|passwd|passcode|token|secret|api[_-]?key|authorization|csrf)\s*[:=]\s*)\S+/giu, "$1[redacted]");
+  clean = clean.replace(/(Bearer\s+)\S+/giu, "$1[redacted]");
+  return clean.trim();
 }
 
 function isCriticalFact(fact: AgentFact): boolean {
