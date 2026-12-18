@@ -92,3 +92,43 @@ test("replay records a read-only request without consuming the approval", async 
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test("Host-shaped intent, receipt, and verification hooks use one durable operation", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "lightspeaker-task-hooks-"));
+  const port = createTaskPort({ config: { dataDir: directory } });
+  try {
+    const created = await port.create({ text: "commit one test operation", pairingId: "pair-a" });
+    await port.requestApproval(created.taskId, {
+      approvalId: "approval-hook",
+      operationId: "operation-hook",
+      summary: "commit test operation",
+    });
+    const approval = await port.command({
+      type: "approve",
+      taskId: created.taskId,
+      commandId: "approve-hook",
+      pairingId: "pair-a",
+      approvalId: "approval-hook",
+    });
+    assert.equal(approval.accepted, true);
+    const intent = await port.recordIntent(created.taskId, {
+      taskId: created.taskId,
+      operationId: "operation-hook",
+      approvalId: "approval-hook",
+      effect: "commit",
+    });
+    assert.equal(intent.accepted, true);
+    await port.recordReceipt(created.taskId, {
+      result: { receipts: [{ operationId: "operation-hook", status: "performed" }] },
+    });
+    await port.recordVerification(created.taskId, {
+      proposal: { operationId: "operation-hook" },
+      verification: { status: "confirmed" },
+    });
+    const finished = await port.view(created.taskId);
+    assert.equal(finished?.status, "succeeded");
+  } finally {
+    port.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});

@@ -81,27 +81,102 @@ export function createTaskPort(context: TaskPortContext = {}) {
       });
     },
 
+    /** Host/Execution hook: protected actions must persist intent before input. */
+    async recordIntent(taskId: string, intent: unknown) {
+      const record = objectRecord(intent);
+      const effect = stringValue(record.effect);
+      if (effect === "read" || effect === "draft") return { accepted: true };
+      const operationId = stringValue(record.operationId);
+      const approvalId = stringValue(record.approvalId);
+      if (!operationId || !approvalId) return { accepted: false, reason: "protected_intent_requires_operation_and_approval" };
+      const result = await this.registerWriteIntent({
+        taskId,
+        operationId,
+        approvalId,
+        ...(numberValue(record.attempt) === undefined ? {} : { attempt: numberValue(record.attempt) }),
+      });
+      return { accepted: result.accepted, ...(result.reason === undefined ? {} : { reason: result.reason }) };
+    },
+
     async recordDispatch(input: { taskId: string; operationId: string; attempt: number; dispatchToken?: string }) {
       return store.recordDispatch({ ...input, taskId: asTaskId(input.taskId), operationId: asOperationId(input.operationId) });
     },
 
-    async recordReceipt(input: {
-      taskId: string;
-      operationId: string;
-      attempt: number;
-      outcome: "accepted" | "not_sent" | "unknown" | "rejected";
-      details?: unknown;
-    }) {
+    async recordReceipt(
+      input:
+        | {
+            taskId: string;
+            operationId: string;
+            attempt: number;
+            outcome: "accepted" | "not_sent" | "unknown" | "rejected";
+            details?: unknown;
+          }
+        | string,
+      value?: unknown,
+    ) {
+      if (typeof input === "string") return this.recordReceiptFact(input, value);
       return store.recordReceipt({ ...input, taskId: asTaskId(input.taskId), operationId: asOperationId(input.operationId) });
     },
 
-    async recordVerification(input: {
-      taskId: string;
-      operationId: string;
-      result: "verified" | "mismatch" | "unknown";
-      details?: unknown;
-    }) {
+    /** Host hook adapter for the Execution receipt shape. */
+    async recordReceiptFact(taskId: string, value: unknown): Promise<void> {
+      const record = objectRecord(value);
+      const result = objectRecord(record.result ?? value);
+      const receipts = Array.isArray(result.receipts) ? result.receipts : [];
+      const last = objectRecord(receipts.at(-1));
+      const operationId = stringValue(last.operationId) || stringValue(record.operationId) || stringValue(objectRecord(record.proposal).operationId);
+      if (!operationId) return;
+      const state = store.getTaskState(asTaskId(taskId));
+      const operation = state?.operations[operationId];
+      if (!operation) return;
+      const status = stringValue(last.status) || stringValue(result.status);
+      const outcome = status === "performed" || status === "accepted"
+        ? "accepted"
+        : status === "possibly-dispatched" || status === "uncertain"
+          ? "unknown"
+          : "not_sent";
+      if ((outcome === "accepted" || outcome === "unknown") && operation.status === "intent_registered") {
+        store.recordDispatch({ taskId: asTaskId(taskId), operationId: asOperationId(operationId), attempt: operation.attempt });
+      }
+      if (["intent_registered", "dispatched", "unknown"].includes(operation.status)) {
+        store.recordReceipt({
+          taskId: asTaskId(taskId),
+          operationId: asOperationId(operationId),
+          attempt: operation.attempt,
+          outcome,
+          details: { status, reason: stringValue(last.reason) || stringValue(record.reason) },
+        });
+      }
+    },
+
+    async recordVerification(
+      input:
+        | {
+            taskId: string;
+            operationId: string;
+            result: "verified" | "mismatch" | "unknown";
+            details?: unknown;
+          }
+        | string,
+      value?: unknown,
+    ) {
+      if (typeof input === "string") return this.recordVerificationFact(input, value);
       return store.recordVerification({ ...input, taskId: asTaskId(input.taskId), operationId: asOperationId(input.operationId) });
+    },
+
+    /** Host hook adapter for the public verifier result. */
+    async recordVerificationFact(taskId: string, value: unknown): Promise<void> {
+      const record = objectRecord(value);
+      const proposal = objectRecord(record.proposal);
+      const verification = objectRecord(record.verification ?? value);
+      const operationId = stringValue(proposal.operationId) || stringValue(verification.operationId);
+      if (!operationId) return;
+      const state = store.getTaskState(asTaskId(taskId));
+      const operation = state?.operations[operationId];
+      if (!operation || ["verified", "mismatch", "rejected", "cancelled", "not_dispatched"].includes(operation.status)) return;
+      const status = stringValue(verification.status);
+      const result = status === "confirmed" || status === "verified" ? "verified" : "unknown";
+      store.recordVerification({ taskId: asTaskId(taskId), operationId: asOperationId(operationId), result, details: redactExecutionFact(value) });
     },
 
     async finishTask(input: {
@@ -120,6 +195,27 @@ export function createTaskPort(context: TaskPortContext = {}) {
         ...(input.write === undefined ? {} : { write: input.write }),
         ...(input.operationId === undefined ? {} : { operationId: asOperationId(input.operationId) }),
       });
+    },
+
+    async finish(taskId: string, value: unknown): Promise<void> {
+      const record = objectRecord(value);
+      const status = stringValue(record.status);
+      const state = store.getTaskState(asTaskId(taskId));
+      if (!state) return;
+      const operationId = stringValue(record.operationId);
+      const operation = operationId ? state.operations[operationId] : undefined;
+      await this.finishTask({
+        taskId,
+        status: status === "success" ? "completed" : "failed",
+        reason: stringValue(record.summary) || stringValue(record.reason) || (status === "success" ? "completed" : "blocked"),
+        evidence: value,
+        ...(operationId ? { operationId } : {}),
+        ...(operation?.kind === "commit" ? { write: true } : {}),
+      });
+    },
+
+    async fail(taskId: string, reason: string): Promise<void> {
+      await this.finishTask({ taskId, status: "failed", reason, evidence: { reason, blocked: true } });
     },
 
     recover() {
@@ -264,6 +360,18 @@ function summaryText(summary: unknown): string {
   } catch {
     return "当前操作需要确认";
   }
+}
+
+function objectRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+function stringValue(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function numberValue(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) ? value : undefined;
 }
 
 function redactExecutionFact(result: unknown): Record<string, unknown> {
