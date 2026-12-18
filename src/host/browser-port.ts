@@ -73,7 +73,8 @@ export class HostBrowserFacade {
     const submit = isSubmit(step, element, form, observation);
     const emailEvidence = submit ? emailEvidenceFor(step, element, form, observation) : undefined;
     if (emailEvidence !== undefined) return emailEvidence;
-    const customButton = !editing && !submit && (element.role === "button" || element.tag === "button");
+    const safeNavigation = !editing && !submit && isSafeReadNavigation(element, observation);
+    const customButton = !editing && !submit && !safeNavigation && (element.role === "button" || element.tag === "button");
     const controlKind = editing ? "draft" : submit ? "submit" : "read";
     const observed = submit ? "commit" : editing ? "draft" : customButton ? "unknown" : "read";
     const automaticPersistence = editing && !isSensitiveField(element) ? automaticPersistenceFor(element, form, observation) : "absent";
@@ -345,6 +346,36 @@ function hasCommitSignal(element: BrowserElementSnapshot): boolean {
   // submit type. Only an explicit observed href whose path/query names a
   // write action qualifies; visible text, id, or a generic class never does.
   return signals.some((signal) => /^href=/iu.test(signal) && /(?:^|[/?#&=_-])(?:send|share|submit|save|publish|delete|post)(?:$|[/?#&=_-])/iu.test(signal.slice("href=".length)));
+}
+
+function isSafeReadNavigation(element: BrowserElementSnapshot, observation: BrowserObservation): boolean {
+  if (!((element.tag === "a" || element.role === "link" || element.role === "button") && !hasCommitSignal(element))) return false;
+  const signals = element.actionSignals ?? [];
+  const hrefSignal = signals.find((signal) => /^href=/iu.test(signal));
+  if (hrefSignal === undefined) return false;
+  const href = hrefSignal.slice("href=".length).trim();
+  let target: URL;
+  let current: URL;
+  try {
+    current = new URL(observation.url);
+    target = new URL(href, current.href);
+  } catch {
+    return false;
+  }
+  if (target.origin !== observation.origin || !["http:", "https:"].includes(target.protocol)) return false;
+  // A same-document hash or javascript-like UI trigger is not proven as a
+  // read. It needs its own observed consequence instead of inheriting href.
+  if (target.pathname === current.pathname && target.search === current.search && target.hash !== current.hash) return false;
+  const routeText = `${target.pathname} ${target.search}`;
+  if (/(?:send|share|submit|save|publish|delete|post|upload|attach|download|approve|confirm|activate|deactivate|enable|disable|revoke|remove|create|update|logout|logoff|signout)/iu.test(routeText)) return false;
+  if (/\.(?:pdf|zip|docx?|xlsx?|pptx?|ics|csv)(?:$|[?#])/iu.test(target.pathname)) return false;
+  const scripts = signals.filter((signal) => /^(?:command|data-command|data-action|data-event|onclick|formaction)=/iu.test(signal));
+  if (scripts.length === 0) return true;
+  const scriptText = scripts.join(" ");
+  if (/(?:send|share|submit|save|publish|delete|post|upload|attach|download|approve|confirm|activate|deactivate|enable|disable|revoke|remove|create|update|logout|logoff|signout)/iu.test(scriptText)) return false;
+  // Allow an explicit navigation expression or a command carrying a route;
+  // arbitrary JavaScript next to a same-origin href remains unknown.
+  return /(?:location|window\.open|navigate|redirect|route|switch-task|command\s*\(\s*['"])/iu.test(scriptText);
 }
 
 function isBusinessField(element: BrowserElementSnapshot): boolean {

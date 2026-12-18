@@ -62,6 +62,24 @@ test("an observed share command or write-action anchor is reviewed as commit, wh
   assert.equal((await evidenceFor(plain)).facts.observed, "unknown");
 });
 
+test("safe same-origin navigation is read, while exit, download, external, and arbitrary actions stay unknown", async () => {
+  const current = observation();
+  const evidenceFor = async (element: BrowserObservation["elements"][number]) => new HostBrowserFacade({ observe: async () => ({ status: "executed" as const, observation: { ...current, elements: [current.elements[0]!, element] } }) } as unknown as ExecutionPort).evidenceFor({ action: "click", effect: "read", target: { reference: "control:1" }, arguments: {} }, task);
+  const safe = { ...current.elements[1]!, tag: "a", type: "a", role: "button", actionSignals: ["href=/?_task=mail", "onclick=return app.command('list',this)"] };
+  const logout = { ...safe, actionSignals: ["href=/?_task=logout", "onclick=return app.command('logout',this)"] };
+  const download = { ...safe, actionSignals: ["href=/download/notice.pdf", "download=notice.pdf"] };
+  const external = { ...safe, actionSignals: ["href=https://outside.example/read"] };
+  const arbitrary = { ...safe, actionSignals: ["href=/?_task=mail", "onclick=doSomething()"] };
+  const safeEvidence = await evidenceFor(safe);
+  assert.equal(safeEvidence.facts.observed, "read");
+  assert.equal(safeEvidence.facts.submitBoundary, "absent");
+  for (const element of [logout, download, external, arbitrary]) {
+    const evidence = await evidenceFor(element);
+    assert.equal(evidence.facts.observed, "unknown");
+    assert.equal(evidence.facts.submitBoundary, "unknown");
+  }
+});
+
 function composeObservation(ambiguous = false): BrowserObservation {
   const elements = [
     { index: 0, tag: "select", id: "_from", fieldName: "_from", name: "From", type: "select", value: "sender@exhibit.test", disabled: false, editable: true, rect: { x: 0, y: 0, width: 100, height: 20 }, visible: true, obstructed: false, fingerprint: "from-0" },

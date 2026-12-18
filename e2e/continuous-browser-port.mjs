@@ -194,6 +194,15 @@ try {
   if (secondRead.observation?.url.endsWith("/read-next") !== true || !String(secondRead.observation?.text ?? "").includes("north hall")) throw new Error("cross-page reading did not return the current body");
   await reader.execution.close();
 
+  const navigation = await open("/read");
+  const navigationTask = task("navigation");
+  const navigationEvidence = await navigation.facade.evidenceFor({ action: "click", effect: "read", arguments: {}, target: { reference: "css:#next" } }, navigationTask);
+  if (navigationEvidence.facts.observed !== "read" || navigationEvidence.facts.submitBoundary !== "absent") throw new Error(`same-origin navigation was not read evidence: ${JSON.stringify(navigationEvidence.facts)}`);
+  const navigationResult = await navigation.execution.execute({ task: navigationTask, proposal: proposal(navigationTask, [{ id: "next-page", action: "click", effect: "read", arguments: {}, target: { reference: "css:#next" } }]), signal: new AbortController().signal });
+  const navigationAfter = await navigation.execution.observe({ task: navigationTask, proposal: { kind: "observe", taskId: navigationTask.taskId, revision: 0, generation: 0, request: { scope: "page" } }, signal: new AbortController().signal });
+  if (navigationResult.status !== "executed" || navigationAfter.observation?.url.endsWith("/read-next") !== true) throw new Error(`same-origin navigation did not return a receipt/current page: ${JSON.stringify({ navigationResult, url: navigationAfter.observation?.url })}`);
+  await navigation.execution.close();
+
   console.log(JSON.stringify({
     normal: normalResult.status,
     singleStep: { status: singleMeasurement.result.status, receiptCount: singleMeasurement.receiptCount, requestBytes: singleMeasurement.requestBytes, receiptBytes: singleMeasurement.receiptBytes, elapsedMs: singleMeasurement.elapsedMs },
@@ -210,6 +219,7 @@ try {
     bodyRead: true,
     screenshot: true,
     crossPage: true,
+    sameOriginNavigation: { evidence: navigationEvidence.facts.observed, execution: navigationResult.status, url: navigationAfter.observation?.url },
   }));
 } finally {
   server.close();

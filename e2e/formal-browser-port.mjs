@@ -9,7 +9,7 @@ import { HostBrowserFacade } from "../dist/src/host/browser-port.js";
 import { BrowserReviewPort } from "../dist/src/host/review-port.js";
 
 let receipt;
-const html = `<!doctype html><meta charset="utf-8"><form id="form" method="post"><input id="recipient" name="recipient" value="alpha"><button id="send" type="submit">Send</button><button id="toggle" type="button">Toggle</button></form><script>
+const html = `<!doctype html><meta charset="utf-8"><form id="form" method="post"><input id="recipient" name="recipient" value="alpha"><button id="send" type="submit">Send</button><button id="toggle" type="button">Toggle</button></form><a id="mail-link" role="button" href="/mail" onclick="return window.location.href='/mail'">Open mailbox</a><script>
 form.addEventListener("submit", event => { event.preventDefault(); fetch("/receipt", { method: "POST", body: JSON.stringify({ value: recipient.value, trusted: event.isTrusted }) }); });
 </script>`;
 const server = createServer((request, response) => {
@@ -75,7 +75,15 @@ try {
   if (receipt?.value !== "beta" || receipt?.trusted !== true) throw new Error(`form receipt mismatch: ${JSON.stringify(receipt)}`);
   const toggleEvidence = await facade.evidenceFor({ action: "click", target: { reference: "css:#toggle" } }, task);
   if (toggleEvidence.facts.observed !== "unknown" || toggleEvidence.facts.submitBoundary !== "unknown") throw new Error(`POST-adjacent button was overclassified: ${JSON.stringify(toggleEvidence.facts)}`);
-  console.log(JSON.stringify({ visible, draft: draft.status, coordinateClick: coordinateClick.status, write: write.status, trusted: receipt.trusted, toggleObserved: toggleEvidence.facts.observed, toggleBoundary: toggleEvidence.facts.submitBoundary }));
+  const navigationEvidence = await facade.evidenceFor({ action: "click", effect: "read", arguments: {}, target: { reference: "css:#mail-link" } }, task);
+  if (navigationEvidence.facts.observed !== "read" || navigationEvidence.facts.submitBoundary !== "absent") throw new Error(`same-origin navigation was not read evidence: ${JSON.stringify(navigationEvidence.facts)}`);
+  const navigationProposal = { kind: "act", taskId: task.taskId, revision: 0, generation: 0, action: { steps: [{ id: "mail-navigation", action: "click", arguments: {}, effect: "read", target: { reference: "css:#mail-link" } }] } };
+  const navigationReview = await review.evaluate({ task, proposal: navigationProposal });
+  if (navigationReview.kind !== "allow") throw new Error(`formal Review stopped safe navigation: ${JSON.stringify(navigationReview)}`);
+  const navigation = await execution.execute({ task, proposal: navigationProposal, signal });
+  const navigationAfter = await execution.observe({ task, proposal: { kind: "observe", taskId: task.taskId, revision: 0, generation: 0, request: { scope: "page" } }, signal });
+  if (navigation.status !== "executed" || !navigationAfter.observation?.url.endsWith("/mail")) throw new Error(`formal safe navigation did not complete: ${JSON.stringify({ navigation, url: navigationAfter.observation?.url })}`);
+  console.log(JSON.stringify({ visible, draft: draft.status, coordinateClick: coordinateClick.status, write: write.status, trusted: receipt.trusted, toggleObserved: toggleEvidence.facts.observed, toggleBoundary: toggleEvidence.facts.submitBoundary, navigationObserved: navigationEvidence.facts.observed, navigationReview: navigationReview.kind, navigation: navigation.status, navigationUrl: navigationAfter.observation?.url }));
 } finally {
   await execution.close();
   server.close();
