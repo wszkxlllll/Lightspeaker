@@ -18,7 +18,6 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
   }
 
   const services = await loadHostServices(config);
-  await services.task.recover?.();
   const runtime = new HostRuntime(services, { maxTurns: config.maxTurns });
   const bridge = createPhoneBridge({ runtime, services, config });
   const host = await startHostServer(runtime, config, bridge.interaction, (pathname) => bridge.staticAsset(pathname));

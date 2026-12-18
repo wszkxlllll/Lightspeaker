@@ -9,6 +9,7 @@ import type { HostConfig } from "./config.js";
 import type { HostServices } from "./contracts.js";
 import { BrowserReviewPort } from "./review-port.js";
 import { GenericVerifierPort } from "./verify-port.js";
+import { recoverOutstandingVerifications } from "./recovery.js";
 import { createMailIntegration, type MailIntegration } from "../verify/mail-integration.js";
 import type { JsonValue } from "../provider/contracts.js";
 import type { TaskScopeInput } from "../task/types.js";
@@ -66,12 +67,14 @@ export async function createDefaultHostServices(config: HostConfig): Promise<Hos
       },
     };
     setSafetyHooks?.call(execution, safetyHooks);
+    const verifier = new GenericVerifierPort(mailbox?.reader);
+    await recoverOutstandingVerifications({ snapshot: await task.recover?.(), task, verifier });
     return {
       task,
       agent,
       review,
       execution,
-      verifier: new GenericVerifierPort(mailbox?.reader),
+      verifier,
     };
   } catch (error) {
     await execution.close().catch(() => undefined);

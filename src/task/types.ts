@@ -145,6 +145,22 @@ export interface OperationRecord {
   verification?: OperationVerification;
 }
 
+/** Host-start recovery view. It contains durable operation state only; it is
+ * never projected to the model or phone surfaces. */
+export interface TaskRecoveryOperation {
+  taskId: TaskId;
+  operationId: OperationId;
+  status: "intent_registered" | "dispatched" | "unknown";
+  action: "check_before_dispatch" | "verify_before_any_retry";
+  attempt: number;
+}
+
+export interface TaskRecoverySnapshot {
+  tasks: readonly TaskState[];
+  operations: readonly TaskRecoveryOperation[];
+  readyWork: readonly WorkItem[];
+}
+
 export interface TaskFact {
   factId: string;
   kind: string;

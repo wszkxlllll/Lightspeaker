@@ -1,7 +1,7 @@
 import { join } from "node:path";
 import { newId, asApprovalId, asCommandId, asOperationId, asPairingId, asTaskId, stableOperationId } from "../shared/ids.js";
 import { SqliteStore } from "../store/sqlite.js";
-import { DEFAULT_TASK_SCOPE, normalizeTaskScope, taskEffectAllowed, type TaskApprovalCard, type TaskCommand, type TaskResult, type TaskScope, type TaskScopeInput, type TaskState } from "./types.js";
+import { DEFAULT_TASK_SCOPE, normalizeTaskScope, taskEffectAllowed, type TaskApprovalCard, type TaskCommand, type TaskRecoveryOperation, type TaskRecoverySnapshot, type TaskResult, type TaskScope, type TaskScopeInput, type TaskState } from "./types.js";
 
 type TaskPortContext = {
   config?: { dataDir?: string; allowCommit?: boolean };
@@ -52,7 +52,10 @@ export function createTaskPort(context: TaskPortContext = {}) {
   const store = new SqliteStore(join(dataDir, "state.sqlite"));
   // Re-queue only durable planning work. Persisted write intents are returned
   // for verification/ownership checks and are never automatically dispatched.
-  store.recover();
+  // Keep the startup snapshot available to Host recovery coordination. The
+  // store call also revokes stale approvals and re-queues planning work; the
+  // returned write operations are never dispatched from this adapter.
+  const startupRecovery = store.recover();
 
   return {
     async create(input: { text: string; pairingId?: string; scope?: TaskScopeInput }): Promise<TaskView> {
@@ -300,8 +303,18 @@ export function createTaskPort(context: TaskPortContext = {}) {
       await this.finishTask({ taskId, status: "failed", reason, evidence: { reason, blocked: true } });
     },
 
-    recover() {
-      return store.recover();
+    recover(): TaskRecoverySnapshot {
+      return {
+        tasks: startupRecovery.tasks,
+        operations: startupRecovery.operations.map((operation): TaskRecoveryOperation => ({
+          taskId: operation.taskId,
+          operationId: operation.operationId,
+          status: operation.status as TaskRecoveryOperation["status"],
+          action: operation.action,
+          attempt: operation.attempt,
+        })),
+        readyWork: startupRecovery.readyWork,
+      };
     },
 
     async requestApproval(

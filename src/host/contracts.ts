@@ -1,6 +1,6 @@
 import type { Clock } from "../shared/clock.js";
 import type { PublicConfirmation } from "../review/contracts.js";
-import type { TaskApprovalCard, TaskScope, TaskScopeInput } from "../task/types.js";
+import type { TaskApprovalCard, TaskRecoverySnapshot, TaskScope, TaskScopeInput } from "../task/types.js";
 
 /**
  * The Host owns composition only.  These ports intentionally describe one
@@ -66,7 +66,8 @@ export interface TaskPort {
   recordFact?(taskId: string, fact: { kind: string; source: string; payload: unknown }): Promise<void>;
   finish?(taskId: string, result: unknown): Promise<void>;
   fail?(taskId: string, reason: string): Promise<void>;
-  recover?(): Promise<void> | void;
+  /** Returns the startup-only durable recovery snapshot; no dispatch is implied. */
+  recover?(): Promise<TaskRecoverySnapshot> | TaskRecoverySnapshot | void;
   close?(): Promise<void> | void;
 }
 
