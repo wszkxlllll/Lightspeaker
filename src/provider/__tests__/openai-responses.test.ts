@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { buildGuiToolDefinitions } from "../../agent/tool-schema.js";
 import type { GuiBackendCapabilities } from "../contracts.js";
 import { OpenAiResponsesProvider, normalizeResponsesEndpoint } from "../openai-responses.js";
@@ -50,6 +53,11 @@ test("uses non-streaming Terra Responses with only observe and act tools", async
   assert.equal(body.model, "gpt-6.1-terra");
   assert.equal(body.tool_choice, "auto");
   assert.equal(body.parallel_tool_calls, false);
+  const format = (body.text as { format: { type: string; name: string; strict: boolean; schema: { required: string[] } } }).format;
+  assert.equal(format.type, "json_schema");
+  assert.equal(format.name, "lightspeaker_control_decision");
+  assert.equal(format.strict, true);
+  assert.deepEqual(format.schema.required, ["kind", "question", "status", "summary"]);
   assert.deepEqual((body.tools as Array<{ name: string }>).map((tool) => tool.name), ["observe", "act"]);
   assert.deepEqual(result.usage, { inputTokens: 10, outputTokens: 4, totalTokens: 14 });
   assert.equal(result.rawResponse !== undefined, true);
@@ -94,5 +102,27 @@ test("aborted caller signal is checked before any provider request", async () =>
   controller.abort(new Error("pause"));
   await assert.rejects(() => new OpenAiResponsesProvider({ apiKey: "fixture-key", httpClient: http }).decide(request(), { signal: controller.signal }), /pause/u);
   assert.equal(http.bodies.length, 0);
+});
+
+test("optional usage sink records model accounting without prompt or image data", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "lightspeaker-provider-usage-"));
+  const usageFile = join(directory, "usage.jsonl");
+  try {
+    const http = new FakeHttp({
+      id: "resp-usage",
+      status: "completed",
+      output: [{ type: "function_call", status: "completed", call_id: "call-usage", name: "observe", arguments: "{}" }],
+      usage: { input_tokens: 12, output_tokens: 3, total_tokens: 15 },
+    });
+    const provider = new OpenAiResponsesProvider({ apiKey: "fixture-key", httpClient: http, usageFile });
+    await provider.decide(request(), { signal: new AbortController().signal });
+    const entry = JSON.parse(await readFile(usageFile, "utf8")) as Record<string, unknown>;
+    assert.equal(entry.model, "gpt-6.1-terra");
+    assert.deepEqual(entry.usage, { inputTokens: 12, outputTokens: 3, totalTokens: 15 });
+    assert.equal("input" in entry, false);
+    assert.equal("rawResponse" in entry, false);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 });
 

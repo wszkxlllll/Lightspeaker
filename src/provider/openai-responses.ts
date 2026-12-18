@@ -20,6 +20,7 @@ import {
   type ClarifyProposal,
   type ModelProvider,
 } from "./contracts.js";
+import { appendFile } from "node:fs/promises";
 
 export const openAiModels = ["gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-astra"] as const;
 export type OpenAiModel = (typeof openAiModels)[number];
@@ -133,6 +134,8 @@ export interface OpenAiResponsesProviderOptions {
   readonly maxOutputTokens?: number;
   readonly requestTimeoutMs?: number;
   readonly httpClient?: ResponsesHttpClient;
+  /** Optional JSONL usage sink. It never contains prompts, images, or keys. */
+  readonly usageFile?: string;
 }
 
 /**
@@ -146,6 +149,7 @@ export class OpenAiResponsesProvider implements ModelProvider {
   private readonly reasoningEffort: OpenAiReasoningEffort;
   private readonly maxOutputTokens: number;
   private readonly httpClient: ResponsesHttpClient;
+  private readonly usageFile: string | undefined;
 
   public constructor(private readonly options: OpenAiResponsesProviderOptions) {
     const model = options.model ?? "gpt-6.1-terra";
@@ -160,6 +164,7 @@ export class OpenAiResponsesProvider implements ModelProvider {
       throw new Error("OpenAI max output tokens must be an integer from 128 to 128000");
     }
     this.httpClient = options.httpClient ?? new FetchResponsesHttpClient({ requestTimeoutMs: options.requestTimeoutMs });
+    this.usageFile = options.usageFile ?? process.env.LIGHTSPEAKER_MODEL_USAGE_FILE;
   }
 
   public async decide(request: ProviderRequest, options: { readonly signal: AbortSignal }): Promise<ProviderResponse> {
@@ -172,11 +177,31 @@ export class OpenAiResponsesProvider implements ModelProvider {
       options.signal,
     );
     if (options.signal.aborted) throw options.signal.reason ?? new DOMException("The operation was aborted", "AbortError");
-    return parseResponsesDecision(payload, request.tools, this.id);
+    const result = parseResponsesDecision(payload, request.tools, this.id);
+    await this.recordUsage(result);
+    return result;
   }
 
   public async close(): Promise<void> {
     await this.httpClient.close?.();
+  }
+
+  private async recordUsage(result: ProviderResponse): Promise<void> {
+    if (this.usageFile === undefined || this.usageFile.trim() === "") return;
+    const entry = {
+      recordedAt: new Date().toISOString(),
+      provider: "openai_responses",
+      model: this.id,
+      ...(result.responseId === undefined ? {} : { responseId: result.responseId }),
+      usage: result.usage ?? null,
+      decisionKind: result.decision.kind,
+    };
+    try {
+      await appendFile(this.usageFile, `${JSON.stringify(entry)}\n`, { encoding: "utf8" });
+    } catch {
+      // Usage telemetry is a diagnostic fallback; it must never turn a valid
+      // model decision into a task failure or affect the control path.
+    }
   }
 
   private buildBody(request: ProviderRequest): Record<string, unknown> {
@@ -191,12 +216,32 @@ export class OpenAiResponsesProvider implements ModelProvider {
       stream: false,
       instructions: request.instructions,
       input: serializeInput(request.input),
+      text: { format: structuredDecisionFormat() },
       reasoning: { effort: this.reasoningEffort },
       max_output_tokens: this.maxOutputTokens,
       ...(tools.length ? { tools, tool_choice: "auto", parallel_tool_calls: false } : {}),
     };
     return deepFreeze(body);
   }
+}
+
+function structuredDecisionFormat(): Record<string, unknown> {
+  return {
+    type: "json_schema",
+    name: "lightspeaker_control_decision",
+    strict: true,
+    schema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        kind: { type: "string", enum: ["clarify", "finish"] },
+        question: { type: "string", description: "Clarification question; use an empty string for finish." },
+        status: { type: "string", enum: ["success", "partial", "blocked"], description: "Finish status; use blocked for clarify." },
+        summary: { type: "string", description: "Finish summary; use an empty string for clarify." },
+      },
+      required: ["kind", "question", "status", "summary"],
+    },
+  };
 }
 
 function projectTool(tool: ProviderToolDefinition): Record<string, unknown> {
