@@ -211,6 +211,7 @@ function decorateTaskPort(base: any): any {
     },
     resume: base.resume?.bind(base),
     requestClarification: base.requestClarification?.bind(base),
+    answerClarification: base.answerClarification?.bind(base),
     requestApproval: base.requestApproval.bind(base),
     recordExecution: base.recordExecution.bind(base),
     recordIntent: base.recordIntent?.bind(base),
