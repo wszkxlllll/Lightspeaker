@@ -107,7 +107,8 @@ try {
       forbiddenRecipients: baselineAddresses.filter((address) => address !== expectedTo),
     };
     const checked = await readIsolatedMailbox(mailboxConfig, expectation);
-    console.log(JSON.stringify({ phase: "independent-approve-check", status: checked.dispatch.status, complete: checked.evidence.completeness.complete, missing: checked.evidence.completeness.missing, uncertain: checked.evidence.completeness.uncertain, fields: checked.evidence.fields.map((field) => field.key), publicValues: checked.evidence.fields.map((field) => ({ key: field.key, publicValue: field.publicValue ?? null })) }));
+    const afterSnapshot = await captureMailboxBaselineSnapshot(mailboxConfig, baselineAddresses);
+    console.log(JSON.stringify({ phase: "independent-approve-check", status: checked.dispatch.status, complete: checked.evidence.completeness.complete, missing: checked.evidence.completeness.missing, uncertain: checked.evidence.completeness.uncertain, uidCounts: Object.fromEntries(Object.entries(afterSnapshot).map(([address, snapshot]) => [address, snapshot.uids.length])), fields: checked.evidence.fields.map((field) => field.key), publicValues: checked.evidence.fields.map((field) => ({ key: field.key, publicValue: field.publicValue ?? null })) }));
     if (smoke.code !== 0 || checked.dispatch.status !== "accepted" || !checked.evidence.completeness.complete) process.exitCode = 2;
   }
 } finally {
