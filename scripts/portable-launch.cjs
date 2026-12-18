@@ -130,7 +130,7 @@ async function start(coreOnly) {
   child.unref();
   fs.writeFileSync(pidPath, JSON.stringify({ pid: child.pid, root, entry, startedAt: new Date().toISOString(), logPath }, null, 2), "utf8");
   console.log(`Lightspeaker 已启动，PID ${child.pid}。日志: ${logPath}`);
-  console.log(`电脑入口: http://${config.host ?? "127.0.0.1"}:${config.port ?? 4780}/`);
+  console.log(`电脑/手机入口: ${(config.phoneOrigin ?? `http://${config.host ?? "127.0.0.1"}:${config.port ?? 4780}`).replace(/\/$/u, "")}/`);
   console.log("关闭：stop.cmd；重开：restart.cmd；健康检查：check.cmd");
   await waitForHealth(config, 8_000);
 }
@@ -207,7 +207,8 @@ function isOwnedProcess(info) {
 async function fetchHealth(config) {
   if (!config) return { health: "not-configured" };
   try {
-    const response = await fetch(`http://${config.host ?? "127.0.0.1"}:${config.port ?? 4780}/api/health`);
+    const origin = config.phoneOrigin ?? `http://${config.host ?? "127.0.0.1"}:${config.port ?? 4780}`;
+    const response = await fetch(`${origin.replace(/\/$/u, "")}/api/health`);
     return { health: response.ok ? "ok" : `http-${response.status}` };
   } catch (error) { return { health: "starting-or-unavailable", detail: error instanceof Error ? error.message : String(error) }; }
 }
