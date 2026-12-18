@@ -4,6 +4,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const readline = require("node:readline/promises");
 const { spawn, spawnSync } = require("node:child_process");
+const { createServer } = require("node:net");
 
 const root = path.resolve(__dirname, "..");
 const runtimePath = path.join(root, "runtime", "node", "node.exe");
@@ -38,11 +39,13 @@ async function setup() {
   const input = readline.createInterface({ input: process.stdin, output: process.stdout });
   try {
     console.log("Lightspeaker 首次设置（只保存 .env 路径，不复制密钥内容）");
-    const envAnswer = await input.question(`.env 文件路径（可留空，当前 ${current.envFile ?? "未设置"}）：`);
-    const envFile = envAnswer.trim() || current.envFile;
+    const envAnswer = await input.question(`.env 文件（直接 Enter 保留当前；首次设置输入 b 点选，或粘贴路径；当前 ${current.envFile ?? "未设置"}）：`);
+    const envFile = chooseEnvFile(envAnswer, current.envFile);
     if (envFile && !fs.existsSync(path.resolve(envFile))) throw new Error(`找不到 .env 文件: ${path.resolve(envFile)}`);
     const targetAnswer = await input.question(`目标页面 URL（可留空使用 about:blank，当前 ${current.browserUrl ?? "未设置"}）：`);
     const browserUrl = validateTarget(targetAnswer.trim() || current.browserUrl || "about:blank");
+    const modelAnswer = await input.question(`模型标识（可留空沿用 .env/Host 默认，当前 ${current.model ?? "未选择"}）：`);
+    const model = modelAnswer.trim() ? validateModel(modelAnswer.trim()) : undefined;
     const portAnswer = await input.question(`本机端口（默认 4780，当前 ${current.port ?? 4780}）：`);
     const port = parsePort(portAnswer.trim() || String(current.port ?? 4780));
     const browserModeAnswer = await input.question("浏览器模式 headless/visible（默认 headless）：");
@@ -51,6 +54,7 @@ async function setup() {
     writeConfig({
       envFile: envFile ? path.resolve(envFile) : undefined,
       browserUrl,
+      model,
       approvedOrigins,
       host: "127.0.0.1",
       port,
@@ -68,6 +72,7 @@ async function setup() {
 
 async function check() {
   const problems = [];
+  const warnings = [];
   if (!fs.existsSync(runtimePath)) problems.push("包内 runtime/node/node.exe 不存在");
   else if (Number(process.versions.node.split(".")[0]) < 24) problems.push(`当前 Node 不是 24+: ${process.versions.node}`);
   for (const relative of ["dist", "scripts/run-host.cjs", "scripts/portable-launch.cjs", "web/index.html"]) {
@@ -79,19 +84,28 @@ async function check() {
   if (config?.browserUrl) {
     try { validateTarget(config.browserUrl); } catch (error) { problems.push(error.message); }
   }
+  if (config?.model) {
+    try { validateModel(config.model); } catch (error) { problems.push(error.message); }
+  }
   if (containsSecretFile(root)) problems.push("包目录发现 .env 或密钥文件；请移出后再分发");
+  const edge = findEdge();
+  if (!edge) warnings.push("未找到 Microsoft Edge；Host 的浏览器执行和本机管理页自动打开不可用，可设置 LIGHTSPEAKER_EDGE_PATH 后重试");
   const metadata = readPidInfo();
   const host = metadata ? { running: true, pid: metadata.pid, ...(await fetchHealth(config)) } : { running: false };
   console.log(JSON.stringify({
     ok: problems.length === 0,
-    runtime: process.versions.node,
+    runtime: { version: process.versions.node, path: process.execPath, packageOwned: samePath(process.execPath, runtimePath) },
+    edge: edge ? { available: true, path: edge } : { available: false },
     packageRoot: root,
     configPath,
     envFileConfigured: Boolean(config?.envFile),
+    modelSelection: config?.model ?? "env-file-or-host-default",
     targetUrl: config?.browserUrl ?? null,
+    managementUrl: config ? managementUrl(config) : null,
     host,
     phoneTransport: config?.phoneOrigin?.startsWith("https://") ? "https-configured" : "http-local-only",
     problems,
+    warnings,
   }, null, 2));
   if (problems.length) process.exitCode = 2;
 }
@@ -110,6 +124,11 @@ async function start(coreOnly) {
     runForeground([standalone, "--data-dir", dataDirectory]);
     return;
   }
+  const hostAddress = config.host ?? "127.0.0.1";
+  const hostPort = Number(config.port ?? 4780);
+  if (!await isPortAvailable(hostAddress, hostPort)) {
+    throw new Error(`端口 ${hostAddress}:${hostPort} 已被其他程序占用；未启动本包 Host，也未打开管理页。请在 check.cmd 确认后更换端口或关闭占用者。`);
+  }
   // secure-entry is a policy module consumed by Host; it is not itself a
   // process entry and intentionally does not export main().
   const entry = [path.join(root, "dist", "src", "host", "cli.js"), path.join(root, "dist", "src", "host", "main.js")]
@@ -119,6 +138,7 @@ async function start(coreOnly) {
   fs.mkdirSync(dataDirectory, { recursive: true });
   const args = [path.join(root, "scripts", "run-host.cjs"), entry, "--host", config.host ?? "127.0.0.1", "--port", String(config.port ?? 4780), "--data-dir", dataDirectory];
   if (config.envFile) args.push("--env-file", config.envFile);
+  if (config.model) args.push("--model", config.model);
   if (config.browserUrl) args.push("--browser-url", config.browserUrl);
   for (const origin of config.approvedOrigins ?? []) args.push("--approved-origin", origin);
   if (config.phoneOrigin) args.push("--phone-origin", config.phoneOrigin);
@@ -130,9 +150,14 @@ async function start(coreOnly) {
   child.unref();
   fs.writeFileSync(pidPath, JSON.stringify({ pid: child.pid, root, entry, startedAt: new Date().toISOString(), logPath }, null, 2), "utf8");
   console.log(`Lightspeaker 已启动，PID ${child.pid}。日志: ${logPath}`);
-  console.log(`电脑/手机入口: ${(config.phoneOrigin ?? `http://${config.host ?? "127.0.0.1"}:${config.port ?? 4780}`).replace(/\/$/u, "")}/`);
+  const phoneUrl = `${(config.phoneOrigin ?? `http://${config.host ?? "127.0.0.1"}:${config.port ?? 4780}`).replace(/\/$/u, "")}/phone`;
+  const manageUrl = `${managementUrl(config)}/manage`;
+  console.log(`电脑管理入口: ${manageUrl}`);
+  console.log(`手机入口（同机可用；LAN HTTPS 需手机与电脑同一受控网络）: ${phoneUrl}`);
   console.log("关闭：stop.cmd；重开：restart.cmd；健康检查：check.cmd");
-  await waitForHealth(config, 8_000);
+  const healthy = await waitForHealth(config, 8_000, child.pid);
+  if (!healthy && !processInfo(child.pid)) fs.rmSync(pidPath, { force: true });
+  if (healthy) openIsolatedManage(manageUrl);
 }
 
 function stop() {
@@ -154,6 +179,98 @@ function runForeground(args) {
 function ensureRuntime() {
   if (!fs.existsSync(runtimePath)) throw new Error("找不到包内 Node24 runtime；请重新生成便携包");
   if (Number(process.versions.node.split(".")[0]) < 24) throw new Error(`包内 Node 版本异常: ${process.versions.node}`);
+}
+
+function findEdge() {
+  const candidates = [
+    process.env.LIGHTSPEAKER_EDGE_PATH,
+    process.env.ProgramFiles ? path.join(process.env.ProgramFiles, "Microsoft", "Edge", "Application", "msedge.exe") : undefined,
+    process.env["ProgramFiles(x86)"] ? path.join(process.env["ProgramFiles(x86)"], "Microsoft", "Edge", "Application", "msedge.exe") : undefined,
+    process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, "Microsoft", "Edge", "Application", "msedge.exe") : undefined,
+    "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
+    "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+  ];
+  return candidates.find((candidate) => candidate && fs.existsSync(candidate));
+}
+
+function samePath(left, right) {
+  try { return path.resolve(left).toLowerCase() === path.resolve(right).toLowerCase(); }
+  catch { return false; }
+}
+
+function validateModel(value) {
+  if (!/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$/u.test(value)) throw new Error("模型标识只能包含字母、数字、点、下划线、冒号、斜线和连字符");
+  return value;
+}
+
+function chooseEnvFile(answer, current) {
+  const trimmed = answer.trim();
+  if (trimmed.toLowerCase() === "b" || trimmed.toLowerCase() === "browse") {
+    return browseEnvFile(current);
+  }
+  return trimmed || current;
+}
+
+function browseEnvFile(initialPath) {
+  const script = [
+    "[Console]::OutputEncoding=[Text.Encoding]::UTF8;",
+    "Add-Type -AssemblyName System.Windows.Forms;",
+    "$dialog=New-Object System.Windows.Forms.OpenFileDialog;",
+    "$dialog.Title='Select Lightspeaker .env file';",
+    "$dialog.Filter='Environment files|.env*|All files|*.*';",
+    "$dialog.CheckFileExists=$true;",
+    "if($env:LIGHTSPEAKER_ENV_INITIAL -and (Test-Path -LiteralPath $env:LIGHTSPEAKER_ENV_INITIAL -PathType Leaf)){$dialog.FileName=$env:LIGHTSPEAKER_ENV_INITIAL};",
+    "if($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK){[Console]::Write($dialog.FileName)}",
+  ].join("");
+  const result = spawnSync("powershell.exe", ["-NoProfile", "-STA", "-NonInteractive", "-Command", script], {
+    encoding: "utf8",
+    windowsHide: false,
+    env: { ...process.env, LIGHTSPEAKER_ENV_INITIAL: initialPath ?? "" },
+  });
+  if (result.status !== 0) {
+    console.log("未能打开文件选择器；可重新运行 setup.cmd 后粘贴 .env 路径。");
+    return initialPath;
+  }
+  const selected = result.stdout.trim();
+  return selected || initialPath;
+}
+
+function managementUrl(config) {
+  const configured = config?.phoneOrigin ?? `http://${config?.host ?? "127.0.0.1"}:${config?.port ?? 4780}`;
+  let parsed;
+  try { parsed = new URL(configured); } catch { return configured.replace(/\/$/u, ""); }
+  if (parsed.protocol === "https:") {
+    const port = Number(config?.port ?? parsed.port);
+    return `http://127.0.0.1:${port + 1}`;
+  }
+  return parsed.origin;
+}
+
+function openIsolatedManage(url) {
+  const edge = findEdge();
+  if (!edge) {
+    console.log("未自动打开管理页：未找到 Microsoft Edge。请复制上方电脑管理入口，或设置 LIGHTSPEAKER_EDGE_PATH 后重开。");
+    return false;
+  }
+  const profile = path.join(runDirectory, "manage-profile");
+  fs.mkdirSync(profile, { recursive: true });
+  const child = spawn(edge, ["--new-window", "--no-first-run", "--no-default-browser-check", `--user-data-dir=${profile}`, url], { detached: true, stdio: "ignore", windowsHide: true });
+  child.unref();
+  console.log(`已用隔离 Edge 配置打开电脑管理页（不使用默认浏览器用户资料）：${url}`);
+  return true;
+}
+
+function isPortAvailable(host, port) {
+  return new Promise((resolve) => {
+    const probe = createServer();
+    const finish = (available) => {
+      probe.removeAllListeners();
+      if (probe.listening) probe.close(() => resolve(available));
+      else resolve(available);
+    };
+    probe.once("error", () => finish(false));
+    probe.listen({ host, port }, () => finish(true));
+  });
 }
 
 function readConfig() {
@@ -207,20 +324,28 @@ function isOwnedProcess(info) {
 async function fetchHealth(config) {
   if (!config) return { health: "not-configured" };
   try {
-    const origin = config.phoneOrigin ?? `http://${config.host ?? "127.0.0.1"}:${config.port ?? 4780}`;
+    const origin = managementUrl(config);
     const response = await fetch(`${origin.replace(/\/$/u, "")}/api/health`);
     return { health: response.ok ? "ok" : `http-${response.status}` };
   } catch (error) { return { health: "starting-or-unavailable", detail: error instanceof Error ? error.message : String(error) }; }
 }
 
-async function waitForHealth(config, timeoutMs) {
+async function waitForHealth(config, timeoutMs, expectedPid) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
+    if (expectedPid !== undefined) {
+      const info = processInfo(expectedPid);
+      if (!info || !isOwnedProcess(info)) {
+        console.log("Host 进程未保持运行；可能是端口已被其他程序占用。未打开管理页，请运行 check.cmd 查看。");
+        return false;
+      }
+    }
     const result = await fetchHealth(config);
-    if (result.health === "ok") { console.log("Host 健康检查通过。"); return; }
+    if (result.health === "ok") { console.log("Host 健康检查通过。"); return true; }
     await delay(250);
   }
   console.log("Host 已启动但健康接口尚未就绪；请运行 check.cmd 查看，或查看 run/host.log。");
+  return false;
 }
 
 function containsSecretFile(directory) {

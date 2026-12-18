@@ -81,17 +81,19 @@ $manifest = [ordered]@{
 $guide = @"
 Lightspeaker V2 portable preview
 
-首次使用：双击 setup.cmd。它只保存已有 .env 的路径和目标页面 URL，不复制密钥内容。
-正常电脑体验：双击 start.cmd；健康检查：check.cmd；关闭：stop.cmd；重开：restart.cmd；核心离线自检：core.cmd。
+首次使用：双击 setup.cmd，依次选择已有 .env 文件、填写目标页面 URL 和模型标识（可留空沿用 .env/Host 默认）。输入 b 会打开 Windows 文件选择器，也可直接按 Enter 保留已保存的路径；它只保存 .env 路径，不复制密钥内容。
+正常电脑体验：双击 start.cmd。启动成功后会用独立 Edge 用户资料自动打开本机 /manage；健康检查：check.cmd；关闭：stop.cmd；重开：restart.cmd；核心离线自检：core.cmd。
 
-1. Double-click setup.cmd once. It saves only the path to an existing .env file and the target page URL. It never copies .env contents.
-2. Double-click start.cmd for the normal computer-local Host.
-3. Double-click check.cmd for runtime/config/health diagnostics.
-4. Double-click stop.cmd to close only the Host process registered by this package. restart.cmd closes and starts it again.
+1. Double-click setup.cmd once. Choose an existing .env file with the Windows file picker by entering b, or press Enter to keep the saved path. It saves only the path, the target page URL and an optional model name; it never copies .env contents or prints a secret.
+2. Double-click start.cmd for the normal computer-local Host. The /manage page is opened with an isolated Edge profile under run/manage-profile; it does not use your default browser profile.
+3. Double-click check.cmd for portable Node24, Edge, runtime/config and health diagnostics. A missing Edge is reported as a warning because browser execution and automatic /manage opening then cannot work; core.cmd can still run its driver-free smoke check.
+4. Double-click stop.cmd to close only the Host process registered by this package. restart.cmd closes and starts it again. Existing business changes are not rolled back by closing.
 5. core.cmd runs the driver-free task/storage smoke entry.
 
 The package uses only runtime/node/node.exe. npm, the source repository, and DeskLatch are not runtime prerequisites.
-The default listener is local-only. A trusted phone HTTPS entry is not claimed unless a secure-entry build and certificate configuration are supplied separately.
+The default listener is local-only HTTP. On the same computer, open the printed http://127.0.0.1:<port>/phone (or let /manage generate a pairing link); no certificate is needed for this loopback path. A real phone must use the separately configured LAN HTTPS entry, with a user-owned certificate whose SAN covers the exact private address. Never ignore a phone TLS warning, copy the private key to the phone, install a certificate automatically, or expose the service publicly.
+In LAN HTTPS mode the phone listener and the computer management page are deliberately separate: the phone uses https://<private-host>:<port>/phone, while the computer page uses http://127.0.0.1:<port+1>/manage. The actual addresses are printed by start.cmd and check.cmd.
+The package does not contain an external mailbox, mail account, credentials or test logs. Mail verification is available only when the user separately starts the isolated local mail lab and points the selected .env settings at it; do not use a real account for the preview.
 "@
 [IO.File]::WriteAllText((Join-Path $target 'FIRST-USE.txt'), $guide, [Text.UTF8Encoding]::new($false))
 Write-Output "PREVIEW_PACKAGE=$target"
