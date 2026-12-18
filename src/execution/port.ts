@@ -1,8 +1,54 @@
-import type { ExecutionContext as HostExecutionContext, ExecutionPort, ExecutionResult, TaskView } from "../host/contracts.js";
-import type { ActProposal, ActStepProposal, JsonObject } from "../provider/contracts.js";
 import { ManagedBrowserHost, type ManagedBrowserSession } from "../browser/managed-browser-host.js";
 import { isCommitEffect, type BrowserEffect, type BrowserLocator, type BrowserTarget } from "../browser/types.js";
 import { SerialExecutor, type ExecutionAction, type ExecutionApproval, type ExecutionIntent, type ExecutionReceipt } from "./serial-executor.js";
+
+export interface ExecutionTaskView {
+  readonly taskId: string;
+  readonly status: string;
+  readonly revision: number;
+  readonly controlGeneration: number;
+  readonly userRequest?: string;
+}
+
+export interface ExecutionStep {
+  readonly id: string;
+  readonly operationId?: string;
+  readonly action: string;
+  readonly arguments: Record<string, unknown>;
+  readonly effect: BrowserEffect;
+  readonly target: { readonly reference?: string; readonly coordinates?: readonly number[] };
+}
+
+export interface ExecutionProposal {
+  readonly kind: "act";
+  readonly taskId: string;
+  readonly revision: number;
+  readonly generation: number;
+  readonly action: unknown;
+}
+
+export interface ExecutionContext {
+  readonly task: ExecutionTaskView;
+  readonly proposal: ExecutionProposal;
+  readonly permit?: unknown;
+  readonly signal: AbortSignal;
+}
+
+export interface ExecutionResult {
+  readonly status: "not_started" | "executed" | "uncertain" | "failed" | "blocked";
+  readonly observation?: unknown;
+  readonly receipt?: unknown;
+  readonly reason?: string;
+}
+
+export interface ExecutionPort {
+  observe?(input: { readonly task: ExecutionTaskView; readonly proposal: { readonly kind: "observe"; readonly taskId: string; readonly revision: number; readonly generation: number; readonly request?: unknown }; readonly signal: AbortSignal }): Promise<ExecutionResult>;
+  execute(context: ExecutionContext): Promise<ExecutionResult>;
+  stop(taskId: string, generation: number): Promise<{ readonly confirmed: boolean; readonly reason?: string }>;
+  resume?(generation: number): void;
+  health(): Promise<Record<string, unknown>>;
+  close(): Promise<void>;
+}
 
 interface BrowserConfig {
   readonly browserUrl?: string;
@@ -18,9 +64,9 @@ interface FactoryContext {
 
 export interface BrowserExecutionHooks {
   /** Re-fetch the current form/control evidence immediately before dispatch. */
-  readonly captureEvidence?: (input: { readonly task: TaskView; readonly step: ActStepProposal; readonly signal: AbortSignal }) => Promise<unknown>;
+  readonly captureEvidence?: (input: { readonly task: ExecutionTaskView; readonly step: ExecutionStep; readonly signal: AbortSignal }) => Promise<unknown>;
   /** Review's final permit binding check. It must not perform browser input. */
-  readonly authorize?: (input: { readonly task: TaskView; readonly step: ActStepProposal; readonly permit: unknown; readonly evidence: unknown; readonly signal: AbortSignal }) => Promise<{ readonly authorized: boolean; readonly reason?: string }>;
+  readonly authorize?: (input: { readonly task: ExecutionTaskView; readonly step: ExecutionStep; readonly permit: unknown; readonly evidence: unknown; readonly signal: AbortSignal }) => Promise<{ readonly authorized: boolean; readonly reason?: string }>;
   /** Durable registration must complete before any protected driver call. */
   readonly registerIntent?: (intent: ExecutionIntent) => Promise<{ readonly accepted: boolean; readonly reason?: string }>;
   readonly recordReceipt?: (receipt: ExecutionReceipt) => Promise<void>;
@@ -41,7 +87,7 @@ export class BrowserExecutionPort implements ExecutionPort {
   private started = false;
   private closed = false;
   private readonly taskGenerations = new Map<string, number>();
-  private readonly steps = new Map<string, { readonly task: TaskView; readonly step: ActStepProposal; readonly permit?: unknown }>();
+  private readonly steps = new Map<string, { readonly task: ExecutionTaskView; readonly step: ExecutionStep; readonly permit?: unknown }>();
   private hooks: BrowserExecutionHooks;
 
   public constructor(private readonly config: BrowserConfig & { readonly browserMode?: "headless" | "visible"; readonly openBrowser?: boolean }, hooks: BrowserExecutionHooks = {}) {
@@ -52,7 +98,7 @@ export class BrowserExecutionPort implements ExecutionPort {
     this.hooks = { ...this.hooks, ...hooks };
   }
 
-  public async observe(input: { task: TaskView; proposal: Extract<import("../host/contracts.js").AgentProposal, { kind: "observe" }>; signal: AbortSignal }): Promise<ExecutionResult> {
+  public async observe(input: { task: ExecutionTaskView; proposal: { readonly kind: "observe"; readonly taskId: string; readonly revision: number; readonly generation: number; readonly request?: unknown }; signal: AbortSignal }): Promise<ExecutionResult> {
     if (this.closed) return { status: "blocked", reason: "execution port is closed" };
     this.taskGenerations.set(input.task.taskId, input.task.controlGeneration);
     const session = await this.ensureSession(input.signal);
@@ -65,7 +111,7 @@ export class BrowserExecutionPort implements ExecutionPort {
     }
   }
 
-  public async execute(context: HostExecutionContext): Promise<ExecutionResult> {
+  public async execute(context: ExecutionContext): Promise<ExecutionResult> {
     if (this.closed) return { status: "blocked", reason: "execution port is closed" };
     this.taskGenerations.set(context.task.taskId, context.task.controlGeneration);
     const session = await this.ensureSession(context.signal);
@@ -162,24 +208,24 @@ export class BrowserExecutionPort implements ExecutionPort {
   }
 }
 
-function extractSteps(action: unknown): readonly ActStepProposal[] {
+function extractSteps(action: unknown): readonly ExecutionStep[] {
   if (!action || typeof action !== "object") return [];
   const value = action as { readonly steps?: unknown };
   if (!Array.isArray(value.steps)) return [];
-  return value.steps.filter((step): step is ActStepProposal => isStep(step));
+  return value.steps.filter((step): step is ExecutionStep => isStep(step));
 }
 
-function isStep(value: unknown): value is ActStepProposal {
+function isStep(value: unknown): value is ExecutionStep {
   if (!value || typeof value !== "object") return false;
-  const step = value as Partial<ActStepProposal>;
+  const step = value as Partial<ExecutionStep>;
   return typeof step.id === "string" && typeof step.action === "string" && !!step.arguments && typeof step.arguments === "object" && typeof step.effect === "string" && !!step.target && typeof step.target === "object";
 }
 
-function toExecutionAction(step: ActStepProposal, context: HostExecutionContext, permit: unknown): ExecutionAction | undefined {
+function toExecutionAction(step: ExecutionStep, context: ExecutionContext, permit: unknown): ExecutionAction | undefined {
   const locator = toLocator(step.target);
   if (locator === undefined) return undefined;
   const target: BrowserTarget = { locator };
-  const operationId = `${context.task.taskId}:${context.task.revision}:${step.id}`;
+  const operationId = step.operationId?.trim() || `${context.task.taskId}:${step.id}`;
   const approval = toApproval(permit, context);
   const common = { target, effect: step.effect as BrowserEffect, operationId, operationKey: `${context.task.taskId}:${step.id}`, ...(approval === undefined ? {} : { approval }) };
   if (step.action === "click") return { kind: "click", ...common };
@@ -194,7 +240,7 @@ function toExecutionAction(step: ActStepProposal, context: HostExecutionContext,
   return undefined;
 }
 
-function toLocator(target: ActStepProposal["target"]): BrowserLocator | undefined {
+function toLocator(target: ExecutionStep["target"]): BrowserLocator | undefined {
   if (target.coordinates !== undefined && target.coordinates.length === 2 && target.coordinates.every((value) => typeof value === "number" && Number.isFinite(value))) return { kind: "point", x: target.coordinates[0], y: target.coordinates[1] };
   const reference = target.reference?.trim();
   if (!reference) return undefined;
@@ -208,11 +254,11 @@ function toLocator(target: ActStepProposal["target"]): BrowserLocator | undefine
   return undefined;
 }
 
-function stringArgument(args: JsonObject, key: string): string | undefined {
+function stringArgument(args: Record<string, unknown>, key: string): string | undefined {
   return typeof args[key] === "string" ? args[key] : undefined;
 }
 
-function toApproval(value: unknown, context: HostExecutionContext): ExecutionApproval | undefined {
+function toApproval(value: unknown, context: ExecutionContext): ExecutionApproval | undefined {
   if (!value || typeof value !== "object") return undefined;
   const permit = value as { readonly approvalId?: unknown; readonly permitId?: unknown; readonly revision?: unknown };
   if (typeof permit.approvalId !== "string" && typeof permit.permitId !== "string") return undefined;
