@@ -59,11 +59,24 @@ function Select-File([string] $Title, [string] $Filter, [string] $InitialDirecto
 function Test-UserPrivateKey([string] $Path) {
   try {
     $full = [IO.Path]::GetFullPath($Path)
-    $root = ([IO.Path]::GetFullPath($userDirectory)).TrimEnd('\') + '\'
     $item = Get-Item -LiteralPath $full -Force
-    if (-not $item.PSIsContainer -and (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) -and $full.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) {
-      return $true
+    if ($item.PSIsContainer -or (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) { return $false }
+    $currentSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $adminSid = (New-Object Security.Principal.NTAccount('BUILTIN', 'Administrators')).Translate([Security.Principal.SecurityIdentifier]).Value
+    $trustedSids = @($currentSid, 'S-1-5-18', $adminSid)
+    foreach ($candidate in @($full, (Split-Path -Parent $full))) {
+      $candidateItem = Get-Item -LiteralPath $candidate -Force
+      if (($candidateItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $false }
+      $acl = Get-Acl -LiteralPath $candidate
+      $ownerSid = (New-Object Security.Principal.NTAccount($acl.Owner)).Translate([Security.Principal.SecurityIdentifier]).Value
+      if ($ownerSid -ne $currentSid) { return $false }
+      foreach ($rule in $acl.Access) {
+        if ($rule.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow) { continue }
+        try { $ruleSid = $rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value } catch { return $false }
+        if ($trustedSids -notcontains $ruleSid) { return $false }
+      }
     }
+    return $true
   } catch { }
   return $false
 }
@@ -81,15 +94,20 @@ function Restore-ProcessEnvironment([hashtable] $Saved, [string] $SavedPath) {
   [Environment]::SetEnvironmentVariable('Path', $SavedPath, 'Process')
 }
 
+function Quote-ProcessArgument([string] $Value) {
+  if ($Value -notmatch '[\s"]') { return $Value }
+  return '"' + $Value.Replace('"', '\"') + '"'
+}
+
 function Start-LanHostAndOpenManagement([string] $StartScriptPath, [string] $PortableRunHost, [string] $PortableEntry, [string] $NodePath, [string] $ProductRoot, [string] $HostAddress, [int] $HostPort, [string] $ManagementUrl) {
   $powershell = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
   if (Test-Path -LiteralPath $StartScriptPath -PathType Leaf) {
     if (-not (Test-Path -LiteralPath $powershell)) { $powershell = 'powershell.exe' }
-    $fileArguments = @('-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $StartScriptPath, '--host', $HostAddress, '--port', ([string]$HostPort))
+    $fileArguments = @('-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Quote-ProcessArgument $StartScriptPath), '--host', $HostAddress, '--port', ([string]$HostPort))
     $hostProcess = Start-Process -FilePath $powershell -ArgumentList $fileArguments -WorkingDirectory $ProductRoot -PassThru
   } elseif ((Test-Path -LiteralPath $PortableRunHost -PathType Leaf) -and -not [String]::IsNullOrWhiteSpace($PortableEntry) -and (Test-Path -LiteralPath $PortableEntry -PathType Leaf) -and (Test-Path -LiteralPath $NodePath -PathType Leaf)) {
     $dataDirectory = Join-Path $ProductRoot 'data'
-    $portableArguments = @($PortableRunHost, $PortableEntry, '--host', $HostAddress, '--port', ([string]$HostPort), '--data-dir', $dataDirectory)
+    $portableArguments = @((Quote-ProcessArgument $PortableRunHost), (Quote-ProcessArgument $PortableEntry), '--host', $HostAddress, '--port', ([string]$HostPort), '--data-dir', (Quote-ProcessArgument $dataDirectory))
     $hostProcess = Start-Process -FilePath $NodePath -ArgumentList $portableArguments -WorkingDirectory $ProductRoot -PassThru
   } else {
     throw '找不到可用的 Host 启动入口：需要 scripts/start.ps1，或便携包内的 runtime/node、scripts/run-host.cjs 和 dist/src/host/main.js。'
@@ -161,7 +179,7 @@ if ([String]::IsNullOrWhiteSpace($certificatePath)) {
 }
 $keyPath = Select-File '选择当前用户私有目录中的私钥（不会显示、复制或打包）' '私钥 (*.key;*.pem;*.p8)|*.key;*.pem;*.p8|所有文件 (*.*)|*.*' $userDirectory
 if ([String]::IsNullOrWhiteSpace($keyPath) -or -not (Test-UserPrivateKey $keyPath)) {
-  Write-Guide '私钥必须是当前用户目录中的普通文件；没有启动任何网络入口。'
+  Write-Guide '私钥必须位于当前用户拥有、ACL 未向其他主体开放且没有重解析点的目录中；向导不会自动修改权限。没有启动任何网络入口。'
   Read-Host '按 Enter 关闭'
   exit 1
 }

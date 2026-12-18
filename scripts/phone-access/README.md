@@ -7,11 +7,13 @@
 直接双击 `phone-wizard.cmd`。向导会：
 
 1. 列出本机检测到的私有 IPv4 网卡，要求你明确选择一个地址，不会自动绑定或扩大到 `0.0.0.0`。
-2. 用文件选择框选择服务器证书和私钥；私钥必须是当前用户目录中的普通文件，向导不会复制、打印或装入发行包。
+2. 用文件选择框选择服务器证书和私钥；私钥可以放在当前用户拥有的 C 盘或 E 盘私有目录中，但文件和父目录必须是普通文件/目录、真实所有者为当前用户，且 ACL 不向其他主体开放读取权限。向导不会复制、打印、改权限或装入发行包。
 3. 在启动前检查证书 SAN 是否覆盖所选 IP、证书有效期、证书/私钥匹配和明文泄露边界。失败就停止，不会通过忽略证书错误继续。
 4. 只在当前向导进程设置 LAN 配置，调用现有 `scripts/start.ps1`，不要求手填命令或修改 `.env`。启动前会显示手机 HTTPS 链接和电脑本机管理页。
 
 证书通过后，手机仍需要由用户手动信任该证书或签发 CA；向导不安装证书、不修改 Windows/Android/iOS 信任存储。Host 子窗口就绪后向导会自动打开电脑管理页；按该子窗口的 `Ctrl+C` 关闭 Host，退出后双击 `open-loopback.cmd` 回到同机页面。没有实体手机时可以完成证书和协议检查，但不能据此报告手机麦克风或全双工通过。
+
+如果使用 E 盘目录，先确认该目录的所有者是当前用户，并且 ACL 没有向 `Users`、`Authenticated Users`、`Everyone` 或其他账户开放读取；向导只检查并拒绝不安全目录，不会替你收紧权限。
 
 当前正式仓库未内置可供手机使用的证书或私钥；课程、第三方测试和旧项目目录中的证书不属于本产品，不能直接选用。没有自有且未过期的证书时，请取消向导并使用 loopback；不要为了测试自动生成后再把测试根证书装进日常手机信任存储。
 
@@ -95,7 +97,9 @@ LAN HTTPS 集成时使用 `entry.tlsOptions()` 创建手机 `https` listener；�
 ## Foundation 打包清单
 
 - 发行包包含 `phone-wizard.cmd`、`phone-wizard.ps1`、`check.mjs`、`open-loopback.cmd` 和本说明；这些文件不携带任何证书、私钥、配对码或用户路径。
+- 重新生成便携包时，把上述五个文件加入 `PACKAGE-MANIFEST.json` 的来源/内容清单，并保持 `secretsCopied: false`；不要手工把当前测试副本或测试证书加入包。
 - 向导通过当前进程环境调用现有 `scripts/start.ps1`；请保留 `LIGHTSPEAKER_PHONE_MODE`、`LIGHTSPEAKER_BIND_HOST`、`LIGHTSPEAKER_PHONE_ORIGIN`、`LIGHTSPEAKER_TLS_CERT` 和 `LIGHTSPEAKER_TLS_KEY` 的映射，不把路径写入默认配置或日志。
 - 便携包没有 `start.ps1` 时，向导使用包内 `runtime/node/node.exe`、`scripts/run-host.cjs` 和 `dist/src/host/main.js`，不依赖全局 Node、npm 或旧仓库；不要删除这三项。
+- 便携包向导不调用 `portable-launch.cjs start` 写入或覆盖 `config/user.json`：该命令负责持久首次设置，而向导的证书路径只应存在于当前进程。便携包验证仍通过同一包内 Node 和 `run-host.cjs` 完成。
 - 不把用户选中的证书/私钥复制到仓库、`dist`、发行包或共享缓存；不要为方便手机访问自动安装 CA、关闭 TLS 校验、开启公网或修改防火墙。
 - integration 启动输出应同时显示手机 HTTPS URL 与 `HostServer.managementOrigin + /manage`；同机回退继续由 `open-loopback.cmd` 提供。
