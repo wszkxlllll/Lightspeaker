@@ -272,6 +272,38 @@ test("Host agent attaches one screenshot for a repeated observation", async () =
   assert.equal(secondContent.some((block) => block.type === "image"), false);
 });
 
+test("Host agent forwards the newest paired-user clarification into the next model request", async () => {
+  const provider = new QueueProvider([response("clarification-visible", { kind: "clarify", question: "继续查哪个官网？" })]);
+  const browser = {
+    capabilities: () => capabilities,
+    async observeForAgent() {
+      return { id: "obs-clarification", summary: "Page · https://example.test", complete: true, fields: { "page:text": { value: "当前页面" } } };
+    },
+  };
+  const port = createHostAgentPort({ provider, browser });
+  const task = {
+    taskId: "task-clarification-visible",
+    revision: 3,
+    controlGeneration: 2,
+    userRequest: "查官网并报告",
+    facts: [
+      { key: "clarification.answer", source: "paired-user", value: { questionId: "question-current", text: "OLD_USER_SENTINEL" } },
+      { key: "clarification.answer", source: "browser", value: { questionId: "question-current", text: "BROWSER_SENTINEL" } },
+      { key: "clarification.answer", source: "paired-user", value: { questionId: "question-current", text: "查 2026-12-19，并发给 recipient@example.test；token=PRIVATE_TOKEN_SENTINEL" } },
+      { key: "clarification.answer", source: "paired-user", value: { questionId: "question-invalid", text: 99 } },
+      ...Array.from({ length: 40 }, (_, index) => ({ key: `read.fact.${index}`, source: "browser", value: { status: "observed", index } })),
+    ],
+  };
+  await port.next({ task, signal: new AbortController().signal });
+  const serialized = JSON.stringify(provider.requests[0]);
+  assert.equal(serialized.includes("2026-12-19"), true);
+  assert.equal(serialized.includes("recipient@example.test"), true);
+  assert.equal(serialized.includes("OLD_USER_SENTINEL"), false);
+  assert.equal(serialized.includes("BROWSER_SENTINEL"), false);
+  assert.equal(serialized.includes("PRIVATE_TOKEN_SENTINEL"), false);
+  assert.equal((serialized.match(/clarification\.answer/gu) ?? []).length, 1);
+});
+
 class QueueProvider implements ModelProvider {
   public readonly id = "fixture";
   public readonly requests: ProviderRequest[] = [];
