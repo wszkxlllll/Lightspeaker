@@ -237,3 +237,19 @@ test("read completion persists evidence and closes the task once", () => {
     assert.equal(duplicate.reason, "task_already_terminal");
   });
 });
+
+test("task owner survives a store restart", () => {
+  const directory = mkdtempSync(join(tmpdir(), "lightspeaker-owner-restart-"));
+  const path = join(directory, "state.sqlite");
+  const first = new SqliteStore(path, { clock: fixedClock(4_000) });
+  const taskId = asTaskId("task-owner-restart");
+  first.createOwnedTask(taskId, "owner persists", asPairingId("pair-a"));
+  first.close();
+  const reopened = new SqliteStore(path, { clock: fixedClock(5_000) });
+  try {
+    assert.equal(reopened.getTaskState(taskId)?.ownerPairingId, "pair-a");
+  } finally {
+    reopened.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
