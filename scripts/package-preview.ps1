@@ -81,6 +81,9 @@ $manifest = [ordered]@{
 $guide = @"
 Lightspeaker V2 portable preview
 
+首次使用：双击 setup.cmd。它只保存已有 .env 的路径和目标页面 URL，不复制密钥内容。
+正常电脑体验：双击 start.cmd；健康检查：check.cmd；关闭：stop.cmd；重开：restart.cmd；核心离线自检：core.cmd。
+
 1. Double-click setup.cmd once. It saves only the path to an existing .env file and the target page URL. It never copies .env contents.
 2. Double-click start.cmd for the normal computer-local Host.
 3. Double-click check.cmd for runtime/config/health diagnostics.
