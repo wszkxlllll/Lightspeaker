@@ -320,7 +320,7 @@ function attachmentList(element: BrowserElementSnapshot | undefined, observation
     // An explicit attachment region with no file control or listed item is a
     // read of an empty attachment set. Without that region, keep the value
     // unknown rather than inferring emptiness from an unrelated page.
-    if (observation.elements.some((candidate) => fieldKind(candidate) === "attachments")) return undefined;
+    if (observation.elements.some((candidate) => fieldKind(candidate) === "attachments" && (candidate.editable || candidate.type === "file"))) return undefined;
     const region = observation.elements.find((candidate) => candidate.role === "region" && /attachment|附件/iu.test(candidate.name ?? ""));
     return region === undefined ? undefined : [];
   }
