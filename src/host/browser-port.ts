@@ -1,5 +1,5 @@
 import { decodeBrowserControlReference, encodeBrowserControlReference, type BrowserControlReference, type BrowserObservation, type BrowserElementSnapshot } from "../browser/types.js";
-import { adaptSurfaceEvidence } from "../review/adapters.js";
+import { adaptEmailEvidence, adaptSurfaceEvidence } from "../review/adapters.js";
 import type { SurfaceEvidence } from "../review/contracts.js";
 import type { AgentObservation } from "../agent/contracts.js";
 import type { GuiBackendCapabilities } from "../provider/contracts.js";
@@ -61,10 +61,18 @@ export class HostBrowserFacade {
     const observation = result.observation;
     const element = resolveElement(step, observation);
     if (!element) throw new Error("TARGET_REFERENCE_NOT_FOUND");
-    const form = observation.forms.find((candidate) => candidate.controls.includes(element.index));
+    // Some applications place a real submit button outside the native form
+    // and invoke the form through an explicit command (Roundcube's Send is
+    // `rcmail.command('send', ...)`).  When that command is observed and the
+    // page exposes exactly one form, bind the button to that live form so the
+    // confirmation includes the actual fields.  This remains evidence-only:
+    // Review/Execution still require the current approval and mailbox gate.
+    const form = formForElement(element, observation);
     const controls = form ? observation.elements.filter((candidate) => form.controls.includes(candidate.index)) : [element];
     const editing = step.action === "input_text" || step.action === "type";
     const submit = isSubmit(step, element, form, observation);
+    const emailEvidence = submit ? emailEvidenceFor(step, element, form, observation) : undefined;
+    if (emailEvidence !== undefined) return emailEvidence;
     const customButton = !editing && !submit && (element.role === "button" || element.tag === "button");
     const controlKind = editing ? "draft" : submit ? "submit" : "read";
     const observed = submit ? "commit" : editing ? "draft" : customButton ? "unknown" : "read";
@@ -80,7 +88,10 @@ export class HostBrowserFacade {
       // Keep the complete observed value in Host-local evidence. Review owns
       // privacy filtering and 320-character segmentation; a 300-character
       // preview here would look complete and could authorize the wrong text.
-      fields: controls.filter(isBusinessField).map((candidate) => ({ key: `control:${candidate.index}`, label: candidate.name ?? candidate.id ?? candidate.role, value: candidate.value, publicValue: candidate.value, visibility: "private" as const, required: true, stable: true })),
+      fields: controls.filter(isBusinessField).map((candidate) => {
+        const value = evidenceValue(candidate, observation);
+        return { key: `control:${candidate.index}`, label: candidate.name ?? candidate.id ?? candidate.role, value, publicValue: value, visibility: "private" as const, required: true, stable: true };
+      }),
       requiredFields: requiredCandidates.map((candidate) => `control:${candidate.index}`),
       control: { kind: controlKind, enabled: !element.disabled && element.visible && !element.obstructed, located: !element.obstructed, activation: step.action === "press" ? "keypress" : "click" },
       facts: { observed, submitBoundary: submit ? "confirmed" : customButton ? "unknown" : "absent", automaticPersistence, consequences: [] },
@@ -169,6 +180,155 @@ function isSubmit(step: any, element: BrowserElementSnapshot, form: BrowserObser
   return false;
 }
 
+function formForElement(element: BrowserElementSnapshot, observation: BrowserObservation): BrowserObservation["forms"][number] | undefined {
+  const associated = observation.forms.find((candidate) => candidate.controls.includes(element.index));
+  if (associated !== undefined) return associated;
+  if (!hasCommitSignal(element)) return undefined;
+  // A form-outside command may bind only to one independently identifiable
+  // compose context. Multiple compose forms are intentionally ambiguous even
+  // when one happens to be visually adjacent to the command.
+  const composeForms = observation.forms.filter((candidate) => isComposeForm(candidate, observation));
+  return composeForms.length === 1 ? composeForms[0] : undefined;
+}
+
+type EmailField = "account" | "recipients" | "cc" | "bcc" | "replyTo" | "followupTo" | "subject" | "body" | "attachments";
+
+function controlsForForm(form: BrowserObservation["forms"][number], observation: BrowserObservation): readonly BrowserElementSnapshot[] {
+  return observation.elements.filter((candidate) => form.controls.includes(candidate.index));
+}
+
+function anonymousRecipientControls(observation: BrowserObservation): readonly BrowserElementSnapshot[] {
+  return observation.elements.filter((candidate) => candidate.visible
+    && candidate.editable
+    && candidate.tag === "input"
+    && candidate.role === "combobox"
+    && candidate.id === undefined
+    && candidate.fieldName === undefined
+    && candidate.name === undefined);
+}
+
+function recipientControlForCompose(controls: readonly BrowserElementSnapshot[], observation: BrowserObservation): BrowserElementSnapshot | undefined {
+  const named = uniqueEmailControl(controls, "recipients");
+  if (named !== undefined) return named;
+  const anonymous = anonymousRecipientControls(observation);
+  return anonymous.length === 1 ? anonymous[0] : undefined;
+}
+
+function fieldKind(element: BrowserElementSnapshot): EmailField | undefined {
+  const identity = `${element.fieldName ?? ""} ${element.id ?? ""} ${element.name ?? ""}`.toLocaleLowerCase();
+  if (/(?:^|[_\-\s])(?:bcc|blind.?carbon.?copy)(?:$|[_\-\s])|密送/u.test(identity)) return "bcc";
+  if (/(?:^|[_\-\s])(?:cc|carbon.?copy)(?:$|[_\-\s])|抄送/u.test(identity)) return "cc";
+  if (/(?:reply.?to|replyto|回复)/u.test(identity)) return "replyTo";
+  if (/(?:follow.?up.?to|followupto|后续)/u.test(identity)) return "followupTo";
+  if (/(?:attach|file|附件)/u.test(identity) || element.type === "file") return "attachments";
+  if (/(?:subject|title|主题)/u.test(identity)) return "subject";
+  if (/(?:message|body|content|正文|内容)/u.test(identity)) return "body";
+  if (/(?:^|[_\-\s])(?:to|recipient|recipients|收件|收件人)(?:$|[_\-\s])/u.test(identity)) return "recipients";
+  if (/(?:^|[_\-\s])(?:from|sender|account|发件|发件人)(?:$|[_\-\s])/u.test(identity)) return "account";
+  return undefined;
+}
+
+function uniqueEmailControl(controls: readonly BrowserElementSnapshot[], kind: EmailField): BrowserElementSnapshot | undefined {
+  const matches = controls.filter((candidate) => fieldKind(candidate) === kind);
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
+function isComposeForm(form: BrowserObservation["forms"][number], observation: BrowserObservation): boolean {
+  const controls = controlsForForm(form, observation);
+  return recipientControlForCompose(controls, observation) !== undefined
+    && uniqueEmailControl(controls, "subject") !== undefined
+    && uniqueEmailControl(controls, "body") !== undefined;
+}
+
+function hasEmailSendSignal(element: BrowserElementSnapshot): boolean {
+  return (element.actionSignals ?? [])
+    .filter((signal) => /^(?:command|data-command|data-action|data-event|onclick|formaction|data-content-button)=/iu.test(signal))
+    .some((signal) => /(?:^|[=:\s.'"/])send(?:$|[\s'"/?#(])/iu.test(signal));
+}
+
+function emailEvidenceFor(step: any, element: BrowserElementSnapshot, form: BrowserObservation["forms"][number] | undefined, observation: BrowserObservation): SurfaceEvidence | undefined {
+  if (form === undefined || !isComposeForm(form, observation) || !(element.type === "submit" || hasEmailSendSignal(element))) return undefined;
+  const controls = controlsForForm(form, observation);
+  const accountControl = uniqueEmailControl(controls, "account");
+  const recipientControl = recipientControlForCompose(controls, observation);
+  const ccControl = uniqueEmailControl(controls, "cc");
+  const bccControl = uniqueEmailControl(controls, "bcc");
+  const replyToControl = uniqueEmailControl(controls, "replyTo");
+  const followupToControl = uniqueEmailControl(controls, "followupTo");
+  const subjectControl = uniqueEmailControl(controls, "subject");
+  const bodyControl = uniqueEmailControl(controls, "body");
+  const attachmentControl = uniqueEmailControl(controls, "attachments");
+  const account = nonEmptyValue(accountControl, observation);
+  const from = nonEmptyValue(accountControl, observation);
+  const recipients = addressList(recipientControl, observation, true);
+  const cc = optionalAddressList(ccControl, observation);
+  const bcc = optionalAddressList(bccControl, observation);
+  const replyTo = optionalAddressList(replyToControl, observation);
+  const followupTo = optionalAddressList(followupToControl, observation);
+  const subject = scalarValue(subjectControl, observation);
+  const body = scalarValue(bodyControl, observation);
+  const attachments = attachmentList(attachmentControl, observation);
+  const targetIdentity = account === undefined ? undefined : stableDigest({ pageId: observation.pageId, origin: observation.origin, path: safePath(observation.url), form: { index: form.index, id: form.id, name: form.name }, account });
+  return adaptEmailEvidence({
+    surface: { sessionId: observation.pageId, generation: pageGenerationOf(observation.observationId), origin: observation.origin, path: safePath(observation.url), revision: businessFingerprint(observation) },
+    target: { kind: "mail-compose", displayName: account ?? "邮件编辑", ...(targetIdentity === undefined ? {} : { identity: targetIdentity }), proof: targetIdentity === undefined ? "unknown" : "account-record" },
+    ...(account === undefined ? {} : { account }),
+    ...(from === undefined ? {} : { from }),
+    ...(recipients === undefined ? {} : { recipients }),
+    ...(cc === undefined ? {} : { cc }),
+    ...(bcc === undefined ? {} : { bcc }),
+    ...(replyTo === undefined ? {} : { replyTo }),
+    ...(followupTo === undefined ? {} : { followupTo }),
+    ...(subject === undefined ? {} : { subject }),
+    ...(body === undefined ? {} : { body }),
+    ...(attachments === undefined ? {} : { attachments }),
+    observed: "commit",
+    submitBoundary: "confirmed",
+    automaticPersistence: "absent",
+    control: { kind: "submit", enabled: !element.disabled && element.visible && !element.obstructed, located: !element.obstructed, activation: step.action === "press" ? "keypress" : "click" },
+    source: { kind: "application", direct: true, authoritative: true },
+  });
+}
+
+function scalarValue(element: BrowserElementSnapshot | undefined, observation: BrowserObservation): string | undefined {
+  if (element === undefined) return undefined;
+  const value = evidenceValue(element, observation);
+  return value === undefined ? undefined : value;
+}
+
+function nonEmptyValue(element: BrowserElementSnapshot | undefined, observation: BrowserObservation): string | undefined {
+  const value = scalarValue(element, observation)?.trim();
+  return value ? value : undefined;
+}
+
+function addressList(element: BrowserElementSnapshot | undefined, observation: BrowserObservation, requireOne: boolean): readonly string[] | undefined {
+  if (element === undefined) return undefined;
+  const value = evidenceValue(element, observation);
+  if (value === undefined) return undefined;
+  const addresses = value.match(/[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Z0-9.-]+\.[A-Z]{2,}/giu) ?? [];
+  if (value.trim() && addresses.length === 0) return undefined;
+  if (requireOne && addresses.length === 0) return undefined;
+  return [...new Set(addresses.map((address) => address.toLowerCase()))];
+}
+
+function optionalAddressList(element: BrowserElementSnapshot | undefined, observation: BrowserObservation): readonly string[] {
+  return element === undefined ? [] : addressList(element, observation, false) ?? [];
+}
+
+function attachmentList(element: BrowserElementSnapshot | undefined, observation: BrowserObservation): readonly string[] | undefined {
+  if (element === undefined) {
+    // An explicit attachment region with no file control or listed item is a
+    // read of an empty attachment set. Without that region, keep the value
+    // unknown rather than inferring emptiness from an unrelated page.
+    if (observation.elements.some((candidate) => fieldKind(candidate) === "attachments")) return undefined;
+    const region = observation.elements.find((candidate) => candidate.role === "region" && /attachment|附件/iu.test(candidate.name ?? ""));
+    return region === undefined ? undefined : [];
+  }
+  const value = evidenceValue(element, observation)?.trim() ?? "";
+  if (!value) return [];
+  return value.split(/[;,\n]/u).map((item) => item.trim()).filter(Boolean);
+}
+
 function hasCommitSignal(element: BrowserElementSnapshot): boolean {
   // This is an observed application command/form action, not a label-only
   // guess. Review still owns approval; the signal only prevents a real send,
@@ -187,6 +347,20 @@ function hasCommitSignal(element: BrowserElementSnapshot): boolean {
 function isBusinessField(element: BrowserElementSnapshot): boolean {
   if (isSensitiveField(element) || element.type === "submit" || element.role === "button" || element.tag === "button") return false;
   return element.editable;
+}
+
+/**
+ * Tokenized recipient editors keep the live input empty after a chip is
+ * committed. Recover only the labelled address span from the current visible
+ * page text; do not copy the entire page into Review evidence.
+ */
+function evidenceValue(element: BrowserElementSnapshot, observation: BrowserObservation): string | undefined {
+  if (typeof element.value === "string" && element.value.trim()) return element.value;
+  if (element.role !== "combobox" || !element.editable) return element.value;
+  const text = observation.text ?? "";
+  const labelled = /(?:收件人|recipient|to)\s+([\s\S]*?)(?=\s+(?:主题|subject|抄送|cc|密送|bcc|回复|reply)\b|$)/iu.exec(text)?.[1] ?? "";
+  const addresses = labelled.match(/[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Z0-9.-]+\.[A-Z]{2,}/giu) ?? [];
+  return addresses.length ? [...new Set(addresses.map((address) => address.toLowerCase()))].join(", ") : element.value;
 }
 
 function isSensitiveField(element: BrowserElementSnapshot): boolean {
