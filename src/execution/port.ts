@@ -1,0 +1,183 @@
+import type { ExecutionContext as HostExecutionContext, ExecutionPort, ExecutionResult, TaskView } from "../host/contracts.js";
+import type { ActProposal, ActStepProposal, JsonObject } from "../provider/contracts.js";
+import { ManagedBrowserHost, type ManagedBrowserSession } from "../browser/managed-browser-host.js";
+import type { BrowserEffect, BrowserLocator, BrowserTarget } from "../browser/types.js";
+import { SerialExecutor, type ExecutionAction, type ExecutionApproval } from "./serial-executor.js";
+
+interface BrowserConfig {
+  readonly browserUrl?: string;
+  readonly browserOrigins?: readonly string[];
+  readonly browserExecutablePath?: string;
+  readonly browserProfileRoot?: string;
+}
+
+interface FactoryContext {
+  readonly config?: BrowserConfig & { readonly browserMode?: "headless" | "visible"; readonly openBrowser?: boolean };
+}
+
+/**
+ * Host adapter for the browser/executor boundary. It intentionally refuses to
+ * start a page until the operator supplies a URL and an explicit origin list.
+ * That keeps a model proposal from becoming an implicit navigation grant.
+ */
+export async function createExecutionPort(context: FactoryContext = {}): Promise<ExecutionPort> {
+  return new BrowserExecutionPort(context.config ?? {});
+}
+
+export class BrowserExecutionPort implements ExecutionPort {
+  private session: ManagedBrowserSession | undefined;
+  private executor: SerialExecutor | undefined;
+  private started = false;
+  private closed = false;
+  private readonly taskGenerations = new Map<string, number>();
+
+  public constructor(private readonly config: BrowserConfig & { readonly browserMode?: "headless" | "visible"; readonly openBrowser?: boolean }) {}
+
+  public async observe(input: { task: TaskView; proposal: Extract<import("../host/contracts.js").AgentProposal, { kind: "observe" }>; signal: AbortSignal }): Promise<ExecutionResult> {
+    if (this.closed) return { status: "blocked", reason: "execution port is closed" };
+    this.taskGenerations.set(input.task.taskId, input.task.controlGeneration);
+    const session = await this.ensureSession(input.signal);
+    if (session === undefined) return { status: "blocked", reason: "browser authorization requires an explicit browserUrl and browserOrigins" };
+    try {
+      const observation = await session.observe(input.signal);
+      return { status: "executed", observation, receipt: { kind: "browser-observation", observationId: observation.observationId, pageId: observation.pageId } };
+    } catch (error) {
+      return { status: "failed", reason: safeError(error) };
+    }
+  }
+
+  public async execute(context: HostExecutionContext): Promise<ExecutionResult> {
+    if (this.closed) return { status: "blocked", reason: "execution port is closed" };
+    this.taskGenerations.set(context.task.taskId, context.task.controlGeneration);
+    const session = await this.ensureSession(context.signal);
+    if (session === undefined || this.executor === undefined) return { status: "blocked", reason: "browser authorization requires an explicit browserUrl and browserOrigins" };
+    if (context.task.controlGeneration > this.executor.controlGeneration) this.executor.alignControlGeneration(context.task.controlGeneration);
+    if (this.executor.paused && !["paused", "cancelled", "canceled", "failed"].includes(context.task.status.toLowerCase())) this.executor.resume(context.task.controlGeneration);
+    const proposal = context.proposal as unknown as { readonly action?: unknown };
+    const steps = extractSteps(proposal.action);
+    if (steps.length === 0) return { status: "blocked", reason: "no executable GUI steps were proposed" };
+    const actions: ExecutionAction[] = [];
+    for (const step of steps) {
+      const action = toExecutionAction(step, context, context.permit);
+      if (action === undefined) return { status: "blocked", reason: `unsupported or incomplete browser action: ${step.action}` };
+      actions.push(action);
+    }
+    const result = await this.executor.dispatchBatch(actions, {
+      taskId: context.task.taskId,
+      revision: context.task.revision,
+      controlGeneration: context.task.controlGeneration,
+      authorized: context.permit !== undefined || actions.every((item) => item.effect === "read" || item.effect === "draft"),
+      sessionId: context.task.taskId,
+    });
+    const last = result.receipts.at(-1);
+    if (result.status === "paused") return { status: "blocked", receipt: result, reason: "execution paused before the remaining steps" };
+    if (last?.status === "possibly-dispatched") return { status: "uncertain", receipt: result, reason: last.reason ?? "browser dispatch may have occurred" };
+    if (last === undefined || last.status !== "performed") return { status: "blocked", receipt: result, reason: last?.reason ?? "browser action was blocked" };
+    return { status: "executed", receipt: result };
+  }
+
+  public async stop(taskId: string, generation: number): Promise<{ confirmed: boolean; reason?: string }> {
+    if (this.executor === undefined) return { confirmed: true };
+    const current = this.taskGenerations.get(taskId);
+    if (current !== undefined && current !== generation) return { confirmed: false, reason: "stale stop generation" };
+    const pause = this.executor.pause("Host stop command");
+    this.taskGenerations.set(taskId, generation + 1);
+    return { confirmed: pause.accepted, ...(pause.inFlightOperationId === undefined ? {} : { reason: `paused ${pause.inFlightOperationId}` }) };
+  }
+
+  public async health(): Promise<Record<string, unknown>> {
+    if (this.closed) return { available: false, closed: true };
+    if (this.session === undefined) return { available: false, started: false, authorizationRequired: true };
+    const status = await this.session.observe().then((observation) => ({ pageId: observation.pageId, url: observation.url, observationId: observation.observationId })).catch((error: unknown) => ({ error: safeError(error) }));
+    return { available: true, started: this.started, visible: this.session.visible, ...status };
+  }
+
+  public async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    this.executor?.pause("execution port closing");
+    await this.session?.close();
+    this.session = undefined;
+    this.executor = undefined;
+  }
+
+  private async ensureSession(signal: AbortSignal): Promise<ManagedBrowserSession | undefined> {
+    if (this.session !== undefined) return this.session;
+    const url = this.config.browserUrl ?? process.env.LIGHTSPEAKER_BROWSER_URL;
+    const envOrigins = process.env.LIGHTSPEAKER_BROWSER_ORIGINS?.split(",").map((item) => item.trim()).filter(Boolean);
+    const origins = this.config.browserOrigins ?? envOrigins ?? (url === undefined ? undefined : [new URL(url).origin]);
+    if (url === undefined || origins === undefined || origins.length === 0) return undefined;
+    this.session = await ManagedBrowserHost.start({
+      url,
+      approvedOrigins: origins,
+      executablePath: this.config.browserExecutablePath ?? process.env.LIGHTSPEAKER_EDGE_PATH,
+      profileRoot: this.config.browserProfileRoot,
+      visible: this.config.browserMode === "visible",
+    }, signal);
+    this.executor = new SerialExecutor(this.session.page);
+    this.started = true;
+    return this.session;
+  }
+}
+
+function extractSteps(action: unknown): readonly ActStepProposal[] {
+  if (!action || typeof action !== "object") return [];
+  const value = action as { readonly steps?: unknown };
+  if (!Array.isArray(value.steps)) return [];
+  return value.steps.filter((step): step is ActStepProposal => isStep(step));
+}
+
+function isStep(value: unknown): value is ActStepProposal {
+  if (!value || typeof value !== "object") return false;
+  const step = value as Partial<ActStepProposal>;
+  return typeof step.id === "string" && typeof step.action === "string" && !!step.arguments && typeof step.arguments === "object" && typeof step.effect === "string" && !!step.target && typeof step.target === "object";
+}
+
+function toExecutionAction(step: ActStepProposal, context: HostExecutionContext, permit: unknown): ExecutionAction | undefined {
+  const locator = toLocator(step.target);
+  if (locator === undefined) return undefined;
+  const target: BrowserTarget = { locator };
+  const operationId = `${context.task.taskId}:${context.task.revision}:${step.id}`;
+  const approval = toApproval(permit, context);
+  const common = { target, effect: step.effect as BrowserEffect, operationId, operationKey: `${context.task.taskId}:${step.id}`, ...(approval === undefined ? {} : { approval }) };
+  if (step.action === "click") return { kind: "click", ...common };
+  if (step.action === "type" || step.action === "inputText") {
+    const text = stringArgument(step.arguments, "text");
+    return text === undefined ? undefined : { kind: "inputText", ...common, text };
+  }
+  if (step.action === "press" || step.action === "key") {
+    const key = stringArgument(step.arguments, "key");
+    return key === undefined ? undefined : { kind: "press", ...common, key };
+  }
+  return undefined;
+}
+
+function toLocator(target: ActStepProposal["target"]): BrowserLocator | undefined {
+  if (target.coordinates !== undefined && target.coordinates.length === 2 && target.coordinates.every((value) => typeof value === "number" && Number.isFinite(value))) return { kind: "point", x: target.coordinates[0], y: target.coordinates[1] };
+  const reference = target.reference?.trim();
+  if (!reference) return undefined;
+  if (reference.startsWith("css:")) return { kind: "css", selector: reference.slice(4) };
+  if (reference.startsWith("role:")) {
+    const [role, ...nameParts] = reference.slice(5).split("|");
+    if (role.trim() && nameParts.length) return { kind: "role", role: role.trim(), name: nameParts.join("|").trim(), exactName: true };
+    if (role.trim()) return { kind: "role", role: role.trim() };
+  }
+  if (/^[#.\[]/u.test(reference)) return { kind: "css", selector: reference };
+  return undefined;
+}
+
+function stringArgument(args: JsonObject, key: string): string | undefined {
+  return typeof args[key] === "string" ? args[key] : undefined;
+}
+
+function toApproval(value: unknown, context: HostExecutionContext): ExecutionApproval | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const permit = value as { readonly approvalId?: unknown; readonly permitId?: unknown; readonly revision?: unknown };
+  if (typeof permit.approvalId !== "string" && typeof permit.permitId !== "string") return undefined;
+  return { approvalId: typeof permit.approvalId === "string" ? permit.approvalId : String(permit.permitId), revision: context.task.revision, controlGeneration: context.task.controlGeneration };
+}
+
+function safeError(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+

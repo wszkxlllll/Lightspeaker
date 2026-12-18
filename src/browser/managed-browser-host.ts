@@ -1,0 +1,307 @@
+import { access, constants, mkdir, mkdtemp, rm } from "node:fs/promises";
+import { spawn, type ChildProcess } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { tmpdir } from "node:os";
+import { join, parse, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { CdpClient, assertLoopbackWebSocket, listDevToolsPages, waitForDevToolsActivePort, type DevToolsEndpoint } from "./cdp.js";
+import { BrowserPage } from "./page.js";
+import type { BrowserObservation } from "./types.js";
+
+export type BrowserKind = "edge" | "chromium";
+
+export interface ManagedBrowserHostOptions {
+  /** The first page opened by the isolated profile. Defaults to about:blank. */
+  readonly url?: string;
+  /** The origin allow-list is mandatory for every non-blank page. */
+  readonly approvedOrigins?: readonly string[];
+  readonly visible?: boolean;
+  readonly browser?: BrowserKind;
+  readonly executablePath?: string;
+  /** An explicitly isolated profile directory. It is never removed by default. */
+  readonly profileRoot?: string;
+  /** Only set this when the caller created the supplied profile for this host. */
+  readonly cleanupProfile?: boolean;
+  readonly startupTimeoutMs?: number;
+  readonly commandTimeoutMs?: number;
+  readonly environmentId?: string;
+}
+
+export interface ManagedBrowserStatus {
+  readonly environmentId: string;
+  readonly profileRoot: string;
+  readonly endpoint: DevToolsEndpoint;
+  readonly executablePath: string;
+  readonly visible: boolean;
+  readonly pageId: string;
+  readonly pageUrl: string;
+}
+
+function errorWithCode(code: string, message: string): Error & { readonly code: string } {
+  const error = new Error(message) as Error & { code: string };
+  error.code = code;
+  return error;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+function normalizeOrigins(origins: readonly string[] | undefined): readonly string[] {
+  const unique = new Set<string>();
+  for (const value of origins ?? []) {
+    let parsed: URL;
+    try { parsed = new URL(value); }
+    catch { throw errorWithCode("INVALID_APPROVED_ORIGIN", `approved browser origin is invalid: ${value}`); }
+    if (!["http:", "https:"].includes(parsed.protocol) || parsed.username || parsed.password || parsed.pathname !== "/" && parsed.pathname !== "" || parsed.search || parsed.hash) {
+      throw errorWithCode("INVALID_APPROVED_ORIGIN", `approved browser origin must be an origin URL: ${value}`);
+    }
+    unique.add(parsed.origin);
+  }
+  return [...unique];
+}
+
+function assertInitialUrl(url: string, origins: readonly string[]): void {
+  let parsed: URL;
+  try { parsed = new URL(url); }
+  catch { throw errorWithCode("INVALID_BROWSER_URL", `browser URL is invalid: ${url}`); }
+  if (parsed.href === "about:blank") return;
+  if (!["http:", "https:"].includes(parsed.protocol) || !origins.includes(parsed.origin)) throw errorWithCode("BROWSER_SOURCE_NOT_AUTHORIZED", `initial page origin is not approved: ${parsed.origin}`);
+}
+
+async function isFile(path: string): Promise<boolean> {
+  try { await access(path, constants.F_OK); return true; }
+  catch { return false; }
+}
+
+async function resolveExecutable(kind: BrowserKind, requested?: string): Promise<string> {
+  if (requested !== undefined) {
+    if (!(await isFile(requested))) throw errorWithCode("BROWSER_EXECUTABLE_MISSING", `browser executable does not exist: ${requested}`);
+    return requested;
+  }
+  const programFiles = [process.env.ProgramFiles, process.env["ProgramFiles(x86)"], process.env.LOCALAPPDATA].filter((value): value is string => typeof value === "string" && value.length > 0);
+  const candidates = kind === "edge"
+    ? programFiles.flatMap((root) => [join(root, "Microsoft", "Edge", "Application", "msedge.exe"), join(root, "Microsoft", "Edge", "Application", "msedge_proxy.exe")])
+    : programFiles.flatMap((root) => [join(root, "Chromium", "Application", "chrome.exe"), join(root, "Google", "Chrome", "Application", "chrome.exe")]);
+  for (const candidate of candidates) if (await isFile(candidate)) return candidate;
+  throw errorWithCode("BROWSER_EXECUTABLE_MISSING", `no ${kind} executable was found; pass executablePath explicitly`);
+}
+
+function profilePathSafe(path: string): string {
+  const resolved = resolve(path);
+  const root = parse(resolved).root;
+  if (resolved === root || resolved.length <= root.length + 3) throw errorWithCode("UNSAFE_PROFILE_PATH", "browser profile path is too broad");
+  return resolved;
+}
+
+function buildLaunchArgs(profileRoot: string, visible: boolean, url: string): readonly string[] {
+  return [
+    ...(visible ? [] : ["--headless=new"]),
+    "--remote-debugging-address=127.0.0.1",
+    "--remote-debugging-port=0",
+    `--user-data-dir=${profileRoot}`,
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-sync",
+    "--disable-extensions",
+    "--disable-background-networking",
+    "--disable-component-update",
+    "--disable-gpu",
+    "--disable-features=Translate,MediaRouter",
+    "--window-size=1280,900",
+    url,
+  ];
+}
+
+/** Exposed for startup self-checks; it does not start a process. */
+export function buildIsolatedBrowserLaunchArgs(profileRoot: string, visible: boolean, url = "about:blank"): readonly string[] {
+  return buildLaunchArgs(profileRoot, visible, url);
+}
+
+async function waitForExit(child: ChildProcess, timeoutMs: number): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  await Promise.race([
+    new Promise<void>((resolve) => child.once("exit", () => resolve())),
+    delay(timeoutMs),
+  ]);
+}
+
+export class ManagedBrowserSession {
+  private closed = false;
+
+  public constructor(
+    private readonly host: ManagedBrowserHost,
+    public readonly page: BrowserPage,
+  ) {}
+
+  public get environmentId(): string { return this.host.environmentId; }
+  public get pageId(): string { return this.page.pageId; }
+  public get profileRoot(): string { return this.host.profileRoot; }
+  public get visible(): boolean { return this.host.visible; }
+  public async navigate(url: string, signal?: AbortSignal): Promise<BrowserObservation> { return this.page.navigate(url, signal); }
+  public async observe(signal?: AbortSignal): Promise<BrowserObservation> { return this.page.observe(signal); }
+  public async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    await this.host.close();
+  }
+}
+
+export class ManagedBrowserHost {
+  public readonly environmentId: string;
+  public readonly profileRoot: string;
+  public readonly visible: boolean;
+
+  private readonly options: ManagedBrowserHostOptions;
+  private child: ChildProcess | undefined;
+  private browserCdp: CdpClient | undefined;
+  private page: BrowserPage | undefined;
+  private endpoint: DevToolsEndpoint | undefined;
+  private executablePath: string | undefined;
+  private ownedProfile = false;
+  private closed = false;
+
+  private constructor(options: ManagedBrowserHostOptions, profileRoot: string) {
+    this.options = options;
+    this.profileRoot = profileRoot;
+    this.visible = options.visible ?? true;
+    this.environmentId = options.environmentId ?? `browser-${randomUUID()}`;
+  }
+
+  public static async start(options: ManagedBrowserHostOptions = {}, signal?: AbortSignal): Promise<ManagedBrowserSession> {
+    const origins = normalizeOrigins(options.approvedOrigins);
+    const url = options.url ?? "about:blank";
+    assertInitialUrl(url, origins);
+    signal?.throwIfAborted();
+    let profileRoot: string;
+    let ownedProfile = false;
+    if (options.profileRoot === undefined) {
+      profileRoot = await mkdtemp(join(tmpdir(), "lightspeaker-edge-"));
+      ownedProfile = true;
+    } else {
+      profileRoot = profilePathSafe(options.profileRoot);
+      const existedProfile = await isFile(profileRoot);
+      if (existedProfile && options.cleanupProfile === true) throw errorWithCode("PROFILE_OWNERSHIP_REQUIRED", "cleanupProfile requires a newly created profile directory");
+      const existed = await isFile(join(profileRoot, "DevToolsActivePort"));
+      if (existed) throw errorWithCode("PROFILE_IN_USE", "the supplied browser profile already has a DevTools endpoint");
+      await mkdir(profileRoot, { recursive: true });
+      ownedProfile = options.cleanupProfile === true;
+    }
+    const host = new ManagedBrowserHost({ ...options, approvedOrigins: origins, url }, profileRoot);
+    host.ownedProfile = ownedProfile;
+    try {
+      await host.launch(signal);
+      return await host.openSession(origins, signal);
+    } catch (error) {
+      await host.close().catch(() => undefined);
+      throw error;
+    }
+  }
+
+  public async status(): Promise<ManagedBrowserStatus> {
+    if (this.endpoint === undefined || this.executablePath === undefined || this.page === undefined) throw new Error("browser host is not started");
+    const observation = await this.page.observe();
+    return { environmentId: this.environmentId, profileRoot: this.profileRoot, endpoint: this.endpoint, executablePath: this.executablePath, visible: this.visible, pageId: this.page.pageId, pageUrl: observation.url };
+  }
+
+  public async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    this.page?.close();
+    this.page = undefined;
+    if (this.browserCdp !== undefined) {
+      await this.browserCdp.command("Browser.close").catch(() => undefined);
+      this.browserCdp.close();
+      this.browserCdp = undefined;
+    }
+    const child = this.child;
+    this.child = undefined;
+    if (child !== undefined) {
+      await waitForExit(child, 3_000);
+      if (child.exitCode === null && child.signalCode === null) {
+        try { child.kill(); } catch { /* the process already exited */ }
+        await waitForExit(child, 1_000);
+      }
+    }
+    if (this.ownedProfile) await this.removeOwnedProfile();
+  }
+
+  private async launch(signal?: AbortSignal): Promise<void> {
+    this.executablePath = await resolveExecutable(this.options.browser ?? "edge", this.options.executablePath);
+    const args = buildLaunchArgs(this.profileRoot, this.visible, this.options.url ?? "about:blank");
+    const child = spawn(this.executablePath, args, { stdio: "ignore", windowsHide: true });
+    this.child = child;
+    const startupTimeout = this.options.startupTimeoutMs ?? 15_000;
+    let processError: Error | undefined;
+    child.once("error", (error) => { processError = errorWithCode("BROWSER_START_FAILED", `browser process failed to start: ${error.message}`); });
+    const endpointReady = waitForDevToolsActivePort(this.profileRoot, signal, startupTimeout);
+    try { this.endpoint = await endpointReady; }
+    catch (error) {
+      if (processError !== undefined) throw processError;
+      throw error;
+    }
+    if (this.endpoint.browserWebSocketUrl !== `ws://127.0.0.1:${this.endpoint.port}${this.endpoint.browserPath}`) throw errorWithCode("BROWSER_ENDPOINT_UNSAFE", "browser endpoint did not stay on loopback");
+    this.browserCdp = await CdpClient.connect(this.endpoint.browserWebSocketUrl, signal, { timeoutMs: this.options.commandTimeoutMs ?? 10_000 });
+    await this.browserCdp.command("Browser.getVersion", {}, signal);
+    await this.browserCdp.command("Browser.setDownloadBehavior", { behavior: "deny" }, signal).catch(() => undefined);
+  }
+
+  private async openSession(approvedOrigins: readonly string[], signal?: AbortSignal): Promise<ManagedBrowserSession> {
+    if (this.browserCdp === undefined || this.endpoint === undefined) throw new Error("browser CDP is unavailable");
+    const pages = await listDevToolsPages(this.endpoint.port, signal);
+    const requestedUrl = this.options.url ?? "about:blank";
+    let target = pages.find((item) => item.type === "page" && item.url === requestedUrl) ?? pages.find((item) => item.type === "page" && item.url === "about:blank") ?? pages.find((item) => item.type === "page");
+    if (target === undefined) {
+      const created = await this.browserCdp.command("Target.createTarget", { url: requestedUrl }, signal);
+      const targetId = typeof created.targetId === "string" ? created.targetId : undefined;
+      if (targetId === undefined) throw new Error("browser did not return a page target id");
+      const deadline = Date.now() + (this.options.startupTimeoutMs ?? 15_000);
+      while (Date.now() < deadline && target === undefined) {
+        const next = await listDevToolsPages(this.endpoint.port, signal);
+        target = next.find((item) => item.type === "page" && item.id === targetId);
+        if (target === undefined) await delay(50, undefined, { signal });
+      }
+    }
+    const pageId = typeof target?.id === "string" ? target.id : undefined;
+    const webSocketDebuggerUrl = typeof target?.webSocketDebuggerUrl === "string" ? target.webSocketDebuggerUrl : undefined;
+    if (pageId === undefined || webSocketDebuggerUrl === undefined) throw new Error("browser page target did not expose a websocket endpoint");
+    assertLoopbackWebSocket(webSocketDebuggerUrl);
+    const pageCdp = await CdpClient.connect(webSocketDebuggerUrl, signal, { timeoutMs: this.options.commandTimeoutMs ?? 10_000 });
+    const page = new BrowserPage({ environmentId: this.environmentId, pageId, approvedOrigins, cdp: pageCdp, initialUrl: requestedUrl });
+    this.page = page;
+    await page.initialize(signal);
+    if (requestedUrl !== "about:blank") {
+      const current = await page.observe(signal);
+      if (current.url === "about:blank") await page.navigate(requestedUrl, signal);
+    }
+    if (this.visible) await this.verifyVisibleWindow(pageId, signal);
+    await page.waitForReady(signal, page.generation);
+    return new ManagedBrowserSession(this, page);
+  }
+
+  private async verifyVisibleWindow(targetId: string, signal?: AbortSignal): Promise<void> {
+    if (this.browserCdp === undefined) return;
+    const result = await this.browserCdp.command("Browser.getWindowForTarget", { targetId }, signal).catch((error: unknown) => {
+      throw errorWithCode("BROWSER_VISIBILITY_UNKNOWN", `could not verify the isolated Edge window: ${safeError(error)}`);
+    });
+    const state = isRecord(result.bounds) && typeof result.bounds.windowState === "string" ? result.bounds.windowState : undefined;
+    if (state === "minimized") throw errorWithCode("BROWSER_NOT_VISIBLE", "the isolated Edge window is minimized");
+  }
+
+  private async removeOwnedProfile(): Promise<void> {
+    // Edge's launcher can return before its browser child releases the profile
+    // lock. Retry the exact directory we created; never broaden this target.
+    for (let attempt = 0; attempt < 40; attempt += 1) {
+      try {
+        await rm(this.profileRoot, { recursive: true, force: true });
+        if (!(await isFile(this.profileRoot))) return;
+      } catch { /* retry while the owned Edge child releases its lock */ }
+      await delay(100);
+    }
+  }
+}
+
+function safeError(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
