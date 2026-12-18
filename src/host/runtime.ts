@@ -58,6 +58,52 @@ export class HostRuntime {
     return this.services.task.view(taskId);
   }
 
+  /**
+   * Answer the current durable clarification without turning the answer into
+   * a replacement user request. Task owns persistence and revision semantics;
+   * Host only closes the old model turn, publishes the resulting view, and
+   * resumes the same task when the answer was accepted.
+   */
+  async answerClarification(input: { taskId: string; questionId: string; text: string; pairingId?: string }): Promise<{ accepted: boolean; view: TaskView; reason?: string }> {
+    this.ensureOpen();
+    const current = await this.services.task.view(input.taskId);
+    if (current === undefined) throw new Error("TASK_NOT_FOUND");
+    if (current.pendingQuestion?.questionId !== input.questionId) return { accepted: false, view: current, reason: "CLARIFICATION_NOT_CURRENT" };
+    const text = input.text.trim();
+    if (!text) return { accepted: false, view: current, reason: "CLARIFICATION_ANSWER_EMPTY" };
+    if (this.services.task.answerClarification === undefined) {
+      // Compatibility with a Task adapter that only exposes requirement
+      // revisions. Preserve the original business intent in the revised
+      // requirement instead of replacing it with the answer alone. New Task
+      // adapters should implement answerClarification to retain structured
+      // question/answer facts and operation bindings.
+      const preservedRequest = [
+        `Original task: ${current.userRequest ?? ""}`,
+        `Clarification answer: ${text}`,
+      ].join("\n");
+      return this.command({
+        type: "revise",
+        taskId: input.taskId,
+        commandId: newId("command"),
+        text: preservedRequest,
+        ...(input.pairingId === undefined ? {} : { pairingId: input.pairingId }),
+      });
+    }
+
+    const stopped = await this.services.execution.stop(input.taskId, current.controlGeneration);
+    this.emit("execution.stop.requested", input.taskId, { kind: "clarification_answer", confirmed: stopped.confirmed, reason: stopped.reason });
+    this.services.agent.cancel(input.taskId);
+    this.controllers.get(input.taskId)?.abort();
+    const result = await this.services.task.answerClarification({ taskId: input.taskId, questionId: input.questionId, text, ...(input.pairingId === undefined ? {} : { pairingId: input.pairingId }) });
+    this.emit("task.clarification.answered", input.taskId, { accepted: result.accepted, reason: result.reason });
+    await this.publish(result.view);
+    if (result.accepted) {
+      this.services.execution.resume?.(result.view.controlGeneration);
+      this.requestRun(input.taskId);
+    }
+    return result;
+  }
+
   async health(): Promise<Record<string, unknown>> {
     return this.services.execution.health();
   }
