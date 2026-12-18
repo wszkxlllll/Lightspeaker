@@ -18,6 +18,7 @@
     "start": "node scripts/with-runtime.cjs scripts/start.cjs"
   },
   "devDependencies": {
+    "@types/node": "22.10.2",
     "typescript": "5.7.2"
   }
 }
