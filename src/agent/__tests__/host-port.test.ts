@@ -112,7 +112,7 @@ test("Host agent replays the exact pending proposal after approval without a sec
 
 test("Host agent accepts clock facts only when every asserted time is present in the observed source", async () => {
   const source = "Monday regular hours are 9:00 A.M. to 6:00 P.M. The museum is open.";
-  const provider = new QueueProvider([response("finish-supported", { kind: "finish", status: "success", summary: "Monday regular hours: 09:00–18:00." })]);
+  const provider = new QueueProvider([response("finish-supported", { kind: "finish", status: "success", summary: "周一常规开放时间为 09:00–18:00（hours）。" })]);
   const browser = {
     capabilities: () => capabilities,
     async observeForAgent() {

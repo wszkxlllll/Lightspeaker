@@ -55,3 +55,15 @@ test("opening-hours nouns and explicitly unverified status do not become asserte
   assert.deepEqual(result.claims, []);
   assert.equal(result.supported, true);
 });
+
+test("entity qualifiers prevent a shared generic museum token from proving identity", () => {
+  const source = "The Art Museum is open Mondays.";
+  assert.equal(status(source, "The Science Museum is open Mondays.").supported, false);
+  assert.equal(status(source, "The Art Museum is open Mondays.").supported, true);
+});
+
+test("Chinese branch qualifiers prevent east and west halls from collapsing", () => {
+  const source = "博物馆东馆周一开放，博物馆西馆周一闭馆。";
+  assert.equal(status(source, "博物馆西馆周一开放。").supported, false);
+  assert.equal(status(source, "博物馆东馆周一开放。").supported, true);
+});

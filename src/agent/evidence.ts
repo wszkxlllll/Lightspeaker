@@ -21,8 +21,9 @@ const STATUS_PATTERN = /\b(?:unavailable|available|closed|open)\b|不可预约|�
 const UNCERTAIN_STATUS = /未核实|未予核实|未获核实|尚未核实|未确认|未予确认|未列出|无法核对|可能|据称|not\s+verified|unverified|not\s+listed|unable\s+to\s+confirm|possibly|maybe|unknown|unclear/iu;
 const PERIOD_PATTERN = /\b(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)s?\b|\b(?:today|tomorrow|yesterday)\b|星期[一二三四五六日天]|周[一二三四五六日天]/giu;
 const OBJECT_STOP_WORDS = new Set([
-  "the", "this", "that", "these", "those", "there", "here", "is", "are", "was", "were", "be", "been", "being", "it", "its", "they", "them", "their", "on", "at", "in", "for", "from", "to", "and", "or", "of", "by", "with", "as", "an", "a", "regular", "hour", "hours", "opening", "schedule", "status", "today", "tomorrow", "yesterday", "page", "site", "website", "currently", "visitors", "visitor",
+  "the", "this", "that", "these", "those", "there", "here", "is", "are", "was", "were", "be", "been", "being", "it", "its", "they", "them", "their", "on", "at", "in", "for", "from", "to", "and", "or", "of", "by", "with", "as", "an", "a", "not", "no", "never", "does", "doesn't", "regular", "hour", "hours", "opening", "schedule", "status", "today", "tomorrow", "yesterday", "page", "site", "website", "currently", "visitors", "visitor",
 ]);
+const GENERIC_ENTITY_WORDS = new Set(["museum", "museums", "gallery", "galleries", "garden", "gardens", "ticket", "tickets", "building", "buildings", "center", "centre", "location", "venue", "room", "rooms", "collection", "collections"]);
 
 /**
  * Checks asserted availability/opening claims against one source clause at a
@@ -136,6 +137,17 @@ function periodsMatch(answer: StatusAssertion, source: StatusAssertion): boolean
 
 function objectsMatch(answer: StatusAssertion, source: StatusAssertion): boolean {
   if (answer.objectAnchors.length === 0) return true;
+  if (source.objectAnchors.length === 0) return false;
+  const answerSpecific = answer.objectAnchors.filter((anchor) => !GENERIC_ENTITY_WORDS.has(anchor));
+  const sourceSpecific = source.objectAnchors.filter((anchor) => !GENERIC_ENTITY_WORDS.has(anchor));
+  if (answerSpecific.length > 0 || sourceSpecific.length > 0) {
+    if (answerSpecific.length !== sourceSpecific.length || answerSpecific.some((anchor) => !sourceSpecific.includes(anchor)) || sourceSpecific.some((anchor) => !answerSpecific.includes(anchor))) return false;
+  }
+  const answerGeneric = answer.objectAnchors.filter((anchor) => GENERIC_ENTITY_WORDS.has(anchor));
+  const sourceGeneric = source.objectAnchors.filter((anchor) => GENERIC_ENTITY_WORDS.has(anchor));
+  if (answerGeneric.length > 0 || sourceGeneric.length > 0) {
+    if (answerGeneric.length === 0 || sourceGeneric.length === 0 || !answerGeneric.some((anchor) => sourceGeneric.includes(anchor))) return false;
+  }
   return answer.objectAnchors.some((anchor) => source.objectAnchors.includes(anchor));
 }
 
@@ -171,7 +183,9 @@ function extractPeriodAnchors(clause: string): readonly string[] {
 }
 
 function extractObjectAnchors(clause: string): readonly string[] {
-  const withoutStatus = clause.replace(STATUS_PATTERN, " ").replace(PERIOD_PATTERN, " ");
+  const statusIndex = clause.search(STATUS_PATTERN);
+  const identityPart = statusIndex < 0 ? clause : clause.slice(0, statusIndex);
+  const withoutStatus = identityPart.replace(STATUS_PATTERN, " ").replace(PERIOD_PATTERN, " ");
   const result = new Set<string>();
   for (const match of withoutStatus.toLocaleLowerCase().matchAll(/[a-z][a-z'-]{2,}/gu)) {
     const value = match[0];
@@ -179,7 +193,7 @@ function extractObjectAnchors(clause: string): readonly string[] {
   }
   for (const run of withoutStatus.matchAll(/[\u3400-\u9fff]{2,}/gu)) {
     const value = run[0];
-    for (let index = 0; index + 1 < value.length; index += 1) result.add(value.slice(index, index + 2));
+    result.add(value);
   }
   return [...result];
 }
