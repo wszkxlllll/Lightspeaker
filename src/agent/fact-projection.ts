@@ -88,11 +88,11 @@ function cleanUserAnswerPart(value: string, max: number): string {
  * keep the answer bounded for the model request.
  */
 function redactAuthorizedAnswer(value: string): string {
-  let clean = cleanUserAnswerPart(value, MAX_MODEL_CLARIFICATION_ANSWER_CHARS);
+  let clean = value.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/gu, " ").trim();
   clean = clean.replace(/-----BEGIN[\s\S]*?-----END[^-]+-----/giu, "[redacted credential]");
   clean = clean.replace(/((?:password|passwd|passcode|token|secret|api[_-]?key|authorization|csrf)\s*[:=]\s*)\S+/giu, "$1[redacted]");
   clean = clean.replace(/(Bearer\s+)\S+/giu, "$1[redacted]");
-  return clean.trim();
+  return cleanUserAnswerPart(clean, MAX_MODEL_CLARIFICATION_ANSWER_CHARS);
 }
 
 function isCriticalFact(fact: AgentFact): boolean {
