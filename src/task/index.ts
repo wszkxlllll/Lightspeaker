@@ -23,6 +23,8 @@ type TaskView = {
   status: string;
   revision: number;
   controlGeneration: number;
+  /** Durable latest delegation; clarification answers are facts, not replacements. */
+  userRequest?: string;
   facts?: readonly { key: string; value: unknown; source?: string }[];
   pendingQuestion?: { questionId: string; question: string; revision: number; controlGeneration: number };
   pendingApproval?: {
@@ -482,6 +484,7 @@ function toView(state: TaskState | undefined): TaskView {
     status: state.status === "completed" ? "succeeded" : state.status,
     revision: state.revision,
     controlGeneration: state.controlGeneration,
+    userRequest: state.requirement.latest,
     scope: structuredClone(state.scope),
     facts: state.facts.map((fact) => ({ key: fact.kind, value: fact.payload, source: fact.source })),
     ...(state.pendingQuestion === undefined ? {} : { pendingQuestion: structuredClone(state.pendingQuestion) }),
