@@ -21,6 +21,24 @@ class FakeHttp {
   }
 }
 
+class FakeStreamHttp extends FakeHttp {
+  public readonly streamBodies: Record<string, unknown>[] = [];
+  public constructor(payload: unknown, private readonly chunks: readonly Uint8Array[]) { super(payload); }
+  public async postStream(_url: string, body: Record<string, unknown>): Promise<AsyncIterable<Uint8Array>> {
+    this.streamBodies.push(body);
+    const chunks = this.chunks;
+    return (async function* () { for (const chunk of chunks) yield chunk; })();
+  }
+}
+
+function sse(events: readonly { event: string; data: Record<string, unknown> }[], splitAt = 17): readonly Uint8Array[] {
+  const text = events.map((entry) => `event: ${entry.event}\ndata: ${JSON.stringify(entry.data)}\n\n`).join("");
+  const bytes = new TextEncoder().encode(text);
+  const chunks: Uint8Array[] = [];
+  for (let offset = 0; offset < bytes.length; offset += splitAt) chunks.push(bytes.slice(offset, Math.min(bytes.length, offset + splitAt)));
+  return chunks;
+}
+
 function request() {
   return {
     requestId: "request-1",
@@ -63,6 +81,91 @@ test("uses non-streaming Terra Responses with only observe and act tools", async
   assert.equal(result.rawResponse !== undefined, true);
 });
 
+test("parses a complete Terra Responses stream only after ordered arguments and completed", async () => {
+  const argumentsText = JSON.stringify({ steps: [{ id: "read", action: "readText", arguments: {}, effect: "read", target: { reference: "field-1" } }] });
+  const http = new FakeStreamHttp(undefined, sse([
+    { event: "response.created", data: { sequence_number: 0, response: { id: "resp-stream", status: "in_progress" } } },
+    { event: "response.output_item.added", data: { sequence_number: 1, item: { id: "item-stream", type: "function_call", call_id: "call-stream", name: "act" } } },
+    { event: "response.function_call_arguments.delta", data: { sequence_number: 2, item_id: "item-stream", delta: argumentsText.slice(0, 13) } },
+    { event: "response.function_call_arguments.done", data: { sequence_number: 3, item_id: "item-stream", arguments: argumentsText } },
+    { event: "response.completed", data: { sequence_number: 4, response: { id: "resp-stream", status: "completed", output: [{ id: "item-stream", type: "function_call", call_id: "call-stream", name: "act" }], usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 } } } },
+  ], 3));
+  const provider = new OpenAiResponsesProvider({ apiKey: "fixture-key", httpClient: http, streaming: true });
+  const result = await provider.decide(request(), { signal: new AbortController().signal });
+  assert.equal(result.decision.kind, "act");
+  if (result.decision.kind === "act") assert.equal(result.decision.steps[0]?.target.reference, "field-1");
+  assert.deepEqual(result.usage, { inputTokens: 10, outputTokens: 5, totalTokens: 15 });
+  assert.equal(result.telemetry?.transport, "stream");
+  assert.equal(typeof result.telemetry?.firstCandidateMs, "number");
+  assert.equal(typeof result.telemetry?.finalDecisionMs, "number");
+  assert.equal(http.streamBodies[0]?.stream, true);
+});
+
+test("runs only read-effect candidate preparation before completion and reports separate timings", async () => {
+  const argumentsText = JSON.stringify({ steps: [{ id: "read", action: "readText", arguments: {}, effect: "read", target: { reference: "field-1" } }] });
+  const http = new FakeStreamHttp(undefined, sse([
+    { event: "response.output_item.added", data: { sequence_number: 0, item: { id: "item-prep", type: "function_call", call_id: "call-prep", name: "act", arguments: "" } } },
+    { event: "response.function_call_arguments.done", data: { sequence_number: 1, item_id: "item-prep", arguments: argumentsText } },
+    { event: "response.completed", data: { sequence_number: 2, response: { id: "resp-prep", status: "completed", output: [{ id: "item-prep", type: "function_call", call_id: "call-prep", name: "act" }] } } },
+  ]));
+  const prepared: Array<{ callId: string; baseline?: unknown }> = [];
+  const result = await new OpenAiResponsesProvider({
+    apiKey: "fixture-key",
+    httpClient: http,
+    streaming: true,
+    readOnlyPreparation: {
+      baseline: { observationId: "baseline-1" },
+      async prepareRead(input) { prepared.push({ callId: input.callId, baseline: input.baseline }); return { ready: true }; },
+    },
+  }).decide(request(), { signal: new AbortController().signal });
+  assert.deepEqual(prepared, [{ callId: "call-prep", baseline: { observationId: "baseline-1" } }]);
+  assert.deepEqual(result.preparedRead, { ready: true });
+  assert.equal(typeof result.telemetry?.firstCandidateMs, "number");
+  assert.equal(typeof result.telemetry?.finalDecisionMs, "number");
+  assert.equal((result.telemetry?.firstCandidateMs ?? -1) <= (result.telemetry?.finalDecisionMs ?? -2), true);
+});
+
+test("discards a truncated stream and falls back to one complete non-streaming response", async () => {
+  const http = new FakeStreamHttp({ id: "resp-fallback", status: "completed", output: [{ type: "function_call", call_id: "call-fallback", name: "observe", arguments: "{}" }] }, sse([
+    { event: "response.created", data: { sequence_number: 0, response: { id: "resp-truncated", status: "in_progress" } } },
+  ]));
+  const result = await new OpenAiResponsesProvider({ apiKey: "fixture-key", httpClient: http, streaming: true }).decide(request(), { signal: new AbortController().signal });
+  assert.equal(result.decision.kind, "observe");
+  assert.equal(http.streamBodies[0]?.stream, true);
+  assert.equal(http.bodies[0]?.stream, false);
+  assert.equal(result.telemetry?.transport, "stream-fallback");
+});
+
+test("discards a prepared read when the stream truncates before response.completed", async () => {
+  const argumentsText = JSON.stringify({ steps: [{ id: "read", action: "readText", arguments: {}, effect: "read", target: { reference: "field-1" } }] });
+  const http = new FakeStreamHttp({ id: "resp-safe-fallback", status: "completed", output: [{ type: "function_call", call_id: "call-safe-fallback", name: "observe", arguments: "{}" }] }, sse([
+    { event: "response.output_item.added", data: { sequence_number: 0, item: { id: "item-safe", type: "function_call", call_id: "call-safe", name: "act", arguments: "" } } },
+    { event: "response.function_call_arguments.done", data: { sequence_number: 1, item_id: "item-safe", arguments: argumentsText } },
+  ]));
+  let prepareCount = 0;
+  const result = await new OpenAiResponsesProvider({
+    apiKey: "fixture-key",
+    httpClient: http,
+    streaming: true,
+    readOnlyPreparation: { async prepareRead() { prepareCount += 1; return { shouldNotEscape: true }; } },
+  }).decide(request(), { signal: new AbortController().signal });
+  assert.equal(prepareCount, 1);
+  assert.equal(result.preparedRead, undefined);
+  assert.equal(result.telemetry?.transport, "stream-fallback");
+});
+
+test("rejects an out-of-order streaming sequence without dispatching a decision", async () => {
+  const http = new FakeStreamHttp(undefined, sse([
+    { event: "response.created", data: { sequence_number: 0, response: { id: "resp-order", status: "in_progress" } } },
+    { event: "response.completed", data: { sequence_number: 2, response: { id: "resp-order", status: "completed", output: [] } } },
+  ]));
+  await assert.rejects(
+    () => new OpenAiResponsesProvider({ apiKey: "fixture-key", httpClient: http, streaming: true }).decide(request(), { signal: new AbortController().signal }),
+    (error: unknown) => error instanceof Error && error.message.includes("sequence"),
+  );
+  assert.equal(http.bodies.length, 0);
+});
+
 test("parses one multi-step act proposal and retains complete Responses output", async () => {
   const output = [{
     type: "function_call",
@@ -71,7 +174,7 @@ test("parses one multi-step act proposal and retains complete Responses output",
     name: "act",
     arguments: JSON.stringify({
       steps: [
-        { id: "read-1", action: "readText", arguments: {}, effect: "read", target: { reference: "field-1" } },
+        { id: "read-1", action: "readText", arguments: {}, effect: "read", target: { reference: "field-1" }, expected: [{ description: "text remains visible" }] },
         { id: "read-2", action: "readText", arguments: {}, effect: "read", target: { reference: "field-2" } },
       ],
     }),
@@ -79,7 +182,10 @@ test("parses one multi-step act proposal and retains complete Responses output",
   const http = new FakeHttp({ id: "resp-act", status: "completed", output });
   const result = await new OpenAiResponsesProvider({ apiKey: "fixture-key", httpClient: http }).decide(request(), { signal: new AbortController().signal });
   assert.equal(result.decision.kind, "act");
-  if (result.decision.kind === "act") assert.equal(result.decision.steps.length, 2);
+  if (result.decision.kind === "act") {
+    assert.equal(result.decision.steps.length, 2);
+    assert.deepEqual(result.decision.steps[0]?.expected, [{ description: "text remains visible" }]);
+  }
   assert.deepEqual(result.continuation, output);
   assert.equal(result.toolCall?.name, "act");
 });

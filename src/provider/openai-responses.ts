@@ -55,12 +55,28 @@ export function normalizeResponsesEndpoint(value = "https://api.openai.com/v1"):
 
 export interface ResponsesHttpClient {
   post(url: string, body: Record<string, unknown>, headers: Readonly<Record<string, string>>, signal: AbortSignal): Promise<unknown>;
+  /** Optional SSE transport. A provider may fall back to post() when absent. */
+  postStream?(url: string, body: Record<string, unknown>, headers: Readonly<Record<string, string>>, signal: AbortSignal): Promise<AsyncIterable<Uint8Array>>;
   close?(): Promise<void>;
 }
 
 export interface FetchResponsesHttpClientOptions {
   readonly requestTimeoutMs?: number;
   readonly fetchImpl?: typeof fetch;
+}
+
+export interface ReadOnlyPreparationInput {
+  readonly requestId: string;
+  readonly callId: string;
+  readonly arguments: JsonObject;
+  readonly baseline?: JsonValue;
+  readonly signal: AbortSignal;
+}
+
+export interface ReadOnlyPreparation {
+  readonly baseline?: JsonValue;
+  /** Must only read against the caller-owned live surface; never dispatch input. */
+  prepareRead(input: ReadOnlyPreparationInput): Promise<JsonValue | undefined>;
 }
 
 /** Small injectable HTTP boundary. It never logs request bodies or headers. */
@@ -124,6 +140,65 @@ export class FetchResponsesHttpClient implements ResponsesHttpClient {
       signal.removeEventListener("abort", onAbort);
     }
   }
+
+  public async postStream(
+    url: string,
+    body: Record<string, unknown>,
+    headers: Readonly<Record<string, string>>,
+    signal: AbortSignal,
+  ): Promise<AsyncIterable<Uint8Array>> {
+    if (signal.aborted) throw signal.reason ?? new DOMException("The operation was aborted", "AbortError");
+    const timeoutController = new AbortController();
+    const timer = setTimeout(() => timeoutController.abort(new Error("request timeout")), this.requestTimeoutMs);
+    const onAbort = () => timeoutController.abort(signal.reason ?? new DOMException("The operation was aborted", "AbortError"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    let response: Response;
+    try {
+      response = await this.fetchImpl(url, {
+        method: "POST",
+        redirect: "error",
+        body: JSON.stringify(body),
+        headers: { ...headers, Accept: "text/event-stream" },
+        signal: timeoutController.signal,
+      });
+      if (!response.ok) {
+        const text = await response.text();
+        let payload: unknown;
+        try { payload = text.length ? JSON.parse(text) : undefined; } catch { payload = undefined; }
+        const errorCode = readSafeErrorCode(payload);
+        const suffix = errorCode ? ` (${errorCode})` : "";
+        const retryable = (response.status === 429 && errorCode !== "insufficient_quota") || response.status >= 500;
+        throw new ProviderError(`OpenAI returned HTTP ${response.status}${suffix}.`, `OPENAI_HTTP_${response.status}`, retryable, response.status);
+      }
+      if (response.body === null) throw new ProviderError("OpenAI streaming response had no body.", "OPENAI_STREAM_BODY_MISSING", true);
+      const reader = response.body.getReader();
+      return (async function* (): AsyncGenerator<Uint8Array> {
+        try {
+          while (true) {
+            const chunk = await reader.read();
+            if (chunk.done) return;
+            if (chunk.value !== undefined) yield chunk.value;
+          }
+        } catch (error) {
+          if (signal.aborted) throw signal.reason ?? error;
+          if (timeoutController.signal.aborted) throw new ProviderError("OpenAI request timed out.", "OPENAI_REQUEST_TIMEOUT", true);
+          if (error instanceof ProviderError) throw error;
+          throw new ProviderError("OpenAI streaming request failed.", "OPENAI_STREAM_NETWORK_ERROR", true);
+        } finally {
+          await reader.cancel().catch(() => undefined);
+          clearTimeout(timer);
+          signal.removeEventListener("abort", onAbort);
+        }
+      })();
+    } catch (error) {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
+      if (signal.aborted) throw signal.reason ?? error;
+      if (timeoutController.signal.aborted) throw new ProviderError("OpenAI request timed out.", "OPENAI_REQUEST_TIMEOUT", true);
+      if (error instanceof ProviderError) throw error;
+      throw new ProviderError("OpenAI streaming request failed.", "OPENAI_STREAM_NETWORK_ERROR", true);
+    }
+  }
 }
 
 export interface OpenAiResponsesProviderOptions {
@@ -134,14 +209,21 @@ export interface OpenAiResponsesProviderOptions {
   readonly maxOutputTokens?: number;
   readonly requestTimeoutMs?: number;
   readonly httpClient?: ResponsesHttpClient;
+  /** Opt-in SSE Responses transport; default remains complete non-streaming. */
+  readonly streaming?: boolean;
+  /** Retry one truncated stream through the complete non-streaming path. */
+  readonly fallbackToNonStreaming?: boolean;
+  /** Optional integration-owned, read-only candidate preparation. */
+  readonly readOnlyPreparation?: ReadOnlyPreparation;
   /** Optional JSONL usage sink. It never contains prompts, images, or keys. */
   readonly usageFile?: string;
 }
 
 /**
- * Non-streaming OpenAI Responses adapter. It exposes no driver and accepts
- * exactly the two GUI tools supplied by Agent. Complete responses are kept in
- * `rawResponse` and `continuation` so a caller can recover without guessing.
+ * OpenAI Responses adapter. It exposes no driver and accepts exactly the two
+ * GUI tools supplied by Agent. Complete responses are kept in `rawResponse`
+ * and `continuation`; SSE is opt-in and only emits a decision after a valid
+ * response.completed event, with the complete path retained as a fallback.
  */
 export class OpenAiResponsesProvider implements ModelProvider {
   public readonly id: OpenAiModel;
@@ -150,6 +232,9 @@ export class OpenAiResponsesProvider implements ModelProvider {
   private readonly maxOutputTokens: number;
   private readonly httpClient: ResponsesHttpClient;
   private readonly usageFile: string | undefined;
+  private readonly streaming: boolean;
+  private readonly fallbackToNonStreaming: boolean;
+  private readonly readOnlyPreparation: ReadOnlyPreparation | undefined;
 
   public constructor(private readonly options: OpenAiResponsesProviderOptions) {
     const model = options.model ?? "gpt-6.1-terra";
@@ -165,25 +250,63 @@ export class OpenAiResponsesProvider implements ModelProvider {
     }
     this.httpClient = options.httpClient ?? new FetchResponsesHttpClient({ requestTimeoutMs: options.requestTimeoutMs });
     this.usageFile = options.usageFile ?? process.env.LIGHTSPEAKER_MODEL_USAGE_FILE;
+    this.streaming = options.streaming ?? process.env.LIGHTSPEAKER_MODEL_STREAM === "true";
+    this.fallbackToNonStreaming = options.fallbackToNonStreaming ?? true;
+    this.readOnlyPreparation = options.readOnlyPreparation;
   }
 
   public async decide(request: ProviderRequest, options: { readonly signal: AbortSignal }): Promise<ProviderResponse> {
     if (options.signal.aborted) throw options.signal.reason ?? new DOMException("The operation was aborted", "AbortError");
-    const body = this.buildBody(request);
-    const payload = await this.httpClient.post(
-      this.endpoint,
-      body,
-      { Authorization: `Bearer ${this.options.apiKey}`, "Content-Type": "application/json" },
-      options.signal,
-    );
+    const startedAt = Date.now();
+    const streamAvailable = this.streaming && typeof this.httpClient.postStream === "function";
+    let result: ProviderResponse;
+    let firstCandidateMs: number | undefined;
+    let transport: "stream" | "nonstream" | "stream-fallback" = streamAvailable ? "stream" : "nonstream";
+    try {
+      if (streamAvailable) {
+        const streamed = await this.decideStream(request, options.signal, startedAt);
+        result = streamed.response;
+        firstCandidateMs = streamed.firstCandidateMs;
+      } else {
+        result = await this.decideNonStream(request, options.signal);
+      }
+    } catch (error) {
+      if (!streamAvailable || !this.fallbackToNonStreaming || !(error instanceof ProviderError) || error.code !== "OPENAI_STREAM_INCOMPLETE") throw error;
+      transport = "stream-fallback";
+      result = await this.decideNonStream(request, options.signal);
+    }
     if (options.signal.aborted) throw options.signal.reason ?? new DOMException("The operation was aborted", "AbortError");
-    const result = parseResponsesDecision(payload, request.tools, this.id);
-    await this.recordUsage(result);
-    return result;
+    const durationMs = Math.max(0, Date.now() - startedAt);
+    const enriched = {
+      ...result,
+      telemetry: { transport, durationMs, ...(firstCandidateMs === undefined ? {} : { firstCandidateMs }), finalDecisionMs: durationMs },
+    };
+    await this.recordUsage(enriched);
+    return enriched;
   }
 
   public async close(): Promise<void> {
     await this.httpClient.close?.();
+  }
+
+  private async decideNonStream(request: ProviderRequest, signal: AbortSignal): Promise<ProviderResponse> {
+    const body = this.buildBody(request, false);
+    const payload = await this.httpClient.post(
+      this.endpoint,
+      body,
+      { Authorization: `Bearer ${this.options.apiKey}`, "Content-Type": "application/json" },
+      signal,
+    );
+    if (signal.aborted) throw signal.reason ?? new DOMException("The operation was aborted", "AbortError");
+    return parseResponsesDecision(payload, request.tools, this.id);
+  }
+
+  private async decideStream(request: ProviderRequest, signal: AbortSignal, startedAt: number): Promise<{ response: ProviderResponse; firstCandidateMs?: number }> {
+    const postStream = this.httpClient.postStream;
+    if (postStream === undefined) throw new ProviderError("OpenAI streaming transport is unavailable.", "OPENAI_STREAM_UNAVAILABLE", true);
+    const body = this.buildBody(request, true);
+    const chunks = await postStream.call(this.httpClient, this.endpoint, body, { Authorization: `Bearer ${this.options.apiKey}`, "Content-Type": "application/json" }, signal);
+    return parseStreamingResponsesDecision(chunks, request.tools, this.id, signal, request.requestId, this.readOnlyPreparation, startedAt);
   }
 
   private async recordUsage(result: ProviderResponse): Promise<void> {
@@ -195,6 +318,7 @@ export class OpenAiResponsesProvider implements ModelProvider {
       ...(result.responseId === undefined ? {} : { responseId: result.responseId }),
       usage: result.usage ?? null,
       decisionKind: result.decision.kind,
+      ...(result.telemetry === undefined ? {} : { telemetry: result.telemetry }),
     };
     try {
       await appendFile(this.usageFile, `${JSON.stringify(entry)}\n`, { encoding: "utf8" });
@@ -204,7 +328,7 @@ export class OpenAiResponsesProvider implements ModelProvider {
     }
   }
 
-  private buildBody(request: ProviderRequest): Record<string, unknown> {
+  private buildBody(request: ProviderRequest, stream: boolean): Record<string, unknown> {
     if (!request.requestId.trim()) throw new ProviderError("OpenAI request id is required.", "OPENAI_INVALID_REQUEST");
     const tools = request.tools.map(projectTool);
     if (tools.some((tool) => tool.name !== "observe" && tool.name !== "act")) {
@@ -213,7 +337,7 @@ export class OpenAiResponsesProvider implements ModelProvider {
     const body: Record<string, unknown> = {
       model: this.id,
       store: false,
-      stream: false,
+      stream,
       instructions: request.instructions,
       input: serializeInput(request.input),
       text: { format: structuredDecisionFormat() },
@@ -295,6 +419,182 @@ function textContent(content: readonly ProviderContent[] | undefined): string {
   return (content ?? []).filter((block): block is Extract<ProviderContent, { type: "text" }> => block.type === "text").map((block) => block.text).join("\n");
 }
 
+interface StreamFunctionCall {
+  readonly itemId: string;
+  readonly callId: string;
+  readonly name: string;
+  argumentsText: string;
+  complete: boolean;
+  prepared: boolean;
+}
+
+interface StreamingDecisionResult {
+  readonly response: ProviderResponse;
+  readonly firstCandidateMs?: number;
+}
+
+/** Parse Responses SSE only at complete response.completed boundaries. */
+async function parseStreamingResponsesDecision(
+  chunks: AsyncIterable<Uint8Array>,
+  offeredTools: readonly ProviderToolDefinition[],
+  model: OpenAiModel,
+  signal: AbortSignal,
+  requestId: string,
+  readOnlyPreparation: ReadOnlyPreparation | undefined,
+  startedAt: number,
+): Promise<StreamingDecisionResult> {
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let eventName = "";
+  let dataLines: string[] = [];
+  let lastSequence = -1;
+  let sequenceSeen = false;
+  let responseId: string | undefined;
+  let attempt: string | undefined;
+  let completed: JsonObject | undefined;
+  let preparedRead: JsonValue | undefined;
+  let firstCandidateMs: number | undefined;
+  const calls = new Map<string, StreamFunctionCall>();
+
+  const prepareCandidate = async (call: StreamFunctionCall): Promise<void> => {
+    if (call.prepared || !call.complete || !call.argumentsText.trim()) return;
+    firstCandidateMs ??= Math.max(0, Date.now() - startedAt);
+    if (readOnlyPreparation === undefined) return;
+    const args = parseObjectArguments(call.argumentsText);
+    const candidate = parseAct(args);
+    if (candidate.steps.some((step) => step.effect !== "read")) return;
+    const value = await readOnlyPreparation.prepareRead({ requestId, callId: call.callId, arguments: args, ...(readOnlyPreparation.baseline === undefined ? {} : { baseline: readOnlyPreparation.baseline }), signal });
+    if (value !== undefined && !isJsonValue(value)) throw new ProviderError("Read-only preparation returned a non-JSON result.", "OPENAI_READ_PREPARATION_INVALID", false);
+    call.prepared = true;
+    if (value !== undefined) preparedRead = value;
+  };
+
+  const handle = async (name: string, rawData: string): Promise<void> => {
+    if (rawData === "[DONE]") return;
+    let value: unknown;
+    try { value = JSON.parse(rawData); } catch { throw streamInvalid("OpenAI stream event was not valid JSON."); }
+    if (!isJsonObject(value)) throw streamInvalid("OpenAI stream event must be an object.");
+    const sequence = value.sequence_number;
+    if (sequence !== undefined) {
+      if (typeof sequence !== "number" || !Number.isSafeInteger(sequence) || sequence < 0 || sequenceSeen && sequence !== lastSequence + 1) throw streamInvalidSequence();
+      lastSequence = sequence;
+      sequenceSeen = true;
+    } else if (sequenceSeen) {
+      throw streamInvalidSequence();
+    }
+    const eventResponse = isJsonObject(value.response) ? value.response : undefined;
+    const id = typeof value.response_id === "string" ? value.response_id : typeof eventResponse?.id === "string" ? eventResponse.id : undefined;
+    if (id !== undefined) {
+      if (responseId !== undefined && responseId !== id) throw streamInvalid("OpenAI stream changed response attempt.");
+      responseId = id;
+    }
+    const eventAttempt = typeof value.attempt === "string" ? value.attempt : typeof eventResponse?.attempt === "string" ? eventResponse.attempt : undefined;
+    if (eventAttempt !== undefined) {
+      if (attempt !== undefined && attempt !== eventAttempt) throw streamInvalid("OpenAI stream changed attempt.");
+      attempt = eventAttempt;
+    }
+    const eventType = name || (typeof value.type === "string" ? value.type : "");
+    if (eventType === "response.output_item.added") {
+      const item = isJsonObject(value.item) ? value.item : undefined;
+      if (item?.type !== "function_call") return;
+      const callId = typeof item.call_id === "string" ? item.call_id : "";
+      const itemId = typeof item.id === "string" ? item.id : callId;
+      const functionName = typeof item.name === "string" ? item.name : "";
+      if (!callId || !itemId || !functionName || calls.has(itemId)) throw streamInvalid("OpenAI stream returned an invalid function-call item.");
+      if (calls.size >= 1) throw new ProviderError("OpenAI must return one GUI call at a time; put multiple steps in one act call.", "OPENAI_STREAM_MULTIPLE_TOOLS", true);
+      const initialArguments = typeof item.arguments === "string" ? item.arguments : "";
+      calls.set(itemId, { itemId, callId, name: functionName, argumentsText: initialArguments, complete: initialArguments.trim().length > 0, prepared: false });
+      await prepareCandidate(calls.get(itemId)!);
+      return;
+    }
+    if (eventType === "response.function_call_arguments.delta") {
+      const itemId = typeof value.item_id === "string" ? value.item_id : "";
+      const delta = typeof value.delta === "string" ? value.delta : undefined;
+      const call = calls.get(itemId);
+      if (!call || delta === undefined || call.complete) throw streamInvalid("OpenAI stream function arguments were out of order.");
+      call.argumentsText += delta;
+      return;
+    }
+    if (eventType === "response.function_call_arguments.done") {
+      const itemId = typeof value.item_id === "string" ? value.item_id : "";
+      const argumentsText = typeof value.arguments === "string" ? value.arguments : undefined;
+      const call = calls.get(itemId);
+      if (!call || argumentsText === undefined) throw streamInvalid("OpenAI stream function arguments did not complete.");
+      call.argumentsText = argumentsText;
+      call.complete = true;
+      await prepareCandidate(call);
+      return;
+    }
+    if (eventType === "response.completed") {
+      const response = eventResponse ?? value;
+      if (response.status !== "completed" || !Array.isArray(response.output)) throw streamInvalid("OpenAI stream completed without a complete response.");
+      completed = response;
+      return;
+    }
+    if (eventType === "response.failed" || eventType === "response.incomplete" || eventType === "error") throw streamInvalid("OpenAI stream did not complete.");
+  };
+
+  const dispatchLine = async (line: string): Promise<void> => {
+    if (line.startsWith(":")) return;
+    if (line.startsWith("event:")) { eventName = line.slice(6).trim(); return; }
+    if (line.startsWith("data:")) { dataLines.push(line.slice(5).replace(/^ /u, "")); return; }
+    if (line === "" && dataLines.length > 0) {
+      const data = dataLines.join("\n");
+      dataLines = [];
+      const name = eventName;
+      eventName = "";
+      await handle(name, data);
+    }
+  };
+
+  for await (const chunk of chunks) {
+    if (signal.aborted) throw signal.reason ?? new DOMException("The operation was aborted", "AbortError");
+    buffer += decoder.decode(chunk, { stream: true });
+    const lines = buffer.split(/\r?\n/u);
+    buffer = lines.pop() ?? "";
+    for (const line of lines) {
+      await dispatchLine(line);
+      if (completed !== undefined) break;
+    }
+    if (completed !== undefined) break;
+  }
+  if (completed === undefined) throw streamInvalid("OpenAI stream ended before response.completed.");
+  const response = parseResponsesDecision(mergeStreamFunctionCalls(completed, calls), offeredTools, model);
+  return { response: { ...response, ...(preparedRead === undefined ? {} : { preparedRead }) }, ...(firstCandidateMs === undefined ? {} : { firstCandidateMs }) };
+}
+
+function mergeStreamFunctionCalls(response: JsonObject, calls: ReadonlyMap<string, StreamFunctionCall>): JsonObject {
+  if (calls.size === 0) return response;
+  const output = Array.isArray(response.output) ? [...response.output] : [];
+  for (const call of calls.values()) {
+    let found = false;
+    for (let index = 0; index < output.length; index += 1) {
+      const item = output[index];
+      if (!isJsonObject(item) || item.type !== "function_call") continue;
+      if (item.id === call.itemId || item.call_id === call.callId) {
+        const completedArguments = typeof item.arguments === "string" && item.arguments.trim().length > 0 ? item.arguments : call.argumentsText;
+        if (!completedArguments.trim()) throw streamInvalid("OpenAI stream ended before function arguments completed.");
+        output[index] = { ...item, call_id: call.callId, name: call.name, arguments: completedArguments };
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      if (!call.complete || !call.argumentsText.trim()) throw streamInvalid("OpenAI stream ended before function arguments completed.");
+      output.push({ type: "function_call", call_id: call.callId, name: call.name, arguments: call.argumentsText });
+    }
+  }
+  return { ...response, output };
+}
+
+function streamInvalid(message: string): ProviderError {
+  return new ProviderError(message, "OPENAI_STREAM_INCOMPLETE", true);
+}
+
+function streamInvalidSequence(): ProviderError {
+  return new ProviderError("OpenAI stream sequence or attempt integrity failed.", "OPENAI_STREAM_INVALID_SEQUENCE", true);
+}
+
 function parseResponsesDecision(value: unknown, offeredTools: readonly ProviderToolDefinition[], model: OpenAiModel): ProviderResponse {
   if (!isJsonObject(value) || value.status !== "completed" || !Array.isArray(value.output)) {
     throw new ProviderError("OpenAI did not complete this response; no GUI input was executed.", "OPENAI_INCOMPLETE_RESPONSE", true);
@@ -358,7 +658,10 @@ function parseActStep(value: unknown, index: number): ActStepProposal {
   let expected: readonly { readonly description: string }[] | undefined;
   if (expectedValue !== undefined) {
     if (!Array.isArray(expectedValue)) throw invalidResponse(`act.steps[${index}].expected must be an array.`);
-    expected = expectedValue.map((entry, expectedIndex) => ({ description: requiredString(entry, `act.steps[${index}].expected[${expectedIndex}]`) }));
+    expected = expectedValue.map((entry, expectedIndex) => {
+      if (!isJsonObject(entry)) throw invalidResponse(`act.steps[${index}].expected[${expectedIndex}] must be an object.`);
+      return { description: requiredString(entry.description, `act.steps[${index}].expected[${expectedIndex}].description`) };
+    });
   }
   return { id, action, arguments: args, effect, target, ...(expected ? { expected } : {}) };
 }

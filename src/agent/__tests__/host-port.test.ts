@@ -68,6 +68,61 @@ test("Host agent keeps a blocked action guard across an unchanged observe turn",
   assert.equal(provider.requests.length, 3);
 });
 
+test("Host agent carries a compact live observation reference with a finish proposal", async () => {
+  const provider = new QueueProvider([response("finish", { kind: "finish", status: "success", summary: "hours" })]);
+  const browser = {
+    capabilities: () => capabilities,
+    async observeForAgent() {
+      return { id: "obs-live", summary: "official page · https://example.test", complete: true, fields: { "page:text": { value: "hours" }, "control:1": { reference: "control:1" } } };
+    },
+  };
+  const port = createHostAgentPort({ provider, browser });
+  const task = { taskId: "task-finish-evidence", revision: 1, controlGeneration: 1, userRequest: "read", facts: [] };
+  const preparation = await port.next({ task, signal: new AbortController().signal });
+  assert.equal(preparation.proposal.kind, "observe");
+  port.record(task.taskId, { kind: "observe", status: "executed", observation: { id: "obs-live", summary: "official page · https://example.test", complete: true, fields: { "page:text": { value: "hours" }, "control:1": { reference: "control:1" } } } });
+  const result = await port.next({ task, signal: new AbortController().signal });
+  assert.equal(result.proposal.kind, "finish");
+  if (result.proposal.kind !== "finish") return;
+  assert.deepEqual(result.proposal.result, {
+    status: "success",
+    summary: "hours",
+    evidence: { source: "browser-observation", taskId: "task-finish-evidence", revision: 1, generation: 1, observationId: "obs-live", sourceUrl: "https://example.test", summary: "official page · https://example.test", complete: true, fieldCount: 2, sourceExcerpts: ["hours"], relatedFields: [], relevant: true },
+  });
+});
+
+test("Host agent projects page text once and keeps raw browser observations out of continuation history", async () => {
+  const provider = new QueueProvider([
+    response("act", { kind: "act", steps: [{ id: "read", action: "click", arguments: {}, effect: "read", target: { reference: "control:1" } }] }),
+    response("finish", { kind: "finish", status: "success", summary: "body" }),
+  ]);
+  let observes = 0;
+  const browser = {
+    capabilities: () => capabilities,
+    async observeForAgent() {
+      observes += 1;
+      return { id: `obs-${observes}`, summary: "Page · https://example.test · 1 controls · body", complete: true, fields: { "page:text": { value: "body" }, "control:1": { reference: "control:1", role: "button", name: "Read" } } };
+    },
+  };
+  const port = createHostAgentPort({ provider, browser });
+  const task = { taskId: "task-compact-history", revision: 1, controlGeneration: 1, userRequest: "read", facts: [] };
+  await port.next({ task, signal: new AbortController().signal });
+  port.record(task.taskId, { kind: "act", execution: { status: "executed", receipt: { receipts: [{ browser: { after: { observationId: "raw-after", url: "https://example.test", title: "Page", text: "body", elements: [{ index: 1, role: "button", name: "Read" }] } } }] } } });
+  const preparation = await port.next({ task, signal: new AbortController().signal });
+  assert.equal(preparation.proposal.kind, "observe");
+  port.record(task.taskId, { kind: "observe", status: "executed", observation: { id: "obs-2", summary: "Page · https://example.test · 1 controls", complete: true, fields: { "page:text": { value: "body" }, "control:1": { reference: "control:1", role: "button", name: "Read" } } } });
+  const finish = await port.next({ task, signal: new AbortController().signal });
+  assert.equal(finish.proposal.kind, "finish");
+  assert.equal(observes, 2);
+  const firstEnvelope = JSON.parse(String(provider.requests[0]?.input[0]?.content?.[0]?.type === "text" ? provider.requests[0]?.input[0]?.content?.[0]?.text : "")) as { observations: Array<{ text?: string; fields?: Record<string, unknown>; summary: string }> };
+  assert.equal(firstEnvelope.observations[0]?.text, "body");
+  assert.equal("page:text" in (firstEnvelope.observations[0]?.fields ?? {}), false);
+  assert.equal(firstEnvelope.observations[0]?.summary, "Page · https://example.test · 1 controls");
+  const secondRequest = JSON.stringify(provider.requests[1]);
+  assert.equal(secondRequest.includes('"elements"'), false);
+  assert.equal(secondRequest.includes('"page:text"'), false);
+});
+
 class QueueProvider implements ModelProvider {
   public readonly id = "fixture";
   public readonly requests: ProviderRequest[] = [];

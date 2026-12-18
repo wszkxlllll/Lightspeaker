@@ -14,7 +14,6 @@ export const GUI_TOOL_NAMES = ["observe", "act"] as const;
 /** Build the only GUI tools visible to the model from the current backend. */
 export function buildGuiToolDefinitions(capabilities: GuiBackendCapabilities): readonly ProviderToolDefinition[] {
   validateCapabilities(capabilities);
-  const actionNames = capabilities.actions.map((action) => action.name);
   const actionCatalog = capabilities.actions.length
     ? capabilities.actions.map(describeAction).join("\n")
     : "No action capabilities are currently available; use observe or ask for clarification.";
@@ -45,7 +44,7 @@ export function buildGuiToolDefinitions(capabilities: GuiBackendCapabilities): r
       type: "function" as const,
       name: "act" as const,
       description: actDescription,
-      parameters: actSchema(actionNames),
+      parameters: actSchema(capabilities),
     }),
   ]);
 }
@@ -99,6 +98,8 @@ export function validateActProposal(proposal: ActProposal, capabilities: GuiBack
     // it, never the model.
     if (step.effect !== "unknown" && !capability.effects.includes(step.effect)) return { ok: false, reason: `effect ${step.effect} is not offered for ${step.action}` };
     if (!isJsonObject(step.arguments)) return { ok: false, reason: `step ${index + 1} arguments must be an object` };
+    const argumentFailure = validateJsonSchema(step.arguments, capability.inputSchema, `step ${index + 1} arguments`);
+    if (argumentFailure) return { ok: false, reason: argumentFailure };
     const targetFailure = validateTarget(step.target, capability, index);
     if (targetFailure) return { ok: false, reason: targetFailure };
   }
@@ -120,10 +121,24 @@ function observeSchema(capabilities: GuiBackendCapabilities): JsonSchema {
   };
 }
 
-function actSchema(actionNames: readonly string[]): JsonSchema {
+function actSchema(capabilities: GuiBackendCapabilities): JsonSchema {
+  const actionNames = capabilities.actions.map((action) => action.name);
   const actionDescription = actionNames.length
     ? `Available action values: ${actionNames.join(", ")}.`
     : "No action values are currently available.";
+  const variants = capabilities.actions.map((capability) => ({
+    type: "object",
+    additionalProperties: false,
+    properties: {
+      id: { type: "string", description: "Stable id within this proposal; omit to use the step position." },
+      action: { const: capability.name },
+      arguments: capability.inputSchema,
+      effect: { type: "string", enum: [...new Set(["unknown", ...capability.effects])] },
+      target: targetSchema(capability.target),
+      expected: { type: "array", items: { type: "object", additionalProperties: false, properties: { description: { type: "string" } }, required: ["description"] } },
+    },
+    required: ["action", "arguments", "effect", "target"],
+  }));
   return {
     type: "object",
     additionalProperties: false,
@@ -132,32 +147,21 @@ function actSchema(actionNames: readonly string[]): JsonSchema {
         type: "array",
         minItems: 1,
         description: "Ordered steps. Each is checked against the live backend before execution.",
-        items: {
-          type: "object",
-          additionalProperties: false,
-          properties: {
-            id: { type: "string", description: "Stable id within this proposal; omit to use the step position." },
-            action: { type: "string", ...(actionNames.length ? { enum: actionNames } : {}), description: actionDescription },
-            arguments: { type: "object", description: "Arguments matching the selected capability's input schema." },
-            effect: { type: "string", enum: ["read", "draft", "commit", "unknown"], description: "Expected consequence declaration; never an approval." },
-            target: {
-              type: "object",
-              description: "Current target reference or coordinates; do not copy stale coordinates across observations.",
-              additionalProperties: false,
-              properties: {
-                description: { type: "string" },
-                reference: { type: "string" },
-                coordinates: { type: "array", minItems: 2, maxItems: 2, items: { type: "number" } },
-              },
-            },
-            expected: { type: "array", items: { type: "string" }, description: "Optional state to check after this step." },
-          },
-          required: ["action", "arguments", "effect", "target"],
-        },
+        items: variants.length ? { anyOf: variants } : { type: "object", additionalProperties: false },
       },
     },
     required: ["steps"],
   };
+}
+
+function targetSchema(mode: GuiActionCapability["target"]): JsonSchema {
+  const properties = {
+    description: { type: "string" },
+    reference: { type: "string" },
+    coordinates: { type: "array", minItems: 2, maxItems: 2, items: { type: "number" } },
+  };
+  const required = mode === "reference" ? ["reference"] : mode === "coordinates" ? ["coordinates"] : [];
+  return { type: "object", description: "Current target from the latest observation; do not copy stale coordinates.", additionalProperties: false, properties, required };
 }
 
 function describeAction(action: GuiActionCapability): string {
@@ -180,12 +184,76 @@ function validateCapabilities(capabilities: GuiBackendCapabilities): void {
 }
 
 function validateTarget(target: ActProposal["steps"][number]["target"], capability: GuiActionCapability, index: number): string | undefined {
-  const hasReference = Boolean(target.reference?.trim());
+  const hasReference = typeof target.reference === "string" && Boolean(target.reference.trim());
   const hasCoordinates = Array.isArray(target.coordinates) && target.coordinates.length === 2 && target.coordinates.every((value) => Number.isFinite(value));
   if (capability.target === "none") return undefined;
   if (capability.target === "reference" && !hasReference) return `step ${index + 1} needs the backend reference target`;
   if (capability.target === "coordinates" && !hasCoordinates) return `step ${index + 1} needs finite coordinate target`;
   if (capability.target === "either" && !hasReference && !hasCoordinates) return `step ${index + 1} needs a reference or coordinate target`;
   return undefined;
+}
+
+function validateJsonSchema(value: unknown, schema: JsonObject, path: string): string | undefined {
+  const expectedType = schema.type;
+  if (typeof expectedType === "string" && !matchesJsonType(value, expectedType)) return `${path} must be ${expectedType}`;
+  if (Array.isArray(expectedType) && !expectedType.some((entry) => typeof entry === "string" && matchesJsonType(value, entry))) return `${path} has an invalid type`;
+  if (Array.isArray(schema.enum) && !schema.enum.some((candidate) => stableJson(candidate) === stableJson(value))) return `${path} is not one of the allowed values`;
+  if (schema.const !== undefined && stableJson(schema.const) !== stableJson(value)) return `${path} must equal the capability constant`;
+  if (Array.isArray(schema.oneOf) && !schema.oneOf.some((candidate) => isJsonObject(candidate) && validateJsonSchema(value, candidate, path) === undefined)) return `${path} does not match the capability schema`;
+  if (Array.isArray(schema.anyOf) && !schema.anyOf.some((candidate) => isJsonObject(candidate) && validateJsonSchema(value, candidate, path) === undefined)) return `${path} does not match the capability schema`;
+  if (isJsonObject(value) && (expectedType === undefined || expectedType === "object")) {
+    const properties = isJsonObject(schema.properties) ? schema.properties : {};
+    const required = Array.isArray(schema.required) ? schema.required.filter((entry): entry is string => typeof entry === "string") : [];
+    for (const key of required) if (!(key in value)) return `${path}.${key} is required by the capability`;
+    for (const [key, entry] of Object.entries(value)) {
+      const childSchema = properties[key];
+      if (childSchema !== undefined && isJsonObject(childSchema)) {
+        const failure = validateJsonSchema(entry, childSchema, `${path}.${key}`);
+        if (failure) return failure;
+      } else if (schema.additionalProperties === false) {
+        return `${path}.${key} is not declared by the capability`;
+      } else if (isJsonObject(schema.additionalProperties)) {
+        const failure = validateJsonSchema(entry, schema.additionalProperties, `${path}.${key}`);
+        if (failure) return failure;
+      }
+    }
+  }
+  if (Array.isArray(value) && isJsonObject(schema.items)) {
+    if (typeof schema.minItems === "number" && value.length < schema.minItems) return `${path} has too few items`;
+    if (typeof schema.maxItems === "number" && value.length > schema.maxItems) return `${path} has too many items`;
+    for (const [index, entry] of value.entries()) {
+      const failure = validateJsonSchema(entry, schema.items, `${path}[${index}]`);
+      if (failure) return failure;
+    }
+  }
+  if (typeof value === "string") {
+    if (typeof schema.minLength === "number" && value.length < schema.minLength) return `${path} is shorter than the capability allows`;
+    if (typeof schema.maxLength === "number" && value.length > schema.maxLength) return `${path} is longer than the capability allows`;
+    if (typeof schema.pattern === "string") {
+      try { if (!new RegExp(schema.pattern, "u").test(value)) return `${path} does not match the capability pattern`; } catch { return `${path} has an invalid capability pattern`; }
+    }
+  }
+  if (typeof value === "number") {
+    if (typeof schema.minimum === "number" && value < schema.minimum) return `${path} is below the capability minimum`;
+    if (typeof schema.maximum === "number" && value > schema.maximum) return `${path} is above the capability maximum`;
+  }
+  return undefined;
+}
+
+function matchesJsonType(value: unknown, type: string): boolean {
+  if (type === "object") return isJsonObject(value);
+  if (type === "array") return Array.isArray(value);
+  if (type === "string") return typeof value === "string";
+  if (type === "number") return typeof value === "number" && Number.isFinite(value);
+  if (type === "integer") return typeof value === "number" && Number.isSafeInteger(value);
+  if (type === "boolean") return typeof value === "boolean";
+  if (type === "null") return value === null;
+  return true;
+}
+
+function stableJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
+  if (isJsonObject(value)) return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${stableJson(value[key])}`).join(",")}}`;
+  return JSON.stringify(value) ?? "null";
 }
 

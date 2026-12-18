@@ -150,11 +150,23 @@ export interface ProviderUsage {
   readonly cachedInputTokens?: number;
 }
 
+export interface ProviderTelemetry {
+  readonly transport: "stream" | "nonstream" | "stream-fallback";
+  readonly durationMs: number;
+  /** First complete, validated candidate; never a partial stream preview. */
+  readonly firstCandidateMs?: number;
+  /** Final complete, validated decision. */
+  readonly finalDecisionMs: number;
+}
+
 export interface ProviderResponse {
   readonly responseId?: string;
   readonly decision: ModelDecision;
   readonly toolCall?: ProviderToolCall;
   readonly usage?: ProviderUsage;
+  readonly telemetry?: ProviderTelemetry;
+  /** Read-only preparation result; present only when a completed stream wins. */
+  readonly preparedRead?: JsonValue;
   /**
    * Complete response retained for audit/replay fallback. Callers decide what
    * may be persisted; this adapter does not write it to disk.

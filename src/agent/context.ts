@@ -1,9 +1,8 @@
-import {
-  type AgentTaskInput,
-} from "./contracts.js";
+import { type AgentObservation, type AgentTaskInput } from "./contracts.js";
 import { buildCapabilityInstructions, buildGuiToolDefinitions } from "./tool-schema.js";
 import {
   type JsonObject,
+  type JsonValue,
   isJsonObject,
   type ProviderContent,
   type ProviderInputItem,
@@ -14,7 +13,7 @@ const BASE_INSTRUCTIONS = [
   "You are the Lightspeaker GUI decision model.",
   "You may use only the offered observe and act GUI tools. Never invent another tool, browser API, site rule, selector, or approval path.",
   "Use observe to obtain only the evidence needed for the current user request. Request a screenshot only when text or structured evidence cannot answer the question.",
-  "An observation field named text (also mirrored as page:text) is the current page's readable body text. When it contains the requested facts and the page URL, use it as evidence and return finish; do not act or observe again merely to reread the same page.",
+  "An observation field named text is the current page's readable body text. When it contains the requested facts and the page URL, use it as evidence and return finish; do not act or observe again merely to reread the same page.",
   "For a read-only request, do not click cookie-consent, privacy, notification, preference, or dismissal controls; they are unrelated side effects, not evidence. Do not put such a control before a useful read-navigation step. Prefer the smallest currently observed link or other action whose effect is read, and finish from the resulting body text.",
   "Never repeat an identical observe request after an unchanged tool result. If another observation would add no new evidence, finish with the verified/uncertain facts or ask one focused clarification.",
   "Use one act call for an ordered set of related steps when the current live observation supports them. Each step must state its target and effect (read, draft, commit, or unknown). Execution may stop after any step and will re-check the live target.",
@@ -22,6 +21,10 @@ const BASE_INSTRUCTIONS = [
   "Do not claim that a click, submission, send, or save succeeded merely because you proposed it or received a driver acknowledgement. Report only evidence supplied by the latest observation/result.",
   "If an object, field, consequence, or user choice is missing or ambiguous, return a structured clarify decision. If the current facts are complete, return a structured finish decision whose summary distinguishes verified, unverified, and conflicting items.",
 ].join("\n");
+
+/** Bounds the model projection without changing the underlying browser fact. */
+export const MAX_MODEL_TEXT_CHARS = 12_000;
+export const MAX_MODEL_CONTROLS = 128;
 
 export function buildProviderRequest(input: AgentTaskInput, history: readonly ProviderInputItem[], requestId: string): ProviderRequest {
   const capabilityInstructions = buildCapabilityInstructions(input.capabilities);
@@ -45,15 +48,50 @@ function buildTaskEnvelope(input: AgentTaskInput): JsonObject {
     controlGeneration: input.controlGeneration,
     userRequest: input.userRequest,
     facts: input.facts.map((fact) => ({ key: fact.key, value: fact.value, ...(fact.source ? { source: fact.source } : {}) })),
-    observations: input.observations.map((observation) => ({
-      id: observation.id,
-      summary: observation.summary,
-      complete: observation.complete,
-      ...(observationText(observation.fields) === undefined ? {} : { text: observationText(observation.fields) }),
-      ...(observation.fields ? { fields: observation.fields } : {}),
-      ...(observation.image ? { screenshotAttached: true } : {}),
-    })),
+    observations: input.observations.map(projectObservationForModel),
   };
+}
+
+/**
+ * Project one observation once.  `page:text` is promoted to `text` and is
+ * removed from fields so the readable body cannot be charged twice in every
+ * request.  Control metadata is compacted and bounded; the source observation
+ * remains available to Host/Execution for evidence and replay.
+ */
+export function projectObservationForModel(observation: AgentObservation): JsonObject {
+  const pageText = observationText(observation.fields);
+  const allFields = Object.entries(observation.fields ?? {}).filter(([key]) => key !== "page:text");
+  const selectedFields = allFields.slice(0, MAX_MODEL_CONTROLS).map(([key, value]) => [key, compactObservationField(value as JsonValue)] as const);
+  const omitted = Math.max(0, allFields.length - selectedFields.length);
+  const text = pageText === undefined ? undefined : pageText.slice(0, MAX_MODEL_TEXT_CHARS);
+  const textTruncated = pageText !== undefined && pageText.length > MAX_MODEL_TEXT_CHARS;
+  return {
+    id: observation.id,
+    summary: compactObservationSummary(observation.summary),
+    complete: observation.complete,
+    ...(text === undefined ? {} : { text, ...(textTruncated ? { textTruncated: true, textLength: pageText!.length } : {}) }),
+    ...(selectedFields.length ? { fields: Object.fromEntries(selectedFields) } : {}),
+    ...(omitted > 0 ? { omittedControlCount: omitted } : {}),
+    ...(observation.image ? { screenshotAttached: true } : {}),
+  };
+}
+
+function compactObservationSummary(summary: string): string {
+  const parts = summary.split(" · ");
+  return parts.length >= 3 ? parts.slice(0, 3).join(" · ") : summary.slice(0, 500);
+}
+
+function compactObservationField(value: JsonValue): JsonValue {
+  if (!isJsonObject(value)) return value;
+  const keep = ["reference", "role", "name", "id", "type", "editable", "visible", "obstructed", "disabled", "value"];
+  const result: JsonObject = {};
+  for (const key of keep) {
+    const entry = value[key];
+    if (entry === undefined) continue;
+    if (key === "value" && typeof entry === "string" && entry.length > 300) result[key] = entry.slice(0, 300);
+    else result[key] = entry;
+  }
+  return Object.keys(result).length ? result : value;
 }
 
 function observationText(fields: JsonObject | undefined): string | undefined {

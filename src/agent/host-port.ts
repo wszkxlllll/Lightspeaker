@@ -1,7 +1,9 @@
 import { appendFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
-import { buildProviderRequest } from "./context.js";
+import { buildProviderRequest, projectObservationForModel } from "./context.js";
+import { validateActProposal } from "./tool-schema.js";
 import { stableDigest } from "../shared/ids.js";
+import { isJsonObject } from "../provider/contracts.js";
 import type { AgentObservation, AgentTaskInput } from "./contracts.js";
 import type {
   GuiBackendCapabilities,
@@ -34,6 +36,9 @@ interface HostAgentContext {
 
 interface PendingTurn {
   readonly response: ProviderResponse;
+  readonly observation: AgentObservation;
+  readonly revision: number;
+  readonly generation: number;
   readonly proposalSignature: string;
   noProgressSignature?: string;
   noProgressCount: number;
@@ -47,6 +52,21 @@ interface ProgressState {
   readonly blockedProposal?: string;
   readonly blockedCount?: number;
 }
+
+interface CachedObservation {
+  readonly revision: number;
+  readonly generation: number;
+  readonly observation: AgentObservation;
+}
+
+interface DeferredFinish {
+  readonly decision: Extract<ProviderResponse["decision"], { kind: "finish" }>;
+  readonly revision: number;
+  readonly generation: number;
+  readonly observation: AgentObservation;
+}
+
+const MAX_HISTORY_ITEMS = 12;
 
 /**
  * Thin Host adapter for the Agent contracts. It keeps the existing Host
@@ -62,6 +82,9 @@ export class HostAgentPort {
   private readonly histories = new Map<string, ProviderInputItem[]>();
   private readonly pending = new Map<string, PendingTurn>();
   private readonly progress = new Map<string, ProgressState>();
+  private readonly reuseObservation = new Map<string, CachedObservation>();
+  private readonly deferredFinishes = new Map<string, DeferredFinish>();
+  private readonly lastObservations = new Map<string, AgentObservation>();
 
   public constructor(
     private readonly provider: ModelProvider,
@@ -71,6 +94,17 @@ export class HostAgentPort {
 
   public async next(input: { readonly task: HostTaskView; readonly signal: AbortSignal }): Promise<{ requestId: string; proposal: HostProposal }> {
     const task = input.task;
+    const deferred = this.deferredFinishes.get(task.taskId);
+    if (deferred !== undefined) {
+      if (deferred.revision !== task.revision || deferred.generation !== task.controlGeneration) {
+        this.deferredFinishes.delete(task.taskId);
+      } else {
+        this.deferredFinishes.delete(task.taskId);
+        const observation = this.lastObservations.get(task.taskId) ?? deferred.observation;
+        await this.trace({ type: "model.finish.ready", taskId: task.taskId, revision: task.revision, observationId: observation.id });
+        return { requestId: `finish-${randomUUID()}`, proposal: toHostProposal(task.taskId, task.revision, task.controlGeneration, deferred.decision, observation) };
+      }
+    }
     const previous = this.progress.get(task.taskId);
     if (previous?.blocked) {
       this.pending.delete(task.taskId);
@@ -81,7 +115,11 @@ export class HostAgentPort {
         proposal: { kind: "clarify", taskId: task.taskId, revision: task.revision, generation: task.controlGeneration, question: "当前页面在重复操作后没有提供新的证据；是否要换一个查找范围或由你接管？" },
       };
     }
-    const observation = await this.browser.observeForAgent(task, input.signal);
+    const cached = this.reuseObservation.get(task.taskId);
+    const observation = cached?.revision === task.revision && cached.generation === task.controlGeneration
+      ? cached.observation
+      : await this.browser.observeForAgent(task, input.signal);
+    if (cached !== undefined) this.reuseObservation.delete(task.taskId);
     const taskInput: AgentTaskInput = {
       taskId: task.taskId,
       revision: task.revision,
@@ -104,24 +142,58 @@ export class HostAgentPort {
       observation: { id: observation.id, summary: observation.summary, complete: observation.complete, fieldKeys: Object.keys(observation.fields ?? {}), textLength: observationTextLength(observation) },
     });
     const response = await this.provider.decide(request, { signal: input.signal });
+    if (response.decision.kind === "finish") {
+      const finishProposal = toHostProposal(task.taskId, task.revision, task.controlGeneration, response.decision, observation);
+      if (finishProposal.kind === "finish" && response.decision.status !== "blocked") {
+        this.deferredFinishes.set(task.taskId, { decision: response.decision, revision: task.revision, generation: task.controlGeneration, observation });
+        await this.trace({ type: "model.finish.prepare_read", taskId: task.taskId, revision: task.revision, observationId: observation.id });
+        return { requestId, proposal: { kind: "observe", taskId: task.taskId, revision: task.revision, generation: task.controlGeneration, request: { scope: "page" } } };
+      }
+    }
+    if (response.decision.kind === "act") {
+      const validation = validateActProposal(response.decision, taskInput.capabilities);
+      if (!validation.ok) {
+        await this.trace({ type: "model.proposal.invalid", taskId: task.taskId, revision: task.revision, requestId, reason: validation.reason });
+        return {
+          requestId,
+          proposal: {
+            kind: "clarify",
+            taskId: task.taskId,
+            revision: task.revision,
+            generation: task.controlGeneration,
+            question: `模型动作未符合当前 GUI 能力参数约束，未执行输入：${validation.reason}`,
+          },
+        };
+      }
+    }
     // The Host currently authorizes only the first act step.  Compare the
     // executable step's stable target identity, rather than model prose or a
     // later batch step, so a repeated blocked click with a rewritten
     // description cannot consume the whole turn budget.
     const proposalSignature = stableJson(decisionSignature(response.decision));
-    this.pending.set(task.taskId, { response, proposalSignature, noProgressCount: 0, blocked: false });
+    this.pending.set(task.taskId, { response, observation, revision: task.revision, generation: task.controlGeneration, proposalSignature, noProgressCount: 0, blocked: false });
     await this.trace({ type: "model.response", taskId: task.taskId, revision: task.revision, requestId, responseId: response.responseId, usage: response.usage ?? null, decision: decisionSummary(response.decision) });
-    return { requestId, proposal: toHostProposal(task.taskId, task.revision, task.controlGeneration, response.decision) };
+    return { requestId, proposal: toHostProposal(task.taskId, task.revision, task.controlGeneration, response.decision, observation) };
   }
 
   public record(taskId: string, output: unknown): void {
     const turn = this.pending.get(taskId);
     if (turn === undefined) return;
     const result = toJson(output);
+    const resultRecordForObservation = result && typeof result === "object" && !Array.isArray(result) ? result as JsonObject : undefined;
+    if (resultRecordForObservation?.kind === "observe") {
+      const observed = agentObservationFromRaw(resultRecordForObservation.observation);
+      if (observed !== undefined) this.lastObservations.set(taskId, observed);
+    }
     const signature = stableJson({ proposal: turn.proposalSignature, result: normalizeProgress(result) });
     const previous = this.progress.get(taskId);
     const resultRecord = result && typeof result === "object" && !Array.isArray(result) ? result as JsonObject : undefined;
     const reviewNeedsEvidence = resultRecord?.kind === "review" && resultRecord.status === "needs_evidence";
+    if (reviewNeedsEvidence) {
+      this.reuseObservation.set(taskId, { revision: turn.revision, generation: turn.generation, observation: turn.observation });
+    } else {
+      this.reuseObservation.delete(taskId);
+    }
     const blockedCount = reviewNeedsEvidence && previous?.blockedProposal === turn.proposalSignature
       ? (previous.blockedCount ?? 0) + 1
       : reviewNeedsEvidence
@@ -153,14 +225,17 @@ export class HostAgentPort {
     if (call === undefined) return;
     const history = this.histories.get(taskId) ?? [];
     history.push({ role: "assistant", ...(turn.response.continuation?.length ? { continuation: turn.response.continuation } : { calls: [call] }) });
-    history.push({ role: "tool", content: [{ type: "tool_result", result: { callId: call.id, output: result } }] });
-    this.histories.set(taskId, history.slice(-32));
+    history.push({ role: "tool", content: [{ type: "tool_result", result: { callId: call.id, output: compactHistoryOutput(result) } }] });
+    this.histories.set(taskId, history.slice(-MAX_HISTORY_ITEMS));
   }
 
   public cancel(taskId: string): void {
     this.histories.delete(taskId);
     this.pending.delete(taskId);
     this.progress.delete(taskId);
+    this.reuseObservation.delete(taskId);
+    this.deferredFinishes.delete(taskId);
+    this.lastObservations.delete(taskId);
   }
 
   public async close(): Promise<void> {
@@ -185,10 +260,32 @@ function isHostAgentContext(value: unknown): value is HostAgentContext {
   return Boolean(record.provider && typeof (record.provider as ModelProvider).decide === "function" && record.browser && typeof (record.browser as HostBrowserPort).observeForAgent === "function" && typeof (record.browser as HostBrowserPort).capabilities === "function");
 }
 
-function toHostProposal(taskId: string, revision: number, generation: number, decision: ProviderResponse["decision"]): HostProposal {
+function toHostProposal(taskId: string, revision: number, generation: number, decision: ProviderResponse["decision"], observation?: AgentObservation): HostProposal {
   if (decision.kind === "observe") return { kind: "observe", taskId, revision, generation, request: decision.request };
   if (decision.kind === "clarify") return { kind: "clarify", taskId, revision, generation, question: decision.question };
-  if (decision.kind === "finish") return { kind: "finish", taskId, revision, generation, result: { status: decision.status, summary: decision.summary } };
+  if (decision.kind === "finish") {
+    const evidence = observation === undefined ? undefined : observationEvidence(observation, decision.summary, taskId, revision, generation);
+    if (decision.status !== "blocked" && (evidence === undefined || evidence.relevant !== true)) {
+      return {
+        kind: "clarify",
+        taskId,
+        revision,
+        generation,
+        question: "当前观察没有与这段回答直接对应的官网原文或可核对字段；我不会把它作为可信结果结案。是否要继续查找？",
+      };
+    }
+    return {
+    kind: "finish",
+    taskId,
+    revision,
+    generation,
+    result: {
+      status: decision.status,
+      summary: decision.summary,
+      ...(evidence === undefined ? {} : { evidence }),
+    },
+    };
+  }
   return {
     kind: "act",
     taskId,
@@ -205,6 +302,74 @@ function toHostProposal(taskId: string, revision: number, generation: number, de
       })),
     },
   };
+}
+
+/** Keep the completion proof compact; the full page remains at the browser/model boundary. */
+function observationEvidence(observation: AgentObservation, answer: string, taskId: string, revision: number, generation: number): JsonObject {
+  const page = observation.fields?.["page:text"];
+  const pageRecord = page && typeof page === "object" && !Array.isArray(page) ? page as JsonObject : undefined;
+  const text = typeof pageRecord?.value === "string" ? pageRecord.value : undefined;
+  const sourceUrl = extractUrl(observation.summary);
+  const sourceExcerpts = text === undefined ? [] : extractRelevantExcerpts(text, answer);
+  const relatedFields = extractRelatedFields(observation.fields, answer);
+  return {
+    source: "browser-observation",
+    taskId,
+    revision,
+    generation,
+    observationId: observation.id,
+    ...(sourceUrl === undefined ? {} : { sourceUrl }),
+    summary: observation.summary,
+    complete: observation.complete,
+    fieldCount: Object.keys(observation.fields ?? {}).length,
+    sourceExcerpts,
+    relatedFields,
+    relevant: sourceUrl !== undefined && (sourceExcerpts.length > 0 || relatedFields.length > 0),
+  };
+}
+
+function extractUrl(summary: string): string | undefined {
+  const match = /https?:\/\/[^\s·]+/iu.exec(summary);
+  return match?.[0];
+}
+
+function extractRelevantExcerpts(text: string, answer: string): readonly string[] {
+  const tokens = answerTokens(answer);
+  const excerpts: string[] = [];
+  for (const token of tokens) {
+    const index = text.toLocaleLowerCase().indexOf(token.toLocaleLowerCase());
+    if (index < 0) continue;
+    const start = Math.max(0, index - 180);
+    const end = Math.min(text.length, index + token.length + 260);
+    const excerpt = text.slice(start, end).trim();
+    if (excerpt && !excerpts.includes(excerpt)) excerpts.push(excerpt);
+    if (excerpts.length >= 3) break;
+  }
+  return excerpts;
+}
+
+function extractRelatedFields(fields: JsonObject | undefined, answer: string): readonly JsonObject[] {
+  const tokens = answerTokens(answer);
+  if (!fields || tokens.length === 0) return [];
+  const result: JsonObject[] = [];
+  for (const [key, value] of Object.entries(fields)) {
+    if (key === "page:text" || !value || typeof value !== "object" || Array.isArray(value)) continue;
+    const record = value as JsonObject;
+    const searchable = Object.values(record).filter((item): item is string => typeof item === "string").join(" ").toLocaleLowerCase();
+    if (!tokens.some((token) => searchable.includes(token.toLocaleLowerCase()))) continue;
+    result.push({ key, ...record });
+    if (result.length >= 8) break;
+  }
+  return result;
+}
+
+function answerTokens(answer: string): readonly string[] {
+  const tokens = new Set<string>();
+  for (const match of answer.matchAll(/https?:\/\/[^\s]+|\d{1,2}(?::\d{2})?|[A-Za-z]{3,}|[\u3400-\u9fff]{2,}/gu)) {
+    const token = match[0]?.replace(/[，。；：、,.!?！？)）]+$/u, "");
+    if (token && token.length >= 2) tokens.add(token);
+  }
+  return [...tokens].slice(0, 24);
 }
 
 function decisionSummary(decision: ProviderResponse["decision"]): JsonValue {
@@ -242,6 +407,105 @@ function observationTextLength(observation: AgentObservation): number {
   if (!page || typeof page !== "object" || Array.isArray(page)) return 0;
   const value = (page as JsonObject).value;
   return typeof value === "string" ? value.length : 0;
+}
+
+function agentObservationFromRaw(value: JsonValue | undefined): AgentObservation | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const record = value as JsonObject;
+  if (typeof record.id === "string" && isJsonObject(record.fields)) {
+    return { id: record.id, summary: typeof record.summary === "string" ? record.summary : "browser observation", complete: record.complete === true, fields: record.fields };
+  }
+  if (typeof record.observationId !== "string" || !Array.isArray(record.elements)) return undefined;
+  const fields: JsonObject = {};
+  if (typeof record.text === "string") fields["page:text"] = { value: record.text, visible: true, source: "body.innerText" };
+  for (const element of record.elements.slice(0, 160)) {
+    if (!element || typeof element !== "object" || Array.isArray(element)) continue;
+    const item = element as JsonObject;
+    if (typeof item.index !== "number") continue;
+    const role = typeof item.role === "string" ? item.role : undefined;
+    const name = typeof item.name === "string" ? item.name : undefined;
+    const reference = role && name ? `role:${role}|${name}` : typeof item.id === "string" ? `css:#${item.id}` : `control:${item.index}`;
+    fields[`control:${item.index}`] = {
+      reference,
+      ...(role === undefined ? {} : { role }),
+      ...(name === undefined ? {} : { name }),
+      ...(typeof item.id === "string" ? { id: item.id } : {}),
+      ...(typeof item.type === "string" ? { type: item.type } : {}),
+      ...(typeof item.editable === "boolean" ? { editable: item.editable } : {}),
+      ...(typeof item.visible === "boolean" ? { visible: item.visible } : {}),
+      ...(typeof item.obstructed === "boolean" ? { obstructed: item.obstructed } : {}),
+    };
+  }
+  const url = typeof record.url === "string" ? record.url : "";
+  const title = typeof record.title === "string" ? record.title : "browser observation";
+  return { id: record.observationId, summary: `${title}${url ? ` · ${url}` : ""}`, complete: record.complete === true, fields };
+}
+
+/** Tool history carries a compact model result, never the raw CDP observation. */
+function compactHistoryOutput(value: JsonValue): JsonValue {
+  if (Array.isArray(value)) return value.map(compactHistoryOutput);
+  if (!value || typeof value !== "object") return value;
+  const record = value as JsonObject;
+  if (looksLikeObservation(record)) return compactRawObservation(record);
+  const result: JsonObject = {};
+  for (const [key, entry] of Object.entries(record)) {
+    if (/^(?:body|raw|image|audio|cookie|authorization|token|password|secret)$/iu.test(key)) continue;
+    if ((key === "observation" || key === "before" || key === "after") && entry && typeof entry === "object" && !Array.isArray(entry)) {
+      result[key] = looksLikeObservation(entry as JsonObject) ? compactRawObservation(entry as JsonObject) : compactHistoryOutput(entry);
+    } else {
+      result[key] = compactHistoryOutput(entry);
+    }
+  }
+  return result;
+}
+
+function looksLikeObservation(value: JsonObject): boolean {
+  return (typeof value.observationId === "string" || typeof value.id === "string") && (Array.isArray(value.elements) || typeof value.text === "string" || value.fields !== undefined);
+}
+
+function compactRawObservation(value: JsonObject): JsonObject {
+  if (typeof value.id === "string" && value.fields !== undefined) {
+    const projected = projectObservationForModel({
+      id: value.id,
+      summary: typeof value.summary === "string" ? value.summary : "browser observation",
+      complete: value.complete === true,
+      fields: isJsonObject(value.fields) ? value.fields : undefined,
+    });
+    const { text, ...withoutText } = projected;
+    return { ...withoutText, ...(typeof text === "string" ? { textLength: text.length } : {}) };
+  }
+  const elements = Array.isArray(value.elements) ? value.elements : [];
+  const fields: JsonObject = {};
+  if (typeof value.text === "string") fields["page:text"] = { value: value.text };
+  for (const element of elements.slice(0, 128)) {
+    if (!element || typeof element !== "object" || Array.isArray(element)) continue;
+    const item = element as JsonObject;
+    const index = typeof item.index === "number" ? item.index : undefined;
+    if (index === undefined) continue;
+    const role = typeof item.role === "string" ? item.role : undefined;
+    const name = typeof item.name === "string" ? item.name : undefined;
+    const reference = role && name ? `role:${role}|${name}` : typeof item.id === "string" ? `css:#${item.id}` : `control:${index}`;
+    fields[`control:${index}`] = {
+      reference,
+      ...(role === undefined ? {} : { role }),
+      ...(name === undefined ? {} : { name }),
+      ...(typeof item.id === "string" ? { id: item.id } : {}),
+      ...(typeof item.type === "string" ? { type: item.type } : {}),
+      ...(typeof item.editable === "boolean" ? { editable: item.editable } : {}),
+      ...(typeof item.visible === "boolean" ? { visible: item.visible } : {}),
+      ...(typeof item.obstructed === "boolean" ? { obstructed: item.obstructed } : {}),
+    };
+  }
+  const url = typeof value.url === "string" ? value.url : "";
+  const title = typeof value.title === "string" ? value.title : "browser observation";
+  const projected = projectObservationForModel({
+    id: typeof value.observationId === "string" ? value.observationId : "observation",
+    summary: `${title}${url ? ` · ${url}` : ""}`,
+    complete: value.complete === true,
+    fields,
+  });
+  const { text, ...withoutText } = projected;
+  return { ...withoutText, ...(typeof text === "string" ? { textLength: text.length } : {}) };
 }
 
 function normalizeProgress(value: JsonValue): JsonValue {
