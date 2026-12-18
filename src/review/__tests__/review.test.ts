@@ -1,0 +1,231 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import {
+  ReviewEngine,
+  adaptEmailEvidence,
+  adaptFormEvidence,
+  createReviewPort,
+  type ActionProposal,
+  type SurfaceEvidence,
+} from "../index.js";
+
+const surface = { sessionId: "session-1", generation: "generation-1", origin: "http://mail.test", path: "/compose", revision: "r1" } as const;
+const target = { kind: "mail-compose", identity: "draft-1", account: "sender@mail.test", proof: "stable-record" as const, displayName: "draft" };
+
+function proposal(overrides: Partial<ActionProposal> = {}): ActionProposal {
+  return {
+    actionId: "action-1",
+    operationId: "operation-1",
+    description: "send one message",
+    modelEffect: "commit",
+    requestedOperation: "send",
+    ...overrides,
+  };
+}
+
+function email(overrides: Partial<Parameters<typeof adaptEmailEvidence>[0]> = {}): SurfaceEvidence {
+  return adaptEmailEvidence({
+    surface,
+    target,
+    account: "sender@mail.test",
+    from: "sender@mail.test",
+    recipients: ["person@example.test"],
+    cc: [],
+    bcc: [],
+    replyTo: [],
+    followupTo: [],
+    subject: "Meeting",
+    body: "The meeting is at 15:20.",
+    attachments: [],
+    observed: "commit",
+    submitBoundary: "confirmed",
+    automaticPersistence: "absent",
+    control: { kind: "submit", enabled: true, located: true, activation: "click" },
+    source: { kind: "dom", direct: true, authoritative: true },
+    ...overrides,
+  });
+}
+
+function commitInput(evidence: SurfaceEvidence, overrides: Partial<Parameters<ReviewEngine["prepare"]>[0]> = {}) {
+  return {
+    taskId: "task-1",
+    revision: 1,
+    proposal: proposal(),
+    evidence,
+    scope: { allowCommit: true },
+    ...overrides,
+  };
+}
+
+function readback(approvalId: string, channel: "button" | "voice" = "button") {
+  return {
+    approvalId,
+    revision: 1,
+    playbackId: "playback-1",
+    completed: true,
+    channel,
+    ...(channel === "voice" ? { voiceEligible: true } : {}),
+  } as const;
+}
+
+test("email evidence produces an audible complete confirmation while private binding stays private", () => {
+  const engine = new ReviewEngine();
+  const evidence = email({ hiddenFields: [{ key: "antiCsrf", value: "secret-token", visibility: "private", hidden: true, required: true }] });
+  const result = engine.prepare(commitInput(evidence));
+  assert.equal(result.status, "approval_required");
+  if (result.status !== "approval_required") return;
+  assert.equal(result.confirmation.completeness.complete, true);
+  assert.ok(/person@example\.test/u.test(result.confirmation.speech.text));
+  assert.ok(/The meeting is at 15:20/u.test(result.confirmation.speech.text));
+  assert.equal(result.confirmation.fields.find((field) => field.key === "antiCsrf")?.value, "[private value]");
+  assert.equal(JSON.stringify(result.confirmation).includes("secret-token"), false);
+  assert.equal(JSON.stringify(result.privateBinding).includes("secret-token"), true);
+});
+
+test("a model read label cannot lower a commit boundary, while ordinary read and draft remain allowed", () => {
+  const engine = new ReviewEngine();
+  const misclassified = engine.prepare(commitInput(email(), { proposal: proposal({ modelEffect: "read" }) }));
+  assert.equal(misclassified.status, "approval_required");
+  const unclassified = engine.prepare(commitInput(email(), { proposal: proposal({ operationId: "unclassified", modelEffect: "unknown" }) }));
+  assert.equal(unclassified.status, "approval_required");
+
+  const readEvidence = adaptFormEvidence({
+    surface: { ...surface, path: "/search" },
+    target: { kind: "search", identity: "query-1", proof: "form-instance" },
+    fields: [{ key: "query", label: "query", value: "museum", publicValue: "museum", visibility: "public", required: true }],
+    facts: { observed: "read", submitBoundary: "absent", automaticPersistence: "absent", consequences: [] },
+    control: { kind: "read", enabled: true, located: true },
+    source: { kind: "dom", direct: true, authoritative: true },
+  });
+  const readResult = engine.prepare({ taskId: "task-read", revision: 1, proposal: proposal({ operationId: "read-1", modelEffect: "read", requestedOperation: "read" }), evidence: readEvidence, scope: { allowCommit: false } });
+  assert.equal(readResult.status, "allowed");
+  if (readResult.status === "allowed") assert.equal(readResult.effect, "read");
+
+  const currentControlRead = adaptFormEvidence({
+    surface: { ...surface, path: "/current-control" },
+    target: { kind: "control", proof: "unknown" },
+    fields: [],
+    facts: { observed: "read", submitBoundary: "absent", automaticPersistence: "absent", consequences: [] },
+    control: { kind: "read", enabled: true, located: true },
+    source: { kind: "accessibility", direct: true, authoritative: true },
+  });
+  const currentControlResult = engine.prepare({ taskId: "task-read-control", revision: 1, proposal: proposal({ operationId: "read-control", modelEffect: "read", requestedOperation: "read" }), evidence: currentControlRead, scope: { allowCommit: false } });
+  assert.equal(currentControlResult.status, "allowed");
+
+  const draftEvidence = adaptFormEvidence({
+    surface: { ...surface, path: "/draft" },
+    target: { kind: "form", identity: "form-1", proof: "form-instance" },
+    fields: [{ key: "name", label: "name", value: "Ada", publicValue: "Ada", visibility: "public", required: true }],
+    facts: { observed: "draft", submitBoundary: "absent", automaticPersistence: "absent", consequences: [] },
+    control: { kind: "draft", enabled: true, located: true },
+    source: { kind: "dom", direct: true, authoritative: true },
+  });
+  const draftResult = engine.prepare({ taskId: "task-draft", revision: 1, proposal: proposal({ operationId: "draft-1", modelEffect: "draft", requestedOperation: "edit" }), evidence: draftEvidence, scope: { allowCommit: false } });
+  assert.equal(draftResult.status, "allowed");
+  if (draftResult.status === "allowed") assert.equal(draftResult.effect, "draft");
+
+  const currentControlDraft = adaptFormEvidence({
+    surface: { ...surface, path: "/current-draft" },
+    target: { kind: "control", proof: "unknown" },
+    fields: [{ key: "value", value: "Ada", visibility: "private", required: true }],
+    facts: { observed: "draft", submitBoundary: "absent", automaticPersistence: "absent", consequences: [] },
+    control: { kind: "draft", enabled: true, located: true },
+    source: { kind: "accessibility", direct: true, authoritative: true },
+  });
+  const currentControlDraftResult = engine.prepare({ taskId: "task-draft-control", revision: 1, proposal: proposal({ operationId: "draft-control", modelEffect: "draft", requestedOperation: "edit" }), evidence: currentControlDraft, scope: { allowCommit: false } });
+  assert.equal(currentControlDraftResult.status, "allowed");
+});
+
+test("an adapter without explicit live provenance cannot authorize even a draft", () => {
+  const evidence = adaptFormEvidence({
+    surface: { ...surface, path: "/draft-no-provenance" },
+    target: { kind: "form", identity: "form-2", proof: "form-instance" },
+    fields: [{ key: "name", value: "Ada", visibility: "public", required: true }],
+    facts: { observed: "draft", submitBoundary: "absent", automaticPersistence: "absent", consequences: [] },
+    control: { kind: "draft", enabled: true, located: true },
+  });
+  const result = new ReviewEngine().prepare({ taskId: "task-provenance", revision: 1, proposal: proposal({ operationId: "draft-no-provenance", modelEffect: "draft", requestedOperation: "edit" }), evidence, scope: { allowCommit: false } });
+  assert.equal(result.status, "needs_evidence");
+});
+
+test("missing hidden fields, auto-save, and follow-up consequences fail closed", () => {
+  const engine = new ReviewEngine();
+  const hiddenRecipientMissing = engine.prepare(commitInput(email({ bcc: undefined })));
+  assert.equal(hiddenRecipientMissing.status, "needs_evidence");
+  const missing = engine.prepare(commitInput(email({ hiddenFields: [{ key: "serverFlag", value: undefined, visibility: "private", hidden: true, required: true }] })));
+  assert.equal(missing.status, "needs_evidence");
+  if (missing.status === "needs_evidence") assert.equal(missing.reasons.some((item) => item.code === "missing_required_field" && item.field === "serverFlag"), true);
+
+  const autoSaved = engine.prepare({ ...commitInput(email({ observed: "draft", submitBoundary: "absent", automaticPersistence: "confirmed", control: { kind: "draft", enabled: true, located: true } })), proposal: proposal({ operationId: "auto-save", modelEffect: "draft", requestedOperation: "edit" }) });
+  assert.equal(autoSaved.status, "approval_required");
+
+  const unprovenCommit = engine.prepare(commitInput(email({ observed: "commit", submitBoundary: "absent", automaticPersistence: "absent", control: { kind: "none", enabled: false, located: false } })));
+  assert.equal(unprovenCommit.status, "needs_evidence");
+
+  const extraPrompt = engine.prepare(commitInput(email({ consequences: [{ kind: "notification", label: "notify participants", value: true, publicValue: "yes", source: "application", status: "confirmed", requiresSeparateDecision: true }] })));
+  assert.equal(extraPrompt.status, "needs_evidence");
+  if (extraPrompt.status === "needs_evidence") assert.equal(extraPrompt.reasons.some((item) => item.code === "separate_decision"), true);
+});
+
+test("recipient replacement and corrected revision invalidate the old permit", () => {
+  const engine = new ReviewEngine();
+  const prepared = engine.prepare(commitInput(email()));
+  assert.equal(prepared.status, "approval_required");
+  if (prepared.status !== "approval_required") return;
+  const decision = engine.decide({ approvalId: prepared.confirmation.approvalId, taskId: "task-1", operationId: "operation-1", revision: 1, decision: "approve", readback: readback(prepared.confirmation.approvalId) });
+  assert.equal(decision.status, "approved");
+  if (decision.status !== "approved") return;
+  const changed = email({ recipients: ["new-person@example.test"] });
+  const stale = engine.authorize(decision.permit, 1, changed);
+  assert.equal(stale.status, "blocked");
+  if (stale.status === "blocked") assert.equal(stale.reasons[0]?.code, "binding_changed");
+  assert.equal(engine.authorize(decision.permit, 1, email()).status, "blocked");
+
+  const second = engine.prepare(commitInput(email({ surface: { ...surface, revision: "r2" } })));
+  assert.equal(second.status, "approval_required");
+  if (second.status !== "approval_required") return;
+  const approved = engine.decide({ approvalId: second.confirmation.approvalId, taskId: "task-1", operationId: "operation-1", revision: 1, decision: "approve", readback: readback(second.confirmation.approvalId) });
+  assert.equal(approved.status, "approved");
+  if (approved.status !== "approved") return;
+  engine.invalidateTask("task-1", 2);
+  assert.equal(engine.authorize(approved.permit, 2, email({ surface: { ...surface, revision: "r2" } })).status, "blocked");
+});
+
+test("unrelated refresh is allowed, but reject, replay, and non-eligible voice never dispatch", () => {
+  const engine = new ReviewEngine();
+  const prepared = engine.prepare(commitInput(email()));
+  assert.equal(prepared.status, "approval_required");
+  if (prepared.status !== "approval_required") return;
+  const rejected = engine.decide({ approvalId: prepared.confirmation.approvalId, taskId: "task-1", operationId: "operation-1", revision: 1, decision: "reject", readback: readback(prepared.confirmation.approvalId) });
+  assert.equal(rejected.status, "rejected");
+  assert.equal(engine.decide({ approvalId: prepared.confirmation.approvalId, taskId: "task-1", operationId: "operation-1", revision: 1, decision: "approve", readback: readback(prepared.confirmation.approvalId) }).status, "blocked");
+
+  const second = engine.prepare(commitInput(email({ surface: { ...surface, revision: "r3" }, control: { kind: "submit", enabled: true, located: true, activation: "keypress" } })));
+  assert.equal(second.status, "approval_required");
+  if (second.status !== "approval_required") return;
+  const voiceBlocked = engine.decide({ approvalId: second.confirmation.approvalId, taskId: "task-1", operationId: "operation-1", revision: 1, decision: "approve", readback: { ...readback(second.confirmation.approvalId, "voice"), voiceEligible: false } });
+  assert.equal(voiceBlocked.status, "blocked");
+  const approved = engine.decide({ approvalId: second.confirmation.approvalId, taskId: "task-1", operationId: "operation-1", revision: 1, decision: "approve", readback: readback(second.confirmation.approvalId) });
+  assert.equal(approved.status, "approved");
+  if (approved.status !== "approved") return;
+  const refreshed = email({ surface: { ...surface, generation: "capture-2", revision: "unrelated-refresh" }, control: { kind: "submit", enabled: true, located: true, activation: "keypress" } });
+  assert.equal(engine.authorize(approved.permit, 1, refreshed).status, "authorized");
+  assert.equal(engine.authorize(approved.permit, 1, refreshed).status, "blocked");
+});
+
+test("Review refuses a multi-step approval so the loop can authorize each item separately", () => {
+  const engine = new ReviewEngine();
+  const result = engine.prepare(commitInput(email(), { proposal: proposal({ steps: ["send", "notify"] }) }));
+  assert.equal(result.status, "blocked");
+  if (result.status === "blocked") assert.equal(result.reasons[0]?.code, "not_one_item");
+});
+
+test("the Host review factory fails closed until a structured live observation is supplied", async () => {
+  const port = createReviewPort();
+  const result = await port.evaluate({
+    task: { taskId: "task-factory", revision: 1 },
+    proposal: { steps: [{ id: "step-1", action: "click", effect: "commit", arguments: {}, target: {} }] },
+  });
+  assert.equal(result.kind, "observe");
+});
+
