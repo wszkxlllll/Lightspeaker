@@ -84,3 +84,26 @@ test("model fact projection preserves only the newest trusted clarification answ
   assert.equal(serialized.includes("SECRET_SENTINEL"), false);
   assert.equal(serialized.includes("AUTH_SENTINEL"), false);
 });
+
+test("trusted clarification redacts common credential sentences but keeps ordinary user details", () => {
+  const cases = [
+    ["密码是 CHINESE_PASSWORD_SENTINEL", "密码是 [redacted]"],
+    ["令牌为 TOKEN_SENTINEL", "令牌为 [redacted]"],
+    ["密钥 KEY_SENTINEL", "密钥 [redacted]"],
+    ["password is ENGLISH_PASSWORD_SENTINEL", "password is [redacted]"],
+    ["password is SPACE PASSWORD SENTINEL", "password is [redacted]"],
+    ["password is\nNEWLINE_PASSWORD_SENTINEL", "password is\n[redacted]"],
+    ["忘记密码怎么办？请查 2026-12-19 并发给 recipient@example.test", "忘记密码怎么办？请查 2026-12-19 并发给 recipient@example.test"],
+  ] as const;
+  for (const [input, expected] of cases) {
+    const projected = projectFactsForModel([{
+      key: "clarification.answer",
+      source: "paired-user",
+      value: { questionId: "question-credential", text: input },
+    }]);
+    const value = projected[0]?.value;
+    assert.ok(value !== null && typeof value === "object" && !Array.isArray(value));
+    assert.equal((value as { text?: unknown }).text, expected);
+    assert.equal((value as { text?: unknown }).text?.toString().includes("SENTINEL"), false);
+  }
+});
