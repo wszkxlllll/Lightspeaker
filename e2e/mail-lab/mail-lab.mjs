@@ -21,11 +21,6 @@ const HASHES = Object.freeze({
 const parsed = parseArgs(process.argv.slice(2));
 const command = parsed._[0] ?? "help";
 
-main().catch((error) => {
-  console.error(`mail-lab: ${error instanceof Error ? error.message : String(error)}`);
-  process.exitCode = 1;
-});
-
 async function main() {
   if (command === "help" || command === "--help" || command === "-h") {
     printHelp();
@@ -592,7 +587,17 @@ function parseMessage(raw) {
   const body = (separator < 0 ? Buffer.alloc(0) : raw.subarray(separator + 4)).toString("utf8").replace(/\r\n/gu, "\n").replace(/\r/gu, "\n").replace(/\n+$/u, "");
   const unfolded = headerText.replace(/\r\n[ \t]+/gu, " ");
   const header = (name) => unfolded.match(new RegExp(`^${name}:\\s*(.*)$`, "imu"))?.[1]?.trim() ?? "";
-  return { to: header("To").toLowerCase(), subject: header("Subject"), body };
+  return { to: header("To").toLowerCase(), subject: decodeHeader(header("Subject")), body };
+}
+
+function decodeHeader(value) {
+  const joined = value.replace(/\?=\s+(?==\?)/gu, "?=");
+  return joined.replace(/=\?([^?]+)\?([bqBQ])\?([^?]*)\?=/gu, (_match, charset, encoding, payload) => {
+    const bytes = encoding.toLowerCase() === "b"
+      ? Buffer.from(payload, "base64")
+      : Buffer.from(payload.replace(/_/gu, " ").replace(/=([0-9A-F]{2})/giu, (_hex, pair) => String.fromCharCode(Number.parseInt(pair, 16))), "binary");
+    return bytes.toString(String(charset).toLowerCase().replace(/[-_]/gu, "") === "utf8" ? "utf8" : "latin1");
+  });
 }
 
 function imapQuote(value) { return `"${value.replace(/\\/gu, "\\\\").replace(/"/gu, '\\"')}"`; }
@@ -705,3 +710,8 @@ function parseArgs(argv) {
 function printHelp() {
   console.log(`mail-lab.mjs prepare|start|health|verify|reset|stop|smoke\n\nRequired environment or options:\n  MAIL_LAB_ROOT / --lab-root       ASCII-only isolated runtime directory\n  MAIL_LAB_SOURCE_ROOT / --source-root  old exhibition asset root, only read during prepare\n  MAIL_LAB_PASSWORD                 synthetic process-local mailbox password for start/reset/verify\n  MAIL_LAB_JAVA / --java            JDK 23 java executable\n\nDefault loopback ports (override with MAIL_LAB_*_PORT or options):\n  Roundcube HTTP 15180, SMTP 15225, IMAP 15143\n\nverify requires --expect-file. The file is supplied by the caller after the current\nuser decision; the tool never creates an approval, answer, or recipient choice.`);
 }
+
+main().catch((error) => {
+  console.error(`mail-lab: ${error instanceof Error ? error.message : String(error)}`);
+  process.exitCode = 1;
+});
