@@ -110,7 +110,9 @@ async function start(coreOnly) {
     runForeground([standalone, "--data-dir", dataDirectory]);
     return;
   }
-  const entry = [path.join(root, "dist", "src", "host", "secure-entry.js"), path.join(root, "dist", "src", "host", "main.js")]
+  // secure-entry is a policy module consumed by Host; it is not itself a
+  // process entry and intentionally does not export main().
+  const entry = [path.join(root, "dist", "src", "host", "cli.js"), path.join(root, "dist", "src", "host", "main.js")]
     .find((candidate) => fs.existsSync(candidate));
   if (!entry) throw new Error("缺少正式 Host 入口；请先完成产品构建");
   fs.mkdirSync(runDirectory, { recursive: true });
