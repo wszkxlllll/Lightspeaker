@@ -164,3 +164,52 @@ test("recovery re-queues claimed planning work through an event", () => {
     assert.equal(store.getTaskEvents(taskId).some((item) => item.type === "work.recovered"), true);
   });
 });
+
+test("stale approval and termination commands cannot revive a task", () => {
+  withStore((store) => {
+    const taskId = asTaskId("task-stop");
+    const pairingId = asPairingId("pairing-stop");
+    const operationId = asOperationId("op-stop");
+    const approvalId = asApprovalId("approval-stop");
+    store.createTask(taskId, "prepare then stop");
+    store.createOperation({ taskId, operationId, kind: "send", targetKey: "message:stop", revision: 0, controlGeneration: 0 });
+    store.issueApproval({ taskId, approvalId, operationId, revision: 0, controlGeneration: 0, summary: "send" });
+    const pause = store.recordCommand({
+      commandId: asCommandId("pause-stop"),
+      pairingId,
+      taskId,
+      type: "pause",
+      payload: { reason: "changed mind" },
+    });
+    assert.equal(pause.accepted, true);
+    const lateApproval = store.recordCommand({
+      commandId: asCommandId("late-approval"),
+      pairingId,
+      taskId,
+      type: "decide_approval",
+      targetRevision: 0,
+      targetControlGeneration: 0,
+      payload: { approvalId, decisionId: "late", decision: "approved", channel: "button" },
+    });
+    assert.equal(lateApproval.accepted, false);
+    assert.equal(store.getTaskState(taskId)?.approvals[approvalId].status, "revoked");
+    const terminate = store.recordCommand({
+      commandId: asCommandId("terminate-stop"),
+      pairingId,
+      taskId,
+      type: "terminate",
+      payload: { reason: "user ended task" },
+    });
+    assert.equal(terminate.accepted, true);
+    assert.equal(terminate.state.status, "cancelled");
+    const resume = store.recordCommand({
+      commandId: asCommandId("resume-stop"),
+      pairingId,
+      taskId,
+      type: "resume",
+      payload: {},
+    });
+    assert.equal(resume.accepted, false);
+    assert.equal(resume.state.status, "cancelled");
+  });
+});
