@@ -2,6 +2,7 @@
 
 const fs = require("node:fs");
 const path = require("node:path");
+const { pathToFileURL } = require("node:url");
 const readline = require("node:readline/promises");
 const { spawn, spawnSync } = require("node:child_process");
 const { createServer } = require("node:net");
@@ -28,8 +29,8 @@ async function main() {
     case "check": await check(); return;
     case "start": await start(false); return;
     case "core": await start(true); return;
-    case "stop": stop(); return;
-    case "restart": stop(); await delay(300); await start(false); return;
+    case "stop": await stop(); return;
+    case "restart": await stop(); await delay(300); await start(false); return;
     default: throw new Error(`未知命令: ${command}。可用命令：setup、check、start、core、stop、restart`);
   }
 }
@@ -168,10 +169,10 @@ async function start(coreOnly) {
   if (healthy) openIsolatedManage(manageUrl);
 }
 
-function stop() {
+async function stop() {
   const metadata = readPidInfo();
   if (!metadata) {
-    closeManagedBrowser();
+    await closeManagedBrowser();
     console.log("Lightspeaker 当前没有由本包登记的运行实例。");
     return;
   }
@@ -180,7 +181,7 @@ function stop() {
   const result = spawnSync("taskkill.exe", ["/PID", String(metadata.pid), "/T", "/F"], { encoding: "utf8", windowsHide: true });
   if (result.status !== 0 && processInfo(metadata.pid)) throw new Error(result.stderr || `无法停止 PID ${metadata.pid}`);
   fs.rmSync(pidPath, { force: true });
-  closeManagedBrowser();
+  await closeManagedBrowser();
   console.log(`已关闭本包登记的 Host PID ${metadata.pid}；外部业务变化不会因关闭而回滚。`);
 }
 
@@ -303,24 +304,45 @@ function openIsolatedManage(url) {
   }
   const profile = path.join(runDirectory, "manage-profile");
   fs.mkdirSync(profile, { recursive: true });
-  const child = spawn(edge, ["--new-window", "--no-first-run", "--no-default-browser-check", `--user-data-dir=${profile}`, url], { detached: true, stdio: "ignore", windowsHide: true });
+  const child = spawn(edge, ["--new-window", "--no-first-run", "--no-default-browser-check", "--remote-debugging-port=0", `--user-data-dir=${profile}`, url], { detached: true, stdio: "ignore", windowsHide: true });
   child.unref();
   if (Number.isInteger(child.pid)) fs.writeFileSync(browserPidPath, JSON.stringify({ pid: child.pid, profile: path.resolve(profile), startedAt: new Date().toISOString() }, null, 2), "utf8");
   console.log(`已用隔离 Edge 配置打开电脑管理页（不使用默认浏览器用户资料）：${url}`);
   return true;
 }
 
-function closeManagedBrowser() {
+async function closeManagedBrowser() {
   let metadata;
   if (fs.existsSync(browserPidPath)) {
     try { metadata = JSON.parse(fs.readFileSync(browserPidPath, "utf8")); } catch { metadata = undefined; }
   }
   const expectedProfile = path.resolve(path.join(runDirectory, "manage-profile"));
   const profile = metadata && typeof metadata.profile === "string" ? path.resolve(metadata.profile) : undefined;
-  const closed = profile === expectedProfile && stopManagedProfile(expectedProfile);
+  let closed = profile === expectedProfile && await closeManagedBrowserViaCdp(expectedProfile);
+  if (!closed && profile === expectedProfile) closed = stopManagedProfile(expectedProfile);
   fs.rmSync(browserPidPath, { force: true });
   if (closed) console.log("已关闭本包登记的隔离 Edge 管理页；未触碰默认浏览器用户资料。");
   return closed;
+}
+
+async function closeManagedBrowserViaCdp(profile) {
+  const cdpModule = path.join(root, "dist", "src", "browser", "cdp.js");
+  if (!fs.existsSync(cdpModule)) return false;
+  let client;
+  let requested = false;
+  try {
+    const { CdpClient, readDevToolsActivePort } = await import(pathToFileURL(cdpModule).href);
+    const endpoint = await readDevToolsActivePort(profile);
+    if (endpoint === undefined) return false;
+    client = await CdpClient.connect(endpoint.browserWebSocketUrl, undefined, { timeoutMs: 2_000 });
+    requested = true;
+    await client.command("Browser.close", {}, AbortSignal.timeout(2_000)).catch(() => undefined);
+    return true;
+  } catch {
+    return requested;
+  } finally {
+    client?.close();
+  }
 }
 
 function stopManagedProfile(profile) {
