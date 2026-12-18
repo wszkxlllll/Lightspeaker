@@ -1,5 +1,6 @@
 import { OpenAiResponsesProvider } from "../provider/openai-responses.js";
-import { join } from "node:path";
+import { createHash } from "node:crypto";
+import { join, resolve } from "node:path";
 import { createExecutionPort } from "../execution/port.js";
 import { createTaskPort } from "../task/index.js";
 import { createHostAgentPort } from "../agent/host-port.js";
@@ -129,12 +130,26 @@ function createMailIntegrationForConfig(config: HostConfig): MailIntegration | u
   if (!Number.isInteger(port) || port < 1 || port > 65_535) return undefined;
   const host = configured?.host ?? "127.0.0.1";
   const accounts = configured?.accounts?.map((address) => ({ address })) ?? [];
-  // The mailbox password is already supplied through trusted local config and
-  // is never logged or sent to the model. It derives the in-memory AES key;
-  // GreenMail generates a different password per rehearsal, preventing key
-  // reuse across sessions without adding a manual secret setup step.
-  const recoveryKey = `lightspeaker-mail-recovery-v1\u0000${host}\u0000${port}\u0000${accounts.map((account) => account.address.toLowerCase()).sort().join(",")}\u0000${password}`;
-  return createMailIntegration({ host, port, password, ...(configured?.username ? { username: configured.username } : {}), ...(configured?.mailbox ? { mailbox: configured.mailbox } : {}), ...(accounts.length === 0 ? {} : { accounts }), channel: configured?.channel ?? "greenmail", rejectUnauthorized: false, recoveryFile: join(config.dataDir, "mailbox-recovery.json"), recoveryKey });
+  // `dataDir` is the durable boundary of one isolated rehearsal: restarts of
+  // that rehearsal retain the same encrypted ledger, while a new run with a
+  // different data directory gets a different key even when a lab reuses its
+  // mailbox password. The password is trusted local configuration only; it is
+  // hashed into the in-memory key and is never logged, persisted, or exposed to
+  // the model/client. The recovery ledger itself remains AES-GCM encrypted.
+  const recoveryFile = resolve(join(config.dataDir, "mailbox-recovery.json"));
+  const recoveryKey = createHash("sha256")
+    .update("lightspeaker-mail-recovery-v2\u0000", "utf8")
+    .update(recoveryFile, "utf8")
+    .update("\u0000", "utf8")
+    .update(host, "utf8")
+    .update("\u0000", "utf8")
+    .update(String(port), "utf8")
+    .update("\u0000", "utf8")
+    .update(accounts.map((account) => account.address.toLowerCase()).sort().join(","), "utf8")
+    .update("\u0000", "utf8")
+    .update(password, "utf8")
+    .digest();
+  return createMailIntegration({ host, port, password, ...(configured?.username ? { username: configured.username } : {}), ...(configured?.mailbox ? { mailbox: configured.mailbox } : {}), ...(accounts.length === 0 ? {} : { accounts }), channel: configured?.channel ?? "greenmail", rejectUnauthorized: false, recoveryFile, recoveryKey });
 }
 
 function createCachedAgentBrowser(browser: HostBrowserFacade): {

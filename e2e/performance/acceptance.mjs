@@ -27,6 +27,7 @@ import { BrowserExecutionPort } from "../../dist/src/execution/port.js";
 import { HostBrowserFacade } from "../../dist/src/host/browser-port.js";
 import { OpenAiResponsesProvider } from "../../dist/src/provider/openai-responses.js";
 import { createHostAgentPort as createProductionHostAgentPort } from "../../dist/src/agent/host-port.js";
+import { createDefaultHostServices } from "../../dist/src/host/default-services.js";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const NODE = process.env.LIGHTSPEAKER_NODE ?? process.execPath;
@@ -358,7 +359,7 @@ function usageTotalsFromRecords(records) {
   }, { inputTokens: 0, outputTokens: 0, totalTokens: 0, cachedInputTokens: 0 });
 }
 
-async function runFormalAgentArm({ origin, model, scenario, taskId }) {
+async function runProductionAgentArm({ origin, model, scenario, taskId }) {
   const opened = await openExecution(origin);
   const provider = new OpenAiResponsesProvider({
     apiKey: CONTROLLED_KEY,
@@ -437,16 +438,16 @@ async function runFormalAgentArm({ origin, model, scenario, taskId }) {
   }
 }
 
-export async function runFormalAgentComparison({ iterations = 3 } = {}) {
+export async function runProductionAgentComparison({ iterations = 3 } = {}) {
   const page = await startSyntheticPage();
   const model = await new ControlledResponsesServer().start();
   const samples = [];
   try {
     for (let index = 0; index < iterations; index += 1) {
       model.setScenario("agent-multi");
-      const multi = await runFormalAgentArm({ origin: page.origin, model, scenario: "agent-multi", taskId: `agent-multi-${index + 1}` });
+      const multi = await runProductionAgentArm({ origin: page.origin, model, scenario: "agent-multi", taskId: `agent-multi-${index + 1}` });
       model.setScenario("agent-stepwise");
-      const stepwise = await runFormalAgentArm({ origin: page.origin, model, scenario: "agent-stepwise", taskId: `agent-stepwise-${index + 1}` });
+      const stepwise = await runProductionAgentArm({ origin: page.origin, model, scenario: "agent-stepwise", taskId: `agent-stepwise-${index + 1}` });
       assert.deepEqual(multi.finalValues, stepwise.finalValues, "multi-step and stepwise operation results diverged");
       samples.push({ iteration: index + 1, multi, stepwise, resultEqual: true });
     }
@@ -628,6 +629,140 @@ class ControlledResponsesServer {
     this.records = current;
     return snapshot;
   }
+}
+
+function preparationActArguments() {
+  return JSON.stringify({
+    steps: [{ id: "read-link", action: "click", arguments: {}, effect: "read", target: { reference: "css:#read-link" } }],
+  });
+}
+
+function preparationResponse(index, blocked = false) {
+  const argumentsText = preparationActArguments();
+  const callId = `preparation-call-${index + 1}`;
+  const item = blocked
+    ? { type: "message", content: [{ type: "output_text", text: JSON.stringify({ kind: "finish", question: "", status: "blocked", summary: "controlled truncated stream fallback" }) }] }
+    : { type: "function_call", id: `preparation-item-${index + 1}`, call_id: callId, name: "act", arguments: argumentsText };
+  return {
+    status: "completed",
+    id: `preparation-response-${index + 1}`,
+    output: [item],
+    usage: { input_tokens: 101 + index, output_tokens: 18, total_tokens: 119 + index, input_tokens_details: { cached_tokens: 0 } },
+  };
+}
+
+function sseFrame(name, value) {
+  return `event: ${name}\ndata: ${JSON.stringify(value)}\n\n`;
+}
+
+class ControlledPreparationServer {
+  constructor() {
+    this.server = createServer((request, response) => this.handle(request, response));
+    this.mode = "stream-valid";
+    this.records = [];
+  }
+
+  async start() {
+    const port = await listen(this.server);
+    this.origin = `http://127.0.0.1:${port}/v1`;
+    return this;
+  }
+
+  setMode(mode) {
+    this.mode = mode;
+    this.records = [];
+  }
+
+  async handle(request, response) {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    const rawBody = Buffer.concat(chunks);
+    const record = {
+      mode: this.mode,
+      index: this.records.length,
+      receivedAt: Date.now(),
+      requestBytes: rawBody.length,
+      candidateSentAt: undefined,
+      completedAt: undefined,
+      respondedAt: undefined,
+      abortedAt: undefined,
+      closedAt: undefined,
+      responseBytes: undefined,
+    };
+    this.records.push(record);
+    const streamMode = this.mode.startsWith("stream-");
+    const sendJson = (payload) => {
+      const encoded = JSON.stringify(payload);
+      record.responseBytes = Buffer.byteLength(encoded, "utf8");
+      record.completedAt = Date.now();
+      record.respondedAt = record.completedAt;
+      response.writeHead(200, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+      response.end(encoded);
+    };
+    if (!streamMode || this.mode === "stream-truncated" && record.index > 0) {
+      sendJson(preparationResponse(record.index, this.mode === "stream-truncated"));
+    } else {
+      const payload = preparationResponse(record.index);
+      const item = payload.output[0];
+      const added = { type: "response.output_item.added", sequence_number: 0, item };
+      response.writeHead(200, { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-store", connection: "keep-alive" });
+      const first = sseFrame("response.output_item.added", added);
+      response.write(first);
+      record.candidateSentAt = Date.now();
+      if (this.mode === "stream-abort") {
+        request.once("aborted", () => { record.abortedAt = Date.now(); });
+        response.once("close", () => {
+          record.closedAt = Date.now();
+          if (record.respondedAt === undefined && record.abortedAt === undefined && response.destroyed) record.abortedAt = record.closedAt;
+        });
+        return;
+      }
+      if (this.mode === "stream-truncated") {
+        record.respondedAt = Date.now();
+        record.responseBytes = Buffer.byteLength(first, "utf8");
+        response.end();
+      } else {
+        const completed = { type: "response.completed", sequence_number: 1, response: payload };
+        const second = sseFrame("response.completed", completed);
+        response.write(second);
+        record.responseBytes = Buffer.byteLength(first, "utf8") + Buffer.byteLength(second, "utf8");
+        record.completedAt = Date.now();
+        record.respondedAt = record.completedAt;
+        response.end();
+      }
+    }
+    request.once("aborted", () => { record.abortedAt = Date.now(); });
+    response.once("close", () => {
+      record.closedAt = Date.now();
+      if (record.respondedAt === undefined && record.abortedAt === undefined && response.destroyed) record.abortedAt = record.closedAt;
+    });
+  }
+
+  snapshot() {
+    return this.records.map((record) => ({
+      mode: record.mode,
+      index: record.index,
+      requestBytes: record.requestBytes,
+      candidateSentAt: record.candidateSentAt,
+      completedAt: record.completedAt,
+      respondedAt: record.respondedAt,
+      abortedAt: record.abortedAt,
+      closedAt: record.closedAt,
+      responseBytes: record.responseBytes,
+      transportMs: record.respondedAt === undefined ? undefined : roundMs(record.respondedAt - record.receivedAt),
+    }));
+  }
+}
+
+async function startPreparationPage() {
+  const state = { readNavigations: 0 };
+  const server = createServer((request, response) => {
+    if (request.url === "/read-target") state.readNavigations += 1;
+    response.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+    response.end(`<!doctype html><meta charset="utf-8"><title>Preparation page</title><main><h1>Read-only preparation page</h1><p id="notice">Synthetic candidate page.</p><a id="read-link" href="/read-target">Read target</a></main>`);
+  });
+  const port = await listen(server);
+  return { server, state, origin: `http://127.0.0.1:${port}` };
 }
 
 async function closeServer(server) {
@@ -1406,7 +1541,7 @@ export async function main(argv = process.argv.slice(2)) {
   };
   try {
     if (mode === "all" || mode === "executor") evidence.executor = await runExecutorBenchmark({ iterations });
-    if (mode === "all" || mode === "agent") evidence.agentComparison = await runFormalAgentComparison({ iterations });
+    if (mode === "all" || mode === "agent") evidence.agentComparison = await runProductionAgentComparison({ iterations });
     if (mode === "all" || mode === "host") evidence.host = await runHostBenchmark({ outputDir });
     assertNoCredentialLeak(evidence);
     const stamp = new Date().toISOString().replace(/[-:]/gu, "").replace(/\.\d{3}Z$/u, "Z");

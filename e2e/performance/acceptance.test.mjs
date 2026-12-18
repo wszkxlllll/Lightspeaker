@@ -7,7 +7,7 @@ import test from "node:test";
 import {
   auditProductionWiring,
   jsonBytes,
-  runFormalAgentComparison,
+  runProductionAgentComparison,
   runExecutorBenchmark,
   runHostBenchmark,
   summarizeSamples,
@@ -31,7 +31,7 @@ test("production wiring audit does not confuse provider telemetry with wired rea
   assert.equal(wiring.productionAgent.file, "src/agent/host-port.ts");
   assert.equal(wiring.provider.candidateTelemetryLine > 0, true);
   assert.equal(wiring.executionPrepareRead.implemented, true);
-  assert.equal(wiring.defaultServicesProviderOptions.readOnlyPreparationWired, false);
+  assert.equal(wiring.defaultServicesProviderOptions.readOnlyPreparationWired, true);
   assert.equal(wiring.candidatePrefetch.productionWired, false);
 });
 
@@ -46,8 +46,8 @@ test("formal executor measures legal continuous and stepwise actions on isolated
   assert.ok(result.observationSizes[0].focused.responseBytes > 0);
 });
 
-test("formal AgentLoop compares one multi-step act with two single-step model turns", async () => {
-  const result = await runFormalAgentComparison({ iterations: 1 });
+test("production HostAgentPort compares one multi-step act with two single-step model turns", async () => {
+  const result = await runProductionAgentComparison({ iterations: 1 });
   assert.equal(result.source, "production_agent_port_formal_execution_port_isolated_edge");
   assert.equal(result.comparison.multiStepRoundTrips[0], 1);
   assert.equal(result.comparison.stepwiseRoundTrips[0], 2);

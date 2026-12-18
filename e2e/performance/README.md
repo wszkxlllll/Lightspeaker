@@ -55,4 +55,6 @@ npm run build
 
 第二轮 Host 证据还会原样复跑 `/api/phone/tasks/new` 后首条 text，以及 pause → `Task.resume` 的状态同步；前者若仍返回 `outcome_unknown` 会保留原始 receipt、pending id 与 store 缺失证据，正式计时不会静默切换成另一条路径。
 
-最近一次使用 Node 24.22.3、隔离 Edge 和本机受控 Responses server 的实跑结果为 4 项通过（metric helper、executor、AgentLoop、Host 时序）；Host 反例中的 pause/revision/resume 状态同步均通过。该结果只证明本机受控验收路径，不替代真实手机、真人语音或外部站点写入验收；源码或 Interaction generation 逻辑变更后应重新运行本测试。
+本轮还审计生产接线：`firstCandidateMs` 和 `Execution.prepareRead` 虽已存在，但 `default-services.ts` 没有传入 `readOnlyPreparation`，`src/agent/host-port.ts` 也没有调用 `prepareRead`；因此候选提前预查标为“未接线”，不得从非流式或 run17 结果推导提速。
+
+最近一次使用 Node 24.22.3、隔离 Edge 和本机受控 Responses server 的实跑结果为 5 项通过（metric helper、production wiring audit、executor、production AgentPort、Host 时序）；Host 反例中的 pause/speech/revision/resume 状态同步均通过。该结果只证明本机受控验收路径，不替代真实手机、真人语音或外部站点写入验收；源码或 Interaction generation 逻辑变更后应重新运行本测试。
