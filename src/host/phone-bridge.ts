@@ -177,7 +177,7 @@ export class PhoneBridge {
         const initial = this.initialTexts.get(taskId);
         if (initial !== undefined && initial === input.text) {
           this.initialTexts.delete(taskId);
-          return;
+          return { initial: true };
         }
         this.initialTexts.delete(taskId);
         const result = await this.runtime.command({

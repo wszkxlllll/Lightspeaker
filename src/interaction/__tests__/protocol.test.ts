@@ -198,6 +198,21 @@ test("revision invalidates a current approval and accepts the new request", asyn
   assert.equal(seen, "改发给陈老师，改到下午");
 });
 
+test("Host-persisted initial text does not create a phone-only revision", async () => {
+  const texts: string[] = [];
+  const controller = new InteractionController("task-initial-text", {
+    onUserText: ({ text }) => { texts.push(text); return texts.length === 1 ? { initial: true } : undefined; },
+  });
+  const initial = await controller.handle(command("task-initial-text", "initial-text", "text", { text: "只查官网安排" }));
+  assert.equal(initial.status, "applied");
+  assert.equal(controller.snapshot().revision, 0);
+  assert.deepEqual(texts, ["只查官网安排"]);
+  const revised = await controller.handle(command("task-initial-text", "real-revision", "text", { text: "改查下午场" }));
+  assert.equal(revised.status, "applied");
+  assert.equal(controller.snapshot().revision, 1);
+  assert.deepEqual(texts, ["只查官网安排", "改查下午场"]);
+});
+
 test("decision classifier does not treat a short acknowledgement as approval", () => {
   assert.equal(classifyDecision("嗯"), "ambiguous");
   assert.equal(classifyDecision("同意"), "approve");

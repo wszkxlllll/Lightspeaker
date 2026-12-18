@@ -22,9 +22,12 @@ test("phone bridge exposes the formal page, pairing, and first text task through
       return view;
     },
     async view(taskId: string) { return views.get(taskId); },
-    async command(command: { taskId: string; type?: string }) {
+    async command(command: { taskId: string; type?: string; text?: string }) {
       commands.push({ taskId: command.taskId, type: command.type ?? "unknown" });
-      return { accepted: true, view: views.get(command.taskId) ?? task(command.taskId) };
+      const current = views.get(command.taskId) ?? task(command.taskId);
+      const next = command.type === "revise" ? { ...current, revision: current.revision + 1, userRequest: command.text ?? current.userRequest } : current;
+      views.set(command.taskId, next);
+      return { accepted: true, view: next };
     },
     async requestApproval() {},
     async recordExecution() {},
@@ -78,8 +81,17 @@ test("phone bridge exposes the formal page, pairing, and first text task through
   });
   assert.equal(command.status, 200);
   assert.notEqual((command.body as { receipt: { status: string } }).receipt.status, "outcome_unknown");
+  assert.equal((command.body as { snapshot: { revision: number } }).snapshot.revision, 0);
   assert.equal(createdText, "查一下东馆安排");
   assert.deepEqual(createdScope, { maxEffect: "draft", allowCommit: false, explicit: true });
+  const revised = await bridge.phoneApi.handle({
+    method: "POST",
+    path: "/api/phone/commands",
+    headers: auth,
+    body: { commandId: "phone-command-revise-1", taskId: "task-phone-1", kind: "text", text: "改查下午场" },
+  });
+  assert.equal(revised.status, 200);
+  assert.equal((revised.body as { snapshot: { revision: number } }).snapshot.revision, 1);
   const urgentStop = await bridge.phoneApi.handle({
     method: "POST",
     path: "/api/phone/commands",

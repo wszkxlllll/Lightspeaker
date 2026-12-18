@@ -109,7 +109,14 @@ export class HostRuntime {
         readback: command.readback,
       });
       if (decided) this.emit("review.decision", command.taskId, { accepted: decided.accepted, reason: decided.reason });
-      if (command.type === "approve" && decided?.accepted) this.requestRun(command.taskId);
+      if (command.type === "approve" && decided?.accepted) {
+        // Approval is bound to the proposal that produced the card. Let the
+        // Agent adapter replay that exact proposal once; asking the model for
+        // a fresh step here would mint a different operation id and create a
+        // second confirmation for the same user decision.
+        this.services.agent.resumeApproved?.(command.taskId);
+        this.requestRun(command.taskId);
+      }
     }
     if (result.accepted && command.type === "revise") {
       this.services.execution.resume?.(result.view.controlGeneration);

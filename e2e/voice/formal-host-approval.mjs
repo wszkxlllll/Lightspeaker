@@ -22,18 +22,19 @@ const { createSecureEntry } = await import("../../dist/src/host/secure-entry.js"
 
 const views = new Map();
 const commands = [];
-let createdScope;
+const createdScopes = [];
+let createdCount = 0;
 const taskId = "task-controlled-card";
-const baseView = (status = "active", revision = 0, controlGeneration = 0) => ({ taskId, status, revision, controlGeneration, userRequest: "controlled approval card" });
-views.set(taskId, baseView());
+const baseView = (id, status = "active", revision = 0, controlGeneration = 0) => ({ taskId: id, status, revision, controlGeneration, userRequest: "controlled approval card" });
+views.set(taskId, baseView(taskId));
 
 const fakeTask = {
-  async create(input) { createdScope = input.scope; const view = { ...baseView(), userRequest: input.text, ...(input.scope === undefined ? {} : { scope: input.scope }) }; views.set(taskId, view); return view; },
+  async create(input) { const id = createdCount === 0 ? taskId : `${taskId}-${createdCount + 1}`; createdCount += 1; createdScopes.push({ taskId: id, scope: input.scope }); const view = { ...baseView(id), userRequest: input.text, ...(input.scope === undefined ? {} : { scope: input.scope }) }; views.set(id, view); return view; },
   async view(id) { return views.get(id); },
   async command(command) {
     commands.push({ type: command.type, taskId: command.taskId, pairingId: command.pairingId });
-    const current = views.get(command.taskId) || baseView();
-    const next = { ...current, status: command.type === "approve" ? "completed" : command.type === "reject" ? "paused" : command.type === "pause" ? "paused" : command.type === "resume" ? "active" : command.type === "cancel" ? "cancelled" : current.status };
+    const current = views.get(command.taskId) || baseView(command.taskId);
+    const next = { ...current, status: command.type === "approve" ? "completed" : command.type === "reject" ? "paused" : command.type === "pause" ? "paused" : command.type === "resume" ? "active" : command.type === "cancel" ? "cancelled" : current.status, ...(command.type === "revise" ? { revision: current.revision + 1 } : {}) };
     views.set(command.taskId, next);
     return { accepted: true, view: next };
   },
@@ -79,6 +80,10 @@ try {
   await evaluate(cdp, "document.querySelector('#taskScope').value='draft'; document.querySelector('#taskInput').value='受控确认卡片测试'; document.querySelector('#taskForm').requestSubmit()");
   await waitForDom(cdp, `sessionStorage.getItem('lightspeaker.phone.task.v1') === '${taskId}'`, 15_000);
   const selectedScope = await evaluate(cdp, "({ value: document.querySelector('#taskScope')?.value || '', disabled: document.querySelector('#taskScope')?.disabled })");
+  const initialRevision = bridge.interaction.controller(taskId).snapshot().revision;
+  await evaluate(cdp, "document.querySelector('#taskInput').value='受控改口后的查看要求'; document.querySelector('#taskForm').requestSubmit()");
+  await waitFor(async () => bridge.interaction.controller(taskId).snapshot().revision, (value) => value === 1, 5_000, "first explicit revision");
+  const revisedRevision = bridge.interaction.controller(taskId).snapshot().revision;
   await evaluate(cdp, "document.querySelector('#stopButton').click()");
   await waitForDom(cdp, "document.querySelector('#taskStatus')?.textContent.includes('已暂停')", 15_000);
   const pausedText = await evaluate(cdp, "document.querySelector('#taskStatus')?.textContent || ''");
@@ -114,7 +119,17 @@ try {
   await waitForDom(cdp, "document.querySelector('#resultCard') && !document.querySelector('#resultCard').classList.contains('hidden') && document.querySelector('#resultText')?.textContent.includes('已核验')", 15_000);
   const verifiedResult = await evaluate(cdp, "document.querySelector('#resultText')?.textContent || ''");
   const replayQueued = bridge.interaction.controller(taskId).events().filter((event) => event.type === "playback.queued").length;
-  console.log(JSON.stringify({ controlledEvidence: true, paired: true, selectedScope, createdScope, pausedText, resumedText, card, replayVisible, replayQueued, incompleteCard, incompleteApproveBlocked, questionText, verifiedResult, decisions: commands.filter((item) => item.type === "approve" || item.type === "reject"), externalWrite: false }));
+  await evaluate(cdp, "document.querySelector('#nextTaskButton').click()");
+  await waitForDom(cdp, "sessionStorage.getItem('lightspeaker.phone.task.v1')?.startsWith('pending-')", 15_000);
+  await evaluate(cdp, "document.querySelector('#taskInput').value='第二项受控查看'; document.querySelector('#taskForm').requestSubmit()");
+  await waitFor(async () => createdScopes[1]?.taskId, Boolean, 5_000, "second task creation");
+  const secondTaskId = createdScopes[1].taskId;
+  await waitForDom(cdp, `sessionStorage.getItem('lightspeaker.phone.task.v1') === '${secondTaskId}'`, 15_000);
+  const secondInitialRevision = bridge.interaction.controller(secondTaskId).snapshot().revision;
+  await bridge.interaction.publish({ taskId: secondTaskId, status: "completed", revision: 0, controlGeneration: 0, lastResult: { status: "verified", outcome: "succeeded", text: "第二项已核验", source: "verifier" } });
+  await waitForDom(cdp, "document.querySelector('#resultText')?.textContent.includes('第二项已核验')", 15_000);
+  const secondFinal = await evaluate(cdp, "({ taskId: sessionStorage.getItem('lightspeaker.phone.task.v1'), status: document.querySelector('#taskStatus')?.textContent || '', result: document.querySelector('#resultText')?.textContent || '' })");
+  console.log(JSON.stringify({ controlledEvidence: true, paired: true, selectedScope, createdScopes, initialRevision, revisedRevision, pausedText, resumedText, card, replayVisible, replayQueued, incompleteCard, incompleteApproveBlocked, questionText, verifiedResult, secondInitialRevision, secondFinal, decisions: commands.filter((item) => item.type === "approve" || item.type === "reject"), externalWrite: false }));
 } finally {
   cdp?.close();
   if (child && child.exitCode === null) { child.kill(); await once(child, "exit").catch(() => undefined); }

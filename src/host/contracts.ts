@@ -90,6 +90,8 @@ export interface AgentTurn {
 export interface AgentPort {
   next(input: AgentTurnInput): Promise<AgentTurn>;
   cancel(taskId: string): void;
+  /** Re-dispatch the exact pending proposal after its one-shot approval. */
+  resumeApproved?(taskId: string): void;
   record?(taskId: string, output: unknown): void;
   close?(): Promise<void> | void;
 }

@@ -104,6 +104,11 @@ export interface TaskScopeView {
   readonly explicit?: boolean;
 }
 
+export interface UserTextReceipt {
+  /** The Host already persisted this text as the task's initial requirement. */
+  readonly initial?: boolean;
+}
+
 export interface PlaybackView {
   readonly playbackId: string;
   readonly approvalId?: string;
@@ -267,7 +272,7 @@ export interface InteractionCallbacks {
     readonly text: string;
     readonly utteranceId?: string;
     readonly source: "text" | "speech";
-  }) => Promise<void> | void;
+  }) => Promise<UserTextReceipt | void> | UserTextReceipt | void;
   readonly now?: () => number;
   readonly id?: () => string;
 }
@@ -814,10 +819,25 @@ export class InteractionController {
     // may do that. Keeping this generation aligned avoids RESUME_GENERATION_STALE
     // after the first phone-created task.
     const nextGeneration = this.generationValue;
+    let callbackResult: UserTextReceipt | void;
     try {
-      await this.callbacks.onUserText({ taskId: this.taskId, pairingId: command.pairingId, revision: nextRevision, controlGeneration: nextGeneration, text, utteranceId: command.utteranceId, source });
+      callbackResult = await this.callbacks.onUserText({ taskId: this.taskId, pairingId: command.pairingId, revision: nextRevision, controlGeneration: nextGeneration, text, utteranceId: command.utteranceId, source });
     } catch {
       return this.unknown(command.commandId, "电脑没有确认这次最新要求，当前任务保持暂停。" );
+    }
+    if (callbackResult?.initial === true) {
+      this.approvalValue = undefined;
+      this.speechOnsetValue = undefined;
+      this.invalidatePlayback("initial_requirement");
+      this.snapshotValue = {
+        ...this.snapshotValue,
+        status: "working",
+        approval: undefined,
+        question: undefined,
+        playback: undefined,
+        controlPending: false,
+      };
+      return this.accepted(command.commandId, "已接收初始委托。" );
     }
     this.revisionValue = nextRevision;
     this.generationValue = nextGeneration;
