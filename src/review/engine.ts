@@ -7,6 +7,7 @@ import type {
   AuthorizationOutcome,
   BlockedReview,
   BusinessTarget,
+  ConsequenceKind,
   DecisionInput,
   DecisionOutcome,
   EffectClass,
@@ -38,14 +39,71 @@ interface PermitState {
   revoked: boolean;
 }
 
-function labelOf(field: ObservedField): string {
-  return field.label?.trim() || field.key;
+interface SafePublicValue {
+  readonly value: string;
+  readonly redacted: boolean;
+  readonly truncated: boolean;
 }
 
-function publicValueOf(field: ObservedField): string {
-  if (field.publicValue !== undefined) return field.publicValue;
-  if (field.visibility === "private") return "[private value]";
-  return displayValue(field.value);
+const PUBLIC_VALUE_LIMIT = 320;
+const SENSITIVE_KEY = /(password|passcode|token|secret|cookie|authorization|csrf|credential|api(?:[_ -]?key)?|access(?:[_ -]?key)?)/iu;
+const SENSITIVE_VALUE = /(bearer\s+|(?:password|passcode|token|secret|api[_ -]?key|authorization)\s*[:=]\s*)[^\s,;]+/giu;
+
+const FIELD_LABELS: Readonly<Record<string, string>> = {
+  account: "账户",
+  from: "发件人",
+  sender: "发件人",
+  recipient: "收件人",
+  recipients: "收件人",
+  to: "收件人",
+  cc: "抄送",
+  bcc: "密送",
+  replyto: "回复地址",
+  followupto: "后续地址",
+  subject: "主题",
+  title: "标题",
+  body: "正文",
+  message: "消息",
+  content: "内容",
+  attachment: "附件",
+  attachments: "附件",
+};
+
+const TARGET_LABELS: Readonly<Record<string, string>> = {
+  "mail-compose": "邮件编辑",
+  mailbox: "邮箱",
+  "record-form": "记录表单",
+  form: "表单",
+  control: "当前控件",
+  search: "查询结果",
+};
+
+const CONSEQUENCE_LABELS: Readonly<Record<ConsequenceKind, string>> = {
+  "external-disclosure": "对外披露",
+  notification: "通知",
+  attachment: "附件",
+  "auto-save": "自动保存",
+  payment: "付款",
+  permission: "权限变化",
+  other: "其他后果",
+};
+
+function labelOf(field: ObservedField): string {
+  const supplied = field.label?.trim();
+  if (supplied && /[\u3400-\u9fff]/u.test(supplied)) return supplied;
+  const key = field.key.trim().toLocaleLowerCase().replace(/[^a-z0-9]+/gu, "");
+  return FIELD_LABELS[key] ?? (supplied ? `字段${supplied}` : `字段${field.key}`);
+}
+
+function safePublicValue(field: ObservedField): SafePublicValue {
+  const key = `${field.key} ${field.label ?? ""}`;
+  if (SENSITIVE_KEY.test(key)) return { value: "[private value]", redacted: true, truncated: false };
+  if (field.visibility === "private" && field.publicValue === undefined) return { value: "[private value]", redacted: true, truncated: false };
+  const source = field.publicValue ?? displayValue(field.value);
+  const sanitized = source.replace(SENSITIVE_VALUE, "$1[已隐藏]");
+  const redacted = sanitized !== source;
+  if (sanitized.length > PUBLIC_VALUE_LIMIT) return { value: `${sanitized.slice(0, PUBLIC_VALUE_LIMIT - 1)}…`, redacted, truncated: true };
+  return { value: sanitized, redacted, truncated: false };
 }
 
 function displayValue(value: unknown): string {
@@ -195,32 +253,109 @@ function uniqueReasons(reasons: readonly ReviewReason[]): readonly ReviewReason[
 }
 
 function publicDifferences(before: SurfaceEvidence | undefined, after: SurfaceEvidence): readonly PublicDifference[] {
-  return diffEvidence(before, after).map((difference) => ({
-    key: difference.key,
-    label: labelOf(difference.after ?? difference.before!),
-    kind: difference.kind,
-    ...(difference.before === undefined ? {} : { before: publicValueOf(difference.before) }),
-    ...(difference.after === undefined ? {} : { after: publicValueOf(difference.after) }),
-  }));
+  return diffEvidence(before, after).map((difference) => {
+    const oldValue = difference.before === undefined ? undefined : safePublicValue(difference.before);
+    const newValue = difference.after === undefined ? undefined : safePublicValue(difference.after);
+    return {
+      key: difference.key,
+      label: labelOf(difference.after ?? difference.before!),
+      kind: difference.kind,
+      ...(oldValue === undefined ? {} : {
+        before: oldValue.value,
+        ...(oldValue.redacted ? { beforeRedacted: true } : {}),
+        ...(oldValue.truncated ? { beforeTruncated: true } : {}),
+      }),
+      ...(newValue === undefined ? {} : {
+        after: newValue.value,
+        ...(newValue.redacted ? { afterRedacted: true } : {}),
+        ...(newValue.truncated ? { afterTruncated: true } : {}),
+      }),
+    };
+  });
 }
 
 function publicConsequences(evidence: SurfaceEvidence): readonly PublicConsequence[] {
-  return evidence.facts.consequences.map((consequence) => ({
-    kind: consequence.kind,
-    label: consequence.label,
-    value: consequence.publicValue ?? displayValue(consequence.value),
-    requiresSeparateDecision: consequence.requiresSeparateDecision === true,
-  }));
+  return evidence.facts.consequences.map((consequence) => {
+    const field: ObservedField = {
+      key: consequence.key ?? consequence.label,
+      label: consequence.label,
+      ...(consequence.value === undefined ? {} : { value: consequence.value }),
+      ...(consequence.publicValue === undefined ? {} : { publicValue: consequence.publicValue }),
+      visibility: "public",
+      source: consequence.source,
+    };
+    const value = safePublicValue(field);
+    return {
+      kind: consequence.kind,
+      label: CONSEQUENCE_LABELS[consequence.kind] ?? labelOf(field),
+      value: value.value,
+      status: consequence.status,
+      requiresSeparateDecision: consequence.requiresSeparateDecision === true,
+      ...(value.redacted ? { redacted: true } : {}),
+      ...(value.truncated ? { truncated: true } : {}),
+    };
+  });
 }
 
-function confirmationSpeech(action: ActionProposal, target: BusinessTarget, fields: readonly PublicField[], consequences: readonly PublicConsequence[]): { readonly text: string; readonly segments: readonly string[]; readonly complete: boolean } {
+function targetLabel(target: BusinessTarget): string {
+  const kind = TARGET_LABELS[target.kind.toLocaleLowerCase()] ?? `目标${target.kind}`;
+  const supplied = target.displayName?.trim();
+  if (!supplied || supplied === target.kind || supplied === kind) return kind;
+  const safe = supplied.replace(SENSITIVE_VALUE, "$1[已隐藏]");
+  return `${kind}（${safe}）`;
+}
+
+function actionLabel(evidence: SurfaceEvidence): string {
+  const actual = observedEffect(evidence);
+  if (actual === "read") return "读取";
+  if (actual === "draft") return evidence.kind === "email" ? "保存草稿" : "编辑";
+  if (evidence.kind === "email") return "发送";
+  if (actual === "commit") return "提交";
+  return "执行";
+}
+
+function differenceSpeech(item: PublicDifference): string {
+  const before = item.before ?? "无";
+  const after = item.after ?? "无";
+  const annotation = item.beforeRedacted || item.afterRedacted
+    ? "（敏感值已隐藏，未朗读真实内容）"
+    : item.beforeTruncated || item.afterTruncated
+      ? "（内容过长，未完整朗读）"
+      : "";
+  if (item.kind === "added") return `变化，新增${item.label}：${after}${annotation}。`;
+  if (item.kind === "removed") return `变化，移除${item.label}，原值为${before}${annotation}。`;
+  if (item.kind === "changed") return `变化，${item.label}从${before}改为${after}${annotation}。`;
+  return `变化，${item.label}保持不变。`;
+}
+
+function confirmationSpeech(
+  title: string,
+  target: string,
+  fields: readonly PublicField[],
+  differences: readonly PublicDifference[],
+  consequences: readonly PublicConsequence[],
+  factsComplete: boolean,
+): { readonly text: string; readonly segments: readonly string[]; readonly complete: boolean } {
+  const fieldSegments = fields.length === 0
+    ? ["逐项字段：无。"]
+    : fields.map((field) => `${field.label}：${field.value}${field.redacted ? "（已脱敏，未朗读真实内容）" : field.truncated ? "（内容过长，未完整朗读）" : ""}。`);
+  const changed = differences.filter((item) => item.kind !== "unchanged");
+  const differenceSegments = changed.length === 0 ? ["变化：无。"] : changed.map(differenceSpeech);
+  const consequenceSegments = consequences.length === 0
+    ? ["附带后果：无已确认的附带后果。"]
+    : consequences.map((item) => `附带后果，${item.label}：${item.value}${item.redacted ? "（已脱敏，未朗读真实内容）" : item.truncated ? "（内容过长，未完整朗读）" : ""}。`);
   const segments = [
-    `Proposed ${action.requestedOperation} for ${target.displayName ?? target.kind}.`,
-    ...fields.map((field) => `${field.label}: ${field.value}.`),
-    ...consequences.map((item) => `Additional consequence ${item.label}: ${item.value}.`),
-    "This approval covers one operation only.",
+    `${title}。`,
+    `目标：${target}。`,
+    ...fieldSegments,
+    ...differenceSegments,
+    ...consequenceSegments,
+    "本确认单只批准一项操作。",
   ];
-  return { text: segments.join(" "), segments, complete: true };
+  const publicPresentationComplete = fields.every((field) => !field.redacted && !field.truncated)
+    && differences.every((item) => !item.beforeRedacted && !item.afterRedacted && !item.beforeTruncated && !item.afterTruncated)
+    && consequences.every((item) => !item.redacted && !item.truncated);
+  return { text: segments.join(" "), segments, complete: factsComplete && publicPresentationComplete };
 }
 
 function allowed(effect: "read" | "draft", input: ReviewInput): AllowedReview {
@@ -233,10 +368,6 @@ function incompleteOutcome(input: ReviewInput, effect: EffectClass, reasons: rea
 
 function blockedOutcome(input: ReviewInput, effect: EffectClass, reasons: readonly ReviewReason[]): BlockedReview {
   return { status: "blocked", effect, operationId: input.proposal.operationId, reasons: uniqueReasons(reasons) };
-}
-
-function targetDisplay(target: BusinessTarget): string {
-  return target.displayName ?? target.kind;
 }
 
 function makeBinding(input: ReviewInput, approvalId: string): PrivateBinding {
@@ -254,30 +385,41 @@ function makeBinding(input: ReviewInput, approvalId: string): PrivateBinding {
 }
 
 function makeConfirmation(input: ReviewInput, binding: PrivateBinding): PublicConfirmation {
-  const fields = input.evidence.fields.map((field) => ({
-    key: field.key,
-    label: labelOf(field),
-    value: publicValueOf(field),
-    ...(input.previousEvidence === undefined ? {} : { changed: publicDifferences(input.previousEvidence, input.evidence).some((item) => item.key === field.key && item.kind === "changed") }),
-  }));
+  const differences = publicDifferences(input.previousEvidence, input.evidence);
+  const fields = input.evidence.fields.map((field) => {
+    const value = safePublicValue(field);
+    return {
+      key: field.key,
+      label: labelOf(field),
+      value: value.value,
+      ...(input.previousEvidence === undefined ? {} : { changed: differences.some((item) => item.key === field.key && item.kind === "changed") }),
+      ...(value.redacted ? { redacted: true } : {}),
+      ...(value.truncated ? { truncated: true } : {}),
+    };
+  });
   const consequences = publicConsequences(input.evidence);
+  const target = targetLabel(input.evidence.target);
+  const action = actionLabel(input.evidence);
+  const factsComplete = input.evidence.completeness.missing.length === 0 && input.evidence.completeness.uncertain.length === 0;
+  const title = `请确认${action}操作`;
   return {
     approvalId: binding.approvalId,
     operationId: input.proposal.operationId,
     taskId: input.taskId,
     revision: input.revision,
-    action: input.proposal.requestedOperation,
+    title,
+    action,
     effect: "commit",
-    target: { kind: input.evidence.target.kind, displayName: targetDisplay(input.evidence.target) },
+    target: { kind: input.evidence.target.kind, displayName: target },
     fields,
-    differences: publicDifferences(input.previousEvidence, input.evidence),
+    differences,
     consequences,
     completeness: {
-      complete: input.evidence.completeness.missing.length === 0 && input.evidence.completeness.uncertain.length === 0,
+      complete: factsComplete,
       missing: [...input.evidence.completeness.missing],
       uncertain: [...input.evidence.completeness.uncertain],
     },
-    speech: confirmationSpeech(input.proposal, input.evidence.target, fields, consequences),
+    speech: confirmationSpeech(title, target, fields, differences, consequences, factsComplete),
     privateBindingId: binding.bindingId,
   };
 }
@@ -319,6 +461,9 @@ export class ReviewEngine {
     if (effect === "commit" && (input.evidence.target.proof === "unknown" || input.evidence.target.identity === undefined || input.evidence.target.identity.length === 0)) reasons.push(reason("target_unproven", "The business target is not uniquely proven by a stable record, account-record pair, or form instance."));
     for (const field of missingRequiredFields(input.evidence)) reasons.push(reason("missing_required_field", "A required field is missing from the current evidence.", field));
     for (const field of input.evidence.completeness.uncertain) reasons.push(reason("uncertain_field", "A required field is present but its value or effect is uncertain.", field));
+    for (const consequence of input.evidence.facts.consequences) {
+      if (consequence.status !== "confirmed") reasons.push(reason("uncertain_field", "A business consequence is present but not confirmed by the current evidence.", consequence.key ?? consequence.label));
+    }
     if (input.evidence.control.kind !== "none" && (!input.evidence.control.enabled || !input.evidence.control.located)) reasons.push(reason("control_not_ready", "The current operation boundary is not enabled and located."));
     if (input.evidence.facts.consequences.some((item) => item.requiresSeparateDecision === true)) reasons.push(reason("separate_decision", "An additional consequence needs its own confirmation item."));
     if (effect === "unknown") reasons.push(reason("unknown_effect", "The actual effect cannot be distinguished from a write boundary."));
@@ -347,7 +492,7 @@ export class ReviewEngine {
     if (pending.input.taskId !== input.taskId || pending.input.revision !== input.revision || pending.input.proposal.operationId !== input.operationId) {
       return { status: "blocked", operationId: input.operationId, reasons: [reason("stale_revision", "The decision does not reference the current task revision and operation.")] };
     }
-    if (input.readback.approvalId !== input.approvalId || input.readback.revision !== input.revision || !input.readback.completed || !input.readback.playbackId) {
+    if (input.readback.approvalId !== input.approvalId || input.readback.revision !== input.revision || !input.readback.completed || (input.readback.channel === "voice" && !input.readback.playbackId)) {
       return { status: "blocked", operationId: input.operationId, reasons: [reason("readback_incomplete", "The current confirmation was not completely read back."),] };
     }
     if (input.readback.channel === "voice" && input.readback.voiceEligible !== true) {

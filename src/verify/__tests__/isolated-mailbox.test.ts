@@ -1,0 +1,130 @@
+import assert from "node:assert/strict";
+import { createServer, type Server, type Socket } from "node:net";
+import { test } from "node:test";
+import { captureMailboxBaseline, readIsolatedMailbox, createIsolatedMailboxResultReader, type IsolatedMailboxConfig, type MailboxExpectation } from "../isolated-mailbox.js";
+import type { ExpectedResult } from "../contracts.js";
+
+const newRecipient = "new@example.test";
+const oldRecipient = "old@example.test";
+const target = { kind: "mailbox", identity: "new-inbox", account: newRecipient, proof: "account-record" as const, publicName: "new inbox" };
+const expected: ExpectedResult = {
+  operationId: "operation-mail-1",
+  action: "send",
+  target,
+  fields: [
+    { key: "recipients", value: [newRecipient], comparison: "set", required: true, publicValue: newRecipient },
+    { key: "subject", value: "Approved subject", required: true, publicValue: "Approved subject" },
+    { key: "body", value: "Approved body", required: true, publicValue: "Approved body" },
+  ],
+};
+
+function expectation(baselines: Record<string, readonly string[]> = { [newRecipient]: [] }, forbiddenRecipients?: readonly string[]): MailboxExpectation {
+  return { taskId: "task-mail-1", expected, baselineUids: baselines, expectedRecipients: [newRecipient], ...(forbiddenRecipients === undefined ? {} : { forbiddenRecipients }) };
+}
+
+function config(port: number, accounts?: readonly string[]): IsolatedMailboxConfig {
+  return { host: "127.0.0.1", port, password: "synthetic-password", accounts: (accounts ?? [newRecipient]).map((address) => ({ address })), channel: "greenmail" };
+}
+
+async function startFakeImap(messages: Readonly<Record<string, readonly { uid: string; raw: string }[]>>): Promise<{ server: Server; port: number }> {
+  const server = createServer((socket) => handleClient(socket, messages));
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  const address = server.address();
+  if (address === null || typeof address === "string") throw new Error("fake IMAP did not bind");
+  return { server, port: address.port };
+}
+
+function handleClient(socket: Socket, messages: Readonly<Record<string, readonly { uid: string; raw: string }[]>>): void {
+  let buffer = "";
+  let account = "";
+  socket.write("* OK synthetic GreenMail\r\n");
+  socket.on("data", (chunk) => {
+    buffer += chunk.toString("utf8");
+    let index;
+    while ((index = buffer.indexOf("\r\n")) >= 0) {
+      const line = buffer.slice(0, index);
+      buffer = buffer.slice(index + 2);
+      const match = /^(A\d+)\s+(.+)$/u.exec(line);
+      if (!match) continue;
+      const [, tag, command] = match;
+      const login = /^LOGIN\s+"([^"]+)"/iu.exec(command);
+      if (login) {
+        account = login[1]!.toLowerCase();
+        socket.write(`${tag} OK LOGIN completed\r\n`);
+      } else if (/^SELECT\b/iu.test(command)) {
+        socket.write(`* ${(messages[account] ?? []).length} EXISTS\r\n${tag} OK SELECT completed\r\n`);
+      } else if (/^UID SEARCH ALL/iu.test(command)) {
+        const uids = (messages[account] ?? []).map((item) => item.uid).join(" ");
+        socket.write(`* SEARCH ${uids}\r\n${tag} OK SEARCH completed\r\n`);
+      } else {
+        const fetch = /^UID FETCH (\d+)\s+BODY\.PEEK\[\]/iu.exec(command);
+        if (fetch) {
+          const message = (messages[account] ?? []).find((item) => item.uid === fetch[1]);
+          if (message === undefined) socket.write(`${tag} OK FETCH completed\r\n`);
+          else {
+            const raw = Buffer.from(message.raw, "utf8");
+            socket.write(Buffer.concat([Buffer.from(`* 1 FETCH (BODY[] {${raw.length}}\r\n`, "utf8"), raw, Buffer.from(`)\r\n${tag} OK FETCH completed\r\n`, "utf8")]));
+          }
+        } else if (/^LOGOUT/iu.test(command)) {
+          socket.write(`* BYE logout\r\n${tag} OK LOGOUT completed\r\n`);
+          socket.end();
+        } else socket.write(`${tag} OK completed\r\n`);
+      }
+    }
+  });
+}
+
+function rawMail(to: string, uid: string): string {
+  return `From: sender@example.test\r\nTo: ${to}\r\nSubject: Approved subject\r\nMessage-ID: <${uid}@synthetic.test>\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\nApproved body\r\n`;
+}
+
+test("isolated reader verifies one new GreenMail message from an explicit UID baseline", async () => {
+  const fake = await startFakeImap({ [newRecipient]: [{ uid: "2", raw: rawMail(newRecipient, "message-2") }] });
+  try {
+    const result = await readIsolatedMailbox(config(fake.port), expectation({ [newRecipient]: ["1"] }));
+    assert.equal(result.evidence.source.authoritative, true);
+    assert.equal(result.evidence.source.independent, true);
+    assert.equal(result.evidence.completeness.complete, true);
+    assert.equal(result.dispatch.status, "accepted");
+    assert.equal(result.evidence.fields.find((field) => field.key === "body")?.value, "Approved body");
+  } finally { await close(fake.server); }
+});
+test("reader marks duplicate/new-old recipient delivery uncertain instead of success", async () => {
+  const fake = await startFakeImap({
+    [newRecipient]: [{ uid: "2", raw: rawMail(newRecipient, "new-message") }, { uid: "3", raw: rawMail(newRecipient, "duplicate-message") }],
+    [oldRecipient]: [{ uid: "8", raw: rawMail(oldRecipient, "old-message") }],
+  });
+  try {
+    const result = await readIsolatedMailbox(config(fake.port, [newRecipient, oldRecipient]), expectation({ [newRecipient]: [], [oldRecipient]: [] }, [oldRecipient]));
+    assert.equal(result.evidence.completeness.complete, false);
+    assert.equal(result.evidence.completeness.uncertain.includes("mailbox-delivery-integrity"), true);
+    assert.equal(result.evidence.consequences.some((item) => item.key === "mailbox-delivery-integrity"), true);
+  } finally { await close(fake.server); }
+});
+
+test("reader fails closed without a baseline and rejects non-loopback hosts", async () => {
+  await assert.rejects(() => readIsolatedMailbox(config(1), expectation()), /MAILBOX_CONNECT_TIMEOUT|ECONNREFUSED/u);
+  assert.throws(() => createIsolatedMailboxResultReader({ ...config(1), host: "mail.example.test" }), /MAILBOX_HOST_MUST_BE_LOOPBACK/u);
+});
+
+test("factory resolver can consume a Host-owned mailbox expectation without exposing an IMAP tool", async () => {
+  const fake = await startFakeImap({ [newRecipient]: [{ uid: "2", raw: rawMail(newRecipient, "message-2") }] });
+  try {
+    const reader = createIsolatedMailboxResultReader(config(fake.port), () => expectation({ [newRecipient]: ["1"] }));
+    const result = await reader.read({ task: { taskId: "task-mail-1" }, proposal: {}, execution: {} });
+    assert.equal(result.expected.operationId, "operation-mail-1");
+    assert.equal(result.evidence?.source.independent, true);
+  } finally { await close(fake.server); }
+});
+
+test("baseline capture reads only UIDs for the next operation", async () => {
+  const fake = await startFakeImap({ [newRecipient]: [{ uid: "7", raw: rawMail(newRecipient, "message-7") }] });
+  try {
+    const baseline = await captureMailboxBaseline(config(fake.port), [newRecipient]);
+    assert.deepEqual(baseline, { [newRecipient]: ["7"] });
+  } finally { await close(fake.server); }
+});
+
+async function close(server: Server): Promise<void> {
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+}

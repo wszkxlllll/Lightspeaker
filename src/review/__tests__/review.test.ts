@@ -82,6 +82,55 @@ test("email evidence produces an audible complete confirmation while private bin
   assert.equal(JSON.stringify(result.privateBinding).includes("secret-token"), true);
 });
 
+test("email confirmation is a Chinese structured card built from live fields and consequences", () => {
+  const engine = new ReviewEngine();
+  const previous = email({ body: "旧正文" });
+  const evidence = email({
+    body: "新正文",
+    hiddenFields: [{ key: "apiToken", label: "API token", value: "secret-token", visibility: "private", hidden: true, required: true }],
+    consequences: [{ key: "notify", kind: "notification", label: "notify participants", value: true, publicValue: "参与者会收到通知", source: "application", status: "confirmed" }],
+  });
+  const result = engine.prepare({ ...commitInput(evidence), previousEvidence: previous });
+  assert.equal(result.status, "approval_required");
+  if (result.status !== "approval_required") return;
+  const card = result.confirmation;
+  assert.match(card.title, /请确认发送/u);
+  assert.match(card.target.displayName, /邮件/u);
+  assert.equal(card.fields.find((field) => field.key === "recipients")?.label, "收件人");
+  assert.equal(card.fields.find((field) => field.key === "subject")?.label, "主题");
+  assert.equal(card.fields.find((field) => field.key === "apiToken")?.redacted, true);
+  assert.equal(card.differences.find((difference) => difference.key === "body")?.kind, "changed");
+  assert.equal(card.consequences[0]?.status, "confirmed");
+  assert.ok(card.speech.segments.some((segment) => segment.includes("变化")));
+  assert.ok(card.speech.segments.some((segment) => segment.includes("附带后果")));
+  assert.equal(card.speech.complete, false, "a redacted field must not be marked as fully read back");
+  assert.equal(JSON.stringify(card).includes("secret-token"), false);
+  assert.equal(JSON.stringify(result.privateBinding).includes("secret-token"), true);
+});
+
+test("generic form confirmation marks a shortened public value as incomplete playback", () => {
+  const engine = new ReviewEngine();
+  const longBody = "正文".repeat(220);
+  const evidence = adaptFormEvidence({
+    surface: { ...surface, path: "/generic-form" },
+    target: { kind: "record-form", identity: "record-1", proof: "stable-record", displayName: "客户记录" },
+    fields: [
+      { key: "recipient", label: "recipient", value: "person@example.test", publicValue: "person@example.test", visibility: "public", required: true },
+      { key: "body", label: "body", value: longBody, publicValue: longBody, visibility: "public", required: true },
+    ],
+    facts: { observed: "commit", submitBoundary: "confirmed", automaticPersistence: "absent", consequences: [] },
+    control: { kind: "submit", enabled: true, located: true },
+    source: { kind: "dom", direct: true, authoritative: true },
+  });
+  const result = engine.prepare(commitInput(evidence, { proposal: proposal({ operationId: "form-submit", requestedOperation: "submit" }) }));
+  assert.equal(result.status, "approval_required");
+  if (result.status !== "approval_required") return;
+  const body = result.confirmation.fields.find((field) => field.key === "body");
+  assert.equal(body?.truncated, true);
+  assert.equal(result.confirmation.speech.complete, false);
+  assert.match(result.confirmation.speech.text, /未完整朗读/u);
+});
+
 test("a model read label cannot lower a commit boundary, while ordinary read and draft remain allowed", () => {
   const engine = new ReviewEngine();
   const misclassified = engine.prepare(commitInput(email(), { proposal: proposal({ modelEffect: "read" }) }));
@@ -165,6 +214,10 @@ test("missing hidden fields, auto-save, and follow-up consequences fail closed",
   const extraPrompt = engine.prepare(commitInput(email({ consequences: [{ kind: "notification", label: "notify participants", value: true, publicValue: "yes", source: "application", status: "confirmed", requiresSeparateDecision: true }] })));
   assert.equal(extraPrompt.status, "needs_evidence");
   if (extraPrompt.status === "needs_evidence") assert.equal(extraPrompt.reasons.some((item) => item.code === "separate_decision"), true);
+
+  const uncertainConsequence = engine.prepare(commitInput(email({ consequences: [{ kind: "notification", label: "notify participants", value: true, publicValue: "maybe", source: "application", status: "possible" }] })));
+  assert.equal(uncertainConsequence.status, "needs_evidence");
+  if (uncertainConsequence.status === "needs_evidence") assert.equal(uncertainConsequence.reasons.some((item) => item.code === "uncertain_field"), true);
 });
 
 test("recipient replacement and corrected revision invalidate the old permit", () => {

@@ -1,6 +1,7 @@
 export * from "./contracts.js";
 export * from "./adapters.js";
 export * from "./engine.js";
+export * from "./isolated-mailbox.js";
 
 import { Verifier, verifyBusinessResult } from "./engine.js";
 import type { DispatchState, ExpectedResult, ResultEvidence, VerificationResult } from "./contracts.js";

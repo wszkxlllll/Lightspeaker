@@ -4,7 +4,7 @@ export * from "./engine.js";
 
 import { stableOperationId } from "../shared/ids.js";
 import { ReviewEngine } from "./engine.js";
-import type { ActionProposal, DecisionInput, SurfaceEvidence } from "./contracts.js";
+import type { ActionProposal, DecisionInput, PublicConfirmation, SurfaceEvidence } from "./contracts.js";
 
 interface PortRecord { readonly [key: string]: unknown }
 
@@ -54,7 +54,7 @@ function actionProposal(context: PortRecord): ActionProposal | undefined {
  * Host's user-command path; they are not model-visible actions.
  */
 export function createReviewPort(_context: unknown = {}): {
-  evaluate(context: unknown): Promise<{ kind: "allow" | "approval" | "observe" | "stop"; permit?: unknown; approval?: { approvalId: string; summary: string; operationId?: string; revision?: number; title?: string; consequence?: string; fields?: readonly { label: string; value: string; changed?: boolean }[]; speakText?: string; voiceAvailable?: boolean }; reason?: string }>;
+  evaluate(context: unknown): Promise<{ kind: "allow" | "approval" | "observe" | "stop"; permit?: unknown; approval?: { approvalId: string; summary: string; operationId?: string; revision?: number; title?: string; consequence?: string; fields?: readonly { label: string; value: string; changed?: boolean; redacted?: boolean; truncated?: boolean }[]; speakText?: string; voiceAvailable?: boolean; confirmation?: PublicConfirmation }; reason?: string }>;
   decide(input: DecisionInput): ReturnType<ReviewEngine["decide"]>;
   authorize: ReviewEngine["authorize"];
   engine: ReviewEngine;
@@ -78,11 +78,12 @@ export function createReviewPort(_context: unknown = {}): {
           summary: result.confirmation.speech.text,
           operationId: result.confirmation.operationId,
           revision: result.confirmation.revision,
-          title: `${result.confirmation.action} ${result.confirmation.target.displayName}`,
-          consequence: result.confirmation.consequences.map((item) => `${item.label}: ${item.value}`).join("; "),
-          fields: result.confirmation.fields.map((field) => ({ label: field.label, value: field.value, ...(field.changed === undefined ? {} : { changed: field.changed }) })),
+          title: result.confirmation.title,
+          consequence: result.confirmation.consequences.map((item) => `${item.label}：${item.value}`).join("；"),
+          fields: result.confirmation.fields.map((field) => ({ label: field.label, value: field.value, ...(field.changed === undefined ? {} : { changed: field.changed }), ...(field.redacted ? { redacted: true } : {}), ...(field.truncated ? { truncated: true } : {}) })),
           speakText: result.confirmation.speech.text,
           voiceAvailable: result.confirmation.speech.complete,
+          confirmation: result.confirmation,
         },
       };
       return { kind: result.status === "needs_evidence" ? "observe" : "stop", reason: result.reasons.map((item) => item.detail).join(" ") };

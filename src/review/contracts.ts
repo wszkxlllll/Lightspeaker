@@ -159,6 +159,10 @@ export interface PublicField {
   readonly label: string;
   readonly value: string;
   readonly changed?: boolean;
+  /** The value was intentionally replaced before it crossed the public boundary. */
+  readonly redacted?: boolean;
+  /** The public representation is shortened and therefore cannot be a complete readback. */
+  readonly truncated?: boolean;
 }
 
 export interface PublicDifference {
@@ -167,13 +171,20 @@ export interface PublicDifference {
   readonly kind: "added" | "removed" | "changed" | "unchanged";
   readonly before?: string;
   readonly after?: string;
+  readonly beforeRedacted?: boolean;
+  readonly afterRedacted?: boolean;
+  readonly beforeTruncated?: boolean;
+  readonly afterTruncated?: boolean;
 }
 
 export interface PublicConsequence {
   readonly kind: ConsequenceKind;
   readonly label: string;
   readonly value: string;
+  readonly status: ConsequenceEvidence["status"];
   readonly requiresSeparateDecision: boolean;
+  readonly redacted?: boolean;
+  readonly truncated?: boolean;
 }
 
 export interface PublicConfirmation {
@@ -181,6 +192,8 @@ export interface PublicConfirmation {
   readonly operationId: string;
   readonly taskId: string;
   readonly revision: number;
+  /** Chinese, public-only title derived from observed evidence. */
+  readonly title: string;
   readonly action: string;
   readonly effect: "commit";
   readonly target: { readonly kind: string; readonly displayName: string };
@@ -247,9 +260,10 @@ export type ReviewOutcome = AllowedReview | ApprovalRequiredReview | NeedsEviden
 export interface ReadbackProof {
   readonly approvalId: string;
   readonly revision: number;
-  readonly playbackId: string;
+  /** A playback id is mandatory for voice, optional for explicit buttons/text. */
+  readonly playbackId?: string;
   readonly completed: boolean;
-  readonly channel: "button" | "voice";
+  readonly channel: "button" | "voice" | "text";
   /** Voice adapter must set this only after its own speaker/echo checks. */
   readonly voiceEligible?: boolean;
 }
