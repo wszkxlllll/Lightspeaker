@@ -8,13 +8,14 @@
     "node": ">=24.0.0"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
-    "self-check": "node scripts/self-check.cjs",
+    "runtime": "node scripts/with-runtime.cjs",
+    "build": "node scripts/with-runtime.cjs node_modules/typescript/bin/tsc -p tsconfig.json",
+    "self-check": "node scripts/with-runtime.cjs scripts/self-check.cjs",
     "boundaries": "node scripts/check-boundaries.cjs",
-    "test:run": "node scripts/test.cjs --run-only",
-    "test": "node scripts/test.cjs",
-    "check": "npm run self-check && npm run build && npm run boundaries && npm run test:run",
-    "start": "node scripts/start.cjs"
+    "test:run": "node scripts/with-runtime.cjs scripts/test.cjs --run-only",
+    "test": "node scripts/with-runtime.cjs scripts/test.cjs",
+    "check": "node scripts/with-runtime.cjs scripts/check.cjs",
+    "start": "node scripts/with-runtime.cjs scripts/start.cjs"
   },
   "devDependencies": {
     "typescript": "5.7.2"
