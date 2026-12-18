@@ -1,0 +1,49 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { InteractionController } from "../../interaction/protocol.js";
+import { PhoneApi } from "../api.js";
+import { UnavailableVoiceProvider, VoiceSessionManager } from "../audio.js";
+import { PairingService } from "../pairing.js";
+
+test("phone API exposes a real pairing flow, guarded commands, and an explicit voice fallback", async () => {
+  let tokenCounter = 0;
+  const pairing = new PairingService({ randomToken: () => `token-${String(++tokenCounter).padStart(2, "0")}-abcdefghijklmnopqrstuvwxyz` });
+  const interaction = new InteractionController("default", { onUserText: () => undefined });
+  const voice = new VoiceSessionManager(new UnavailableVoiceProvider());
+  const api = new PhoneApi({ pairing, voice, interaction, defaultOrigin: "https://localhost:4123" });
+
+  const challenge = await api.handle({ method: "GET", path: "/api/pairing/challenge", local: true, origin: "https://localhost:4123" });
+  const pairingUrl = (challenge.body as { pairingUrl: string }).pairingUrl;
+  const token = new URL(pairingUrl).searchParams.get("pair")!;
+  const request = await api.handle({ method: "POST", path: "/api/pairing/request", body: { token, deviceName: "无障碍手机" } });
+  const requestId = (request.body as { requestId: string }).requestId;
+  const approved = await api.handle({ method: "POST", path: `/api/pairing/requests/${requestId}`, local: true, body: { action: "approve" } });
+  assert.equal(approved.status, 200);
+  const status = await api.handle({ method: "GET", path: `/api/pairing/requests/${requestId}?token=${encodeURIComponent(token)}` });
+  const session = (status.body as { session: { sessionToken: string; csrfToken: string; deviceId: string } }).session;
+  assert.ok(session.sessionToken);
+
+  const bootstrap = await api.handle({ method: "GET", path: "/api/phone/bootstrap", headers: { authorization: `Bearer ${session.sessionToken}` } });
+  assert.equal((bootstrap.body as { pairingRequired: boolean }).pairingRequired, false);
+  const noCsrf = await api.handle({ method: "POST", path: "/api/phone/commands", headers: { authorization: `Bearer ${session.sessionToken}` }, body: { commandId: "c1", kind: "text", text: "查询东馆" } });
+  assert.equal(noCsrf.status, 401);
+  const command = await api.handle({ method: "POST", path: "/api/phone/commands", headers: { authorization: `Bearer ${session.sessionToken}`, "x-csrf-token": session.csrfToken }, body: { commandId: "c1", kind: "text", text: "查询东馆" } });
+  assert.equal(command.status, 200);
+  assert.equal(api.claimTask("default", session.deviceId), true);
+  assert.equal(api.claimTask("default", "another-device"), false);
+  const capabilities = await api.handle({ method: "GET", path: "/api/voice/capabilities", headers: { authorization: `Bearer ${session.sessionToken}` } });
+  assert.equal((capabilities.body as { available: boolean }).available, false);
+  const voiceStart = await api.handle({ method: "POST", path: "/api/voice/sessions", headers: { authorization: `Bearer ${session.sessionToken}`, "x-csrf-token": session.csrfToken }, body: { requestId: "v1" } });
+  assert.equal(voiceStart.status, 503);
+  await voice.close();
+});
+
+test("phone API never accepts a non-HTTPS pairing origin except loopback development", async () => {
+  const pairing = new PairingService();
+  const voice = new VoiceSessionManager(new UnavailableVoiceProvider());
+  const api = new PhoneApi({ pairing, voice });
+  const result = await api.handle({ method: "GET", path: "/api/pairing/challenge", local: true, origin: "http://192.168.1.10:4123" });
+  assert.equal(result.status, 400);
+  assert.equal((result.body as { error: { code: string } }).error.code, "PAIRING_ORIGIN_INSECURE");
+  await voice.close();
+});

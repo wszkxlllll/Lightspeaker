@@ -1,0 +1,745 @@
+import { createHash, randomUUID } from "node:crypto";
+
+/**
+ * Public facts exchanged by the phone and the Host.  This module deliberately
+ * does not import Task, Review, Execution or a browser driver: it only owns
+ * interaction timing, playback/listening binding and the user's control lane.
+ */
+
+export const INTERACTION_PROTOCOL = "lightspeaker.interaction.v1" as const;
+
+export type InteractionStatus =
+  | "idle"
+  | "working"
+  | "waiting_user"
+  | "paused"
+  | "disconnected"
+  | "completed"
+  | "error";
+
+export type ConnectionState = "connected" | "reconnecting" | "offline";
+
+export type PlaybackState = "queued" | "started" | "ended" | "stopped" | "invalidated";
+
+export type DecisionKind = "approve" | "reject" | "revise";
+
+export interface ApprovalField {
+  readonly label: string;
+  readonly value: string;
+  readonly changed?: boolean;
+  readonly required?: boolean;
+}
+
+export interface ApprovalView {
+  readonly approvalId: string;
+  readonly operationId: string;
+  readonly revision: number;
+  readonly title: string;
+  readonly consequence: string;
+  readonly fields: readonly ApprovalField[];
+  readonly speakText: string;
+  readonly expiresAt: number;
+  /** Buttons are an explicit, accessible decision channel. */
+  readonly buttonAvailable: boolean;
+  /** Voice requires a completed playback bound to this approval. */
+  readonly voiceAvailable: boolean;
+}
+
+export interface PlaybackView {
+  readonly playbackId: string;
+  readonly approvalId?: string;
+  readonly revision: number;
+  readonly text: string;
+  readonly state: PlaybackState;
+  readonly queuedAt: number;
+  readonly startedAt?: number;
+  readonly endedAt?: number;
+  readonly interruptedAt?: number;
+}
+
+export interface TranscriptView {
+  readonly utteranceId: string;
+  readonly revision: number;
+  readonly text: string;
+  readonly final: boolean;
+  readonly startedAt: number;
+  readonly endedAt?: number;
+}
+
+export interface ResultView {
+  readonly operationId?: string;
+  readonly outcome: "succeeded" | "partial" | "rejected" | "cancelled" | "unknown";
+  readonly text: string;
+  readonly checkedAt: number;
+}
+
+export interface PublicInteractionSnapshot {
+  readonly protocol: typeof INTERACTION_PROTOCOL;
+  readonly taskId: string;
+  readonly revision: number;
+  readonly controlGeneration: number;
+  readonly status: InteractionStatus;
+  readonly connection: ConnectionState;
+  readonly controlPending: boolean;
+  readonly latestNotice?: string;
+  readonly approval?: ApprovalView;
+  readonly playback?: PlaybackView;
+  readonly transcript?: TranscriptView;
+  readonly result?: ResultView;
+  readonly eventSequence: number;
+}
+
+export type InteractionCommandKind =
+  | "pause"
+  | "urgent_stop"
+  | "resume"
+  | "text"
+  | "speech_onset"
+  | "speech_partial"
+  | "speech_final"
+  | "approve"
+  | "reject"
+  | "revise"
+  | "replay"
+  | "status";
+
+export interface InteractionCommand {
+  readonly protocol?: typeof INTERACTION_PROTOCOL;
+  readonly commandId: string;
+  readonly sessionId: string;
+  readonly taskId: string;
+  readonly kind: InteractionCommandKind;
+  readonly sentAt?: number;
+  readonly revision?: number;
+  readonly controlGeneration?: number;
+  readonly approvalId?: string;
+  readonly playbackId?: string;
+  readonly utteranceId?: string;
+  readonly text?: string;
+}
+
+export type InteractionEventType =
+  | "control.requested"
+  | "control.applied"
+  | "control.uncertain"
+  | "playback.queued"
+  | "playback.started"
+  | "playback.ended"
+  | "playback.interrupted"
+  | "playback.invalidated"
+  | "speech.onset"
+  | "speech.partial"
+  | "speech.final"
+  | "decision.recorded"
+  | "decision.expired"
+  | "revision.changed"
+  | "connection.changed"
+  | "notice"
+  | "result";
+
+export interface InteractionEvent {
+  readonly protocol: typeof INTERACTION_PROTOCOL;
+  readonly eventId: string;
+  readonly sequence: number;
+  readonly taskId: string;
+  readonly revision: number;
+  readonly controlGeneration: number;
+  readonly type: InteractionEventType;
+  readonly at: number;
+  readonly data: Readonly<Record<string, unknown>>;
+}
+
+export type ControlKind = "pause" | "urgent_stop" | "speech_onset" | "resume";
+
+export interface ControlRequest {
+  readonly taskId: string;
+  readonly revision: number;
+  readonly controlGeneration: number;
+  readonly kind: ControlKind;
+  readonly reason: "user" | "speech_onset" | "disconnect";
+}
+
+export interface ControlReceipt {
+  readonly applied: boolean;
+  readonly uncertain?: boolean;
+  readonly message?: string;
+}
+
+export interface InteractionCallbacks {
+  /** Unique sender of real input. This callback is the only Host control edge. */
+  readonly requestControl?: (request: ControlRequest) => Promise<ControlReceipt> | ControlReceipt;
+  /** Review receives a decision; Interaction never dispatches an external action. */
+  readonly onDecision?: (decision: {
+    readonly taskId: string;
+    readonly approvalId: string;
+    readonly operationId: string;
+    readonly revision: number;
+    readonly kind: DecisionKind;
+    readonly source: "button" | "voice" | "text";
+    readonly text?: string;
+  }) => Promise<void> | void;
+  /** Newly accepted user input is handed to Task/Agent by the Host. */
+  readonly onUserText?: (input: {
+    readonly taskId: string;
+    readonly revision: number;
+    readonly controlGeneration: number;
+    readonly text: string;
+    readonly utteranceId?: string;
+    readonly source: "text" | "speech";
+  }) => Promise<void> | void;
+  readonly now?: () => number;
+  readonly id?: () => string;
+}
+
+interface InternalPlayback extends PlaybackView {
+  readonly approvalId?: string;
+}
+
+interface CommandRecord {
+  readonly digest: string;
+  readonly receipt: CommandReceipt;
+}
+
+export interface CommandReceipt {
+  readonly commandId: string;
+  readonly status: "accepted" | "applied" | "rejected" | "outcome_unknown";
+  readonly message: string;
+  readonly duplicate?: boolean;
+  readonly eventSequence: number;
+}
+
+const DECISION_APPROVE = /^(好|好的|同意|批准|确认|确认发送|确认保存|可以|可以发送|发出去|执行|就这样|是的|yes|approve|confirm)[。！!，, ]*$/iu;
+const DECISION_REJECT = /^(不|不用|不要|拒绝|否决|取消|别发|不要发送|不要保存|停止|算了|no|reject|cancel)[。！!，, ]*$/iu;
+const EXPLICIT_REVISION = /(?:改成|改为|换成|换为|修改为|不要这个|改发|改到|改给|换给|其实|不对|等等|等一下|先停|暂停)/u;
+
+/**
+ * Interaction state machine.  Every mutating operation is serialized by the
+ * async command method.  A duplicate command id returns its original receipt;
+ * a command from an old revision/control generation cannot reopen a decision.
+ */
+export class InteractionController {
+  private readonly now: () => number;
+  private readonly id: () => string;
+  private callbacks: InteractionCallbacks;
+  private readonly seenCommands = new Map<string, CommandRecord>();
+  private readonly eventLog: InteractionEvent[] = [];
+  private snapshotValue: PublicInteractionSnapshot;
+  private approvalValue: ApprovalView | undefined;
+  private playbackValue: InternalPlayback | undefined;
+  private transcriptValue: TranscriptView | undefined;
+  private resultValue: ResultView | undefined;
+  private sequence = 0;
+  private revisionValue = 0;
+  private generationValue = 0;
+  private serial: Promise<unknown> = Promise.resolve();
+
+  public constructor(taskId: string, callbacks: InteractionCallbacks = {}) {
+    if (!isSafeId(taskId)) throw new Error("taskId must be a short opaque identifier");
+    this.now = callbacks.now ?? Date.now;
+    this.id = callbacks.id ?? randomUUID;
+    this.callbacks = callbacks;
+    this.snapshotValue = {
+      protocol: INTERACTION_PROTOCOL,
+      taskId,
+      revision: 0,
+      controlGeneration: 0,
+      status: "idle",
+      connection: "connected",
+      controlPending: false,
+      eventSequence: 0,
+    };
+  }
+
+  public get taskId(): string { return this.snapshotValue.taskId; }
+
+  /** Integration may attach HostRuntime callbacks after composition. */
+  public bindCallbacks(callbacks: InteractionCallbacks): void {
+    this.callbacks = { ...this.callbacks, ...callbacks };
+  }
+
+  public snapshot(): PublicInteractionSnapshot {
+    return structuredClone(this.snapshotValue);
+  }
+
+  public events(afterSequence = 0): readonly InteractionEvent[] {
+    return this.eventLog.filter((event) => event.sequence > afterSequence).map((event) => structuredClone(event));
+  }
+
+  public setWorking(notice?: string): void {
+    if (this.snapshotValue.status === "disconnected") return;
+    this.snapshotValue = { ...this.snapshotValue, status: "working", latestNotice: notice };
+    if (notice) this.emit("notice", { text: notice, delivery: "polite" });
+  }
+
+  public setWaiting(notice?: string): void {
+    this.snapshotValue = { ...this.snapshotValue, status: "waiting_user", latestNotice: notice };
+    if (notice) this.emit("notice", { text: notice, delivery: "polite" });
+  }
+
+  /**
+   * Host-facing projection hook. It accepts only public task facts; the phone
+   * cannot use it to grant a permit or dispatch an action.
+   */
+  public syncTaskView(view: {
+    readonly taskId: string;
+    readonly status?: string;
+    readonly revision?: number;
+    readonly controlGeneration?: number;
+    readonly pendingApproval?: {
+      readonly approvalId: string;
+      readonly operationId?: string;
+      readonly summary: string;
+      readonly expiresAt?: number;
+    };
+    readonly lastResult?: unknown;
+  }): void {
+    if (view.taskId !== this.taskId) throw new Error("task view belongs to another interaction task");
+    const nextRevision = Number.isSafeInteger(view.revision) && view.revision! >= 0 ? view.revision! : this.revisionValue;
+    const nextGeneration = Number.isSafeInteger(view.controlGeneration) && view.controlGeneration! >= 0 ? view.controlGeneration! : this.generationValue;
+    if (nextRevision > this.revisionValue || nextGeneration > this.generationValue) {
+      this.revisionValue = Math.max(this.revisionValue, nextRevision);
+      this.generationValue = Math.max(this.generationValue, nextGeneration);
+      this.approvalValue = undefined;
+      this.invalidatePlayback("task_view_changed");
+    }
+    const status = normalizeStatus(view.status, this.snapshotValue.status);
+    this.snapshotValue = { ...this.snapshotValue, revision: this.revisionValue, controlGeneration: this.generationValue, status };
+    if (view.pendingApproval !== undefined && view.pendingApproval.approvalId) {
+      const pending = view.pendingApproval;
+      const accepted = this.presentApproval({
+        approvalId: pending.approvalId,
+        operationId: pending.operationId ?? `operation:${pending.approvalId}`,
+        revision: this.revisionValue,
+        title: "请确认当前操作",
+        consequence: pending.summary,
+        fields: [{ label: "操作", value: pending.summary, required: true }],
+        speakText: pending.summary,
+        expiresAt: pending.expiresAt ?? this.now() + 5 * 60_000,
+        buttonAvailable: true,
+        voiceAvailable: false,
+      });
+      if (accepted && this.playbackValue === undefined) this.queuePlayback(pending.summary, pending.approvalId);
+    }
+    if (view.lastResult !== undefined && typeof view.lastResult === "object" && view.lastResult !== null) {
+      const result = view.lastResult as Record<string, unknown>;
+      const text = typeof result.text === "string" ? result.text : typeof result.message === "string" ? result.message : undefined;
+      if (text) this.setResult({ outcome: result.outcome === "unknown" ? "unknown" : result.outcome === "partial" ? "partial" : "succeeded", text, checkedAt: this.now() });
+    }
+  }
+
+  public setResult(result: ResultView): void {
+    this.resultValue = structuredClone(result);
+    this.snapshotValue = {
+      ...this.snapshotValue,
+      status: result.outcome === "unknown" ? "error" : "completed",
+      result: this.resultValue,
+      latestNotice: result.text,
+    };
+    this.emit("result", result as unknown as Readonly<Record<string, unknown>>);
+  }
+
+  public setConnection(connection: ConnectionState): void {
+    if (this.snapshotValue.connection === connection) return;
+    this.snapshotValue = {
+      ...this.snapshotValue,
+      connection,
+      status: connection === "offline" ? "disconnected" : this.snapshotValue.status,
+      controlPending: connection !== "connected" || this.snapshotValue.controlPending,
+    };
+    if (connection !== "connected") {
+      this.invalidatePlayback("connection");
+      this.approvalValue = undefined;
+      this.snapshotValue = { ...this.snapshotValue, approval: undefined };
+    }
+    this.emit("connection.changed", { connection });
+  }
+
+  /** Host presents a newly reviewed confirmation. It is tied to the current revision. */
+  public presentApproval(approval: ApprovalView): boolean {
+    if (approval.revision !== this.revisionValue || approval.expiresAt <= this.now()) return false;
+    if (!isSafeId(approval.approvalId) || !isSafeId(approval.operationId)) return false;
+    if (this.approvalValue?.approvalId === approval.approvalId && this.approvalValue.revision === approval.revision) return true;
+    this.approvalValue = structuredClone(approval);
+    this.playbackValue = undefined;
+    this.transcriptValue = undefined;
+    this.snapshotValue = {
+      ...this.snapshotValue,
+      status: "waiting_user",
+      approval: this.approvalValue,
+      playback: undefined,
+      transcript: undefined,
+      controlPending: false,
+    };
+    this.emit("notice", { text: approval.speakText, delivery: "polite", approvalId: approval.approvalId });
+    return true;
+  }
+
+  /** Queue playback. An approval is not listenable until this exact playback ends. */
+  public queuePlayback(text: string, approvalId?: string): PlaybackView {
+    const trimmed = text.trim();
+    if (!trimmed) throw new Error("playback text cannot be empty");
+    if (approvalId !== undefined && this.approvalValue?.approvalId !== approvalId) {
+      throw new Error("playback approval is not current");
+    }
+    const playback: InternalPlayback = {
+      playbackId: this.id(),
+      approvalId,
+      revision: this.revisionValue,
+      text: trimmed,
+      state: "queued",
+      queuedAt: this.now(),
+    };
+    this.playbackValue = playback;
+    this.snapshotValue = { ...this.snapshotValue, playback: playback, controlPending: false };
+    if (this.approvalValue !== undefined && approvalId === this.approvalValue.approvalId) {
+      this.approvalValue = { ...this.approvalValue, voiceAvailable: false };
+      this.snapshotValue = { ...this.snapshotValue, approval: this.approvalValue };
+    }
+    this.emit("playback.queued", { playbackId: playback.playbackId, approvalId, text: trimmed });
+    return structuredClone(playback);
+  }
+
+  /** Called by the actual audio output adapter when playback really starts. */
+  public markPlaybackStarted(playbackId: string): boolean {
+    const playback = this.playbackValue;
+    if (playback === undefined || playback.playbackId !== playbackId || playback.state !== "queued") return false;
+    const updated: InternalPlayback = { ...playback, state: "started", startedAt: this.now() };
+    this.playbackValue = updated;
+    this.snapshotValue = { ...this.snapshotValue, playback: updated };
+    this.emit("playback.started", { playbackId });
+    return true;
+  }
+
+  /** A browser speechSynthesis end callback is only an audio fact, never approval. */
+  public markPlaybackEnded(playbackId: string): boolean {
+    const playback = this.playbackValue;
+    if (playback === undefined || playback.playbackId !== playbackId || playback.state !== "started") return false;
+    const updated: InternalPlayback = { ...playback, state: "ended", endedAt: this.now() };
+    this.playbackValue = updated;
+    this.snapshotValue = { ...this.snapshotValue, playback: updated };
+    if (this.approvalValue !== undefined && playback.approvalId === this.approvalValue.approvalId) {
+      this.approvalValue = { ...this.approvalValue, voiceAvailable: true };
+      this.snapshotValue = { ...this.snapshotValue, approval: this.approvalValue };
+    }
+    this.emit("playback.ended", { playbackId });
+    return true;
+  }
+
+  /** Local stop is immediate; the Host control receipt is reported separately. */
+  public markPlaybackInterrupted(playbackId: string): boolean {
+    const playback = this.playbackValue;
+    if (playback === undefined || playback.playbackId !== playbackId || playback.state === "ended" || playback.state === "invalidated") return false;
+    const updated: InternalPlayback = { ...playback, state: "stopped", interruptedAt: this.now() };
+    this.playbackValue = updated;
+    this.snapshotValue = { ...this.snapshotValue, playback: updated };
+    if (this.approvalValue !== undefined && playback.approvalId === this.approvalValue.approvalId) {
+      this.approvalValue = { ...this.approvalValue, voiceAvailable: false };
+      this.snapshotValue = { ...this.snapshotValue, approval: this.approvalValue };
+    }
+    this.emit("playback.interrupted", { playbackId });
+    return true;
+  }
+
+  public async handle(command: InteractionCommand): Promise<CommandReceipt> {
+    const record = this.seenCommands.get(command.commandId);
+    const digest = digestCommand(command);
+    if (record !== undefined) {
+      if (record.digest !== digest) return this.rejected(command.commandId, "同一个命令编号对应了不同内容。", "command_conflict");
+      return { ...record.receipt, duplicate: true };
+    }
+    const taskId = command.taskId;
+    if (taskId !== this.taskId) return this.remember(command, this.rejected(command.commandId, "命令不属于当前任务。", "task_mismatch"), digest);
+    const operation = this.serial.then(() => this.apply(command));
+    this.serial = operation.then(() => undefined, () => undefined);
+    const receipt = await operation;
+    return this.remember(command, receipt, digest);
+  }
+
+  private async apply(command: InteractionCommand): Promise<CommandReceipt> {
+    if (!isSafeId(command.commandId) || !isSafeId(command.sessionId)) return this.rejected(command.commandId, "命令编号无效。", "invalid_command");
+    if (command.protocol !== undefined && command.protocol !== INTERACTION_PROTOCOL) return this.rejected(command.commandId, "手机和 Host 的交互协议版本不一致。", "protocol_mismatch");
+    if (command.kind === "status") return this.accepted(command.commandId, "已返回当前任务状态。");
+    if (command.kind === "pause" || command.kind === "urgent_stop" || command.kind === "speech_onset") {
+      return this.applyControl(command);
+    }
+    if (command.kind === "resume") return this.applyResume(command);
+    if (command.kind === "replay") return this.applyReplay(command);
+    if (command.kind === "approve" || command.kind === "reject") return this.applyDecision(command.kind, command, command.kind === "approve" ? "button" : "button");
+    if (command.kind === "speech_final") return this.applySpeechFinal(command);
+    if (command.kind === "speech_partial") return this.applySpeechPartial(command);
+    if (command.kind === "text" || command.kind === "revise") return this.applyText(command);
+    return this.rejected(command.commandId, "不支持的交互命令。", "unsupported_command");
+  }
+
+  private async applyControl(command: InteractionCommand): Promise<CommandReceipt> {
+    const kind = command.kind as ControlKind;
+    // After a confirmation has finished playing, the microphone is the
+    // decision channel. Do not send a second pause that would invalidate the
+    // very approval the user is answering; bind the onset to a new utterance
+    // and let speech_final perform the explicit decision check.
+    if (command.kind === "speech_onset"
+      && this.snapshotValue.status === "waiting_user"
+      && this.approvalValue !== undefined
+      && this.approvalValue.approvalId === command.approvalId
+      && this.playbackValue?.playbackId === command.playbackId
+      && this.playbackValue !== undefined
+      && this.playbackValue.state === "ended") {
+      if (command.utteranceId !== undefined && isSafeId(command.utteranceId)) {
+        this.transcriptValue = { utteranceId: command.utteranceId, revision: this.revisionValue, text: "", final: false, startedAt: this.now() };
+        this.snapshotValue = { ...this.snapshotValue, transcript: this.transcriptValue };
+      }
+      this.emit("speech.onset", { utteranceId: command.utteranceId, playbackId: command.playbackId });
+      return this.accepted(command.commandId, "已开始听取当前确认单的回答。", false);
+    }
+    this.generationValue += 1;
+    this.invalidatePlayback("control");
+    this.snapshotValue = {
+      ...this.snapshotValue,
+      controlGeneration: this.generationValue,
+      status: "paused",
+      controlPending: true,
+      approval: undefined,
+      playback: this.playbackValue ? this.snapshotValue.playback : undefined,
+    };
+    this.approvalValue = undefined;
+    this.emit("control.requested", { kind, reason: command.kind === "speech_onset" ? "speech_onset" : "user" });
+    const receipt = await this.callbacks.requestControl?.({
+      taskId: this.taskId,
+      revision: this.revisionValue,
+      controlGeneration: this.generationValue,
+      kind,
+      reason: command.kind === "speech_onset" ? "speech_onset" : "user",
+    });
+    if (receipt?.applied) {
+      this.snapshotValue = { ...this.snapshotValue, controlPending: false };
+      this.emit("control.applied", { kind, message: receipt.message });
+      return this.accepted(command.commandId, receipt.message ?? "已暂停后续操作。");
+    }
+    this.snapshotValue = { ...this.snapshotValue, controlPending: true, connection: "reconnecting" };
+    this.emit("control.uncertain", { kind, message: receipt?.message ?? "暂停尚未确认。" });
+    return {
+      commandId: command.commandId,
+      status: "outcome_unknown",
+      message: receipt?.message ?? "暂停尚未确认，连接恢复前不会提交受保护操作。",
+      eventSequence: this.sequence,
+    };
+  }
+
+  private async applyResume(command: InteractionCommand): Promise<CommandReceipt> {
+    if (this.snapshotValue.connection !== "connected") return this.rejected(command.commandId, "连接尚未恢复，不能继续。", "connection_unavailable");
+    this.generationValue += 1;
+    this.snapshotValue = { ...this.snapshotValue, controlGeneration: this.generationValue, status: "working", controlPending: true };
+    this.emit("control.requested", { kind: "resume", reason: "user" });
+    const receipt = await this.callbacks.requestControl?.({ taskId: this.taskId, revision: this.revisionValue, controlGeneration: this.generationValue, kind: "resume", reason: "user" });
+    if (!receipt?.applied) {
+      this.snapshotValue = { ...this.snapshotValue, status: "paused", controlPending: true };
+      this.emit("control.uncertain", { kind: "resume", message: receipt?.message ?? "继续尚未确认。" });
+      return { commandId: command.commandId, status: "outcome_unknown", message: receipt?.message ?? "继续尚未确认。", eventSequence: this.sequence };
+    }
+    this.snapshotValue = { ...this.snapshotValue, controlPending: false };
+    this.emit("control.applied", { kind: "resume" });
+    return this.accepted(command.commandId, "已恢复接收新的任务进度。");
+  }
+
+  private applyReplay(command: InteractionCommand): CommandReceipt {
+    const approval = this.approvalValue;
+    if (approval === undefined || approval.approvalId !== command.approvalId || approval.revision !== this.revisionValue) return this.rejected(command.commandId, "这张确认单已失效，请等待新的内容。", "approval_stale");
+    if (!this.commandMatchesCurrent(command)) return this.rejected(command.commandId, "手机上的旧确认已失效，请刷新当前内容。", "approval_stale");
+    if (approval.expiresAt <= this.now()) return this.expireApproval(command.commandId);
+    this.playbackValue = undefined;
+    this.snapshotValue = { ...this.snapshotValue, playback: undefined, approval: { ...approval, voiceAvailable: false } };
+    const playback = this.queuePlayback(approval.speakText, approval.approvalId);
+    return this.accepted(command.commandId, `已重新朗读，播放编号 ${playback.playbackId}。`);
+  }
+
+  private applySpeechPartial(command: InteractionCommand): CommandReceipt {
+    const text = command.text?.trim() ?? "";
+    if (!text || !isSafeId(command.utteranceId ?? "")) return this.rejected(command.commandId, "没有可用的临时转写。", "invalid_transcript");
+    if (command.revision !== undefined && command.revision !== this.revisionValue) return this.rejected(command.commandId, "旧发言的转写已失效。", "utterance_stale");
+    const utteranceId = command.utteranceId!;
+    const existing = this.transcriptValue;
+    if (existing !== undefined && existing.utteranceId !== utteranceId) return this.rejected(command.commandId, "旧发言的转写已失效。", "utterance_stale");
+    this.transcriptValue = { utteranceId, revision: this.revisionValue, text, final: false, startedAt: existing?.startedAt ?? this.now() };
+    this.snapshotValue = { ...this.snapshotValue, transcript: this.transcriptValue };
+    this.emit("speech.partial", { utteranceId, text });
+    return this.accepted(command.commandId, "已收到临时转写。", false);
+  }
+
+  private async applySpeechFinal(command: InteractionCommand): Promise<CommandReceipt> {
+    const text = command.text?.trim() ?? "";
+    if (!text || !isSafeId(command.utteranceId ?? "")) return this.rejected(command.commandId, "没有可用的完整转写。", "invalid_transcript");
+    const existing = this.transcriptValue;
+    if (existing !== undefined && existing.utteranceId !== command.utteranceId) return this.rejected(command.commandId, "旧发言的转写已失效。", "utterance_stale");
+    const transcript: TranscriptView = { utteranceId: command.utteranceId!, revision: this.revisionValue, text, final: true, startedAt: existing?.startedAt ?? this.now(), endedAt: this.now() };
+    this.transcriptValue = transcript;
+    this.snapshotValue = { ...this.snapshotValue, transcript };
+    this.emit("speech.final", { utteranceId: transcript.utteranceId, text });
+    const approval = this.approvalValue;
+    const playback = this.playbackValue;
+    if (approval !== undefined && approval.expiresAt <= this.now()) return this.expireApproval(command.commandId);
+    const afterPlayback = playback?.state === "ended" && playback.approvalId === approval?.approvalId && playback.revision === this.revisionValue && (playback.endedAt ?? 0) <= transcript.startedAt;
+    if (approval !== undefined && afterPlayback && approval.voiceAvailable) {
+      const decision = classifyDecision(text);
+      if (decision === "approve" || decision === "reject") return this.applyDecision(decision, command, "voice", text);
+      if (decision === "revise") return this.applyRevision(command, text);
+      return this.rejected(command.commandId, "没有听到明确的批准或拒绝；当前确认单仍在等待。", "decision_ambiguous");
+    }
+    if (approval !== undefined && (classifyDecision(text) === "approve" || classifyDecision(text) === "reject")) {
+      return this.rejected(command.commandId, "请先完整听完当前确认内容，再说批准或拒绝。", "playback_incomplete");
+    }
+    return this.applyRevision(command, text, "speech");
+  }
+
+  private async applyText(command: InteractionCommand): Promise<CommandReceipt> {
+    const text = command.text?.trim() ?? "";
+    if (!text) return this.rejected(command.commandId, "请输入要委托或修改的内容。", "empty_text");
+    const approval = this.approvalValue;
+    if (approval !== undefined && approval.expiresAt <= this.now()) this.expireApproval(command.commandId);
+    const currentApproval = this.approvalValue;
+    if (currentApproval !== undefined) {
+      const decision = classifyDecision(text);
+      if (decision === "approve" || decision === "reject") return this.applyDecision(decision, command, "text", text);
+      return this.applyRevision(command, text);
+    }
+    return this.applyRevision(command, text);
+  }
+
+  private async applyRevision(command: InteractionCommand, text: string, source: "text" | "speech" = "text"): Promise<CommandReceipt> {
+    if (!this.callbacks.onUserText) return this.unknown(command.commandId, "Host 尚未接入任务输入入口，最新要求没有提交。" );
+    const nextRevision = this.revisionValue + 1;
+    const nextGeneration = this.generationValue + 1;
+    try {
+      await this.callbacks.onUserText({ taskId: this.taskId, revision: nextRevision, controlGeneration: nextGeneration, text, utteranceId: command.utteranceId, source });
+    } catch {
+      return this.unknown(command.commandId, "电脑没有确认这次最新要求，当前任务保持暂停。" );
+    }
+    this.revisionValue = nextRevision;
+    this.generationValue = nextGeneration;
+    this.approvalValue = undefined;
+    this.invalidatePlayback("revision");
+    this.snapshotValue = {
+      ...this.snapshotValue,
+      revision: this.revisionValue,
+      controlGeneration: this.generationValue,
+      status: "working",
+      approval: undefined,
+      playback: undefined,
+      transcript: this.transcriptValue,
+      controlPending: false,
+    };
+    this.emit("revision.changed", { text, source });
+    return this.accepted(command.commandId, "已采用最新要求，旧确认内容已失效。");
+  }
+
+  private async applyDecision(kind: "approve" | "reject", command: InteractionCommand, source: "button" | "voice" | "text", text?: string): Promise<CommandReceipt> {
+    const approval = this.approvalValue;
+    if (approval === undefined || approval.approvalId !== command.approvalId || approval.revision !== this.revisionValue) return this.rejected(command.commandId, "这张确认单已失效，请等待新的内容。", "approval_stale");
+    if (!this.commandMatchesCurrent(command)) return this.rejected(command.commandId, "手机上的旧确认已失效，请刷新当前内容。", "approval_stale");
+    if (approval.expiresAt <= this.now()) return this.expireApproval(command.commandId);
+    if (source === "voice" && (!approval.voiceAvailable || !this.isEligibleVoiceDecision(command))) return this.rejected(command.commandId, "语音决定没有绑定到完整听取的当前确认单。", "voice_not_eligible");
+    if (!this.callbacks.onDecision) return this.unknown(command.commandId, "Host 尚未接入审批入口，本次决定没有记录。" );
+    try {
+      await this.callbacks.onDecision({ taskId: this.taskId, approvalId: approval.approvalId, operationId: approval.operationId, revision: this.revisionValue, kind, source, text });
+    } catch {
+      return this.unknown(command.commandId, "电脑没有确认这次决定，本次操作保持等待。" );
+    }
+    this.approvalValue = undefined;
+    this.snapshotValue = { ...this.snapshotValue, approval: undefined, status: kind === "reject" ? "paused" : "working", controlPending: kind === "reject" ? false : true };
+    this.emit("decision.recorded", { approvalId: approval.approvalId, operationId: approval.operationId, kind, source });
+    if (kind === "approve") this.snapshotValue = { ...this.snapshotValue, controlPending: false };
+    return this.accepted(command.commandId, kind === "approve" ? "已记录本次确认，正在做派发前复查。" : "已拒绝本次操作，未向执行器派发。" );
+  }
+
+  private isEligibleVoiceDecision(command: InteractionCommand): boolean {
+    const transcript = this.transcriptValue;
+    const playback = this.playbackValue;
+    return transcript?.final === true && transcript.utteranceId === command.utteranceId && playback?.state === "ended"
+      && playback.approvalId === command.approvalId && playback.revision === this.revisionValue
+      && (playback.endedAt ?? Number.POSITIVE_INFINITY) <= transcript.startedAt;
+  }
+
+  private commandMatchesCurrent(command: InteractionCommand): boolean {
+    return (command.revision === undefined || command.revision === this.revisionValue)
+      && (command.controlGeneration === undefined || command.controlGeneration === this.generationValue);
+  }
+
+  private expireApproval(commandId: string): CommandReceipt {
+    const approvalId = this.approvalValue?.approvalId;
+    this.approvalValue = undefined;
+    this.invalidatePlayback("expired");
+    this.snapshotValue = { ...this.snapshotValue, approval: undefined, playback: undefined, status: "paused" };
+    this.emit("decision.expired", { approvalId });
+    return this.rejected(commandId, "确认单已过期，请重新取证和朗读。", "approval_expired");
+  }
+
+  private invalidatePlayback(reason: string): void {
+    const playback = this.playbackValue;
+    if (playback === undefined || playback.state === "ended" || playback.state === "invalidated") return;
+    this.playbackValue = { ...playback, state: "invalidated", interruptedAt: this.now() };
+    this.snapshotValue = { ...this.snapshotValue, playback: this.playbackValue };
+    this.emit("playback.invalidated", { playbackId: playback.playbackId, reason });
+  }
+
+  private emit(type: InteractionEventType, data: Readonly<Record<string, unknown>>): InteractionEvent {
+    const event: InteractionEvent = {
+      protocol: INTERACTION_PROTOCOL,
+      eventId: this.id(),
+      sequence: ++this.sequence,
+      taskId: this.taskId,
+      revision: this.revisionValue,
+      controlGeneration: this.generationValue,
+      type,
+      at: this.now(),
+      data,
+    };
+    this.eventLog.push(event);
+    if (this.eventLog.length > 512) this.eventLog.shift();
+    this.snapshotValue = { ...this.snapshotValue, eventSequence: event.sequence };
+    return event;
+  }
+
+  private accepted(commandId: string, message: string, applied = true): CommandReceipt {
+    return { commandId, status: applied ? "applied" : "accepted", message, eventSequence: this.sequence };
+  }
+
+  private rejected(commandId: string, message: string, _code?: string): CommandReceipt {
+    return { commandId, status: "rejected", message, eventSequence: this.sequence };
+  }
+
+  private unknown(commandId: string, message: string): CommandReceipt {
+    return { commandId, status: "outcome_unknown", message, eventSequence: this.sequence };
+  }
+
+  private remember(command: InteractionCommand, receipt: CommandReceipt, digest: string): CommandReceipt {
+    this.seenCommands.set(command.commandId, { digest, receipt });
+    if (this.seenCommands.size > 1024) this.seenCommands.delete(this.seenCommands.keys().next().value!);
+    return receipt;
+  }
+}
+
+export function classifyDecision(text: string): "approve" | "reject" | "revise" | "ambiguous" {
+  const normalized = text.trim().replace(/[\u3000]/gu, " ");
+  if (DECISION_APPROVE.test(normalized)) return "approve";
+  if (DECISION_REJECT.test(normalized)) return "reject";
+  if (EXPLICIT_REVISION.test(normalized)) return "revise";
+  return "ambiguous";
+}
+
+function digestCommand(command: InteractionCommand): string {
+  const content = JSON.stringify(command, Object.keys(command).sort());
+  return createHash("sha256").update(content).digest("hex");
+}
+
+function isSafeId(value: string): boolean {
+  return /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u.test(value);
+}
+
+function normalizeStatus(value: string | undefined, fallback: InteractionStatus): InteractionStatus {
+  if (value === "active" || value === "running") return "working";
+  if (value === "waiting_approval" || value === "waiting_user") return "waiting_user";
+  if (value === "paused") return "paused";
+  if (value === "completed") return "completed";
+  if (value === "failed" || value === "error") return "error";
+  if (value === "cancelled") return "paused";
+  return fallback;
+}

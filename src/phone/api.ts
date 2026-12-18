@@ -1,0 +1,344 @@
+import { randomUUID } from "node:crypto";
+import { InteractionController, INTERACTION_PROTOCOL, type InteractionCommand } from "../interaction/protocol.js";
+import { PairingError, PairingService, type PairingSession } from "./pairing.js";
+import { VoiceAdapterError, VoiceSessionManager } from "./audio.js";
+
+export interface PhoneApiRequest {
+  readonly method: string;
+  readonly path: string;
+  readonly headers?: Readonly<Record<string, string | undefined>>;
+  readonly body?: unknown;
+  /** Integration marks the local Host management page; it is not inferred from headers. */
+  readonly local?: boolean;
+  readonly origin?: string;
+}
+
+export interface PhoneApiResponse {
+  readonly status: number;
+  readonly headers: Readonly<Record<string, string>>;
+  readonly body: unknown;
+}
+
+export interface PhoneApiOptions {
+  readonly pairing: PairingService;
+  readonly voice: VoiceSessionManager;
+  readonly interaction?: InteractionController;
+  readonly getInteraction?: (session: PairingSession, taskId: string) => InteractionController | undefined;
+  readonly getPublicBootstrap?: (session?: PairingSession) => Readonly<Record<string, unknown>>;
+  readonly createTask?: (session: PairingSession) => Promise<{ readonly taskId: string; readonly snapshot?: unknown }> | { readonly taskId: string; readonly snapshot?: unknown };
+  readonly createTaskFromText?: (session: PairingSession, text: string) => Promise<{ readonly taskId: string }> | { readonly taskId: string };
+  readonly defaultOrigin?: string;
+}
+
+/**
+ * Framework-neutral route adapter. Integration owns the HTTP listener, HTTPS
+ * certificate policy and local Host page; this adapter owns auth, route shape,
+ * idempotent command forwarding and public redaction.
+ */
+export class PhoneApi {
+  private readonly pairing: PairingService;
+  private readonly voice: VoiceSessionManager;
+  private readonly interaction?: InteractionController;
+  private readonly getInteraction?: PhoneApiOptions["getInteraction"];
+  private readonly getPublicBootstrap?: PhoneApiOptions["getPublicBootstrap"];
+  private readonly createTask?: PhoneApiOptions["createTask"];
+  private readonly createTaskFromText?: PhoneApiOptions["createTaskFromText"];
+  private readonly defaultOrigin: string;
+  private readonly taskOwners = new Map<string, string>();
+
+  public constructor(options: PhoneApiOptions) {
+    this.pairing = options.pairing;
+    this.voice = options.voice;
+    this.interaction = options.interaction;
+    this.getInteraction = options.getInteraction;
+    this.getPublicBootstrap = options.getPublicBootstrap;
+    this.createTask = options.createTask;
+    this.createTaskFromText = options.createTaskFromText;
+    this.defaultOrigin = options.defaultOrigin ?? "https://localhost";
+  }
+
+  /** Host assigns a task to the paired device that requested it. */
+  public claimTask(taskId: string, deviceId: string): boolean {
+    const owner = this.taskOwners.get(taskId);
+    if (owner !== undefined && owner !== deviceId) return false;
+    this.taskOwners.set(taskId, deviceId);
+    return true;
+  }
+
+  public releaseTask(taskId: string): void { this.taskOwners.delete(taskId); }
+
+  public async handle(request: PhoneApiRequest): Promise<PhoneApiResponse> {
+    const method = request.method.toUpperCase();
+    if (method === "OPTIONS") return response(204, undefined);
+    const url = parseUrl(request.path);
+    const path = url.pathname.replace(/\/{2,}/gu, "/").replace(/\/$/u, "") || "/";
+    try {
+      if (path === "/api/phone/bootstrap" && method === "GET") return this.bootstrap(request);
+      if (path === "/api/pairing/challenge" && method === "GET") return this.challenge(request);
+      if (path === "/api/pairing/request" && method === "POST") return this.pairingRequest(request);
+      const pairingRequestMatch = /^\/api\/pairing\/requests\/([^/]+)$/u.exec(path);
+      if (pairingRequestMatch && method === "GET") return this.pairingStatus(pairingRequestMatch[1]!, url);
+      if (pairingRequestMatch && method === "POST" && this.bodyKind(request) === "approve") return this.pairingApprove(request, pairingRequestMatch[1]!);
+      if (pairingRequestMatch && method === "POST" && this.bodyKind(request) === "reject") return this.pairingReject(request, pairingRequestMatch[1]!);
+      if (path === "/api/pairing/sessions" && method === "GET") return this.pairingSessions(request);
+      if (path === "/api/phone/state" && method === "GET") return this.state(request, url);
+      if (path === "/api/phone/events" && method === "GET") return this.events(request, url);
+      if (path === "/api/phone/commands" && method === "POST") return await this.command(request);
+      if (path === "/api/phone/playback" && method === "POST") return this.playback(request);
+      if (path === "/api/phone/tasks/new" && method === "POST") return await this.newTask(request);
+      if (path === "/api/phone/disconnect" && method === "POST") return this.disconnect(request);
+      if (path === "/api/voice/capabilities" && method === "GET") return response(200, this.voice.capabilities());
+      const voiceMatch = /^\/api\/voice\/sessions(?:\/([^/]+)(?:\/(chunks|finish|cancel|events))?)?$/u.exec(path);
+      if (voiceMatch) return await this.voiceRoute(request, url, voiceMatch[1], voiceMatch[2]);
+      return errorResponse(404, "ROUTE_NOT_FOUND", "这个手机端功能不存在。");
+    } catch (error) {
+      return toErrorResponse(error);
+    }
+  }
+
+  private bootstrap(request: PhoneApiRequest): PhoneApiResponse {
+    const session = this.authorizeOptional(request);
+    return response(200, {
+      protocol: INTERACTION_PROTOCOL,
+      pairingRequired: session === undefined,
+      connected: session !== undefined,
+      capabilities: { text: true, voice: this.voice.capabilities().available, playback: true, buttons: true },
+      voice: this.voice.capabilities(),
+      ...(session ? { session: publicPhoneSession(session) } : {}),
+      ...(this.getPublicBootstrap?.(session) ?? {}),
+    });
+  }
+
+  private challenge(request: PhoneApiRequest): PhoneApiResponse {
+    this.requireLocal(request);
+    const origin = request.origin ?? header(request, "origin") ?? this.defaultOrigin;
+    try {
+      return response(200, this.pairing.createChallenge(origin));
+    } catch {
+      return errorResponse(400, "PAIRING_ORIGIN_INSECURE", "手机配对需要 HTTPS 安全入口；不会自动安装证书或暴露公网。");
+    }
+  }
+
+  private pairingRequest(request: PhoneApiRequest): PhoneApiResponse {
+    const body = asRecord(request.body);
+    const token = stringValue(body.token);
+    if (!token) return errorResponse(400, "PAIRING_TOKEN_INVALID", "请输入电脑生成的配对链接。");
+    const pairing = this.pairing.requestPairing(token, stringValue(body.deviceName) ?? "手机");
+    return response(202, pairing);
+  }
+
+  private pairingStatus(requestId: string, url: URL): PhoneApiResponse {
+    const token = url.searchParams.get("token");
+    const status = this.pairing.requestStatus(requestId);
+    if (status.status === "approved" && token) {
+      const session = this.pairing.claimApprovedSession(requestId, token);
+      return response(200, { ...status, session: publicPhoneSession(session) });
+    }
+    return response(200, status);
+  }
+
+  private pairingApprove(request: PhoneApiRequest, requestId: string): PhoneApiResponse {
+    this.requireLocal(request);
+    return response(200, this.pairing.approve(requestId));
+  }
+
+  private pairingReject(request: PhoneApiRequest, requestId: string): PhoneApiResponse {
+    this.requireLocal(request);
+    return response(200, this.pairing.reject(requestId));
+  }
+
+  private pairingSessions(request: PhoneApiRequest): PhoneApiResponse {
+    this.requireLocal(request);
+    return response(200, { devices: this.pairing.sessionsList(), pending: this.pairing.pendingRequests() });
+  }
+
+  private state(request: PhoneApiRequest, url: URL): PhoneApiResponse {
+    const session = this.authorize(request);
+    const taskId = url.searchParams.get("taskId") ?? "default";
+    const owner = this.taskOwners.get(taskId);
+    if (owner !== undefined && owner !== session.deviceId) return errorResponse(403, "TASK_NOT_OWNED", "这项任务属于另一台已配对设备。");
+    const controller = this.controllerFor(session, taskId);
+    if (!controller) return errorResponse(404, "TASK_NOT_FOUND", "当前没有可显示的任务。");
+    const after = integerQuery(url.searchParams.get("after"), 0);
+    return response(200, { snapshot: controller.snapshot(), events: controller.events(after) });
+  }
+
+  private events(request: PhoneApiRequest, url: URL): PhoneApiResponse {
+    return this.state(request, url);
+  }
+
+  private async command(request: PhoneApiRequest): Promise<PhoneApiResponse> {
+    const session = this.authorize(request);
+    this.requireCsrf(request, session);
+    const body = asRecord(request.body);
+    const taskId = stringValue(body.taskId) ?? "default";
+    const owner = this.taskOwners.get(taskId);
+    if (owner !== undefined && owner !== session.deviceId) return errorResponse(403, "TASK_NOT_OWNED", "这项任务属于另一台已配对设备。");
+    let controller = this.controllerFor(session, taskId);
+    if (!controller && this.createTaskFromText && stringValue(body.kind) === "text" && stringValue(body.text)) {
+      const created = await this.createTaskFromText(session, stringValue(body.text)!);
+      if (created.taskId) {
+        this.taskOwners.set(created.taskId, session.deviceId);
+        controller = this.controllerFor(session, created.taskId);
+        if (controller) body.taskId = created.taskId;
+      }
+    }
+    if (!controller) return errorResponse(404, "TASK_NOT_FOUND", "当前没有可控制的任务。");
+    const activeTaskId = controller.taskId;
+    this.taskOwners.set(activeTaskId, session.deviceId);
+    const command = { ...body, sessionId: session.sessionId, taskId: activeTaskId, protocol: body.protocol ?? INTERACTION_PROTOCOL } as unknown as InteractionCommand;
+    const receipt = await controller.handle(command);
+    return response(receipt.status === "rejected" ? 409 : receipt.status === "outcome_unknown" ? 503 : 200, { receipt, snapshot: controller.snapshot() });
+  }
+
+  private disconnect(request: PhoneApiRequest): PhoneApiResponse {
+    const session = this.authorize(request);
+    this.requireCsrf(request, session);
+    this.pairing.revoke(session.sessionId);
+    return response(200, { disconnected: true });
+  }
+
+  private playback(request: PhoneApiRequest): PhoneApiResponse {
+    const session = this.authorize(request);
+    this.requireCsrf(request, session);
+    const body = asRecord(request.body);
+    const taskId = stringValue(body.taskId) ?? "default";
+    const owner = this.taskOwners.get(taskId);
+    if (owner !== undefined && owner !== session.deviceId) return errorResponse(403, "TASK_NOT_OWNED", "这项任务属于另一台已配对设备。");
+    const controller = this.controllerFor(session, taskId);
+    if (!controller) return errorResponse(404, "TASK_NOT_FOUND", "当前没有可更新播报的任务。");
+    const playbackId = stringValue(body.playbackId);
+    const action = stringValue(body.action);
+    if (!playbackId || (action !== "started" && action !== "ended" && action !== "interrupted")) return errorResponse(400, "INVALID_PLAYBACK", "播报回执缺少有效编号。");
+    const applied = action === "started" ? controller.markPlaybackStarted(playbackId) : action === "ended" ? controller.markPlaybackEnded(playbackId) : controller.markPlaybackInterrupted(playbackId);
+    return response(applied ? 200 : 409, { applied, snapshot: controller.snapshot() });
+  }
+
+  private async newTask(request: PhoneApiRequest): Promise<PhoneApiResponse> {
+    const session = this.authorize(request);
+    this.requireCsrf(request, session);
+    if (!this.createTask) return errorResponse(503, "TASK_CREATE_UNAVAILABLE", "电脑端尚未提供新任务入口，请先在 Host 端开始下一项任务。");
+    return response(201, await this.createTask(session));
+  }
+
+  private async voiceRoute(request: PhoneApiRequest, url: URL, sessionId?: string, action?: string): Promise<PhoneApiResponse> {
+    const session = this.authorize(request);
+    this.requireCsrf(request, session, request.method.toUpperCase() !== "GET");
+    if (sessionId === undefined && request.method.toUpperCase() === "POST") {
+      const body = asRecord(request.body);
+      const started = await this.voice.start(session.deviceId, stringValue(body.requestId) ?? cryptoRandomId());
+      return response(201, started);
+    }
+    if (!sessionId) return errorResponse(400, "VOICE_SESSION_NOT_FOUND", "缺少语音会话编号。");
+    const after = integerValue(asRecord(request.body).afterEventSequence ?? url.searchParams.get("after"), 0);
+    if (action === "chunks" && request.method.toUpperCase() === "POST") {
+      const body = asRecord(request.body);
+      const sequence = integerValue(body.sequence, -1);
+      const bytes = decodeAudio(body.dataBase64);
+      const update = await this.voice.append(session.deviceId, sessionId, { sequence, data: bytes }, after);
+      return response(200, update);
+    }
+    if (action === "finish" && request.method.toUpperCase() === "POST") return response(200, await this.voice.finish(session.deviceId, sessionId, after));
+    if (action === "cancel" && request.method.toUpperCase() === "POST") return response(200, await this.voice.cancel(session.deviceId, sessionId, after));
+    if (action === "events" && request.method.toUpperCase() === "GET") return response(200, await this.voiceEvents(session.deviceId, sessionId, after));
+    return errorResponse(404, "ROUTE_NOT_FOUND", "这个语音操作不存在。");
+  }
+
+  private async voiceEvents(deviceId: string, sessionId: string, after: number) {
+    return this.voice.snapshot(deviceId, sessionId, after);
+  }
+
+  private controllerFor(session: PairingSession, taskId: string): InteractionController | undefined {
+    return this.getInteraction?.(session, taskId) ?? this.interaction;
+  }
+
+  private authorize(request: PhoneApiRequest): PairingSession {
+    const token = bearer(request);
+    if (!token) throw new PairingError("SESSION_INVALID");
+    return this.pairing.authorize(token);
+  }
+
+  private authorizeOptional(request: PhoneApiRequest): PairingSession | undefined {
+    const token = bearer(request);
+    if (!token) return undefined;
+    try { return this.pairing.authorize(token); } catch { return undefined; }
+  }
+
+  private requireCsrf(request: PhoneApiRequest, session: PairingSession, required = true): void {
+    if (!required) return;
+    const csrf = header(request, "x-csrf-token");
+    if (!csrf || csrf !== session.csrfToken) throw new PairingError("SESSION_INVALID");
+  }
+
+  private requireLocal(request: PhoneApiRequest): void {
+    if (request.local !== true) throw new PairingError("SESSION_INVALID");
+  }
+
+  private bodyKind(request: PhoneApiRequest): string | undefined {
+    return stringValue(asRecord(request.body).action);
+  }
+}
+
+function response(status: number, body: unknown): PhoneApiResponse {
+  return { status, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" }, body };
+}
+
+function errorResponse(status: number, code: string, message: string): PhoneApiResponse {
+  return response(status, { error: { code, message } });
+}
+
+function toErrorResponse(error: unknown): PhoneApiResponse {
+  if (error instanceof PairingError) {
+    const status = error.code === "SESSION_INVALID" ? 401 : error.code === "PAIRING_BUSY" || error.code === "DEVICE_LIMIT_REACHED" ? 429 : error.code === "PAIRING_REQUEST_EXPIRED" ? 410 : 400;
+    return errorResponse(status, error.code, pairingMessage(error.code));
+  }
+  if (error instanceof VoiceAdapterError) return errorResponse(error.status, error.code, error.message);
+  return errorResponse(500, "PHONE_API_ERROR", "手机端操作没有完成，请刷新状态后再试。");
+}
+
+function pairingMessage(code: PairingError["code"]): string {
+  if (code === "PAIRING_TOKEN_INVALID") return "配对链接无效或已过期，请让电脑生成新的链接。";
+  if (code === "PAIRING_REQUEST_EXPIRED") return "配对请求已过期，请重新扫描电脑上的链接。";
+  if (code === "PAIRING_BUSY") return "电脑上有太多待处理配对请求，请先处理。";
+  if (code === "DEVICE_LIMIT_REACHED") return "电脑已达到授权手机数量上限。";
+  return "手机授权已失效，请重新配对。";
+}
+
+function parseUrl(path: string): URL {
+  return new URL(path, "https://lightspeaker.invalid");
+}
+
+function header(request: PhoneApiRequest, name: string): string | undefined {
+  const wanted = name.toLowerCase();
+  const entry = Object.entries(request.headers ?? {}).find(([key]) => key.toLowerCase() === wanted);
+  return entry?.[1]?.trim() || undefined;
+}
+
+function bearer(request: PhoneApiRequest): string | undefined {
+  const value = header(request, "authorization");
+  return value?.match(/^Bearer\s+(.+)$/iu)?.[1]?.trim();
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+function stringValue(value: unknown): string | undefined { return typeof value === "string" && value.trim() ? value.trim() : undefined; }
+function integerValue(value: unknown, fallback: number): number { return typeof value === "number" && Number.isSafeInteger(value) ? value : typeof value === "string" && /^\d+$/u.test(value) ? Number(value) : fallback; }
+function integerQuery(value: string | null, fallback: number): number { return integerValue(value, fallback); }
+function cryptoRandomId(): string { return randomUUID(); }
+
+function decodeAudio(value: unknown): Uint8Array {
+  if (typeof value !== "string" || value.length === 0 || value.length > 100_000) throw new VoiceAdapterError(400, "VOICE_PROTOCOL_ERROR", "音频分包内容无效。");
+  if (!/^[A-Za-z0-9+/]*={0,2}$/u.test(value) || value.length % 4 !== 0) throw new VoiceAdapterError(400, "VOICE_PROTOCOL_ERROR", "音频分包内容无效。");
+  let decoded: string;
+  try { decoded = atob(value); } catch { throw new VoiceAdapterError(400, "VOICE_PROTOCOL_ERROR", "音频分包内容无效。"); }
+  if (decoded.length === 0 || decoded.length % 2 !== 0) throw new VoiceAdapterError(400, "VOICE_PROTOCOL_ERROR", "音频分包内容无效。");
+  const bytes = new Uint8Array(decoded.length);
+  for (let index = 0; index < decoded.length; index += 1) bytes[index] = decoded.charCodeAt(index);
+  return bytes;
+}
+
+function publicPhoneSession(session: PairingSession): Readonly<Record<string, unknown>> {
+  return { sessionId: session.sessionId, deviceId: session.deviceId, deviceName: session.deviceName, sessionToken: session.sessionToken, csrfToken: session.csrfToken, expiresAt: session.expiresAt };
+}
