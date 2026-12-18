@@ -5,6 +5,8 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { createTaskPort } from "./index.js";
 import type { TaskApprovalCard } from "./types.js";
+import { SqliteStore } from "../store/sqlite.js";
+import { asTaskId } from "../shared/ids.js";
 
 test("task owner pairing is persisted and gates views and commands", async () => {
   const directory = mkdtempSync(join(tmpdir(), "lightspeaker-task-owner-"));
@@ -316,6 +318,37 @@ test("partial finish is failed durably while retaining an honest partial result"
       const persisted = await reopened.view(created.taskId, "pair-partial");
       assert.equal(persisted?.status, "failed");
       assert.equal(persisted?.lastResult?.outcome, "partial");
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    port.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("verification evidence is bounded before restart while its business conclusion survives", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "lightspeaker-task-verification-redaction-"));
+  const port = createTaskPort({ config: { dataDir: directory } });
+  let taskId = "";
+  try {
+    const created = await port.create({ text: "send one verified operation", pairingId: "pair-verify" });
+    taskId = created.taskId;
+    await port.requestApproval(taskId, { approvalId: "approval-redaction", operationId: "operation-redaction", summary: "send" });
+    await port.command({ type: "approve", taskId, commandId: "approve-redaction", pairingId: "pair-verify", approvalId: "approval-redaction" });
+    await port.recordIntent(taskId, { taskId, operationId: "operation-redaction", approvalId: "approval-redaction", effect: "commit" });
+    await port.recordDispatch({ taskId, operationId: "operation-redaction", attempt: 1 });
+    await port.recordReceipt({ taskId, operationId: "operation-redaction", attempt: 1, outcome: "accepted", details: { body: "private body" } });
+    await port.recordVerification({ taskId, operationId: "operation-redaction", result: "verified", details: { body: "private body", summary: "已核验业务结果" } });
+    assert.equal((await port.view(taskId))?.lastResult?.text, "已核验业务结果");
+    port.close();
+    const reopened = new SqliteStore(join(directory, "state.sqlite"));
+    try {
+      const state = reopened.getTaskState(asTaskId(taskId));
+      const details = state?.operations["operation-redaction"]?.verification?.details as Record<string, unknown>;
+      assert.equal(details.body, undefined);
+      assert.equal(details.summary, "已核验业务结果");
+      assert.equal(state?.lastResult?.outcome, "succeeded");
     } finally {
       reopened.close();
     }

@@ -557,7 +557,7 @@ function redactVerificationDetails(value: unknown): unknown {
   if (!value || typeof value !== "object") return undefined;
   const output: Record<string, unknown> = {};
   for (const [key, entry] of Object.entries(value as Record<string, unknown>).slice(0, 80)) {
-    if (/password|secret|token|cookie|authorization|private.?key|raw|screenshot|audio/iu.test(key)) continue;
+    if (/password|secret|token|cookie|authorization|private.?key|raw|body|content|screenshot|audio/iu.test(key)) continue;
     output[key] = redactVerificationDetails(entry);
   }
   return output;
