@@ -132,3 +132,19 @@ test("Host-shaped intent, receipt, and verification hooks use one durable operat
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test("finish hook does not trust a model-only success without a persisted read fact", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "lightspeaker-task-finish-fact-"));
+  const port = createTaskPort({ config: { dataDir: directory } });
+  try {
+    const created = await port.create({ text: "read only", pairingId: "pair-a" });
+    await port.finish(created.taskId, { status: "success", summary: "the model says done" });
+    assert.equal((await port.view(created.taskId))?.status, "active");
+    await port.recordFact(created.taskId, { kind: "read.observation", source: "browser", payload: { complete: true } });
+    await port.finish(created.taskId, { status: "success", summary: "facts are complete" });
+    assert.equal((await port.view(created.taskId))?.status, "succeeded");
+  } finally {
+    port.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});

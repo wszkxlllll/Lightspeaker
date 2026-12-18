@@ -202,13 +202,21 @@ export function createTaskPort(context: TaskPortContext = {}) {
       const status = stringValue(record.status);
       const state = store.getTaskState(asTaskId(taskId));
       if (!state) return;
+      const explicitEvidence = record.evidence;
+      const persistedReadFact = state.facts.some(
+        (fact) => /^(?:read|observation)\./u.test(fact.kind) && fact.source !== "agent" && fact.source !== "model",
+      );
+      // A model finish message is not evidence. A read can close only after a
+      // browser/application fact was persisted through recordFact, or when an
+      // explicit evidence object accompanies the finish request.
+      if (status === "success" && explicitEvidence === undefined && !persistedReadFact) return;
       const operationId = stringValue(record.operationId);
       const operation = operationId ? state.operations[operationId] : undefined;
       await this.finishTask({
         taskId,
         status: status === "success" ? "completed" : "failed",
         reason: stringValue(record.summary) || stringValue(record.reason) || (status === "success" ? "completed" : "blocked"),
-        evidence: value,
+        evidence: explicitEvidence ?? (persistedReadFact ? { source: "persisted-read-fact", factCount: state.facts.length } : undefined),
         ...(operationId ? { operationId } : {}),
         ...(operation?.kind === "commit" ? { write: true } : {}),
       });
@@ -266,6 +274,14 @@ export function createTaskPort(context: TaskPortContext = {}) {
       store.appendEvent(asTaskId(taskId), {
         type: "fact.recorded",
         payload: { factId: newId("fact"), kind: "execution", source: "host", payload: safe },
+        occurredAt: Date.now(),
+      });
+    },
+
+    async recordFact(taskId: string, fact: { kind: string; source: string; payload: unknown }): Promise<void> {
+      store.appendEvent(asTaskId(taskId), {
+        type: "fact.recorded",
+        payload: { factId: newId("fact"), kind: fact.kind, source: fact.source, payload: fact.payload },
         occurredAt: Date.now(),
       });
     },
