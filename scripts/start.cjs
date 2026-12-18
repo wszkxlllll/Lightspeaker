@@ -1,5 +1,5 @@
 const { existsSync } = require("node:fs");
-const { join } = require("node:path");
+const { join, sep } = require("node:path");
 const { spawnSync, spawn } = require("node:child_process");
 
 const root = join(__dirname, "..");
@@ -27,7 +27,11 @@ const entry = fullEntries.find((candidate) => existsSync(candidate)) ?? coreEntr
 const args = process.argv.slice(2);
 if (entry === coreEntry && !args.includes("--once")) args.push("--once");
 
-const child = spawn(runtime, [entry, ...args], {
+const hostRunner = join(root, "scripts", "run-host.cjs");
+const childArgs = entry.includes(`${sep}host${sep}`)
+  ? [hostRunner, entry, ...args]
+  : [entry, ...args];
+const child = spawn(runtime, childArgs, {
   cwd: root,
   env: process.env,
   stdio: "inherit",
