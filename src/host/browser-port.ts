@@ -440,7 +440,10 @@ function evidenceValue(element: BrowserElementSnapshot, observation: BrowserObse
 }
 
 function isSensitiveField(element: BrowserElementSnapshot): boolean {
-  if (element.sensitive === true) return true;
+  // `sensitive` is an optional source-side annotation. Read it structurally
+  // so this Host adapter remains buildable against older BrowserElementSnapshot
+  // versions while newer browser sources can still mark custom sensitive data.
+  if ((element as BrowserElementSnapshot & { sensitive?: unknown }).sensitive === true) return true;
   if (element.type === "password") return true;
   const identity = `${element.fieldName ?? ""} ${element.id ?? ""} ${element.name ?? ""} ${element.type ?? ""}`;
   return /password|passcode|secret|token|credential|authorization|csrf|密码|(?:^|[_\-\s])pass(?:word|code)?(?:$|[_\-\s])/iu.test(identity);
