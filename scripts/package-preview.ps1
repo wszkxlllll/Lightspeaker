@@ -41,6 +41,15 @@ Get-ChildItem -LiteralPath $distSource -Recurse -File -Filter '*.js' | ForEach-O
 Copy-Item -LiteralPath (Join-Path $repoRoot 'web') -Destination (Join-Path $target 'web') -Recurse
 Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts/portable-launch.cjs') -Destination (Join-Path $target 'scripts/portable-launch.cjs')
 Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts/run-host.cjs') -Destination (Join-Path $target 'scripts/run-host.cjs')
+$phoneAccessSource = Join-Path $repoRoot 'scripts/phone-access'
+if (Test-Path -LiteralPath $phoneAccessSource) {
+  $phoneAccessTarget = Join-Path $target 'scripts/phone-access'
+  New-Item -ItemType Directory -Force -Path $phoneAccessTarget | Out-Null
+  foreach ($phoneFile in @('README.md', 'check.mjs')) {
+    $source = Join-Path $phoneAccessSource $phoneFile
+    if (Test-Path -LiteralPath $source) { Copy-Item -LiteralPath $source -Destination (Join-Path $phoneAccessTarget $phoneFile) }
+  }
+}
 
 $cmdTemplate = @"
 @echo off
@@ -93,6 +102,7 @@ Lightspeaker V2 portable preview
 The package uses only runtime/node/node.exe. npm, the source repository, and DeskLatch are not runtime prerequisites.
 The default listener is local-only HTTP. On the same computer, open the printed http://127.0.0.1:<port>/phone (or let /manage generate a pairing link); no certificate is needed for this loopback path. A real phone must use the separately configured LAN HTTPS entry, with a user-owned certificate whose SAN covers the exact private address. Never ignore a phone TLS warning, copy the private key to the phone, install a certificate automatically, or expose the service publicly.
 In LAN HTTPS mode the phone listener and the computer management page are deliberately separate: the phone uses https://<private-host>:<port>/phone, while the computer page uses http://127.0.0.1:<port+1>/manage. The actual addresses are printed by start.cmd and check.cmd.
+The package includes scripts/phone-access/check.mjs for checking a public certificate fingerprint, validity and SAN with the bundled Node runtime; it never prints private-key contents. It does not generate or install certificates.
 The package does not contain an external mailbox, mail account, credentials or test logs. Mail verification is available only when the user separately starts the isolated local mail lab and points the selected .env settings at it; do not use a real account for the preview.
 "@
 [IO.File]::WriteAllText((Join-Path $target 'FIRST-USE.txt'), $guide, [Text.UTF8Encoding]::new($false))
