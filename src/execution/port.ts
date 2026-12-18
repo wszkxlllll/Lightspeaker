@@ -1,8 +1,8 @@
 import type { ExecutionContext as HostExecutionContext, ExecutionPort, ExecutionResult, TaskView } from "../host/contracts.js";
 import type { ActProposal, ActStepProposal, JsonObject } from "../provider/contracts.js";
 import { ManagedBrowserHost, type ManagedBrowserSession } from "../browser/managed-browser-host.js";
-import type { BrowserEffect, BrowserLocator, BrowserTarget } from "../browser/types.js";
-import { SerialExecutor, type ExecutionAction, type ExecutionApproval } from "./serial-executor.js";
+import { isCommitEffect, type BrowserEffect, type BrowserLocator, type BrowserTarget } from "../browser/types.js";
+import { SerialExecutor, type ExecutionAction, type ExecutionApproval, type ExecutionIntent, type ExecutionReceipt } from "./serial-executor.js";
 
 interface BrowserConfig {
   readonly browserUrl?: string;
@@ -13,6 +13,17 @@ interface BrowserConfig {
 
 interface FactoryContext {
   readonly config?: BrowserConfig & { readonly browserMode?: "headless" | "visible"; readonly openBrowser?: boolean };
+  readonly executionHooks?: BrowserExecutionHooks;
+}
+
+export interface BrowserExecutionHooks {
+  /** Re-fetch the current form/control evidence immediately before dispatch. */
+  readonly captureEvidence?: (input: { readonly task: TaskView; readonly step: ActStepProposal; readonly signal: AbortSignal }) => Promise<unknown>;
+  /** Review's final permit binding check. It must not perform browser input. */
+  readonly authorize?: (input: { readonly task: TaskView; readonly step: ActStepProposal; readonly permit: unknown; readonly evidence: unknown; readonly signal: AbortSignal }) => Promise<{ readonly authorized: boolean; readonly reason?: string }>;
+  /** Durable registration must complete before any protected driver call. */
+  readonly registerIntent?: (intent: ExecutionIntent) => Promise<{ readonly accepted: boolean; readonly reason?: string }>;
+  readonly recordReceipt?: (receipt: ExecutionReceipt) => Promise<void>;
 }
 
 /**
@@ -21,7 +32,7 @@ interface FactoryContext {
  * That keeps a model proposal from becoming an implicit navigation grant.
  */
 export async function createExecutionPort(context: FactoryContext = {}): Promise<ExecutionPort> {
-  return new BrowserExecutionPort(context.config ?? {});
+  return new BrowserExecutionPort(context.config ?? {}, context.executionHooks);
 }
 
 export class BrowserExecutionPort implements ExecutionPort {
@@ -30,8 +41,16 @@ export class BrowserExecutionPort implements ExecutionPort {
   private started = false;
   private closed = false;
   private readonly taskGenerations = new Map<string, number>();
+  private readonly steps = new Map<string, { readonly task: TaskView; readonly step: ActStepProposal; readonly permit?: unknown }>();
+  private hooks: BrowserExecutionHooks;
 
-  public constructor(private readonly config: BrowserConfig & { readonly browserMode?: "headless" | "visible"; readonly openBrowser?: boolean }) {}
+  public constructor(private readonly config: BrowserConfig & { readonly browserMode?: "headless" | "visible"; readonly openBrowser?: boolean }, hooks: BrowserExecutionHooks = {}) {
+    this.hooks = hooks;
+  }
+
+  public setSafetyHooks(hooks: BrowserExecutionHooks): void {
+    this.hooks = { ...this.hooks, ...hooks };
+  }
 
   public async observe(input: { task: TaskView; proposal: Extract<import("../host/contracts.js").AgentProposal, { kind: "observe" }>; signal: AbortSignal }): Promise<ExecutionResult> {
     if (this.closed) return { status: "blocked", reason: "execution port is closed" };
@@ -51,8 +70,8 @@ export class BrowserExecutionPort implements ExecutionPort {
     this.taskGenerations.set(context.task.taskId, context.task.controlGeneration);
     const session = await this.ensureSession(context.signal);
     if (session === undefined || this.executor === undefined) return { status: "blocked", reason: "browser authorization requires an explicit browserUrl and browserOrigins" };
-    if (context.task.controlGeneration > this.executor.controlGeneration) this.executor.alignControlGeneration(context.task.controlGeneration);
-    if (this.executor.paused && !["paused", "cancelled", "canceled", "failed"].includes(context.task.status.toLowerCase())) this.executor.resume(context.task.controlGeneration);
+    if (context.task.controlGeneration > this.executor.taskControlGeneration(context.task.taskId)) this.executor.alignTaskControlGeneration(context.task.taskId, context.task.controlGeneration);
+    if (this.executor.taskPaused(context.task.taskId) && !["paused", "cancelled", "canceled", "failed"].includes(context.task.status.toLowerCase())) this.executor.resumeTask(context.task.taskId, context.task.controlGeneration);
     const proposal = context.proposal as unknown as { readonly action?: unknown };
     const steps = extractSteps(proposal.action);
     if (steps.length === 0) return { status: "blocked", reason: "no executable GUI steps were proposed" };
@@ -61,6 +80,7 @@ export class BrowserExecutionPort implements ExecutionPort {
       const action = toExecutionAction(step, context, context.permit);
       if (action === undefined) return { status: "blocked", reason: `unsupported or incomplete browser action: ${step.action}` };
       actions.push(action);
+      this.steps.set(action.operationId, { task: context.task, step, ...(context.permit === undefined ? {} : { permit: context.permit }) });
     }
     const result = await this.executor.dispatchBatch(actions, {
       taskId: context.task.taskId,
@@ -80,9 +100,11 @@ export class BrowserExecutionPort implements ExecutionPort {
     if (this.executor === undefined) return { confirmed: true };
     const current = this.taskGenerations.get(taskId);
     if (current !== undefined && current !== generation) return { confirmed: false, reason: "stale stop generation" };
-    const pause = this.executor.pause("Host stop command");
+    const pause = this.executor.pauseTask(taskId, generation, "Host stop command");
+    if (!pause.accepted) return { confirmed: false, reason: "stale stop generation" };
     this.taskGenerations.set(taskId, generation + 1);
-    return { confirmed: pause.accepted, ...(pause.inFlightOperationId === undefined ? {} : { reason: `paused ${pause.inFlightOperationId}` }) };
+    if (pause.inFlightStatus === "dispatching") return { confirmed: false, reason: "new dispatch is closed, but the in-flight browser action may already have been sent; verify before retry" };
+    return { confirmed: true, ...(pause.inFlightOperationId === undefined ? {} : { reason: `paused ${pause.inFlightOperationId}` }) };
   }
 
   public async health(): Promise<Record<string, unknown>> {
@@ -114,9 +136,29 @@ export class BrowserExecutionPort implements ExecutionPort {
       profileRoot: this.config.browserProfileRoot,
       visible: this.config.browserMode === "visible",
     }, signal);
-    this.executor = new SerialExecutor(this.session.page);
+    this.executor = new SerialExecutor(this.session.page, {
+      onFinalGate: (input) => this.finalGate(input.action, input.context, input.inspection, input.signal),
+      onIntent: async (intent) => {
+        if (isCommitEffect(intent.effect) && this.hooks.registerIntent === undefined) throw new Error("protected action has no persistent intent registration hook");
+        const result = await this.hooks.registerIntent?.(intent);
+        if (result !== undefined && !result.accepted) throw new Error(result.reason ?? "persistent write intent was rejected");
+      },
+      onReceipt: async (receipt) => { await this.hooks.recordReceipt?.(receipt); },
+    });
     this.started = true;
     return this.session;
+  }
+
+  private async finalGate(action: ExecutionAction, context: import("./serial-executor.js").ExecutionContext, _inspection: unknown, signal: AbortSignal): Promise<{ readonly allowed: boolean; readonly reason?: string }> {
+    const selected = this.steps.get(action.operationId);
+    if (selected === undefined) return { allowed: false, reason: "missing final step binding" };
+    const evidence = await this.hooks.captureEvidence?.({ task: selected.task, step: selected.step, signal });
+    if (evidence === undefined && (action.effect === "commit" || action.effect === "unknown")) return { allowed: false, reason: "protected action has no final live evidence" };
+    if (action.effect === "commit" || action.effect === "unknown") {
+      if (context.authorized !== true || action.approval === undefined || this.hooks.authorize === undefined || evidence === undefined) return { allowed: false, reason: "protected action lacks a current review authorization" };
+      return this.hooks.authorize({ task: selected.task, step: selected.step, permit: selected.permit, evidence, signal }).then((result) => result.authorized ? { allowed: true } : { allowed: false, reason: result.reason ?? "review authorization rejected the live evidence" });
+    }
+    return { allowed: true };
   }
 }
 
@@ -141,7 +183,7 @@ function toExecutionAction(step: ActStepProposal, context: HostExecutionContext,
   const approval = toApproval(permit, context);
   const common = { target, effect: step.effect as BrowserEffect, operationId, operationKey: `${context.task.taskId}:${step.id}`, ...(approval === undefined ? {} : { approval }) };
   if (step.action === "click") return { kind: "click", ...common };
-  if (step.action === "type" || step.action === "inputText") {
+  if (step.action === "type" || step.action === "inputText" || step.action === "input_text") {
     const text = stringArgument(step.arguments, "text");
     return text === undefined ? undefined : { kind: "inputText", ...common, text };
   }

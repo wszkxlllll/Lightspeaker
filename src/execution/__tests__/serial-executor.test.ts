@@ -28,6 +28,7 @@ class FakeBackend implements BrowserBackend {
   readonly calls: string[] = [];
   delayMs = 0;
   uncertain = false;
+  throwAfterAbort = false;
 
   async observe(): Promise<BrowserObservation> { return observation(); }
   async inspect(_target: BrowserTarget): Promise<BrowserInspection> {
@@ -54,9 +55,10 @@ class FakeBackend implements BrowserBackend {
       pageComplete: true,
     };
   }
-  async click(_target: BrowserTarget): Promise<BrowserOperationResult> {
+  async click(_target: BrowserTarget, signal?: AbortSignal): Promise<BrowserOperationResult> {
     this.calls.push("click");
     if (this.delayMs) await delay(this.delayMs);
+    if (this.throwAfterAbort && signal?.aborted) throw new Error("driver cancelled after handoff");
     return {
       status: this.uncertain ? "possibly-dispatched" : "performed",
       pageId: "page",
@@ -86,7 +88,7 @@ test("serial lane stops the remainder of a batch after a pause", async () => {
   const executor = new SerialExecutor(backend);
   const batch = executor.dispatchBatch([click("one"), click("two")], context());
   await delay(5);
-  const pause = executor.pause("operator interruption");
+  const pause = executor.pauseTask("task", 0, "operator interruption");
   const result = await batch;
   assert.equal(pause.accepted, true);
   assert.equal(result.status, "paused");
@@ -122,5 +124,55 @@ test("possibly-dispatched business operation blocks a replay with a new action i
   assert.deepEqual(backend.calls, ["click"]);
   assert.equal(executor.resolveUncertain("first", "record:1"), true);
   executor.clearLaneForTests();
+});
+
+test("pausing task A does not poison task B on the same environment lease", async () => {
+  resetExecutionLanesForTests();
+  const backend = new FakeBackend();
+  const executor = new SerialExecutor(backend);
+  const pause = executor.pauseTask("task-a", 0, "A interrupted");
+  assert.equal(pause.accepted, true);
+  const lateA = await executor.dispatch(click("late-a"), { ...context(0), taskId: "task-a" });
+  assert.equal(lateA.status, "blocked");
+  const b = await executor.dispatch(click("b"), { ...context(0), taskId: "task-b" });
+  assert.equal(b.status, "performed");
+  assert.deepEqual(backend.calls, ["click"]);
+  executor.clearLaneForTests();
+});
+
+test("pause after driver handoff records possibly-dispatched instead of not-dispatched", async () => {
+  resetExecutionLanesForTests();
+  const backend = new FakeBackend();
+  backend.delayMs = 20;
+  backend.throwAfterAbort = true;
+  const executor = new SerialExecutor(backend);
+  const pending = executor.dispatch(click("handoff"), { ...context(0), taskId: "task" });
+  await delay(5);
+  const pause = executor.pauseTask("task", 0, "operator interruption");
+  assert.equal(pause.accepted, true);
+  assert.equal(pause.inFlightStatus, "dispatching");
+  const receipt = await pending;
+  assert.equal(receipt.status, "possibly-dispatched");
+  assert.equal(receipt.dispatched, true);
+  executor.clearLaneForTests();
+});
+
+test("final gate runs after inspection and a failed receipt hook remains uncertain", async () => {
+  resetExecutionLanesForTests();
+  const backend = new FakeBackend();
+  const executor = new SerialExecutor(backend, {
+    onFinalGate: async () => ({ allowed: false, reason: "live evidence changed" }),
+  });
+  const blocked = await executor.dispatch(click("gate"), { ...context(0), taskId: "gate-task" });
+  assert.equal(blocked.status, "blocked");
+  assert.deepEqual(backend.calls, []);
+  executor.clearLaneForTests();
+
+  const recordingBackend = new FakeBackend();
+  const recordingExecutor = new SerialExecutor(recordingBackend, { onReceipt: async () => { throw new Error("disk unavailable"); } });
+  const uncertain = await recordingExecutor.dispatch(click("receipt"), { ...context(0), taskId: "receipt-task" });
+  assert.equal(uncertain.status, "possibly-dispatched");
+  assert.equal(uncertain.dispatched, true);
+  recordingExecutor.clearLaneForTests();
 });
 

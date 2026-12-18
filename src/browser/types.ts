@@ -33,6 +33,8 @@ export interface BrowserElementSnapshot {
   readonly value?: string;
   readonly checked?: boolean;
   readonly selected?: string;
+  /** Observable page markers that may indicate persistence outside submit. */
+  readonly autoSaveSignals?: readonly string[];
   readonly disabled: boolean;
   readonly editable: boolean;
   readonly rect: BrowserRect;

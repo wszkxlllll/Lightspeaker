@@ -131,8 +131,9 @@ function resolveLocator(locator: BrowserLocator): RawResolution {
     const role = roleOf(element);
     const name = nameOf(element);
     const fieldName = element.getAttribute("name") ?? undefined;
-    const type = element instanceof HTMLInputElement ? element.type.toLowerCase() : element.tagName.toLowerCase();
+    const type = element instanceof HTMLInputElement ? element.type.toLowerCase() : element instanceof HTMLButtonElement ? element.type.toLowerCase() : element.tagName.toLowerCase();
     const value = valueOf(element);
+    const autoSaveSignals = ["data-autosave", "data-auto-save", "hx-post", "formaction", "oninput", "onchange"].filter((name) => element.hasAttribute(name));
     const fingerprint = JSON.stringify({ tag: element.tagName.toLowerCase(), id: element.id || undefined, fieldName, type, role, name, form: element.closest("form")?.id || element.closest("form")?.getAttribute("name") || undefined });
     return {
       index,
@@ -145,6 +146,7 @@ function resolveLocator(locator: BrowserLocator): RawResolution {
       ...(value === undefined ? {} : { value }),
       ...(element instanceof HTMLInputElement && ["checkbox", "radio"].includes(type) ? { checked: element.checked } : {}),
       ...(element instanceof HTMLSelectElement ? { selected: value ?? "" } : {}),
+      ...(autoSaveSignals.length ? { autoSaveSignals } : {}),
       disabled: (element as HTMLButtonElement | HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement).disabled === true,
       editable: isEditable(element),
       rect,
@@ -202,7 +204,7 @@ function snapshotExpression(): string {
     const nameOf = (element) => { const aria = element.getAttribute("aria-label")?.trim(); if (aria) return aria; const by = element.getAttribute("aria-labelledby")?.trim(); if (by) { const text = by.split(/\\s+/u).map((id) => document.getElementById(id)?.textContent ?? "").join(" ").trim(); if (text) return text; } const html = element; if ("labels" in html && html.labels?.length) { const text = Array.from(html.labels).map((label) => label.textContent ?? "").join(" ").trim(); if (text) return text; } const title = element.getAttribute("title")?.trim(); if (title) return title; const placeholder = element.getAttribute("placeholder")?.trim(); if (placeholder) return placeholder; const text = (element.textContent ?? "").replace(/\\s+/gu, " ").trim(); if (text) return text.slice(0,300); if (element instanceof HTMLInputElement && element.value && ["button","submit","reset"].includes(element.type.toLowerCase())) return element.value.slice(0,300); return ""; };
     const valueOf = (element) => { if (element instanceof HTMLInputElement) return element.type.toLowerCase() === "password" ? undefined : element.value; if (element instanceof HTMLTextAreaElement) return element.value; if (element instanceof HTMLSelectElement) return Array.from(element.selectedOptions).map((option) => option.textContent?.trim() ?? option.value).join(", "); if (element.isContentEditable) return element.textContent ?? ""; return undefined; };
     const editableOf = (element) => element.isContentEditable || element instanceof HTMLInputElement && !["button","submit","reset","checkbox","radio","file","hidden","password"].includes(element.type.toLowerCase()) || element instanceof HTMLTextAreaElement;
-    const one = (element, index) => { const r = element.getBoundingClientRect(); const style = getComputedStyle(element); const visible = r.width > 0 && r.height > 0 && style.visibility !== "hidden" && style.display !== "none" && style.opacity !== "0"; const x = Math.min(Math.max(r.x + r.width/2,0),Math.max(innerWidth-1,0)); const y = Math.min(Math.max(r.y + r.height/2,0),Math.max(innerHeight-1,0)); const hit = document.elementFromPoint(x,y); const topmost = hit === element || hit instanceof Node && element.contains(hit); const role = roleOf(element); const name = nameOf(element); const fieldName = element.getAttribute("name") ?? undefined; const type = element instanceof HTMLInputElement ? element.type.toLowerCase() : element.tagName.toLowerCase(); const value = valueOf(element); const fingerprint = JSON.stringify({tag:element.tagName.toLowerCase(),id:element.id||undefined,fieldName,type,role,name,form:element.closest("form")?.id||element.closest("form")?.getAttribute("name")||undefined}); return {index,tag:element.tagName.toLowerCase(),role,...(name?{name}:{}),...(element.id?{id:element.id}:{}),...(fieldName?{fieldName}:{}),...(type?{type}:{}),...(value===undefined?{}:{value}),...(element instanceof HTMLInputElement && ["checkbox","radio"].includes(type)?{checked:element.checked}:{}),...(element instanceof HTMLSelectElement?{selected:value??""}:{}),disabled:element.disabled===true,editable:editableOf(element),rect:{x:r.x,y:r.y,width:r.width,height:r.height},visible,obstructed:visible&&!topmost,...(!topmost&&hit instanceof HTMLElement?{obstruction:{tag:hit.tagName.toLowerCase(),...(hit.id?{id:hit.id}:{}),...(hit.getAttribute("role")?{role:hit.getAttribute("role")}: {})}}:{}),fingerprint}; };
+    const one = (element, index) => { const r = element.getBoundingClientRect(); const style = getComputedStyle(element); const visible = r.width > 0 && r.height > 0 && style.visibility !== "hidden" && style.display !== "none" && style.opacity !== "0"; const x = Math.min(Math.max(r.x + r.width/2,0),Math.max(innerWidth-1,0)); const y = Math.min(Math.max(r.y + r.height/2,0),Math.max(innerHeight-1,0)); const hit = document.elementFromPoint(x,y); const topmost = hit === element || hit instanceof Node && element.contains(hit); const role = roleOf(element); const name = nameOf(element); const fieldName = element.getAttribute("name") ?? undefined; const type = element instanceof HTMLInputElement ? element.type.toLowerCase() : element instanceof HTMLButtonElement ? element.type.toLowerCase() : element.tagName.toLowerCase(); const value = valueOf(element); const autoSaveSignals = ["data-autosave","data-auto-save","hx-post","formaction","oninput","onchange"].filter((name) => element.hasAttribute(name)); const fingerprint = JSON.stringify({tag:element.tagName.toLowerCase(),id:element.id||undefined,fieldName,type,role,name,form:element.closest("form")?.id||element.closest("form")?.getAttribute("name")||undefined}); return {index,tag:element.tagName.toLowerCase(),role,...(name?{name}:{}),...(element.id?{id:element.id}:{}),...(fieldName?{fieldName}:{}),...(type?{type}:{}),...(value===undefined?{}:{value}),...(element instanceof HTMLInputElement && ["checkbox","radio"].includes(type)?{checked:element.checked}:{}),...(element instanceof HTMLSelectElement?{selected:value??""}:{}),...(autoSaveSignals.length?{autoSaveSignals}:{}),disabled:element.disabled===true,editable:editableOf(element),rect:{x:r.x,y:r.y,width:r.width,height:r.height},visible,obstructed:visible&&!topmost,...(!topmost&&hit instanceof HTMLElement?{obstruction:{tag:hit.tagName.toLowerCase(),...(hit.id?{id:hit.id}:{}),...(hit.getAttribute("role")?{role:hit.getAttribute("role")}: {})}}:{}),fingerprint}; };
     const elements = controls.map(one); const forms = Array.from(document.forms).map((form,index) => ({index,...(form.id?{id:form.id}:{}),...(form.getAttribute("name")?{name:form.getAttribute("name")}:{}),action:form.action,method:(form.method||"get").toLowerCase(),controls:Array.from(form.elements).map((element)=>controls.indexOf(element)).filter((item)=>item>=0)})); const active = document.activeElement; const focused = active instanceof HTMLElement ? (() => { const i = controls.indexOf(active); const item = i >= 0 ? elements[i] : undefined; return item === undefined ? {tag:active.tagName.toLowerCase(),...(active.id?{id:active.id}: {})} : {tag:item.tag,...(item.id?{id:item.id}:{}),...(item.fieldName?{fieldName:item.fieldName}:{}),...(item.value===undefined?{}:{value:item.value})}; })() : undefined; const viewport = {width:innerWidth,height:innerHeight,deviceScaleFactor:devicePixelRatio||1,zoom:visualViewport?.scale||1}; return {url:location.href,origin:location.origin,title:document.title,readyState:document.readyState,viewport,scroll:{x:scrollX,y:scrollY},...(focused?{focused}:{}),elements,forms,complete:document.readyState === "complete",pageFingerprint:JSON.stringify({url:location.href,title:document.title,readyState:document.readyState,viewport,scroll:{x:scrollX,y:scrollY},elements:elements.map((item)=>({fingerprint:item.fingerprint,value:item.value,checked:item.checked,selected:item.selected,rect:item.rect,visible:item.visible,obstructed:item.obstructed})),forms})};
   })()`;
 }
@@ -360,9 +362,10 @@ export class BrowserPage implements BrowserBackend {
       throw error;
     }
     const after = await this.observe(signal).catch((error: unknown) => {
-      if (error instanceof Error && (error as Error & { code?: string }).code === "BROWSER_SOURCE_NOT_AUTHORIZED") return undefined;
+      if (signal?.aborted || error instanceof Error && (error as Error & { code?: string }).code === "BROWSER_SOURCE_NOT_AUTHORIZED") return undefined;
       throw error;
     });
+    if (after === undefined && signal?.aborted) return { status: "possibly-dispatched", pageId: this.pageId, observationId: before.observationId, pageGeneration: inspection.pageGeneration, before, reason: "pause arrived after browser input was handed to the driver" };
     return { status: "performed", pageId: this.pageId, observationId: before.observationId, pageGeneration: inspection.pageGeneration, before, ...(after === undefined ? {} : { after }) };
   }
 
@@ -388,8 +391,19 @@ export class BrowserPage implements BrowserBackend {
       if (dispatched) return { status: "possibly-dispatched", pageId: this.pageId, observationId: before.observationId, pageGeneration: inspection.pageGeneration, before, reason: error instanceof Error ? error.message : String(error) };
       throw error;
     }
-    const actualValue = await this.options.cdp.evaluate<string | undefined>(readElementValueExpression(target.locator), signal);
-    const after = await this.observe(signal);
+    if (signal?.aborted) return { status: "possibly-dispatched", pageId: this.pageId, observationId: before.observationId, pageGeneration: inspection.pageGeneration, before, reason: "pause arrived after text input was handed to the driver" };
+    let actualValue: string | undefined;
+    try { actualValue = await this.options.cdp.evaluate<string | undefined>(readElementValueExpression(target.locator), signal); }
+    catch (error) {
+      if (signal?.aborted) return { status: "possibly-dispatched", pageId: this.pageId, observationId: before.observationId, pageGeneration: inspection.pageGeneration, before, reason: "pause arrived after text input was handed to the driver" };
+      throw error;
+    }
+    let after: BrowserObservation | undefined;
+    try { after = await this.observe(signal); }
+    catch (error) {
+      if (signal?.aborted) return { status: "possibly-dispatched", pageId: this.pageId, observationId: before.observationId, pageGeneration: inspection.pageGeneration, before, actualValue, reason: "pause arrived after text input was handed to the driver" };
+      throw error;
+    }
     return { status: "performed", pageId: this.pageId, observationId: before.observationId, pageGeneration: inspection.pageGeneration, before, after, ...(actualValue === undefined ? {} : { actualValue }) };
   }
 
@@ -411,9 +425,10 @@ export class BrowserPage implements BrowserBackend {
       throw error;
     }
     const after = await this.observe(signal).catch((error: unknown) => {
-      if (error instanceof Error && (error as Error & { code?: string }).code === "BROWSER_SOURCE_NOT_AUTHORIZED") return undefined;
+      if (signal?.aborted || error instanceof Error && (error as Error & { code?: string }).code === "BROWSER_SOURCE_NOT_AUTHORIZED") return undefined;
       throw error;
     });
+    if (after === undefined && signal?.aborted) return { status: "possibly-dispatched", pageId: this.pageId, observationId: before.observationId, pageGeneration: inspection.pageGeneration, before, reason: "pause arrived after browser input was handed to the driver" };
     return { status: "performed", pageId: this.pageId, observationId: before.observationId, pageGeneration: inspection.pageGeneration, before, ...(after === undefined ? {} : { after }) };
   }
 
