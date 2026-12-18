@@ -26,9 +26,14 @@ function walk(directory) {
   return files;
 }
 
-const tests = walk(join(root, "dist"));
+// The active TypeScript layout is dist/src (tsconfig rootDir is the repository
+// root). Older local builds may leave ignored dist/task or dist/store mirrors;
+// those are stale artifacts, not a second test suite. Running them would count
+// and potentially fail the same test twice after a layout change.
+const compiledRoot = join(root, "dist", "src");
+const tests = walk(compiledRoot);
 if (!tests.length) {
-  console.error("[test] no compiled tests found");
+  console.error(`[test] no compiled tests found under ${compiledRoot}`);
   process.exit(1);
 }
 const result = spawnSync(runtime, ["--test", ...tests], { env: runtimeEnv, stdio: "inherit" });
