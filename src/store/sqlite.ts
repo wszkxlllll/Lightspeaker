@@ -1,0 +1,688 @@
+import { mkdirSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { systemClock, type Clock } from "../shared/clock.js";
+import {
+  asApprovalId,
+  asCommandId,
+  asEventId,
+  asOperationId,
+  asTaskId,
+  asWorkItemId,
+  newId,
+  stableDigest,
+  stableJson,
+  type ApprovalId,
+  type OperationId,
+  type TaskId,
+} from "../shared/ids.js";
+import { emptyTaskState, TaskTransitionError, reduceTask } from "../task/reducer.js";
+import type {
+  ApprovalRecord,
+  TaskCommand,
+  TaskEvent,
+  TaskEventInput,
+  TaskState,
+  StoredCommandResult,
+  OperationRecord,
+  WorkItem,
+} from "../task/types.js";
+
+export interface SqliteStoreOptions {
+  clock?: Clock;
+}
+
+export interface AppendedEvent {
+  event: TaskEvent;
+  state: TaskState;
+}
+
+export interface RecoveryOperation {
+  taskId: TaskId;
+  operationId: OperationId;
+  status: OperationRecord["status"];
+  action: "check_before_dispatch" | "verify_before_any_retry";
+  attempt: number;
+}
+
+export interface RecoverySnapshot {
+  tasks: TaskState[];
+  operations: RecoveryOperation[];
+  readyWork: WorkItem[];
+}
+
+export interface ClaimedWork {
+  item: WorkItem;
+  state: TaskState;
+  events: TaskEvent[];
+}
+
+type SqlRow = Record<string, unknown>;
+
+/**
+ * Synchronous SQLite persistence for the single Host process.
+ *
+ * All state-changing operations use one short SQLite transaction. No caller,
+ * model, browser, or phone callback is invoked while that transaction is open.
+ */
+export class SqliteStore {
+  readonly path: string;
+  private readonly db: DatabaseSync;
+  private readonly clock: Clock;
+  private closed = false;
+
+  constructor(path: string, options: SqliteStoreOptions = {}) {
+    this.path = resolve(path);
+    this.clock = options.clock ?? systemClock;
+    mkdirSync(dirname(this.path), { recursive: true });
+    this.db = new DatabaseSync(this.path);
+    this.db.exec("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;");
+    this.initializeSchema();
+  }
+
+  close(): void {
+    if (!this.closed) {
+      this.db.close();
+      this.closed = true;
+    }
+  }
+
+  createTask(taskId: TaskId, originalRequest: string, at = this.clock.now()): AppendedEvent {
+    return this.withTransaction(() => {
+      if (this.readTaskRow(taskId)) throw new Error(`task ${taskId} already exists`);
+      return this.appendEventTx(taskId, {
+        type: "task.created",
+        payload: { originalRequest },
+        occurredAt: at,
+        eventId: asEventId(newId("evt")),
+      });
+    });
+  }
+
+  getTaskState(taskId: TaskId): TaskState | undefined {
+    const row = this.readTaskRow(taskId);
+    return row ? parseJson<TaskState>(row.snapshot_json) : undefined;
+  }
+
+  getTaskEvents(taskId: TaskId, afterSequence = 0): TaskEvent[] {
+    const rows = this.db
+      .prepare(
+        `SELECT task_id, sequence, event_id, event_type, occurred_at, payload_json
+           FROM task_events WHERE task_id = ? AND sequence > ? ORDER BY sequence`,
+      )
+      .all(taskId, afterSequence) as SqlRow[];
+    return rows.map((row) => ({
+      taskId: asTaskId(String(row.task_id)),
+      sequence: Number(row.sequence),
+      eventId: asEventId(String(row.event_id)),
+      type: String(row.event_type) as TaskEvent["type"],
+      payload: parseJson(row.payload_json),
+      occurredAt: Number(row.occurred_at),
+    })) as TaskEvent[];
+  }
+
+  appendEvent(taskId: TaskId, input: TaskEventInput): AppendedEvent {
+    return this.withTransaction(() => this.appendEventTx(taskId, input));
+  }
+
+  /**
+   * Commands are deduplicated atomically by the paired session and command id.
+   * Reusing a command id with a different body is rejected and never emits an
+   * event. A duplicate returns the exact first result, including its events.
+   */
+  recordCommand(command: TaskCommand): StoredCommandResult {
+    return this.withTransaction(() => {
+      const bodyHash = stableDigest({
+        taskId: command.taskId,
+        type: command.type,
+        payload: command.payload,
+        targetRevision: command.targetRevision,
+        targetControlGeneration: command.targetControlGeneration,
+      });
+      const existing = this.db
+        .prepare("SELECT body_hash, result_json FROM commands WHERE pairing_id = ? AND command_id = ?")
+        .get(command.pairingId, command.commandId) as SqlRow | undefined;
+      if (existing) {
+        if (String(existing.body_hash) !== bodyHash) {
+          const state = this.requireTask(command.taskId);
+          return { accepted: false, reason: "command_id_reused_with_different_content", state, events: [] };
+        }
+        return parseJson<StoredCommandResult>(existing.result_json);
+      }
+
+      const state = this.requireTask(command.taskId);
+      let result: StoredCommandResult;
+      try {
+        this.checkCommandTarget(state, command);
+        const event = this.eventForCommand(state, command);
+        const appended = this.appendEventTx(command.taskId, event);
+        result = { accepted: true, state: appended.state, events: [appended.event] };
+      } catch (error) {
+        result = {
+          accepted: false,
+          reason: error instanceof Error ? error.message : String(error),
+          state: this.requireTask(command.taskId),
+          events: [],
+        };
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO commands(pairing_id, command_id, task_id, body_hash, result_json, accepted_at)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          command.pairingId,
+          command.commandId,
+          command.taskId,
+          bodyHash,
+          stableJson(result),
+          this.clock.now(),
+        );
+      return result;
+    });
+  }
+
+  issueApproval(input: {
+    taskId: TaskId;
+    approvalId: ApprovalId;
+    operationId: OperationId;
+    revision: number;
+    controlGeneration: number;
+    summary: unknown;
+    expiresAt?: number;
+  }): AppendedEvent {
+    return this.appendEvent(input.taskId, {
+      type: "approval.issued",
+      payload: input,
+      occurredAt: this.clock.now(),
+      eventId: asEventId(newId("evt")),
+    });
+  }
+
+  createOperation(input: {
+    taskId: TaskId;
+    operationId: OperationId;
+    kind: string;
+    targetKey: string;
+    revision: number;
+    controlGeneration: number;
+    approvalId?: ApprovalId;
+  }): AppendedEvent {
+    return this.appendEvent(input.taskId, {
+      type: "operation.created",
+      payload: input,
+      occurredAt: this.clock.now(),
+      eventId: asEventId(newId("evt")),
+    });
+  }
+
+  /**
+   * Atomically consumes one approved confirmation and records the write
+   * intention. The intent is the recovery boundary: after it exists, callers
+   * must check the external system before any possible retry.
+   */
+  registerWriteIntent(input: {
+    taskId: TaskId;
+    operationId: OperationId;
+    approvalId: ApprovalId;
+    attempt?: number;
+  }): { accepted: boolean; reason?: string; state: TaskState; events: TaskEvent[] } {
+    return this.withTransaction(() => {
+      const state = this.requireTask(input.taskId);
+      const operation = state.operations[input.operationId];
+      const approval = state.approvals[input.approvalId];
+      if (!operation) return this.rejectedIntent(state, "unknown_operation");
+      if (!approval) return this.rejectedIntent(state, "unknown_approval");
+      if (operation.status === "intent_registered") {
+        if (operation.approvalId === input.approvalId) return { accepted: true, state, events: [] };
+        return this.rejectedIntent(state, "operation_already_has_intent");
+      }
+      if (operation.status !== "planned") return this.rejectedIntent(state, `operation_not_planned:${operation.status}`);
+      if (approval.status !== "approved") return this.rejectedIntent(state, "approval_not_approved");
+      if (approval.operationId !== operation.operationId) return this.rejectedIntent(state, "approval_operation_mismatch");
+      if (approval.revision !== state.revision || approval.controlGeneration !== state.controlGeneration) {
+        return this.rejectedIntent(state, "approval_stale");
+      }
+      const alreadyUsed = this.db
+        .prepare("SELECT operation_id FROM write_intents WHERE approval_id = ?")
+        .get(input.approvalId) as SqlRow | undefined;
+      if (alreadyUsed && String(alreadyUsed.operation_id) !== input.operationId) {
+        return this.rejectedIntent(state, "approval_already_consumed");
+      }
+
+      const appended = this.appendEventTx(input.taskId, {
+        type: "operation.intent.registered",
+        payload: {
+          operationId: input.operationId,
+          approvalId: input.approvalId,
+          attempt: input.attempt ?? operation.attempt + 1,
+        },
+        occurredAt: this.clock.now(),
+        eventId: asEventId(newId("evt")),
+      });
+      return { accepted: true, state: appended.state, events: [appended.event] };
+    });
+  }
+
+  recordDispatch(input: {
+    taskId: TaskId;
+    operationId: OperationId;
+    attempt: number;
+    dispatchToken?: string;
+  }): AppendedEvent {
+    return this.appendEvent(input.taskId, {
+      type: "operation.dispatched",
+      payload: input,
+      occurredAt: this.clock.now(),
+      eventId: asEventId(newId("evt")),
+    });
+  }
+
+  recordReceipt(input: {
+    taskId: TaskId;
+    operationId: OperationId;
+    attempt: number;
+    outcome: "accepted" | "not_sent" | "unknown" | "rejected";
+    details?: unknown;
+  }): AppendedEvent {
+    return this.appendEvent(input.taskId, {
+      type: "operation.receipt.recorded",
+      payload: input,
+      occurredAt: this.clock.now(),
+      eventId: asEventId(newId("evt")),
+    });
+  }
+
+  recordVerification(input: {
+    taskId: TaskId;
+    operationId: OperationId;
+    result: "verified" | "mismatch" | "unknown";
+    details?: unknown;
+  }): AppendedEvent {
+    return this.appendEvent(input.taskId, {
+      type: "operation.verification.recorded",
+      payload: input,
+      occurredAt: this.clock.now(),
+      eventId: asEventId(newId("evt")),
+    });
+  }
+
+  registerWork(input: {
+    taskId: TaskId;
+    workItemId: WorkItem["workItemId"];
+    kind: string;
+    operationId?: OperationId;
+    revision: number;
+    controlGeneration: number;
+    wakeAt?: number;
+    details?: unknown;
+  }): AppendedEvent {
+    return this.appendEvent(input.taskId, {
+      type: "work.registered",
+      payload: input,
+      occurredAt: this.clock.now(),
+      eventId: asEventId(newId("evt")),
+    });
+  }
+
+  claimNextWork(taskId: TaskId, workerId: string): ClaimedWork | undefined {
+    return this.withTransaction(() => {
+      const row = this.db
+        .prepare(
+          `SELECT work_item_id FROM work_items
+             WHERE task_id = ? AND status IN ('ready', 'waiting')
+               AND (wake_at IS NULL OR wake_at <= ?)
+             ORDER BY COALESCE(wake_at, 0), work_item_id LIMIT 1`,
+        )
+        .get(taskId, this.clock.now()) as SqlRow | undefined;
+      if (!row) return undefined;
+      const workItemId = asWorkItemId(String(row.work_item_id));
+      const claimed = this.db
+        .prepare("UPDATE work_items SET status = 'claimed', claimed_by = ?, claimed_at = ? WHERE work_item_id = ? AND status IN ('ready', 'waiting')")
+        .run(workerId, this.clock.now(), workItemId) as { changes?: number };
+      if (Number(claimed.changes ?? 0) !== 1) return undefined;
+
+      const appended = this.appendEventTx(taskId, {
+        type: "work.claimed",
+        payload: { workItemId, workerId },
+        occurredAt: this.clock.now(),
+        eventId: asEventId(newId("evt")),
+      });
+      return {
+        item: appended.state.work[workItemId],
+        state: appended.state,
+        events: [appended.event],
+      };
+    });
+  }
+
+  recover(): RecoverySnapshot {
+    return this.withTransaction(() => {
+      // A crashed worker may leave planning work claimed. Re-queueing it is
+      // safe: an actual write must still have a persisted intent and is never
+      // dispatched from this recovery operation. Keep the JSON projection in
+      // sync so a caller cannot mistake stale claimed data for a live lease.
+      const claimedRows = this.db
+        .prepare("SELECT work_item_id, work_item_json FROM work_items WHERE status = 'claimed'")
+        .all() as SqlRow[];
+      for (const row of claimedRows) {
+        const work = parseJson<WorkItem>(row.work_item_json);
+        work.status = "ready";
+        delete work.claimedBy;
+        delete work.claimedAt;
+        this.db
+          .prepare(
+            "UPDATE work_items SET status = 'ready', claimed_by = NULL, claimed_at = NULL, work_item_json = ? WHERE work_item_id = ?",
+          )
+          .run(stableJson(work), row.work_item_id);
+      }
+      const taskRows = this.db.prepare("SELECT snapshot_json FROM tasks ORDER BY task_id").all() as SqlRow[];
+      const tasks = taskRows.map((row) => parseJson<TaskState>(row.snapshot_json));
+      const operationRows = this.db
+        .prepare(
+          `SELECT task_id, operation_id, status, attempt FROM operations
+             WHERE status IN ('intent_registered', 'dispatched', 'unknown') ORDER BY task_id, operation_id`,
+        )
+        .all() as SqlRow[];
+      const operations = operationRows.map((row) => ({
+        taskId: asTaskId(String(row.task_id)),
+        operationId: asOperationId(String(row.operation_id)),
+        status: String(row.status) as OperationRecord["status"],
+        action: String(row.status) === "intent_registered" ? "check_before_dispatch" : "verify_before_any_retry",
+        attempt: Number(row.attempt),
+      })) as RecoveryOperation[];
+      const workRows = this.db
+        .prepare("SELECT work_item_json FROM work_items WHERE status IN ('ready', 'waiting') ORDER BY work_item_id")
+        .all() as SqlRow[];
+      const readyWork = workRows.map((row) => parseJson<WorkItem>(row.work_item_json));
+      return { tasks, operations, readyWork };
+    });
+  }
+
+  private initializeSchema(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS tasks (
+        task_id TEXT PRIMARY KEY,
+        latest_sequence INTEGER NOT NULL,
+        snapshot_json TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS task_events (
+        task_id TEXT NOT NULL,
+        sequence INTEGER NOT NULL,
+        event_id TEXT NOT NULL UNIQUE,
+        event_type TEXT NOT NULL,
+        occurred_at INTEGER NOT NULL,
+        payload_json TEXT NOT NULL,
+        PRIMARY KEY(task_id, sequence),
+        FOREIGN KEY(task_id) REFERENCES tasks(task_id) ON DELETE CASCADE
+      );
+      CREATE TABLE IF NOT EXISTS commands (
+        pairing_id TEXT NOT NULL,
+        command_id TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        body_hash TEXT NOT NULL,
+        result_json TEXT NOT NULL,
+        accepted_at INTEGER NOT NULL,
+        PRIMARY KEY(pairing_id, command_id),
+        FOREIGN KEY(task_id) REFERENCES tasks(task_id) ON DELETE CASCADE
+      );
+      CREATE TABLE IF NOT EXISTS approvals (
+        approval_id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL,
+        operation_id TEXT NOT NULL,
+        revision INTEGER NOT NULL,
+        control_generation INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        consumed_at INTEGER,
+        approval_json TEXT NOT NULL,
+        FOREIGN KEY(task_id) REFERENCES tasks(task_id) ON DELETE CASCADE
+      );
+      CREATE TABLE IF NOT EXISTS operations (
+        operation_id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        attempt INTEGER NOT NULL,
+        operation_json TEXT NOT NULL,
+        FOREIGN KEY(task_id) REFERENCES tasks(task_id) ON DELETE CASCADE
+      );
+      CREATE TABLE IF NOT EXISTS write_intents (
+        operation_id TEXT PRIMARY KEY,
+        approval_id TEXT NOT NULL UNIQUE,
+        task_id TEXT NOT NULL,
+        attempt INTEGER NOT NULL,
+        registered_at INTEGER NOT NULL,
+        FOREIGN KEY(operation_id) REFERENCES operations(operation_id) ON DELETE CASCADE,
+        FOREIGN KEY(approval_id) REFERENCES approvals(approval_id) ON DELETE RESTRICT,
+        FOREIGN KEY(task_id) REFERENCES tasks(task_id) ON DELETE CASCADE
+      );
+      CREATE TABLE IF NOT EXISTS work_items (
+        work_item_id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        wake_at INTEGER,
+        claimed_by TEXT,
+        claimed_at INTEGER,
+        work_item_json TEXT NOT NULL,
+        FOREIGN KEY(task_id) REFERENCES tasks(task_id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_work_ready ON work_items(status, wake_at);
+      CREATE INDEX IF NOT EXISTS idx_recovery_operations ON operations(status);
+    `);
+  }
+
+  private appendEventTx(taskId: TaskId, input: TaskEventInput): AppendedEvent {
+    const row = this.readTaskRow(taskId);
+    let state: TaskState;
+    if (row) {
+      state = parseJson<TaskState>(row.snapshot_json);
+    } else {
+      if (input.type !== "task.created") throw new Error(`task ${taskId} does not exist`);
+      state = emptyTaskState(taskId, input.payload.originalRequest, input.occurredAt);
+      // task_events references tasks; seed the row before the first event.
+      // The surrounding transaction rolls this seed back if anything fails.
+      this.db
+        .prepare("INSERT INTO tasks(task_id, latest_sequence, snapshot_json, updated_at) VALUES (?, ?, ?, ?)")
+        .run(taskId, state.sequence, stableJson(state), state.updatedAt);
+    }
+    const event = {
+      taskId,
+      sequence: state.sequence + 1,
+      eventId: input.eventId ?? asEventId(newId("evt")),
+      type: input.type,
+      payload: input.payload,
+      occurredAt: input.occurredAt,
+    } as TaskEvent;
+    const next = reduceTask(state, event);
+    this.db
+      .prepare(
+        `INSERT INTO task_events(task_id, sequence, event_id, event_type, occurred_at, payload_json)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(taskId, event.sequence, event.eventId, event.type, event.occurredAt, stableJson(event.payload));
+    this.db
+      .prepare(
+        `INSERT INTO tasks(task_id, latest_sequence, snapshot_json, updated_at) VALUES (?, ?, ?, ?)
+         ON CONFLICT(task_id) DO UPDATE SET latest_sequence = excluded.latest_sequence,
+         snapshot_json = excluded.snapshot_json, updated_at = excluded.updated_at`,
+      )
+      .run(taskId, next.sequence, stableJson(next), next.updatedAt);
+    this.syncNormalizedTables(next, event);
+    return { event, state: next };
+  }
+
+  private syncNormalizedTables(state: TaskState, event: TaskEvent): void {
+    if (event.type === "approval.issued" || event.type === "approval.decided" || event.type === "approval.revoked") {
+      const approvalId = event.payload.approvalId;
+      if (approvalId) {
+        const approval = state.approvals[approvalId];
+        this.db
+          .prepare(
+            `INSERT INTO approvals(approval_id, task_id, operation_id, revision, control_generation, status, consumed_at, approval_json)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(approval_id) DO UPDATE SET status = excluded.status,
+             consumed_at = excluded.consumed_at, approval_json = excluded.approval_json`,
+          )
+          .run(
+            approval.approvalId,
+            approval.taskId,
+            approval.operationId,
+            approval.revision,
+            approval.controlGeneration,
+            approval.status,
+            approval.consumedAt ?? null,
+            stableJson(approval),
+          );
+      }
+    }
+
+    if (
+      event.type === "operation.created" ||
+      event.type === "operation.intent.registered" ||
+      event.type === "operation.dispatched" ||
+      event.type === "operation.receipt.recorded" ||
+      event.type === "operation.verification.recorded"
+    ) {
+      const operationId = event.payload.operationId;
+      const operation = state.operations[operationId];
+      this.db
+        .prepare(
+          `INSERT INTO operations(operation_id, task_id, status, attempt, operation_json)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(operation_id) DO UPDATE SET status = excluded.status,
+           attempt = excluded.attempt, operation_json = excluded.operation_json`,
+        )
+        .run(operation.operationId, operation.taskId, operation.status, operation.attempt, stableJson(operation));
+      if (event.type === "operation.intent.registered") {
+        this.db
+          .prepare(
+            `INSERT INTO write_intents(operation_id, approval_id, task_id, attempt, registered_at)
+             VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT(operation_id) DO UPDATE SET approval_id = excluded.approval_id,
+             attempt = excluded.attempt, registered_at = excluded.registered_at`,
+          )
+          .run(
+            operation.operationId,
+            event.payload.approvalId,
+            operation.taskId,
+            operation.attempt,
+            event.occurredAt,
+          );
+      }
+    }
+
+    if (event.type === "work.registered" || event.type === "work.claimed" || event.type === "work.completed") {
+      const workItemId = event.payload.workItemId;
+      const work = state.work[workItemId];
+      this.db
+        .prepare(
+          `INSERT INTO work_items(work_item_id, task_id, status, wake_at, claimed_by, claimed_at, work_item_json)
+           VALUES (?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(work_item_id) DO UPDATE SET status = excluded.status,
+           wake_at = excluded.wake_at, claimed_by = excluded.claimed_by,
+           claimed_at = excluded.claimed_at, work_item_json = excluded.work_item_json`,
+        )
+        .run(
+          work.workItemId,
+          work.taskId,
+          work.status,
+          work.wakeAt ?? null,
+          work.claimedBy ?? null,
+          work.claimedAt ?? null,
+          stableJson(work),
+        );
+    }
+  }
+
+  private eventForCommand(state: TaskState, command: TaskCommand): TaskEventInput {
+    const occurredAt = this.clock.now();
+    switch (command.type) {
+      case "pause":
+        return {
+          type: "task.paused",
+          payload: { reason: command.payload.reason, controlGeneration: state.controlGeneration + 1 },
+          occurredAt,
+          eventId: asEventId(newId("evt")),
+        };
+      case "resume":
+        return {
+          type: "task.resumed",
+          payload: { controlGeneration: state.controlGeneration },
+          occurredAt,
+          eventId: asEventId(newId("evt")),
+        };
+      case "accept_requirement":
+        return {
+          type: "task.requirement.accepted",
+          payload: { request: command.payload.request, revision: state.revision + 1 },
+          occurredAt,
+          eventId: asEventId(newId("evt")),
+        };
+      case "decide_approval":
+        return {
+          type: "approval.decided",
+          payload: command.payload,
+          occurredAt,
+          eventId: asEventId(newId("evt")),
+        };
+      case "terminate":
+        return {
+          type: "task.terminated",
+          payload: { status: "cancelled", reason: command.payload.reason },
+          occurredAt,
+          eventId: asEventId(newId("evt")),
+        };
+      default:
+        return assertNever(command);
+    }
+  }
+
+  private checkCommandTarget(state: TaskState, command: TaskCommand): void {
+    if (command.type !== "pause" && command.targetRevision !== undefined && command.targetRevision !== state.revision) {
+      throw new TaskTransitionError("command targets a stale revision");
+    }
+    if (command.type !== "pause" && command.targetControlGeneration !== undefined && command.targetControlGeneration !== state.controlGeneration) {
+      throw new TaskTransitionError("command targets a stale control generation");
+    }
+    if (command.type === "resume" && state.status !== "paused") throw new TaskTransitionError("task is not paused");
+  }
+
+  private rejectedIntent(state: TaskState, reason: string) {
+    return { accepted: false, reason, state, events: [] as TaskEvent[] };
+  }
+
+  private requireTask(taskId: TaskId): TaskState {
+    const state = this.getTaskState(taskId);
+    if (!state) throw new Error(`unknown task ${taskId}`);
+    return state;
+  }
+
+  private readTaskRow(taskId: TaskId): SqlRow | undefined {
+    return this.db.prepare("SELECT * FROM tasks WHERE task_id = ?").get(taskId) as SqlRow | undefined;
+  }
+
+  private withTransaction<T>(work: () => T): T {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = work();
+      this.db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // Preserve the original error if rollback itself cannot be performed.
+      }
+      throw error;
+    }
+  }
+}
+
+function parseJson<T = unknown>(value: unknown): T {
+  return JSON.parse(String(value)) as T;
+}
+
+function assertNever(value: never): never {
+  throw new Error(`unsupported command ${(value as { type: string }).type}`);
+}

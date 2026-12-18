@@ -1,0 +1,146 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { fixedClock } from "../shared/clock.js";
+import {
+  asApprovalId,
+  asCommandId,
+  asOperationId,
+  asPairingId,
+  asTaskId,
+} from "../shared/ids.js";
+import { SqliteStore } from "./sqlite.js";
+
+function withStore(callback: (store: SqliteStore, path: string) => void): void {
+  const directory = mkdtempSync(join(tmpdir(), "lightspeaker-store-test-"));
+  const path = join(directory, "state.sqlite");
+  const store = new SqliteStore(path, { clock: fixedClock(1_000) });
+  try {
+    callback(store, path);
+  } finally {
+    store.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+
+test("command dedupe returns first result and rejects content reuse", () => {
+  withStore((store) => {
+    const taskId = asTaskId("task-command");
+    const pairingId = asPairingId("pairing-1");
+    store.createTask(taskId, "read only");
+    const command = {
+      commandId: asCommandId("command-pause"),
+      pairingId,
+      taskId,
+      type: "pause" as const,
+      payload: { reason: "stop" },
+    };
+    const first = store.recordCommand(command);
+    const duplicate = store.recordCommand(command);
+    assert.equal(first.accepted, true);
+    assert.deepEqual(duplicate, first);
+    const reused = store.recordCommand({ ...command, payload: { reason: "different" } });
+    assert.equal(reused.accepted, false);
+    assert.equal(reused.reason, "command_id_reused_with_different_content");
+    assert.equal(store.getTaskEvents(taskId).length, 2);
+  });
+});
+
+test("approved write intent is occupied once and unknown receipt survives restart", () => {
+  withStore((store, path) => {
+    const taskId = asTaskId("task-write");
+    const operationId = asOperationId("op-write");
+    const approvalId = asApprovalId("approval-write");
+    const pairingId = asPairingId("pairing-write");
+    store.createTask(taskId, "send a test message");
+    store.createOperation({
+      taskId,
+      operationId,
+      kind: "send",
+      targetKey: "message:test",
+      revision: 0,
+      controlGeneration: 0,
+    });
+    store.issueApproval({
+      taskId,
+      approvalId,
+      operationId,
+      revision: 0,
+      controlGeneration: 0,
+      summary: { recipient: "test" },
+    });
+    const decision = store.recordCommand({
+      commandId: asCommandId("decision-1"),
+      pairingId,
+      taskId,
+      type: "decide_approval",
+      targetRevision: 0,
+      targetControlGeneration: 0,
+      payload: {
+        approvalId,
+        decisionId: "decision-1",
+        decision: "approved",
+        channel: "button",
+      },
+    });
+    assert.equal(decision.accepted, true);
+    assert.equal(store.registerWriteIntent({ taskId, operationId, approvalId }).accepted, true);
+    assert.equal(store.registerWriteIntent({ taskId, operationId, approvalId }).accepted, true);
+    store.recordReceipt({ taskId, operationId, attempt: 1, outcome: "unknown", details: { connection: "lost" } });
+    store.close();
+
+    const reopened = new SqliteStore(path, { clock: fixedClock(2_000) });
+    try {
+      const state = reopened.getTaskState(taskId);
+      assert.ok(state);
+      if (!state) throw new Error("task state was not restored");
+      assert.equal(state.operations[operationId].status, "unknown");
+      const recovery = reopened.recover();
+      assert.equal(recovery.operations.length, 1);
+      assert.equal(recovery.operations[0].action, "verify_before_any_retry");
+    } finally {
+      reopened.close();
+    }
+  });
+});
+
+test("two store handles cannot create a second intent for one approval", () => {
+  const directory = mkdtempSync(join(tmpdir(), "lightspeaker-store-race-"));
+  const path = join(directory, "state.sqlite");
+  const clock = fixedClock(3_000);
+  const first = new SqliteStore(path, { clock });
+  const second = new SqliteStore(path, { clock });
+  try {
+    const taskId = asTaskId("task-race");
+    const operationId = asOperationId("op-race");
+    const approvalId = asApprovalId("approval-race");
+    first.createTask(taskId, "send once");
+    first.createOperation({
+      taskId,
+      operationId,
+      kind: "send",
+      targetKey: "message:race",
+      revision: 0,
+      controlGeneration: 0,
+    });
+    first.issueApproval({ taskId, approvalId, operationId, revision: 0, controlGeneration: 0, summary: {} });
+    first.recordCommand({
+      commandId: asCommandId("decision-race"),
+      pairingId: asPairingId("pairing-race"),
+      taskId,
+      type: "decide_approval",
+      payload: { approvalId, decisionId: "d-race", decision: "approved", channel: "button" },
+    });
+    const left = first.registerWriteIntent({ taskId, operationId, approvalId });
+    const right = second.registerWriteIntent({ taskId, operationId, approvalId });
+    assert.equal(left.accepted, true);
+    assert.equal(right.accepted, true);
+    assert.equal(second.getTaskEvents(taskId).filter((item) => item.type === "operation.intent.registered").length, 1);
+  } finally {
+    first.close();
+    second.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});

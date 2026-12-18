@@ -1,0 +1,22 @@
+{
+  "name": "lightspeaker-v2",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Lightspeaker V2 modular task runtime",
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "self-check": "node scripts/self-check.cjs",
+    "boundaries": "node scripts/check-boundaries.cjs",
+    "test:run": "node scripts/test.cjs --run-only",
+    "test": "node scripts/test.cjs",
+    "check": "npm run self-check && npm run build && npm run boundaries && npm run test:run",
+    "start": "node scripts/start.cjs"
+  },
+  "devDependencies": {
+    "typescript": "5.7.2"
+  }
+}

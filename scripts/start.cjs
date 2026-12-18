@@ -1,0 +1,37 @@
+const { existsSync } = require("node:fs");
+const { join } = require("node:path");
+const { spawnSync, spawn } = require("node:child_process");
+
+const root = join(__dirname, "..");
+const compiler = join(root, "node_modules", "typescript", "bin", "tsc");
+if (!existsSync(compiler)) {
+  console.error("Lightspeaker is not installed. Run npm install in this product directory first.");
+  process.exit(1);
+}
+
+const build = spawnSync(process.execPath, [compiler, "-p", join(root, "tsconfig.json")], { stdio: "inherit" });
+if (build.status !== 0) process.exit(build.status ?? 1);
+
+const check = spawnSync(process.execPath, [join(root, "scripts", "self-check.cjs")], { stdio: "inherit" });
+if (check.status !== 0) process.exit(check.status ?? 1);
+
+// Integration may provide the full Host entry. Until then, the core-only
+// entry proves that a clean product directory can start without a driver.
+const fullEntries = [
+  join(root, "dist", "src", "host", "cli.js"),
+  join(root, "dist", "src", "host", "main.js"),
+];
+const coreEntry = join(root, "dist", "src", "task", "standalone.js");
+const entry = fullEntries.find((candidate) => existsSync(candidate)) ?? coreEntry;
+const args = process.argv.slice(2);
+if (entry === coreEntry && !args.includes("--once")) args.push("--once");
+
+const child = spawn(process.execPath, [entry, ...args], {
+  cwd: root,
+  env: process.env,
+  stdio: "inherit",
+});
+child.on("exit", (code, signal) => {
+  if (signal) process.kill(process.pid, signal);
+  else process.exit(code ?? 1);
+});
