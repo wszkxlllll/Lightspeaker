@@ -11,3 +11,6 @@ dist/
 .env.*
 *.log
 coverage/
+.tmp-*/
+run/
+data/
