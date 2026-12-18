@@ -1,5 +1,5 @@
 import { ManagedBrowserHost, type ManagedBrowserSession } from "../browser/managed-browser-host.js";
-import { isCommitEffect, type BrowserEffect, type BrowserLocator, type BrowserObserveOptions, type BrowserTarget } from "../browser/types.js";
+import { decodeBrowserControlReference, isCommitEffect, type BrowserEffect, type BrowserLocator, type BrowserObserveOptions, type BrowserTarget } from "../browser/types.js";
 import { SerialExecutor, type ExecutionAction, type ExecutionApproval, type ExecutionIntent, type ExecutionReceipt } from "./serial-executor.js";
 
 export interface ExecutionTaskView {
@@ -259,9 +259,8 @@ function isStep(value: unknown): value is ExecutionStep {
 }
 
 function toExecutionAction(step: ExecutionStep, context: BrowserExecutionContext, permit: unknown): ExecutionAction | undefined {
-  const locator = toLocator(step.target);
-  if (locator === undefined) return undefined;
-  const target: BrowserTarget = { locator };
+  const target = toBrowserTarget(step.target);
+  if (target === undefined) return undefined;
   const operationId = step.operationId?.trim() || `${context.task.taskId}:${step.id}`;
   const approval = toApproval(permit, context);
   const common = { target, effect: step.effect as BrowserEffect, operationId, operationKey: `${context.task.taskId}:${step.id}`, ...(approval === undefined ? {} : { approval }) };
@@ -281,6 +280,8 @@ function toLocator(target: ExecutionStep["target"]): BrowserLocator | undefined 
   if (target.coordinates !== undefined && target.coordinates.length === 2 && target.coordinates.every((value) => typeof value === "number" && Number.isFinite(value))) return { kind: "point", x: target.coordinates[0], y: target.coordinates[1] };
   const reference = target.reference?.trim();
   if (!reference) return undefined;
+  const controlReference = decodeBrowserControlReference(reference);
+  if (controlReference !== undefined) return { kind: "control", observationId: controlReference.observationId, index: controlReference.index, fingerprint: controlReference.fingerprint };
   if (reference.startsWith("css:")) return { kind: "css", selector: reference.slice(4) };
   if (reference.startsWith("role:")) {
     const [role, ...nameParts] = reference.slice(5).split("|");
@@ -289,6 +290,22 @@ function toLocator(target: ExecutionStep["target"]): BrowserLocator | undefined 
   }
   if (/^[#.\[]/u.test(reference)) return { kind: "css", selector: reference };
   return undefined;
+}
+
+function toBrowserTarget(target: ExecutionStep["target"]): BrowserTarget | undefined {
+  const locator = toLocator(target);
+  if (locator === undefined) return undefined;
+  const reference = target.reference?.trim();
+  const controlReference = reference === undefined ? undefined : decodeBrowserControlReference(reference);
+  return {
+    locator,
+    ...(controlReference === undefined ? {} : {
+      fingerprint: controlReference.fingerprint,
+      expectedObservationId: controlReference.observationId,
+      ...(controlReference.domMutationVersion === undefined ? {} : { expectedDomMutationVersion: controlReference.domMutationVersion }),
+      ...(controlReference.focused ? { expectedFocused: true } : {}),
+    }),
+  };
 }
 
 function stringArgument(args: Record<string, unknown>, key: string): string | undefined {

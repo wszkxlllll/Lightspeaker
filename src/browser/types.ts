@@ -3,7 +3,36 @@ export type BrowserEffect = "read" | "draft" | "commit" | "unknown";
 export type BrowserLocator =
   | { readonly kind: "css"; readonly selector: string }
   | { readonly kind: "role"; readonly role: string; readonly name?: string; readonly exactName?: boolean }
+  | { readonly kind: "control"; readonly observationId: string; readonly index: number; readonly fingerprint: string }
   | { readonly kind: "point"; readonly x: number; readonly y: number };
+
+/** A short-lived reference projected from one live observation. */
+export interface BrowserControlReference {
+  readonly observationId: string;
+  readonly index: number;
+  readonly fingerprint: string;
+  readonly domMutationVersion?: number;
+  readonly visible: boolean;
+  readonly obstructed: boolean;
+  readonly focused: boolean;
+}
+
+const CONTROL_REFERENCE_PREFIX = "control-ref:";
+
+export function encodeBrowserControlReference(reference: BrowserControlReference): string {
+  return `${CONTROL_REFERENCE_PREFIX}${encodeURIComponent(JSON.stringify(reference))}`;
+}
+
+export function decodeBrowserControlReference(value: string): BrowserControlReference | undefined {
+  if (!value.startsWith(CONTROL_REFERENCE_PREFIX)) return undefined;
+  try {
+    const parsed = JSON.parse(decodeURIComponent(value.slice(CONTROL_REFERENCE_PREFIX.length))) as Partial<BrowserControlReference>;
+    if (typeof parsed.observationId !== "string" || typeof parsed.index !== "number" || !Number.isInteger(parsed.index) || parsed.index < 0 || typeof parsed.fingerprint !== "string" || typeof parsed.visible !== "boolean" || typeof parsed.obstructed !== "boolean" || typeof parsed.focused !== "boolean") return undefined;
+    return parsed as BrowserControlReference;
+  } catch {
+    return undefined;
+  }
+}
 
 export interface BrowserTarget {
   readonly locator: BrowserLocator;
@@ -13,6 +42,10 @@ export interface BrowserTarget {
   readonly expectedValue?: string;
   readonly expectedPageId?: string;
   readonly expectedObservationId?: string;
+  /** Exact DOM mutation version captured with a temporary control reference. */
+  readonly expectedDomMutationVersion?: number;
+  /** Only asserted when the captured reference was focused. */
+  readonly expectedFocused?: boolean;
 }
 
 export interface BrowserRect {
