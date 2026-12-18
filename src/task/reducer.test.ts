@@ -92,7 +92,7 @@ test("late proposal is retained as a fact but cannot change current requirement"
   );
   assert.equal(state.requirement.latest, "afternoon");
   assert.equal(state.revision, 1);
-  assert.equal(state.controlGeneration, 1);
+  assert.equal(state.controlGeneration, 2);
   assert.equal(state.facts[0].factId, "late-1");
   assert.equal(isCurrentProposal(state, 0, 0), false);
 });
