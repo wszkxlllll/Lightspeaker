@@ -326,6 +326,68 @@ test("clarification question persists across restart and clears only on the revi
   }
 });
 
+test("clarification answer command requires the current question id and preserves the original requirement", () => {
+  withStore((store) => {
+    const taskId = asTaskId("task-clarification-answer");
+    const pairingId = asPairingId("pair-clarification-answer");
+    store.createOwnedTask(taskId, "find the official schedule", pairingId);
+    store.appendEvent(taskId, {
+      type: "fact.recorded",
+      payload: { factId: "fact-before-answer", kind: "read.observation", source: "browser", payload: { complete: true } },
+      occurredAt: 1_001,
+    });
+    store.recordClarification({ taskId, question: "Which date should I check?" });
+    const waiting = store.getTaskState(taskId);
+    assert.equal(waiting?.pendingQuestion?.question, "Which date should I check?");
+    const questionId = waiting?.pendingQuestion?.questionId;
+    assert.ok(questionId);
+
+    const wrongQuestion = store.recordCommand({
+      commandId: asCommandId("answer-wrong-question"),
+      pairingId,
+      taskId,
+      type: "answer_clarification",
+      targetRevision: 0,
+      targetControlGeneration: 0,
+      payload: { questionId: "question-other", text: "2026-12-20" },
+    });
+    assert.equal(wrongQuestion.accepted, false);
+    assert.equal(wrongQuestion.reason, "clarification question id mismatch");
+    assert.equal(store.getTaskState(taskId)?.status, "waiting_user");
+
+    const answered = store.recordCommand({
+      commandId: asCommandId("answer-current-question"),
+      pairingId,
+      taskId,
+      type: "answer_clarification",
+      targetRevision: 0,
+      targetControlGeneration: 0,
+      payload: { questionId, text: "2026-12-20" },
+    });
+    assert.equal(answered.accepted, true);
+    assert.equal(answered.state.revision, 1);
+    assert.equal(answered.state.requirement.original, "find the official schedule");
+    assert.equal(answered.state.requirement.latest, "find the official schedule");
+    assert.equal(answered.state.pendingQuestion, undefined);
+    assert.equal(answered.state.facts.some((fact) => fact.factId === "fact-before-answer"), true);
+    assert.deepEqual(answered.state.facts.find((fact) => fact.kind === "clarification.answer")?.payload, {
+      questionId,
+      text: "2026-12-20",
+    });
+
+    const duplicate = store.recordCommand({
+      commandId: asCommandId("answer-current-question"),
+      pairingId,
+      taskId,
+      type: "answer_clarification",
+      targetRevision: 0,
+      targetControlGeneration: 0,
+      payload: { questionId, text: "2026-12-20" },
+    });
+    assert.deepEqual(duplicate, answered);
+  });
+});
+
 test("read completion persists evidence and closes the task once", () => {
   withStore((store) => {
     const taskId = asTaskId("task-finish");

@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import { newId, asApprovalId, asCommandId, asOperationId, asPairingId, asTaskId, stableOperationId } from "../shared/ids.js";
+import { newId, asApprovalId, asCommandId, asOperationId, asPairingId, asTaskId, stableDigest, stableOperationId } from "../shared/ids.js";
 import { SqliteStore } from "../store/sqlite.js";
 import { DEFAULT_TASK_SCOPE, normalizeTaskScope, taskEffectAllowed, type TaskApprovalCard, type TaskCommand, type TaskRecoveryOperation, type TaskRecoverySnapshot, type TaskResult, type TaskScope, type TaskScopeInput, type TaskState } from "./types.js";
 
@@ -105,6 +105,36 @@ export function createTaskPort(context: TaskPortContext = {}) {
       ) return toView(current);
       const appended = store.recordClarification({ taskId: typedTaskId, question: trimmed });
       return toView(appended.state);
+    },
+
+    async answerClarification(input: {
+      taskId: string;
+      questionId: string;
+      text: string;
+      pairingId?: string;
+      commandId?: string;
+    }): Promise<{ accepted: boolean; view: TaskView; reason?: string }> {
+      const taskId = asTaskId(input.taskId);
+      const current = store.getTaskState(taskId);
+      if (!current) throw new Error(`unknown task ${input.taskId}`);
+      if (!input.pairingId) return { accepted: false, reason: "PAIRING_REQUIRED", view: forbiddenView(taskId) };
+      if (current.ownerPairingId !== input.pairingId) {
+        return { accepted: false, reason: "TASK_OWNER_MISMATCH", view: forbiddenView(taskId) };
+      }
+      const text = input.text.trim();
+      if (!input.questionId.trim()) return { accepted: false, reason: "QUESTION_ID_REQUIRED", view: toView(current) };
+      if (!text) return { accepted: false, reason: "clarification answer is empty", view: toView(current) };
+      const commandId = asCommandId(input.commandId ?? `clarification-answer:${input.questionId}:${stableDigest(text).slice(0, 16)}`);
+      const result = store.recordCommand({
+        commandId,
+        pairingId: asPairingId(input.pairingId),
+        taskId,
+        type: "answer_clarification",
+        targetRevision: current.revision,
+        targetControlGeneration: current.controlGeneration,
+        payload: { questionId: input.questionId, text },
+      });
+      return { accepted: result.accepted, reason: result.reason, view: toView(result.state) };
     },
 
     async command(command: HostCommand): Promise<{ accepted: boolean; view: TaskView; reason?: string }> {

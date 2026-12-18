@@ -238,6 +238,10 @@ export type TaskEventInput =
       "task.clarification.requested",
       { questionId: string; question: string; revision: number; controlGeneration: number }
     >
+  | TaskEventBase<
+      "task.clarification.answered",
+      { questionId: string; text: string; factId: string; revision: number; controlGeneration: number }
+    >
   | TaskEventBase<"task.paused", { reason: string; controlGeneration: number }>
   | TaskEventBase<"task.resumed", { controlGeneration: number }>
   | TaskEventBase<
@@ -356,6 +360,7 @@ export type TaskCommand =
   | TaskCommandBase<"pause", { reason: string }>
   | TaskCommandBase<"resume", { controlGeneration: number }>
   | TaskCommandBase<"accept_requirement", { request: string; scope?: TaskScope }>
+  | TaskCommandBase<"answer_clarification", { questionId: string; text: string }>
   | TaskCommandBase<
       "decide_approval",
       {

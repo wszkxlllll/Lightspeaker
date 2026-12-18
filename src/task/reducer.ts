@@ -94,6 +94,37 @@ export function reduceTask(state: TaskState, event: TaskEvent): TaskState {
       next.status = "waiting_user";
       break;
 
+    case "task.clarification.answered": {
+      ensureNotTerminal(state);
+      const pending = state.pendingQuestion;
+      if (pending === undefined) throw new TaskTransitionError("no pending clarification question");
+      if (pending.questionId !== event.payload.questionId) throw new TaskTransitionError("clarification question id mismatch");
+      if (pending.revision !== state.revision || pending.controlGeneration !== state.controlGeneration) {
+        throw new TaskTransitionError("clarification question is stale");
+      }
+      if (event.payload.revision !== state.revision + 1) throw new TaskTransitionError("clarification answer revision must advance");
+      const answer = event.payload.text.trim();
+      if (!answer) throw new TaskTransitionError("clarification answer is empty");
+      if (answer.length > 4_000) throw new TaskTransitionError("clarification answer is too long");
+      next.revision = event.payload.revision;
+      next.status = "active";
+      delete next.pendingQuestion;
+      // The answer is a fact attached to the new generation. Keep the
+      // requirement text untouched: a clarification answer supplements the
+      // original delegation and is not a silently rewritten task.
+      next.facts.push({
+        factId: event.payload.factId,
+        kind: "clarification.answer",
+        source: "paired-user",
+        payload: { questionId: event.payload.questionId, text: answer },
+        revision: event.payload.revision,
+        controlGeneration: event.payload.controlGeneration,
+        recordedAt: event.occurredAt,
+      });
+      revokeStaleApprovals(next);
+      break;
+    }
+
     case "task.paused":
       ensureNotTerminal(state);
       if (event.payload.controlGeneration !== state.controlGeneration + 1) {

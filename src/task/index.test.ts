@@ -142,6 +142,80 @@ test("task port exposes a durable public clarification and revises the same task
   }
 });
 
+test("task port binds a clarification answer to its durable question and owner", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "lightspeaker-task-answer-"));
+  const port = createTaskPort({ config: { dataDir: directory } });
+  try {
+    const created = await port.create({ text: "find the official schedule", pairingId: "pair-answer" });
+    await port.recordFact(created.taskId, {
+      kind: "read.observation",
+      source: "browser",
+      payload: { observationId: "obs-before-answer", url: "https://example.test/schedule", text: "official", complete: true },
+    });
+    const waiting = await port.requestClarification(created.taskId, "Which date should I check?");
+    const questionId = waiting.pendingQuestion?.questionId;
+    assert.ok(questionId);
+
+    const wrongOwner = await port.answerClarification({
+      taskId: created.taskId,
+      questionId,
+      text: "2026-12-20",
+      pairingId: "pair-other",
+      commandId: "answer-wrong-owner",
+    });
+    assert.equal(wrongOwner.accepted, false);
+    assert.equal(wrongOwner.reason, "TASK_OWNER_MISMATCH");
+
+    const answered = await port.answerClarification({
+      taskId: created.taskId,
+      questionId,
+      text: "2026-12-20",
+      pairingId: "pair-answer",
+      commandId: "answer-date",
+    });
+    assert.equal(answered.accepted, true);
+    assert.equal(answered.view.revision, 1);
+    assert.equal(answered.view.status, "active");
+    assert.equal(answered.view.pendingQuestion, undefined);
+    assert.equal(answered.view.facts?.some((fact) => fact.key === "read.observation"), true);
+    assert.deepEqual(answered.view.facts?.find((fact) => fact.key === "clarification.answer")?.value, {
+      questionId,
+      text: "2026-12-20",
+    });
+
+    const duplicate = await port.answerClarification({
+      taskId: created.taskId,
+      questionId,
+      text: "2026-12-20",
+      pairingId: "pair-answer",
+      commandId: "answer-date",
+    });
+    assert.deepEqual(duplicate, answered);
+
+    const stale = await port.answerClarification({
+      taskId: created.taskId,
+      questionId: "question-other",
+      text: "2026-12-21",
+      pairingId: "pair-answer",
+      commandId: "answer-stale-question",
+    });
+    assert.equal(stale.accepted, false);
+    assert.match(stale.reason ?? "", /no pending clarification|question id mismatch/u);
+
+    const reopened = createTaskPort({ config: { dataDir: directory } });
+    try {
+      const view = await reopened.view(created.taskId, "pair-answer");
+      assert.equal(view?.revision, 1);
+      assert.equal(view?.facts?.some((fact) => fact.key === "clarification.answer"), true);
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    port.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test("task port exposes write boundary and finish gate without retrying unknown work", async () => {
   const directory = mkdtempSync(join(tmpdir(), "lightspeaker-task-boundary-"));
   const port = createTaskPort({ config: { dataDir: directory } });

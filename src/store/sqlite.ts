@@ -153,10 +153,11 @@ export class SqliteStore {
         taskId: command.taskId,
         type: command.type,
         payload: command.payload,
-        // Resume targets are derived from the paused snapshot. Once the first
-        // transition succeeds, a duplicate must still return that result even
-        // though the current snapshot has advanced to the resumed generation.
-        ...(command.type === "resume" ? {} : {
+        // Resume and clarification-answer targets are derived from the
+        // snapshot that the first command consumed. Once either transition
+        // succeeds, a duplicate must still return that result even though the
+        // current snapshot has advanced to the next generation.
+        ...(command.type === "resume" || command.type === "answer_clarification" ? {} : {
           targetRevision: command.targetRevision,
           targetControlGeneration: command.targetControlGeneration,
         }),
@@ -375,6 +376,36 @@ export class SqliteStore {
           questionId: newId("question"),
           question,
           revision: state.revision,
+          controlGeneration: state.controlGeneration,
+        },
+        occurredAt: this.clock.now(),
+        eventId: asEventId(newId("evt")),
+      });
+    });
+  }
+
+  /**
+   * Persist a clarification answer as a new task generation. The question id
+   * is checked by the reducer inside the same transaction, so an answer from
+   * an old phone view cannot be mistaken for a new requirement revision.
+   */
+  answerClarification(input: {
+    taskId: TaskId;
+    questionId: string;
+    text: string;
+  }): AppendedEvent {
+    return this.withTransaction(() => {
+      const state = this.requireTask(input.taskId);
+      const text = input.text.trim();
+      if (!text) throw new TaskTransitionError("clarification answer is empty");
+      if (text.length > 4_000) throw new TaskTransitionError("clarification answer is too long");
+      return this.appendEventTx(input.taskId, {
+        type: "task.clarification.answered",
+        payload: {
+          questionId: input.questionId,
+          text,
+          factId: newId("fact"),
+          revision: state.revision + 1,
           controlGeneration: state.controlGeneration,
         },
         occurredAt: this.clock.now(),
@@ -776,6 +807,19 @@ export class SqliteStore {
         return {
           type: "task.requirement.accepted",
           payload: { request: command.payload.request, revision: state.revision + 1, ...(command.payload.scope === undefined ? {} : { scope: command.payload.scope }) },
+          occurredAt,
+          eventId: asEventId(newId("evt")),
+        };
+      case "answer_clarification":
+        return {
+          type: "task.clarification.answered",
+          payload: {
+            questionId: command.payload.questionId,
+            text: command.payload.text,
+            factId: newId("fact"),
+            revision: state.revision + 1,
+            controlGeneration: state.controlGeneration,
+          },
           occurredAt,
           eventId: asEventId(newId("evt")),
         };
