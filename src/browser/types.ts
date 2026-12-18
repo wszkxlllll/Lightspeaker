@@ -63,6 +63,8 @@ export interface BrowserElementSnapshot {
   readonly id?: string;
   readonly fieldName?: string;
   readonly type?: string;
+  /** The field is sensitive; its value is intentionally absent from observations. */
+  readonly sensitive?: boolean;
   readonly value?: string;
   readonly checked?: boolean;
   readonly selected?: string;

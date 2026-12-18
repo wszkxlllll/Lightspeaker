@@ -13,7 +13,8 @@ import { ManagedBrowserHost } from "../dist/src/browser/index.js";
 const visible = process.argv.includes("--visible");
 let receipt;
 const page = `<!doctype html><meta charset="utf-8"><style>#cover{position:fixed;inset:0;background:rgba(0,0,0,.01)}</style>
-<form id="form"><label>Recipient<input id="recipient" name="recipient" value="alpha"></label><button id="send" type="submit">Send</button></form>
+<form id="form"><label>Recipient<input id="recipient" name="recipient" value="alpha"></label><input id="csrfMarker" name="csrf" type="hidden" value="SYNTH_HIDDEN_TOKEN_9"><input id="apiMarker" name="apiKey" data-sensitive value="SYNTH_CUSTOM_SECRET_9"><button id="send" type="submit">Send</button></form>
+<p id="sensitiveText">Bearer SYNTH_BEARER_9 token=SYNTH_TEXT_TOKEN_9</p><a id="scripted" href="/read?token=SYNTH_LINK_TOKEN_9" onclick="return app.command('list', 'SYNTH_SCRIPT_TOKEN_9')">Read</a>
 <div id="cover" hidden></div><script>
   form.addEventListener("submit", event => { event.preventDefault(); fetch("/receipt", { method: "POST", body: JSON.stringify({ value: recipient.value, trusted: event.isTrusted }) }); });
 </script>`;
@@ -36,13 +37,22 @@ let profile;
 try {
   session = await ManagedBrowserHost.start({
     executablePath: "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe",
-    url: `${origin}/`,
+    url: `${origin}/?token=SYNTH_URL_TOKEN_9`,
     approvedOrigins: [origin],
     visible,
     startupTimeoutMs: 20_000,
   });
   profile = session.profileRoot;
   const initial = await session.observe();
+  const serializedObservation = JSON.stringify(initial);
+  const hidden = initial.elements.find((item) => item.id === "csrfMarker");
+  const customSensitive = initial.elements.find((item) => item.id === "apiMarker");
+  if (serializedObservation.includes("SYNTH_") || initial.url.includes("SYNTH_") || hidden?.value !== undefined || customSensitive?.value !== undefined || customSensitive?.sensitive !== true) throw new Error("browser observation exposed a synthetic sensitive marker");
+  await session.page.inputText({ locator: { kind: "css", selector: "#apiMarker" } }, "SYNTH_REPLACEMENT_9").then(() => { throw new Error("custom sensitive field accepted text input"); }, (error) => {
+    if (!String(error?.code ?? error).includes("SENSITIVE_FIELD")) throw error;
+  });
+  const scripted = initial.elements.find((item) => item.id === "scripted");
+  if (scripted?.actionSignals?.some((signal) => signal.includes("SYNTH_") || signal.includes("app.command"))) throw new Error("raw DOM script escaped action signal sanitization");
   const recipient = { locator: { kind: "css", selector: "#recipient" }, expectedObservationId: initial.observationId };
   const typed = await session.page.inputText(recipient, "beta");
   if (typed.actualValue !== "beta") throw new Error(`input readback mismatch: ${typed.actualValue}`);
@@ -67,7 +77,7 @@ try {
   await session.navigate("https://example.com").then(() => { throw new Error("unauthorized navigation was allowed"); }, (error) => {
     if (!String(error?.code ?? error).includes("BROWSER_SOURCE_NOT_AUTHORIZED")) throw error;
   });
-  console.log(JSON.stringify({ visible, origin, trustedClick: true, trustedEnter: true, obstructionBlocked: true, unauthorizedNavigationBlocked: true }));
+  console.log(JSON.stringify({ visible, origin, trustedClick: true, trustedEnter: true, obstructionBlocked: true, unauthorizedNavigationBlocked: true, sensitiveObservationRedacted: true, customSensitiveInputBlocked: true, actionSignalsSanitized: true }));
 } finally {
   await session?.close();
   server.close();
