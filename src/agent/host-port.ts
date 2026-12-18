@@ -1,6 +1,7 @@
 import { appendFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { buildProviderRequest, projectObservationForModel } from "./context.js";
+import { checkStatusClaims } from "./evidence.js";
 import { validateActProposal } from "./tool-schema.js";
 import { stableDigest } from "../shared/ids.js";
 import { isJsonObject } from "../provider/contracts.js";
@@ -402,8 +403,7 @@ function objectiveClaimChecks(text: string, answer: string, sourceUrl: string | 
   for (const value of answerNumbers) checks.push({ kind: "number", value, sourceMatched: sourceNumbers.includes(value) });
   const answerUrls = [...answer.matchAll(/https?:\/\/[^\s)\]}>]+/giu)].map((match) => match[0]?.replace(/[.,。；;]+$/u, "")).filter((value): value is string => Boolean(value));
   for (const url of answerUrls) checks.push({ kind: "url", value: url, sourceMatched: sourceUrl === url });
-  const statusClaim = /(?:开放|闭馆|open|closed|available|unavailable)/iu.test(answer) && !/(?:未核实|未确认|未列出|无法|not verified|not listed|unable|unknown)/iu.test(answer);
-  if (statusClaim) checks.push({ kind: "status", value: "asserted", sourceMatched: /(?:开放|闭馆|open|closed|available|unavailable)/iu.test(text) });
+  checks.push(...checkStatusClaims(text, answer).claims);
   const location = extractLocationClaim(answer);
   if (location !== undefined) checks.push({ kind: "location", value: location, sourceMatched: text.toLocaleLowerCase().includes(location.toLocaleLowerCase()) });
   return { supported: checks.every((check) => check.sourceMatched === true), checks };

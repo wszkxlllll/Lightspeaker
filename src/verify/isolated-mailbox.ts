@@ -289,6 +289,12 @@ function fieldValue(message: ListedMessage, key: string): VerificationValue | un
 function compareField(field: ExpectedField, actual: VerificationValue | undefined): boolean {
   if (actual === undefined) return false;
   const expected = field.value;
+  // Roundcube may hard-wrap a plain-text body at the transport line length
+  // even when the composed draft contained one logical line. Preserve blank
+  // paragraph breaks, but compare single line wraps as ordinary spaces.
+  if (field.key === "body" && typeof expected === "string" && typeof actual === "string") {
+    return comparableBody(expected) === comparableBody(actual);
+  }
   if (field.comparison === "contains") {
     if (typeof expected === "string" && typeof actual === "string") return actual.includes(expected);
     if (Array.isArray(expected) && Array.isArray(actual)) return expected.every((item) => actual.includes(item));
@@ -297,6 +303,16 @@ function compareField(field: ExpectedField, actual: VerificationValue | undefine
     return expected.length === actual.length && expected.every((item) => actual.some((candidate) => stableDigest(candidate) === stableDigest(item)));
   }
   return stableDigest(expected) === stableDigest(actual);
+}
+
+function comparableBody(value: string): string {
+  return normalizeBody(value)
+    .split("\n")
+    .map((line) => line.trimEnd())
+    .join("\n")
+    .replace(/(?<!\n)\n(?!\n)/gu, " ")
+    .replace(/[ \t]+/gu, " ")
+    .trim();
 }
 
 function normalizeAddresses(values: readonly string[]): readonly string[] {

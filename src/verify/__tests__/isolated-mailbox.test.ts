@@ -100,6 +100,14 @@ test("isolated reader verifies one new GreenMail message from an explicit UID ba
     assert.equal(result.evidence.fields.find((field) => field.key === "body")?.value, "Approved body");
   } finally { await close(fake.server); }
 });
+test("reader treats a transport hard wrap as one logical plain-text body", async () => {
+  const fake = await startFakeImap({ [newRecipient]: [{ uid: "4", raw: rawMail(newRecipient, "wrapped-message").replace("Approved body", "Approved\r\nbody") }] });
+  try {
+    const result = await readIsolatedMailbox(config(fake.port), expectation({ [newRecipient]: ["3"] }));
+    assert.equal(result.evidence.completeness.complete, true);
+    assert.equal(result.evidence.fields.find((field) => field.key === "body")?.value, "Approved\nbody");
+  } finally { await close(fake.server); }
+});
 test("reader marks duplicate/new-old recipient delivery uncertain instead of success", async () => {
   const fake = await startFakeImap({
     [newRecipient]: [{ uid: "2", raw: rawMail(newRecipient, "new-message") }, { uid: "3", raw: rawMail(newRecipient, "duplicate-message") }],
