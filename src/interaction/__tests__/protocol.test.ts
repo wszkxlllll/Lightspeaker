@@ -39,6 +39,9 @@ test("approval is bound to a completed playback and a later utterance", async ()
   now = 1_500;
   assert.equal(controller.markPlaybackEnded(playback.playbackId), true);
   now = 1_600;
+  const onset = await controller.handle(command("task-1", "c-onset", "speech_onset", { approvalId: "approval-1", playbackId: playback.playbackId, utteranceId: "u2" }));
+  assert.equal(onset.status, "accepted");
+  now = 1_700;
   const final = await controller.handle(command("task-1", "c2", "speech_final", { approvalId: "approval-1", playbackId: playback.playbackId, utteranceId: "u2", text: "确认发送" }));
   assert.equal(final.status, "applied");
   assert.deepEqual(decisions, ["approve:voice"]);
@@ -83,10 +86,11 @@ test("speech onset after a complete approval playback stays bound to that approv
   controller.markPlaybackStarted(playback.playbackId);
   now = 1_100;
   controller.markPlaybackEnded(playback.playbackId);
+  now = 1_200;
   const onset = await controller.handle(command("task-approval", "onset", "speech_onset", { approvalId: "approval-1", playbackId: playback.playbackId, utteranceId: "u1" }));
   assert.equal(onset.status, "accepted");
   assert.equal(controller.snapshot().approval?.approvalId, "approval-1");
-  now = 1_200;
+  now = 1_300;
   const final = await controller.handle(command("task-approval", "final", "speech_final", { approvalId: "approval-1", playbackId: playback.playbackId, utteranceId: "u1", text: "同意" }));
   assert.equal(final.status, "applied");
   assert.deepEqual(decisions, ["approve"]);
@@ -94,14 +98,26 @@ test("speech onset after a complete approval playback stays bound to that approv
 
 test("incomplete or absent speech proof never becomes voice-eligible on playback ended", async () => {
   const incomplete: ApprovalView = { ...approval(0), speechComplete: false };
-  const controller = new InteractionController("task-incomplete-speech", { now: () => 1_000 });
+  let incompleteNow = 1_000;
+  const controller = new InteractionController("task-incomplete-speech", { now: () => incompleteNow });
   controller.presentApproval(incomplete);
   const playback = controller.queuePlayback("不完整的播报", incomplete.approvalId);
   controller.markPlaybackStarted(playback.playbackId);
   controller.markPlaybackEnded(playback.playbackId);
+  incompleteNow = 1_100;
+  const onset = await controller.handle(command("task-incomplete-speech", "onset-incomplete", "speech_onset", { approvalId: incomplete.approvalId, playbackId: playback.playbackId, utteranceId: "u-incomplete" }));
+  assert.equal(onset.status, "accepted");
   assert.equal(controller.snapshot().approval?.voiceAvailable, false);
   const rejected = await controller.handle(command("task-incomplete-speech", "voice-incomplete", "speech_final", { approvalId: incomplete.approvalId, playbackId: playback.playbackId, utteranceId: "u-incomplete", text: "同意" }));
   assert.equal(rejected.status, "rejected");
+
+  const noOnset = new InteractionController("task-no-onset", { now: () => 1_000 });
+  noOnset.presentApproval({ ...approval(0), speechComplete: true });
+  const ended = noOnset.queuePlayback("已播放但没有起声事件", "approval-1");
+  noOnset.markPlaybackStarted(ended.playbackId);
+  noOnset.markPlaybackEnded(ended.playbackId);
+  const backgroundDecision = await noOnset.handle(command("task-no-onset", "voice-background", "speech_final", { approvalId: "approval-1", playbackId: ended.playbackId, utteranceId: "u-background", text: "同意" }));
+  assert.equal(backgroundDecision.status, "rejected");
 
   const queued = new InteractionController("task-no-playback", { now: () => 1_000 });
   queued.presentApproval({ ...approval(0), speechComplete: true });
@@ -127,6 +143,7 @@ test("revision invalidates a current approval and accepts the new request", asyn
   const revised = await controller.handle(command("task-4", "c1", "text", { approvalId: "approval-1", text: "改发给陈老师，改到下午" }));
   assert.equal(revised.status, "applied");
   assert.equal(controller.snapshot().revision, 1);
+  assert.equal(controller.snapshot().controlGeneration, 0);
   assert.equal(controller.snapshot().approval, undefined);
   assert.equal(seen, "改发给陈老师，改到下午");
 });
@@ -180,6 +197,70 @@ test("Host succeeded view closes the public phone task instead of leaving it wor
   controller.syncTaskView({ taskId: "task-completed-projection", status: "succeeded", revision: 1, controlGeneration: 1, lastResult: { text: "已完成" } });
   assert.equal(controller.snapshot().status, "completed");
   assert.equal(controller.snapshot().result?.text, "已完成");
+});
+
+test("pending Host question is visible and a real answer advances the revision", async () => {
+  let answer = "";
+  const controller = new InteractionController("task-question", { onUserText: ({ text }) => { answer = text; } });
+  controller.syncTaskView({ taskId: "task-question", status: "waiting_user", revision: 0, controlGeneration: 0, pendingQuestion: { question: "要查上午场还是下午场？" } });
+  assert.equal(controller.snapshot().question?.question, "要查上午场还是下午场？");
+  assert.equal(controller.snapshot().status, "waiting_user");
+  const reply = await controller.handle(command("task-question", "answer-1", "speech_final", { utteranceId: "answer-utterance", text: "下午场" }));
+  assert.equal(reply.status, "applied");
+  assert.equal(answer, "下午场");
+  assert.equal(controller.snapshot().question, undefined);
+  assert.equal(controller.snapshot().revision, 1);
+});
+
+test("verified Host result is preserved as a public result without private evidence", () => {
+  const controller = new InteractionController("task-verified-result");
+  controller.syncTaskView({ taskId: "task-verified-result", status: "succeeded", lastResult: { status: "verified", verified: true, text: "结果已核实" } });
+  assert.equal(controller.snapshot().result?.verified, true);
+  assert.equal(controller.snapshot().result?.text, "结果已核实");
+  assert.equal(controller.snapshot().status, "completed");
+});
+
+test("partial Host result is visible without being reported as completed", () => {
+  const controller = new InteractionController("task-partial-result");
+  controller.syncTaskView({ taskId: "task-partial-result", status: "failed", lastResult: { outcome: "partial", text: "仍缺少一个字段" } });
+  assert.equal(controller.snapshot().result?.outcome, "partial");
+  assert.equal(controller.snapshot().status, "error");
+});
+
+test("a revision before approval invalidates the old voice answer", async () => {
+  let now = 1_000;
+  const controller = new InteractionController("task-revise-before-approval", { now: () => now, onUserText: () => undefined });
+  controller.presentApproval(approval(0));
+  const playback = controller.queuePlayback("请确认受控操作", "approval-1");
+  controller.markPlaybackStarted(playback.playbackId);
+  now = 1_100;
+  controller.markPlaybackEnded(playback.playbackId);
+  now = 1_200;
+  const onset = await controller.handle(command("task-revise-before-approval", "onset-before-revise", "speech_onset", { approvalId: "approval-1", playbackId: playback.playbackId, utteranceId: "old-utterance" }));
+  assert.equal(onset.status, "accepted");
+  const revised = await controller.handle(command("task-revise-before-approval", "revise-before-approve", "text", { approvalId: "approval-1", text: "改成另一项公开测试要求" }));
+  assert.equal(revised.status, "applied");
+  const oldAnswer = await controller.handle(command("task-revise-before-approval", "old-answer", "speech_final", { approvalId: "approval-1", playbackId: playback.playbackId, utteranceId: "old-utterance", text: "同意" }));
+  assert.equal(oldAnswer.status, "rejected");
+});
+
+test("pause, reconnect, and explicit resume keep the durable control generation", async () => {
+  const controls: string[] = [];
+  const controller = new InteractionController("task-mobile-reconnect", {
+    requestControl: async (request) => { controls.push(request.kind); return { applied: true }; },
+  });
+  controller.setWorking();
+  const paused = await controller.handle(command("task-mobile-reconnect", "pause-1", "urgent_stop"));
+  assert.equal(paused.status, "applied");
+  assert.equal(controller.snapshot().status, "paused");
+  controller.setConnection("offline");
+  const blockedResume = await controller.handle(command("task-mobile-reconnect", "resume-offline", "resume"));
+  assert.equal(blockedResume.status, "rejected");
+  controller.setConnection("connected");
+  const resumed = await controller.handle(command("task-mobile-reconnect", "resume-online", "resume"));
+  assert.equal(resumed.status, "applied");
+  assert.deepEqual(controls, ["urgent_stop", "resume"]);
+  assert.equal(controller.snapshot().controlGeneration, 2);
 });
 
 test("a stale approval command cannot pass even when its approval id is still visible", async () => {

@@ -1,0 +1,131 @@
+#!/usr/bin/env node
+
+/**
+ * Controlled formal-page approval evidence. It uses a local fake Host runtime
+ * only to publish public confirmation facts; it never sends mail, opens an
+ * account, or pretends that a real side effect happened.
+ */
+import { access, mkdtemp, rm } from "node:fs/promises";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { resolve } from "node:path";
+
+const node = process.env.LIGHTSPEAKER_NODE || "E:/DeskLatch/runtime/node/node-v24.22.3-win-x64/node.exe";
+const edge = "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe";
+const port = Number(process.env.LIGHTSPEAKER_APPROVAL_PORT || 4795);
+const baseUrl = `http://127.0.0.1:${port}`;
+const cdpModule = await import(await resolveCdpModule());
+const { CdpClient, listDevToolsPages, waitForDevToolsActivePort } = cdpModule;
+const { createPhoneBridge } = await import("../../dist/src/host/phone-bridge.js");
+const { startHostServer } = await import("../../dist/src/host/server.js");
+const { createSecureEntry } = await import("../../dist/src/host/secure-entry.js");
+
+const views = new Map();
+const commands = [];
+const taskId = "task-controlled-card";
+const baseView = (status = "active", revision = 0, controlGeneration = 0) => ({ taskId, status, revision, controlGeneration, userRequest: "controlled approval card" });
+views.set(taskId, baseView());
+
+const fakeTask = {
+  async create(input) { const view = { ...baseView(), userRequest: input.text }; views.set(taskId, view); return view; },
+  async view(id) { return views.get(id); },
+  async command(command) {
+    commands.push({ type: command.type, taskId: command.taskId, pairingId: command.pairingId });
+    const current = views.get(command.taskId) || baseView();
+    const next = { ...current, status: command.type === "approve" ? "completed" : command.type === "reject" ? "paused" : command.type === "cancel" ? "cancelled" : current.status };
+    views.set(command.taskId, next);
+    return { accepted: true, view: next };
+  },
+  async requestApproval() {},
+  async close() {},
+};
+const services = {
+  task: fakeTask,
+  agent: { cancel() {}, async close() {}, async next() { return { proposal: { kind: "finish", taskId, revision: 0, generation: 0, result: { status: "success", summary: "controlled" } } }; } },
+  review: { async evaluate() { return { kind: "stop", reason: "controlled" }; }, async decide() { return { accepted: true }; } },
+  execution: { async stop() { return { confirmed: true }; }, resume() {}, async execute() { return { status: "blocked" }; }, async health() { return {}; }, async close() {} },
+  verifier: { async verify() { return { status: "unconfirmed" }; } },
+};
+const runtime = {
+  async createTask(input) { const view = await fakeTask.create(input); await services.interaction?.publish(view); return view; },
+  async view(id) { return fakeTask.view(id); },
+  async command(command) { const result = await fakeTask.command(command); await services.interaction?.publish(result.view); return result; },
+  async health() { return {}; },
+};
+const config = {
+  host: "127.0.0.1", port, phoneOrigin: baseUrl, model: "controlled-local", browserMode: "headless", maxTurns: 2,
+  openBrowser: false, checkOnly: false, approvedOrigins: [], allowCommit: false,
+  secureEntry: createSecureEntry({ mode: "loopback", bindHost: "127.0.0.1", port, publicOrigin: baseUrl }),
+};
+const bridge = createPhoneBridge({ runtime, services, config });
+const host = await startHostServer(runtime, config, bridge.interaction, (pathname) => bridge.staticAsset(pathname));
+const profile = await mkdtemp("E:/Lightspeaker-approval-profile-");
+let child;
+let cdp;
+
+try {
+  const challenge = await request(`${baseUrl}/api/pairing/challenge`);
+  const token = new URL(challenge.pairingUrl).searchParams.get("pair");
+  if (!token) throw new Error("challenge did not return a token");
+  child = spawn(edge, ["--headless=new", "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check", "--disable-sync", "--disable-extensions", "--disable-background-networking", "--disable-gpu", `${baseUrl}/?pair=${encodeURIComponent(token)}`], { stdio: "ignore", windowsHide: true });
+  const endpoint = await waitForDevToolsActivePort(profile, undefined, 15_000);
+  const page = await waitForPageTarget(endpoint.port, baseUrl, 15_000);
+  cdp = await CdpClient.connect(String(page.webSocketDebuggerUrl));
+  await cdp.command("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
+  const pairingRequest = await waitForPairingRequest();
+  await request(`${baseUrl}/api/pairing/requests/${encodeURIComponent(pairingRequest)}`, { method: "POST", headers: { origin: baseUrl }, body: { action: "approve" } });
+  await waitForDom(cdp, "document.querySelector('#taskCard') && !document.querySelector('#taskCard').classList.contains('hidden')", 15_000);
+  await evaluate(cdp, "document.querySelector('#taskInput').value='受控确认卡片测试'; document.querySelector('#taskForm').requestSubmit()");
+  await waitForDom(cdp, `sessionStorage.getItem('lightspeaker.phone.task.v1') === '${taskId}'`, 15_000);
+
+  await bridge.interaction.publish({ taskId, status: "waiting_approval", revision: 1, controlGeneration: 1, pendingApproval: richApproval("approval-card-1", 1, 1) });
+  await waitForDom(cdp, "document.querySelector('#approvalCard') && !document.querySelector('#approvalCard').classList.contains('hidden')", 15_000);
+  const card = await evaluate(cdp, "({ title: document.querySelector('#approvalTitle').textContent, consequence: document.querySelector('#approvalConsequence').textContent, fields: document.querySelector('#approvalFields').innerText, approveDisabled: document.querySelector('#approveButton').disabled, replayDisabled: document.querySelector('#replayButton').disabled, viewport: { width: innerWidth, height: innerHeight } })");
+  await evaluate(cdp, "document.querySelector('#replayButton').click()");
+  await sleep(250);
+  const replayVisible = await evaluate(cdp, "document.querySelector('#playbackText').textContent");
+  await evaluate(cdp, "document.querySelector('#approveButton').click()");
+  await waitFor(() => commands.some((item) => item.type === "approve"), Boolean, 5_000, "button approval");
+
+  await bridge.interaction.publish({ taskId, status: "waiting_approval", revision: 2, controlGeneration: 2, pendingApproval: richApproval("approval-card-2", 2, 2, "第二张") });
+  await waitForDom(cdp, "document.querySelector('#approvalTitle').textContent.includes('第二张')", 15_000);
+  await evaluate(cdp, "document.querySelector('#rejectButton').click()");
+  await waitFor(() => commands.some((item) => item.type === "reject"), Boolean, 5_000, "button rejection");
+  await bridge.interaction.publish({ taskId, status: "waiting_user", revision: 3, controlGeneration: 2, pendingQuestion: { question: "要查上午场还是下午场？" } });
+  await waitForDom(cdp, "document.querySelector('#taskStatus')?.textContent.includes('上午场')", 15_000);
+  const questionText = await evaluate(cdp, "document.querySelector('#taskStatus')?.textContent || ''");
+  await bridge.interaction.publish({ taskId, status: "completed", revision: 3, controlGeneration: 2, lastResult: { status: "verified", outcome: "succeeded", text: "受控结果已核验", source: "verifier" } });
+  await waitForDom(cdp, "document.querySelector('#resultCard') && !document.querySelector('#resultCard').classList.contains('hidden') && document.querySelector('#resultText')?.textContent.includes('已核验')", 15_000);
+  const verifiedResult = await evaluate(cdp, "document.querySelector('#resultText')?.textContent || ''");
+  const replayQueued = bridge.interaction.controller(taskId).events().filter((event) => event.type === "playback.queued").length;
+  console.log(JSON.stringify({ controlledEvidence: true, paired: true, card, replayVisible, replayQueued, questionText, verifiedResult, decisions: commands.filter((item) => item.type === "approve" || item.type === "reject"), externalWrite: false }));
+} finally {
+  cdp?.close();
+  if (child && child.exitCode === null) { child.kill(); await once(child, "exit").catch(() => undefined); }
+  await rm(profile, { recursive: true, force: true }).catch(() => undefined);
+  await host.close().catch(() => undefined);
+  await bridge.close().catch(() => undefined);
+}
+
+function richApproval(approvalId, revision, controlGeneration, suffix = "") {
+  return {
+    approvalId, operationId: `operation-${approvalId}`, title: `确认发送${suffix}通知`, action: "发送",
+    target: { kind: "mail-compose", displayName: "隔离测试联系人" },
+    fields: [{ key: "recipient", label: "收件人", value: "隔离测试联系人" }, { key: "subject", label: "主题", value: "受控安排", changed: true }],
+    differences: [{ key: "subject", label: "主题", kind: "changed", before: "旧安排", after: "受控安排" }],
+    consequences: [{ kind: "notification", label: "通知", value: "仅受控证据，不会外发", status: "possible", requiresSeparateDecision: false }],
+    speech: { text: "请确认发送受控安排", segments: ["请确认", "发送受控安排"], complete: true },
+    summary: "请确认发送受控安排", revision, controlGeneration,
+  };
+}
+
+async function waitForPairingRequest() {
+  return waitFor(async () => (await request(`${baseUrl}/api/pairing/sessions`)).pending?.at(-1)?.requestId, Boolean, 10_000, "pairing request");
+}
+async function waitForPageTarget(portNumber, expected, timeout) { return waitFor(async () => (await listDevToolsPages(portNumber)).find((item) => item.type === "page" && typeof item.webSocketDebuggerUrl === "string" && String(item.url || "").startsWith(expected)), Boolean, timeout, "browser page"); }
+async function waitForDom(client, expression, timeout) { return waitFor(async () => evaluate(client, expression), Boolean, timeout, expression); }
+async function waitFor(read, predicate, timeout, label) { const deadline = Date.now() + timeout; while (Date.now() < deadline) { const value = await read(); if (predicate(value) || (predicate === undefined && value)) return value; await sleep(100); } throw new Error(`timed out waiting for ${label}`); }
+async function evaluate(client, expression) { const result = await client.command("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true }); return result?.result?.value; }
+async function request(url, options = {}) { const response = await fetch(url, { method: options.method ?? "GET", headers: options.body === undefined ? (options.headers ?? {}) : { "content-type": "application/json", ...(options.headers ?? {}) }, body: options.body === undefined ? undefined : JSON.stringify(options.body) }); const body = await response.json().catch(() => ({})); if (!response.ok) throw new Error(`${response.status} ${body?.error?.message ?? "request_failed"}`); return body; }
+async function resolveCdpModule() { const path = resolve("dist/src/browser/cdp.js"); try { await access(path); return `file:///${path.replaceAll("\\", "/")}`; } catch { return new URL("../../.tmp-host-build/browser/cdp.js", import.meta.url).href; } }
+function sleep(ms) { return new Promise((resolvePromise) => setTimeout(resolvePromise, ms)); }

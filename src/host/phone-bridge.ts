@@ -135,6 +135,7 @@ export class PhoneBridge {
               pairingId: request.pairingId,
               controlGeneration: request.controlGeneration,
             });
+            await this.interaction.publish(result.view);
             if (!result.accepted) return { applied: false, message: result.reason ?? "电脑没有确认继续。" };
             return { applied: true, message: "已恢复接收新的任务进度。" };
           } catch {
@@ -151,6 +152,7 @@ export class PhoneBridge {
           pairingId: request.pairingId,
         };
         const result = await this.runtime.command(command);
+        await this.interaction.publish(result.view);
         return result.accepted
           ? { applied: true, message: request.kind === "cancel" ? "已取消当前任务。" : "已暂停后续操作。" }
           : { applied: false, message: result.reason ?? "电脑没有确认暂停。" };
@@ -166,6 +168,7 @@ export class PhoneBridge {
           readback: decision.readback,
         };
         const result = await this.runtime.command(command);
+        await this.interaction.publish(result.view);
         if (!result.accepted) throw new Error(result.reason ?? "Host rejected the decision");
       },
       onUserText: async (input) => {
@@ -182,6 +185,7 @@ export class PhoneBridge {
           text: input.text,
           pairingId: input.pairingId,
         });
+        await this.interaction.publish(result.view);
         if (!result.accepted) throw new Error(result.reason ?? "Host rejected the revised request");
       },
     };

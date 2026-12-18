@@ -1,4 +1,4 @@
-import { InteractionController, type ApprovalConsequence, type ApprovalDifference, type ApprovalField, type InteractionCallbacks } from "./protocol.js";
+import { InteractionController, type ApprovalConsequence, type ApprovalDifference, type ApprovalField, type InteractionCallbacks, type PendingQuestionView } from "./protocol.js";
 import { PhoneApi, type SessionExpiryReason } from "../phone/api.js";
 import { UnavailableVoiceProvider, VoiceSessionManager, type VoiceProvider } from "../phone/audio.js";
 import { PairingService, type PairingSession } from "../phone/pairing.js";
@@ -8,6 +8,7 @@ interface PublicTaskView {
   readonly status?: string;
   readonly revision?: number;
   readonly controlGeneration?: number;
+  readonly pendingQuestion?: PendingQuestionView;
   readonly pendingApproval?: {
     readonly approvalId: string;
     readonly operationId?: string;

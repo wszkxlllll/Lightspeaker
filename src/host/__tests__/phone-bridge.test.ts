@@ -73,6 +73,7 @@ test("phone bridge exposes the formal page, pairing, and first text task through
     body: { commandId: "phone-command-1", taskId: reservedTaskId, kind: "text", text: "查一下东馆安排" },
   });
   assert.equal(command.status, 200);
+  assert.notEqual((command.body as { receipt: { status: string } }).receipt.status, "outcome_unknown");
   assert.equal(createdText, "查一下东馆安排");
   const urgentStop = await bridge.phoneApi.handle({
     method: "POST",
@@ -152,7 +153,10 @@ test("formal paired device can revise and approve, while another device is rejec
     async view(taskId: string) { return views.get(taskId); },
     async command(command: { taskId: string; type?: string; pairingId?: string }) {
       commands.push(command);
-      return { accepted: true, view: views.get(command.taskId) ?? task(command.taskId) };
+      const current = views.get(command.taskId) ?? task(command.taskId);
+      const next = command.type === "pause" ? { ...current, status: "paused" } : command.type === "resume" ? { ...current, status: "active" } : current;
+      views.set(command.taskId, next);
+      return { accepted: true, view: next };
     },
     async requestApproval() {},
     async recordExecution() {},
@@ -190,6 +194,12 @@ test("formal paired device can revise and approve, while another device is rejec
   const auth = { authorization: `Bearer ${first.sessionToken}`, "x-csrf-token": first.csrfToken };
   const created = await bridge.phoneApi.handle({ method: "POST", path: "/api/phone/commands", headers: auth, body: { commandId: "owned-text", taskId: "default", kind: "text", text: "查东馆" } });
   assert.equal(created.status, 200);
+  const paused = await bridge.phoneApi.handle({ method: "POST", path: "/api/phone/commands", headers: auth, body: { commandId: "owned-pause", taskId: "owned-task", kind: "urgent_stop", revision: 1, controlGeneration: 0 } });
+  assert.equal(paused.status, 200);
+  const resumed = await bridge.phoneApi.handle({ method: "POST", path: "/api/phone/commands", headers: auth, body: { commandId: "owned-resume", taskId: "owned-task", kind: "resume", revision: 1, controlGeneration: 1 } });
+  assert.equal(resumed.status, 200);
+  assert.equal(commands.find((item) => item.type === "pause")?.pairingId, first.deviceId);
+  assert.equal(commands.find((item) => item.type === "resume")?.pairingId, first.deviceId);
   const revised = await bridge.phoneApi.handle({ method: "POST", path: "/api/phone/commands", headers: auth, body: { commandId: "owned-revise", taskId: "owned-task", kind: "revise", revision: 1, controlGeneration: 1, text: "改查下午场" } });
   assert.equal(revised.status, 200);
   assert.equal(commands.at(-1)?.type, "revise");

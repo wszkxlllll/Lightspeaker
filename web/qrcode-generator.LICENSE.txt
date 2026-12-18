@@ -1,0 +1,30 @@
+Third-party component: qrcode-generator 2.0.4
+Source: https://github.com/kazuhikoarase/qrcode-generator
+Source file: js/dist/qrcode.mjs
+Source URL: https://raw.githubusercontent.com/kazuhikoarase/qrcode-generator/master/js/dist/qrcode.mjs
+SHA-256 of the upstream source before local management-page bundling: DCB86DF749C36CEC57E789F38BAAC491FF6C2B6B7CAF88D63F3DAF31783171B8
+
+Copyright (c) 2009 Kazuhiko Arase
+
+MIT License
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+The word "QR Code" is a registered trademark and wordmark of DENSO WAVE
+INCORPORATED. The bundled component only generates a standard QR symbol.

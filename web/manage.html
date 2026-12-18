@@ -23,13 +23,23 @@
           <div><p class="section-kicker">第一步</p><h2 id="challengeTitle">生成一次性手机链接</h2></div>
           <span class="step-chip">仅本机</span>
         </div>
-        <p class="body-copy">在电脑上点击生成，然后用手机扫描或复制链接打开。链接只用于提出请求，必须在下方明确批准后才会建立会话。</p>
+        <p class="body-copy">在电脑上生成一条短时链接。电脑端可以直接打开本机体验；手机必须使用 Host 配置的 HTTPS 地址。打开后，手机只会提出请求，必须在此页点“允许这台手机”才会建立会话。</p>
         <button class="button button-primary" id="newChallengeButton" type="button">生成新链接</button>
+        <p class="pairing-progress challenge-status hidden" id="challengeStatus" role="status" aria-live="polite"></p>
         <div class="challenge-result hidden" id="challengeResult" role="status" aria-live="polite">
-          <p class="mini-label">手机配对链接</p>
-          <div class="code-display" id="challengeCode">——</div>
+          <p class="mini-label">一次性配对链接</p>
+          <div class="code-display" id="challengeCode" aria-label="本次配对核对码">——</div>
+          <p class="help-text pairing-code-help">8 位核对码只用于确认两端是同一次配对，不能在手机上单独登录。</p>
           <div class="copy-row"><input id="challengeUrl" type="text" readonly aria-label="手机配对链接"><button class="button button-secondary" id="copyChallengeButton" type="button">复制</button></div>
+          <div class="challenge-qr hidden" id="challengeQr" aria-label="局域网手机配对二维码"></div>
+          <p class="help-text challenge-qr-help hidden" id="challengeQrHelp">二维码只含这次短时 HTTPS 配对地址；链接失效、批准或拒绝后会消失。</p>
+          <button class="button button-secondary full-width" id="openPhoneButton" type="button" disabled>在此电脑打开手机体验</button>
           <p class="help-text" id="challengeExpiry"></p>
+          <div class="entry-summary" id="phoneEntrySummary" aria-live="polite">
+            <p class="mini-label">手机入口</p>
+            <strong id="phoneEntryMode">等待生成链接</strong>
+            <p class="help-text" id="phoneEntryHint">没有局域网 HTTPS 时，只能在这台电脑上体验；不要把 127.0.0.1 发给手机。</p>
+          </div>
         </div>
       </section>
 
@@ -49,6 +59,15 @@
         <p class="section-kicker">安全提示</p>
         <h2 id="manageSafetyTitle">配对只在当前 Host 生效</h2>
         <p class="body-copy">不要把链接或会话令牌发给别人。没有 HTTPS 时，手机麦克风会被浏览器拒绝；本页面不会自动安装证书，也不会打开公网入口。</p>
+        <details class="network-help">
+          <summary>需要让手机接入同一局域网？</summary>
+          <ol>
+            <li>启动 Host 时选择“局域网 HTTPS”，绑定电脑的私有网卡地址。</li>
+            <li>证书必须覆盖这个地址，手机与电脑接入同一受控网络。</li>
+            <li>手机打开上方完整 HTTPS 地址；电脑管理页仍只在本机使用。</li>
+          </ol>
+          <p class="help-text">如果页面显示“仅电脑本机”，请不要让手机尝试 127.0.0.1 或 localhost；先按启动说明配置证书和手机入口。</p>
+        </details>
       </section>
     </main>
     <script type="module" src="./manage.js"></script>
