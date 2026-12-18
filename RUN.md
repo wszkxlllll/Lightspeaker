@@ -157,6 +157,8 @@ $env:MAIL_LAB_PASSWORD = '<本轮新合成密码>'
 
 最近一次受控回答→继续证据位于 `E:\Lightspeaker-Acceptance-20261219\host-answer-controlled-lane2\run`：模型先提出澄清，操作者通过正式手机命令提交带当前 `questionId` 的回答，随后 Terra 继续撰写并读回收件人、主题和正文；5 次请求共 30,283 tokens，独立 IMAP 三个合成账号均无新增。该目录只作脱敏诊断，重跑时必须换新的 `--lab-root`、`--run-root` 和端口。三轮拒绝确认演练分别位于 `host-mail-reject-formal`、`host-mail-reject-answer`、`host-mail-reject-double-answer`；它们均在模型重复澄清时由 60 秒 stall 保护停止，独立 IMAP 仍零新增，不能当作正式拒绝终态。
 
+最新同初态对照：`E:\Lightspeaker-Acceptance-20261219\mail-approve-answer-final\run` 真实出现审批卡并由手机批准，IMAP 独立读回 lin 新增恰好一封，parserDiagnostic 已核对 sender、收件人、主题、正文和 messageId；但 Host 发送后仍为 `working`，60 秒内没有 verification/terminal/result，不能报告产品成功。`E:\Lightspeaker-Acceptance-20261219\mail-reject-final\run` 在同样委托下回答拒绝后没有审批卡，模型转为“当前观察没有与这段回答直接对应的官网原文或可核对字段……”澄清，approval 为空；三箱 IMAP 零新增。批准轮 11 次请求/114,791 tokens，拒绝轮 11 次请求/114,222 tokens；两组使用独立 lab/profile/端口，不混用初态。
+
 如果模型回答后重复提出相同“批准/拒绝”问题，先检查 loop 的 fact projection 是否保留 `clarification.answer` 的 `text/questionId`，再重跑；不要用脚本继续代答或改写业务字段。Host Task 落库的 read facts 只保留可见语义、脱 query URL、观察引用、状态和失败原因，不保留 raw receipt、DOM、before/after 或隐藏控件。
 
 实时查看状态：
