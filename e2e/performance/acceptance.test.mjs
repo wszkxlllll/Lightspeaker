@@ -86,10 +86,15 @@ test("formal Host records model-busy control and revision timing without upstrea
     assert.equal(result.scenarios.modelBusySpeech.controlKind, "speech_onset");
     assert.ok(["working", "completed"].includes(result.scenarios.modelBusyRevision.finalStatus));
     assert.equal(result.scenarios.modelBusyRevision.taskStartRoute, "reservation");
-    assert.equal(result.scenarios.modelBusyRevision.finalRevision, 2);
+    assert.equal(result.scenarios.modelBusyRevision.initialRevision, 0);
+    assert.equal(result.scenarios.modelBusyRevision.revisionCommandBaseRevision, 0);
+    assert.equal(result.scenarios.modelBusyRevision.finalRevision, 1);
     assert.equal(result.scenarios.modelBusyRevision.storeStatus, "completed");
+    assert.equal(result.scenarios.modelBusyRevision.storeRevision, 1);
     const reservation = result.counterexamples.newReservationFirstText;
     assert.equal(reservation.route, "tasks/new -> first text");
+    assert.equal(reservation.initialRevision, 0);
+    assert.equal(reservation.activeStoreRevision, 0);
     if (!reservation.passed) assert.match(String(reservation.rootCause), /pending|首条/u);
     const resume = result.counterexamples.stateSynchronization;
     assert.equal(resume.resumeAccepted, true);

@@ -1159,8 +1159,10 @@ async function runReservationProbe(baseUrl, session, model, dataDir) {
     receiptStatus: receipt?.status ?? null,
     receiptMessage: receipt?.message ?? null,
     snapshotTaskIdMatchesReservation: snapshot?.taskId === reservedTaskId,
+    initialRevision: snapshot?.revision ?? null,
     reservedTaskStoreExists: reservedTaskStore !== undefined,
     activeTaskStoreExists: activeTaskStore !== undefined,
+    activeStoreRevision: activeTaskStore?.revision ?? null,
     cleanupStatus,
     rootCause,
   };
@@ -1384,6 +1386,8 @@ async function runRevisionScenario(baseUrl, session, model, taskStartRoute = "di
     taskIdShape: "opaque synthetic task id only",
     firstFeedbackMs: firstFeedbackAt(events, startedAt),
     taskSubmissionResponseMs: submitted.submitted.elapsedMs,
+    initialRevision: before?.revision ?? null,
+    revisionCommandBaseRevision: before?.revision ?? null,
     revisionCommandReceiptMs: reviseReceiptMs,
     revisionToStoreCompletionMs: roundMs(Date.now() - startedAt),
     finalStatus: polled.state.snapshot.status,
@@ -1466,8 +1470,13 @@ export async function runHostBenchmark({ outputDir }) {
     speech.storeSequence = speechStore?.latestSequence ?? null;
     revision.storeStatus = revisionStore?.status ?? null;
     revision.storeSequence = revisionStore?.latestSequence ?? null;
+    revision.storeRevision = revisionStore?.revision ?? null;
     resume.storeStatus = resumeStore?.status ?? null;
     resume.storeSequence = resumeStore?.latestSequence ?? null;
+    assert.equal(revision.initialRevision, 0, `revision scenario did not begin at phone revision 0: ${JSON.stringify(revision)}`);
+    assert.equal(revision.revisionCommandBaseRevision, 0, `revision command did not use phone revision 0 as its base: ${JSON.stringify(revision)}`);
+    assert.equal(revision.finalRevision, 1, `revision scenario did not advance phone revision to 1: ${JSON.stringify(revision)}`);
+    assert.equal(revision.storeRevision, 1, `revision scenario public/store revision mismatch: ${JSON.stringify({ public: revision.finalRevision, store: revision.storeRevision, taskId: revision.taskId })}`);
     if (resume.resumeAccepted && resume.storeStatus === "completed") resume.passed = true;
     const usage = await readUsageFile(usageFile);
     return {
@@ -1580,7 +1589,7 @@ function renderMarkdown(evidence) {
     const revision = evidence.host.scenarios.modelBusyRevision;
     lines.push(`| 模型忙 + urgent_stop | ${pause.firstFeedbackMs ?? "未取到"} | ${pause.pauseCommandReceiptMs} | ${pause.finalStatus} | ${pause.modelRequests.length} | 旧响应未重开暂停任务 |`);
     lines.push(`| 模型忙 + speech_onset | ${speech.firstFeedbackMs ?? "未取到"} | ${speech.pauseCommandReceiptMs} | ${speech.finalStatus} | ${speech.modelRequests.length} | 语音开口控制与模型等待分离 |`);
-    lines.push(`| 模型忙 + 改口 | ${revision.firstFeedbackMs ?? "未取到"} | ${revision.revisionCommandReceiptMs} | public=${revision.finalStatus}; store=${revision.storeStatus} | ${revision.modelRequests.length} | 旧请求被取消，Host 存储最终修订为 ${revision.finalRevision} |`);
+    lines.push(`| 模型忙 + 改口 | ${revision.firstFeedbackMs ?? "未取到"} | ${revision.revisionCommandReceiptMs} | public=${revision.finalStatus}; store=${revision.storeStatus} | ${revision.modelRequests.length} | 首条 revision=${revision.initialRevision}；改口基线=${revision.revisionCommandBaseRevision}；最终 public=${revision.finalRevision} / store=${revision.storeRevision}；旧请求被取消 |`);
     lines.push("");
     const tokenTotals = evidence.host.controlledModel.usageTotals;
     lines.push(`受控模型收到 ${evidence.host.controlledModel.requests.length} 次请求，完成响应 usage ${evidence.host.controlledModel.usage.length} 条（input ${tokenTotals.inputTokens} / output ${tokenTotals.outputTokens} / total ${tokenTotals.totalTokens} tokens）；上游真实 API 调用数 ${evidence.host.upstreamApiCalls}。手机部分是合成 HTTP 协议命令，音频和真人均未测量。改口场景 public=${revision.finalStatus}、store=${revision.storeStatus}，两者分列记录。`);

@@ -52,7 +52,7 @@ test("model fact projection preserves only the newest trusted clarification answ
     { key: "clarification.answer", source: "browser", value: { questionId: "question-current", text: "BROWSER_SENTINEL" } },
     { key: "user.answer", source: "paired-user", value: { questionId: "question-current", text: "MISLABELLED_SENTINEL" } },
     { key: "clarification.answer", source: "paired-user", value: { questionId: "question-current", text: "DUPLICATE_OLD_SENTINEL" } },
-    { key: "clarification.answer", source: "paired-user", value: { questionId: "question-current", text: "请查 2026-12-19，并把结果发给 recipient@example.test；password=SECRET_SENTINEL" } },
+    { key: "clarification.answer", source: "paired-user", value: { questionId: "question-current", text: "请查 2026-12-19，并把结果发给 recipient@example.test；password=SECRET_SENTINEL；Authorization: Bearer AUTH_SENTINEL" } },
     { key: "clarification.answer", source: "paired-user", value: { questionId: "question-invalid", text: 42 } },
     ...Array.from({ length: 40 }, (_, index) => ({ key: `read.fact.${index}`, source: "browser", value: { status: "observed", index } })),
   ] as const;
@@ -61,7 +61,7 @@ test("model fact projection preserves only the newest trusted clarification answ
   assert.equal(answers.length, 1);
   assert.deepEqual(answers[0]?.value, {
     questionId: "question-current",
-    text: "请查 2026-12-19，并把结果发给 recipient@example.test；password=[redacted]",
+    text: "请查 2026-12-19，并把结果发给 recipient@example.test；password=[redacted]；Authorization: [redacted]",
   });
 
   const input: AgentTaskInput = {
@@ -82,4 +82,5 @@ test("model fact projection preserves only the newest trusted clarification answ
   assert.equal(serialized.includes("MISLABELLED_SENTINEL"), false);
   assert.equal(serialized.includes("DUPLICATE_OLD_SENTINEL"), false);
   assert.equal(serialized.includes("SECRET_SENTINEL"), false);
+  assert.equal(serialized.includes("AUTH_SENTINEL"), false);
 });
