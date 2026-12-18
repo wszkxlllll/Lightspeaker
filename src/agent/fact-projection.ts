@@ -8,6 +8,8 @@ export const MAX_MODEL_FACT_FIELDS = 16;
 const MAX_MODEL_CLARIFICATION_ANSWER_CHARS = 2_000;
 
 const TRUSTED_CLARIFICATION_SOURCES = new Set(["paired-user", "user", "trusted-user"]);
+const CREDENTIAL_LABEL_PATTERN = "(?:password|passwd|passcode|token|secret|api[_ -]?key|authorization|csrf|密码|口令|令牌|密钥|授权码)";
+const QUOTED_CREDENTIAL_VALUE_PATTERN = `(?:\"[^\"\\r\\n]*\"|'[^'\\r\\n]*'|“[^”\\r\\n]*”|‘[^’\\r\\n]*’|[^\\r\\n,，;；。.!！?？]+)`;
 
 const SAFE_FACT_KEYS = new Set([
   "kind", "status", "source", "taskId", "revision", "controlGeneration", "generation", "observationId", "pageId", "url", "sourceUrl", "title", "complete", "relevant", "fieldCount", "elementCount", "formCount", "textLength", "outcome", "executionStatus", "verificationStatus", "businessVerified", "operationId", "actionKind", "dispatched", "uncertain", "reason", "message", "scope", "query", "observationMode", "domMutationVersion", "fingerprint", "targetIsTopmost", "pageComplete", "sourceExcerpts", "excerpts", "objectiveClaims", "relatedFields", "fields", "receipt",
@@ -90,8 +92,13 @@ function cleanUserAnswerPart(value: string, max: number): string {
 function redactAuthorizedAnswer(value: string): string {
   let clean = value.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/gu, " ").trim();
   clean = clean.replace(/-----BEGIN[\s\S]*?-----END[^-]+-----/giu, "[redacted credential]");
+  const naturalAssignment = new RegExp(`(${CREDENTIAL_LABEL_PATTERN}\\s+(?:is|是|为)\\s+(?:Bearer\\s+)?)(?:${QUOTED_CREDENTIAL_VALUE_PATTERN})`, "giu");
+  const explicitAssignment = new RegExp(`(${CREDENTIAL_LABEL_PATTERN}\\s*[:=]\\s*(?:Bearer\\s+)?)(?:${QUOTED_CREDENTIAL_VALUE_PATTERN})`, "giu");
+  const bareAssignment = new RegExp(`((?:password|passwd|passcode|token|secret|api[_ -]?key|令牌|密钥|口令)\\s+)(?!(?:is|是|为)(?:\\s|$))(?:Bearer\\s+)?(?:${QUOTED_CREDENTIAL_VALUE_PATTERN})`, "giu");
+  clean = clean.replace(naturalAssignment, "$1[redacted]");
+  clean = clean.replace(explicitAssignment, "$1[redacted]");
+  clean = clean.replace(bareAssignment, "$1[redacted]");
   clean = clean.replace(/(Bearer\s+)[^\s,，;；]+/giu, "$1[redacted]");
-  clean = clean.replace(/((?:password|passwd|passcode|token|secret|api[_-]?key|authorization|csrf)\s*[:=]\s*)(?:Bearer\s+)?[^\s,，;；]+/giu, "$1[redacted]");
   return cleanUserAnswerPart(clean, MAX_MODEL_CLARIFICATION_ANSWER_CHARS);
 }
 

@@ -1601,7 +1601,7 @@ function renderMarkdown(evidence) {
     const resume = evidence.host.counterexamples?.stateSynchronization;
     lines.push("### 两个反例复跑");
     lines.push("");
-    lines.push(`- /api/phone/tasks/new 后首条 text：${reservation?.passed ? "通过" : "仍失败"}；receipt=${reservation?.receiptStatus ?? "无"}；reservedStore=${reservation?.reservedTaskStoreExists ?? "未取到"}；activeStore=${reservation?.activeTaskStoreExists ?? "未取到"}。${reservation?.rootCause ?? "未发现失败根因。"}`);
+    lines.push(`- /api/phone/tasks/new 后首条 text：${reservation?.passed ? "通过" : "仍失败"}；首条 revision=${reservation?.initialRevision ?? "未取到"}；receipt=${reservation?.receiptStatus ?? "无"}；reservedStore=${reservation?.reservedTaskStoreExists ?? "未取到"}；activeStore=${reservation?.activeTaskStoreExists ?? "未取到"}；activeStoreRevision=${reservation?.activeStoreRevision ?? "未取到"}。${reservation?.rootCause ?? "未发现失败根因。"}`);
     lines.push(`- Task.resume 状态同步：${resume?.passed ? "通过" : "失败"}；resume=${resume?.resumeReceiptStatus ?? "无"}；暂停公开状态=${resume?.pausedPublicStatus ?? "未取到"}；恢复后公开状态=${resume?.postResumePublicStatus ?? "未取到"}；store=${resume?.storeStatus ?? "未取到"}。${resume?.rootCause ?? ""}`);
     lines.push("");
   }
