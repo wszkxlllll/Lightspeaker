@@ -317,27 +317,20 @@ function closeManagedBrowser() {
   }
   const expectedProfile = path.resolve(path.join(runDirectory, "manage-profile"));
   const profile = metadata && typeof metadata.profile === "string" ? path.resolve(metadata.profile) : undefined;
-  let closed = false;
   const candidates = processesForProfile(expectedProfile);
-  if (profile === expectedProfile && Number.isInteger(metadata?.pid)) {
-    const info = processInfo(metadata.pid);
-    if (info && isOwnedBrowserProcess(info, expectedProfile)) {
-      taskkillTree(metadata.pid);
-    }
-  }
-  for (const candidate of candidates) {
-    const pid = Number(candidate.ProcessId);
-    if (Number.isInteger(pid) && isOwnedBrowserProcess(candidate, expectedProfile)) taskkillTree(pid);
-  }
-  closed = processesForProfile(expectedProfile).length === 0;
+  const owned = profile === expectedProfile ? candidates.filter((candidate) => isOwnedBrowserProcess(candidate, expectedProfile)) : [];
+  stopProcesses(owned);
+  const closed = processesForProfile(expectedProfile).length === 0;
   fs.rmSync(browserPidPath, { force: true });
   if (closed) console.log("已关闭本包登记的隔离 Edge 管理页；未触碰默认浏览器用户资料。");
   return closed;
 }
 
-function taskkillTree(pid) {
-  const result = spawnSync("taskkill.exe", ["/PID", String(pid), "/T", "/F"], { encoding: "utf8", windowsHide: true });
-  return result.status === 0 || !processInfo(pid);
+function stopProcesses(processes) {
+  const pids = processes.map((process) => Number(process.ProcessId)).filter((pid) => Number.isInteger(pid));
+  if (pids.length === 0) return;
+  const script = "$ids=$env:LIGHTSPEAKER_MANAGED_PIDS -split ',' | ForEach-Object { [int]$_ }; foreach($id in $ids){ Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }";
+  spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], { encoding: "utf8", windowsHide: true, env: { ...process.env, LIGHTSPEAKER_MANAGED_PIDS: pids.join(",") } });
 }
 
 function processesForProfile(profile) {
