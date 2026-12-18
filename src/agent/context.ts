@@ -1,4 +1,5 @@
 import { type AgentObservation, type AgentTaskInput } from "./contracts.js";
+import { projectFactsForModel } from "./fact-projection.js";
 import { buildCapabilityInstructions, buildGuiToolDefinitions } from "./tool-schema.js";
 import {
   type JsonObject,
@@ -53,7 +54,7 @@ function buildTaskEnvelope(input: AgentTaskInput): JsonObject {
     revision: input.revision,
     controlGeneration: input.controlGeneration,
     userRequest: input.userRequest,
-    facts: input.facts.map((fact) => ({ key: fact.key, value: fact.value, ...(fact.source ? { source: fact.source } : {}) })),
+    facts: projectFactsForModel(input.facts),
     observations: input.observations.map(projectObservationForModel),
   };
 }

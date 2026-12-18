@@ -1,0 +1,197 @@
+import type { AgentFact } from "./contracts.js";
+import { isJsonObject, type JsonObject, type JsonValue } from "../provider/contracts.js";
+
+export const MAX_MODEL_FACTS = 24;
+export const MAX_MODEL_FACT_EXCERPTS = 3;
+export const MAX_MODEL_FACT_EXCERPT_CHARS = 360;
+export const MAX_MODEL_FACT_FIELDS = 16;
+
+const SAFE_FACT_KEYS = new Set([
+  "kind", "status", "source", "taskId", "revision", "controlGeneration", "generation", "observationId", "pageId", "url", "sourceUrl", "title", "complete", "relevant", "fieldCount", "elementCount", "formCount", "textLength", "outcome", "executionStatus", "verificationStatus", "businessVerified", "operationId", "actionKind", "dispatched", "uncertain", "reason", "message", "scope", "query", "observationMode", "domMutationVersion", "fingerprint", "targetIsTopmost", "pageComplete", "sourceExcerpts", "excerpts", "objectiveClaims", "relatedFields", "fields", "receipt",
+]);
+
+/** Model-only fact projection. The durable Task fact remains untouched. */
+export function projectFactsForModel(facts: readonly AgentFact[]): readonly JsonObject[] {
+  const recentStart = Math.max(0, facts.length - MAX_MODEL_FACTS);
+  const candidates = [...facts.slice(0, recentStart).filter(isCriticalFact).slice(-8), ...facts.slice(recentStart)];
+  const seen = new Set<string>();
+  const projected: JsonObject[] = [];
+  for (const fact of candidates) {
+    const key = safeString(fact.key, 120);
+    if (!key || isSensitiveKey(key)) continue;
+    const value = projectFactValue(fact.value);
+    const identity = `${key}\u0000${factIdentity(fact.value)}\u0000${JSON.stringify(value)}`;
+    if (seen.has(identity)) continue;
+    seen.add(identity);
+    projected.push({ key, ...(fact.source === undefined ? {} : { source: safeString(fact.source, 80) }), value });
+  }
+  return projected.slice(-MAX_MODEL_FACTS);
+}
+
+function isCriticalFact(fact: AgentFact): boolean {
+  return /(?:error|fail|blocked|uncertain|clarif|completion|verification|execution|result|receipt)/iu.test(fact.key) || fact.source === "task";
+}
+
+function projectFactValue(value: JsonValue): JsonValue {
+  if (value === null || typeof value === "number" || typeof value === "boolean") return value;
+  if (typeof value === "string") return redactAndClip(value, 240);
+  if (Array.isArray(value)) return value.slice(0, MAX_MODEL_FACT_EXCERPTS).map(projectFactValue);
+  const result: JsonObject = {};
+  for (const [key, entry] of Object.entries(value)) {
+    if (!SAFE_FACT_KEYS.has(key) || isSensitiveKey(key)) continue;
+    if (key === "sourceExcerpts" || key === "excerpts") {
+      result[key] = projectExcerpts(entry);
+      continue;
+    }
+    if (key === "objectiveClaims") {
+      result[key] = projectClaims(entry);
+      continue;
+    }
+    if (key === "relatedFields" || key === "fields") {
+      result[key] = projectFields(entry);
+      continue;
+    }
+    if (key === "receipt") {
+      result[key] = projectReceipt(entry);
+      continue;
+    }
+    if (typeof entry === "string") {
+      const projected = key === "url" || key === "sourceUrl" ? safeUrl(entry) : redactAndClip(entry, 240);
+      if (projected !== undefined) result[key] = projected;
+    } else if (typeof entry === "number" || typeof entry === "boolean" || entry === null) {
+      result[key] = entry;
+    }
+  }
+  return result;
+}
+
+function projectExcerpts(value: JsonValue): JsonValue {
+  if (!Array.isArray(value)) return [];
+  return value.filter((entry): entry is string => typeof entry === "string").slice(0, MAX_MODEL_FACT_EXCERPTS).map((entry) => redactAndClip(entry, MAX_MODEL_FACT_EXCERPT_CHARS));
+}
+
+function projectClaims(value: JsonValue): JsonValue {
+  if (!Array.isArray(value)) return [];
+  return value.slice(0, MAX_MODEL_FACT_EXCERPTS).map((entry) => {
+    if (!isJsonObject(entry)) return null;
+    const result: JsonObject = {};
+    for (const key of ["kind", "normalized", "value", "sourceMatched", "sourceExcerpt"] as const) {
+      const item = entry[key];
+      if (typeof item === "string") result[key] = redactAndClip(item, key === "sourceExcerpt" ? MAX_MODEL_FACT_EXCERPT_CHARS : 120);
+      else if (typeof item === "number" || typeof item === "boolean" || item === null) result[key] = item;
+    }
+    return result;
+  });
+}
+
+function projectFields(value: JsonValue): JsonValue {
+  if (!isJsonObject(value)) return [];
+  const fields: JsonObject[] = [];
+  for (const [key, entry] of Object.entries(value).slice(0, MAX_MODEL_FACT_FIELDS)) {
+    if (!isJsonObject(entry) || isSensitiveKey(key)) continue;
+    const field: JsonObject = { key: redactAndClip(key, 100) };
+    for (const fieldKey of ["reference", "role", "name", "id", "type", "visible", "obstructed", "disabled", "editable", "fingerprint"] as const) {
+      const item = entry[fieldKey];
+      if (typeof item === "string") field[fieldKey] = redactAndClip(item, 160);
+      else if (typeof item === "boolean") field[fieldKey] = item;
+    }
+    fields.push(field);
+  }
+  return fields;
+}
+
+function projectReceipt(value: JsonValue): JsonValue {
+  if (!isJsonObject(value)) return {};
+  const result: JsonObject = {};
+  for (const key of ["status", "reason", "message", "taskId", "revision", "controlGeneration", "generation", "operationId", "actionKind", "dispatched", "uncertain"] as const) {
+    const entry = value[key];
+    if (typeof entry === "string") result[key] = redactAndClip(entry, 180);
+    else if (typeof entry === "number" || typeof entry === "boolean") result[key] = entry;
+  }
+  if (Array.isArray(value.receipts)) result.receipts = value.receipts.slice(-4).map((entry) => projectReceiptStep(entry));
+  return result;
+}
+
+function projectReceiptStep(value: JsonValue): JsonValue {
+  if (!isJsonObject(value)) return {};
+  const result: JsonObject = {};
+  for (const key of ["status", "reason", "message", "taskId", "revision", "controlGeneration", "generation", "operationId", "actionKind", "dispatched", "uncertain"] as const) {
+    const entry = value[key];
+    if (typeof entry === "string") result[key] = redactAndClip(entry, 180);
+    else if (typeof entry === "number" || typeof entry === "boolean") result[key] = entry;
+  }
+  if (isJsonObject(value.browser)) result.browser = projectBrowserReceipt(value.browser);
+  if (isJsonObject(value.inspection)) result.inspection = projectInspection(value.inspection);
+  return result;
+}
+
+function projectBrowserReceipt(value: JsonObject): JsonObject {
+  const result: JsonObject = {};
+  for (const key of ["status", "pageId", "pageGeneration", "reason"] as const) {
+    const entry = value[key];
+    if (typeof entry === "string") result[key] = redactAndClip(entry, 180);
+    else if (typeof entry === "number") result[key] = entry;
+  }
+  for (const key of ["before", "after"] as const) if (isJsonObject(value[key])) result[key] = projectObservationReceipt(value[key] as JsonObject);
+  return result;
+}
+
+function projectObservationReceipt(value: JsonObject): JsonObject {
+  const result: JsonObject = {};
+  for (const key of ["observationId", "pageId", "url", "title", "complete", "observationMode", "query", "fingerprint"] as const) {
+    const entry = value[key];
+    if (typeof entry === "string") result[key] = key === "url" ? safeUrl(entry) ?? "" : redactAndClip(entry, 180);
+    else if (typeof entry === "boolean") result[key] = entry;
+  }
+  if (typeof value.text === "string") result.textLength = value.text.length;
+  if (Array.isArray(value.elements)) result.elementCount = value.elements.length;
+  if (Array.isArray(value.forms)) result.formCount = value.forms.length;
+  return result;
+}
+
+function projectInspection(value: JsonObject): JsonObject {
+  const result: JsonObject = {};
+  for (const key of ["pageId", "domMutationVersion", "url", "fingerprint", "focused", "targetIsTopmost", "pageComplete"] as const) {
+    const entry = value[key];
+    if (typeof entry === "string") result[key] = key === "url" ? safeUrl(entry) ?? "" : redactAndClip(entry, 180);
+    else if (typeof entry === "number" || typeof entry === "boolean") result[key] = entry;
+  }
+  if (isJsonObject(value.element)) {
+    const element: JsonObject = {};
+    for (const key of ["index", "tag", "role", "name", "type", "visible", "obstructed", "disabled", "editable", "fingerprint"] as const) {
+      const entry = value.element[key];
+      if (typeof entry === "string") element[key] = redactAndClip(entry, 160);
+      else if (typeof entry === "number" || typeof entry === "boolean") element[key] = entry;
+    }
+    result.element = element;
+  }
+  return result;
+}
+
+function factIdentity(value: JsonValue): string {
+  if (!isJsonObject(value)) return typeof value === "string" ? value.slice(0, 80) : JSON.stringify(value) ?? "";
+  for (const key of ["observationId", "operationId", "factId", "questionId"] as const) if (typeof value[key] === "string") return value[key] as string;
+  return typeof value.kind === "string" && typeof value.status === "string" ? `${value.kind}:${value.status}` : "";
+}
+
+function isSensitiveKey(key: string): boolean {
+  return /(?:token|password|secret|authorization|cookie|csrf|base64|hidden|private|credential|api[_-]?key)/iu.test(key);
+}
+
+function safeString(value: string, max: number): string {
+  return redactAndClip(value, max) ?? "";
+}
+
+function redactAndClip(value: string, max: number): string {
+  if (isSensitiveKey(value) || /(?:Bearer\s+|-----BEGIN|@)/iu.test(value)) return "[redacted]";
+  return value.length > max ? `${value.slice(0, max)}…` : value;
+}
+
+function safeUrl(value: string): string | undefined {
+  try {
+    const url = new URL(value);
+    return `${url.origin}${url.pathname}`.slice(0, 500);
+  } catch {
+    return redactAndClip(value.replace(/[?#].*$/u, ""), 500);
+  }
+}

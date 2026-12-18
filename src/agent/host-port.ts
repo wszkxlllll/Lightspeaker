@@ -61,6 +61,12 @@ interface CachedObservation {
   readonly observation: AgentObservation;
 }
 
+interface SentObservation {
+  readonly revision: number;
+  readonly generation: number;
+  readonly observationId: string;
+}
+
 interface DeferredFinish {
   readonly decision: Extract<ProviderResponse["decision"], { kind: "finish" }>;
   readonly revision: number;
@@ -87,6 +93,7 @@ export class HostAgentPort {
   private readonly reuseObservation = new Map<string, CachedObservation>();
   private readonly deferredFinishes = new Map<string, DeferredFinish>();
   private readonly lastObservations = new Map<string, AgentObservation>();
+  private readonly sentObservations = new Map<string, SentObservation>();
 
   public constructor(
     private readonly provider: ModelProvider,
@@ -134,13 +141,20 @@ export class HostAgentPort {
       ? cached.observation
       : await this.browser.observeForAgent(task, input.signal);
     if (cached !== undefined) this.reuseObservation.delete(task.taskId);
+    const sent = this.sentObservations.get(task.taskId);
+    const repeatedObservation = sent?.revision === task.revision && sent.generation === task.controlGeneration && sent.observationId === observation.id;
+    const modelObservation = repeatedObservation && observation.image === undefined
+      ? observation
+      : repeatedObservation
+        ? { ...observation, image: undefined }
+        : observation;
     const taskInput: AgentTaskInput = {
       taskId: task.taskId,
       revision: task.revision,
       controlGeneration: task.controlGeneration,
       userRequest: task.userRequest ?? "",
       facts: (task.facts ?? []).map((fact) => ({ key: fact.key, value: toJson(fact.value), ...(fact.source ? { source: fact.source } : {}) })),
-      observations: [observation],
+      observations: [modelObservation],
       capabilities: this.browser.capabilities(),
       history: this.histories.get(task.taskId) ?? [],
     };
@@ -152,10 +166,14 @@ export class HostAgentPort {
       revision: task.revision,
       requestId,
       historyItems: request.input.length,
+      historyBytes: JSON.stringify(request.input.slice(0, -1)).length,
+      currentInputBytes: JSON.stringify(request.input.at(-1) ?? null).length,
+      requestBytes: JSON.stringify(request).length,
       tools: request.tools.map((tool) => tool.name),
-      observation: { id: observation.id, summary: observation.summary, complete: observation.complete, fieldKeys: Object.keys(observation.fields ?? {}), textLength: observationTextLength(observation) },
+      observation: { id: observation.id, summary: observation.summary, complete: observation.complete, fieldKeys: Object.keys(observation.fields ?? {}), textLength: observationTextLength(observation), imageAttached: modelObservation.image !== undefined, repeated: repeatedObservation },
     });
     const response = await this.provider.decide(request, { signal: input.signal });
+    this.sentObservations.set(task.taskId, { revision: task.revision, generation: task.controlGeneration, observationId: observation.id });
     if (response.decision.kind === "finish") {
       const finishProposal = toHostProposal(task.taskId, task.revision, task.controlGeneration, response.decision, observation);
       if (finishProposal.kind === "finish" && response.decision.status !== "blocked") {
@@ -250,6 +268,7 @@ export class HostAgentPort {
     this.reuseObservation.delete(taskId);
     this.deferredFinishes.delete(taskId);
     this.lastObservations.delete(taskId);
+    this.sentObservations.delete(taskId);
   }
 
   public resumeApproved(taskId: string): void {
@@ -538,15 +557,84 @@ function compactHistoryOutput(value: JsonValue): JsonValue {
   if (Array.isArray(value)) return value.map(compactHistoryOutput);
   if (!value || typeof value !== "object") return value;
   const record = value as JsonObject;
+  if (Array.isArray(record.receipts)) return compactExecutionReceipt(record);
   if (looksLikeObservation(record)) return compactRawObservation(record);
   const result: JsonObject = {};
   for (const [key, entry] of Object.entries(record)) {
-    if (/^(?:body|raw|image|audio|cookie|authorization|token|password|secret)$/iu.test(key)) continue;
+    if (/^(?:body|raw|image|screenshot|audio|cookie|authorization|token|password|secret|dataBase64|base64|html|dom|elements|forms)$/iu.test(key)) continue;
     if ((key === "observation" || key === "before" || key === "after") && entry && typeof entry === "object" && !Array.isArray(entry)) {
       result[key] = looksLikeObservation(entry as JsonObject) ? compactRawObservation(entry as JsonObject) : compactHistoryOutput(entry);
     } else {
       result[key] = compactHistoryOutput(entry);
     }
+  }
+  return result;
+}
+
+/**
+ * Execution receipts are private Host evidence, not a second page transcript.
+ * Keep the state needed to explain a failure or bind the next observation, but
+ * never replay the full browser before/after DOM in every model turn.
+ */
+function compactExecutionReceipt(value: JsonObject): JsonObject {
+  const result: JsonObject = {};
+  for (const key of ["status", "reason", "message", "taskId", "revision", "controlGeneration", "generation", "operationId", "actionKind", "dispatched", "uncertain"] as const) {
+    if (value[key] !== undefined) result[key] = value[key]!;
+  }
+  const receipts = value.receipts;
+  if (Array.isArray(receipts)) result.receipts = receipts.map((entry) => compactStepReceipt(entry));
+  return result;
+}
+
+function compactStepReceipt(value: JsonValue): JsonValue {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+  const record = value as JsonObject;
+  const result: JsonObject = {};
+  for (const key of ["status", "reason", "message", "taskId", "revision", "controlGeneration", "generation", "operationId", "actionKind", "dispatched", "uncertain"] as const) {
+    if (record[key] !== undefined) result[key] = record[key]!;
+  }
+  if (record.browser && typeof record.browser === "object" && !Array.isArray(record.browser)) result.browser = compactBrowserReceipt(record.browser as JsonObject);
+  if (record.inspection && typeof record.inspection === "object" && !Array.isArray(record.inspection)) result.inspection = compactInspection(record.inspection as JsonObject);
+  return result;
+}
+
+function compactBrowserReceipt(value: JsonObject): JsonObject {
+  const result: JsonObject = {};
+  for (const key of ["status", "pageId", "pageGeneration", "reason"] as const) {
+    if (value[key] !== undefined) result[key] = value[key]!;
+  }
+  for (const key of ["before", "after"] as const) {
+    const observation = value[key];
+    if (observation && typeof observation === "object" && !Array.isArray(observation)) result[key] = compactObservationReceipt(observation as JsonObject);
+  }
+  return result;
+}
+
+function compactObservationReceipt(value: JsonObject): JsonObject {
+  const result: JsonObject = {};
+  for (const key of ["observationId", "pageId", "url", "title", "complete", "observationMode", "query"] as const) {
+    if (value[key] !== undefined) result[key] = value[key]!;
+  }
+  if (typeof value.text === "string") result.textLength = value.text.length;
+  if (Array.isArray(value.elements)) result.elementCount = value.elements.length;
+  if (Array.isArray(value.forms)) result.formCount = value.forms.length;
+  if (typeof value.fingerprint === "string") result.fingerprint = value.fingerprint;
+  return result;
+}
+
+function compactInspection(value: JsonObject): JsonObject {
+  const result: JsonObject = {};
+  for (const key of ["pageId", "domMutationVersion", "url", "fingerprint", "focused", "targetIsTopmost", "pageComplete"] as const) {
+    if (value[key] !== undefined) result[key] = value[key]!;
+  }
+  const element = value.element;
+  if (element && typeof element === "object" && !Array.isArray(element)) {
+    const item = element as JsonObject;
+    const compactElement: JsonObject = {};
+    for (const key of ["index", "tag", "role", "name", "type", "visible", "obstructed", "disabled", "editable", "fingerprint"] as const) {
+      if (item[key] !== undefined) compactElement[key] = item[key]!;
+    }
+    result.element = compactElement;
   }
   return result;
 }

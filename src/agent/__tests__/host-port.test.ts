@@ -204,6 +204,74 @@ test("Host agent projects page text once and keeps raw browser observations out 
   assert.equal(secondRequest.includes('"page:text"'), false);
 });
 
+test("Host agent keeps large browser receipts out of model history while retaining compact failure facts", async () => {
+  const provider = new QueueProvider([
+    response("receipt-act", { kind: "act", steps: [{ id: "read", action: "click", arguments: {}, effect: "read", target: { reference: "control:1" } }] }),
+    ...Array.from({ length: 7 }, (_, index) => response(`receipt-next-${index}`, { kind: "clarify", question: `需要确认当前页面 ${index}。` })),
+  ]);
+  const browser = {
+    capabilities: () => capabilities,
+    async observeForAgent() {
+      return { id: "obs-pressure", summary: "Page · https://example.test", complete: true, fields: { "page:text": { value: "current body" }, "control:1": { reference: "control:1", role: "button", name: "Read" } } };
+    },
+  };
+  const port = createHostAgentPort({ provider, browser });
+  const task = {
+    taskId: "task-history-pressure",
+    revision: 1,
+    controlGeneration: 1,
+    userRequest: "read",
+    facts: [{ key: "read.post_action", source: "browser", value: { observationId: "fact-pressure", text: "RAW_TASK_FACT_SENTINEL_".repeat(800), csrfToken: "PRIVATE_TASK_TOKEN_SENTINEL", fields: { "control:1": { name: "Private", value: "private@example.test" } }, sourceExcerpts: ["Small retained source quote"] } }],
+  };
+  await port.next({ task, signal: new AbortController().signal });
+  const firstRequest = JSON.stringify(provider.requests[0]);
+  assert.equal(firstRequest.includes("RAW_TASK_FACT_SENTINEL"), false);
+  assert.equal(firstRequest.includes("PRIVATE_TASK_TOKEN_SENTINEL"), false);
+  assert.equal(firstRequest.includes("private@example.test"), false);
+  assert.equal(firstRequest.includes("Small retained source quote"), true);
+  const rawObservation = {
+    observationId: "raw-pressure",
+    pageId: "page-pressure",
+    url: "https://example.test",
+    title: "Page",
+    text: "RAW_PRIVATE_BODY_".repeat(800),
+    complete: true,
+    elements: Array.from({ length: 128 }, (_, index) => ({ index, role: "button", name: `control-${index}`, value: "private control value" })),
+  };
+  const receipt = { status: "executed", receipt: { status: "performed", receipts: [{ taskId: task.taskId, operationId: "operation-pressure", actionKind: "click", status: "performed", dispatched: true, browser: { status: "performed", before: rawObservation, after: rawObservation }, inspection: { pageId: "page-pressure", domMutationVersion: 1, url: "https://example.test", fingerprint: "fingerprint", element: { index: 1, tag: "button", role: "button", name: "Read", value: "private inspection value" }, focused: false, targetIsTopmost: true, pageComplete: true } }] } };
+  for (let index = 0; index < 7; index += 1) {
+    port.record(task.taskId, { kind: "act", stepIndex: index, execution: receipt, verification: { status: "unconfirmed", result: { status: "unconfirmed", receipt: receipt.receipt } } });
+    await port.next({ task, signal: new AbortController().signal });
+  }
+  const lastRequest = JSON.stringify(provider.requests.at(-1));
+  assert.equal(lastRequest.includes("RAW_PRIVATE_BODY_"), false);
+  assert.equal(lastRequest.includes('"elements"'), false);
+  assert.equal(lastRequest.includes('"textLength"'), true);
+  assert.ok(lastRequest.length < 30_000, `history request unexpectedly large: ${lastRequest.length}`);
+});
+
+test("Host agent attaches one screenshot for a repeated observation", async () => {
+  const provider = new QueueProvider([
+    response("image-act", { kind: "act", steps: [{ id: "read", action: "click", arguments: {}, effect: "read", target: { reference: "control:1" } }] }),
+    response("image-next", { kind: "clarify", question: "继续吗？" }),
+  ]);
+  const browser = {
+    capabilities: () => capabilities,
+    async observeForAgent() {
+      return { id: "obs-image", summary: "Page · https://example.test", complete: true, fields: { "page:text": { value: "body" }, "control:1": { reference: "control:1" } }, image: { mediaType: "image/png", dataBase64: "cGl4ZWw=" } };
+    },
+  };
+  const port = createHostAgentPort({ provider, browser });
+  const task = { taskId: "task-image-dedup", revision: 1, controlGeneration: 1, userRequest: "read", facts: [] };
+  await port.next({ task, signal: new AbortController().signal });
+  port.record(task.taskId, { kind: "review", status: "needs_evidence", reason: "same page" });
+  await port.next({ task, signal: new AbortController().signal });
+  const firstContent = provider.requests[0]?.input.at(-1)?.content ?? [];
+  const secondContent = provider.requests[1]?.input.at(-1)?.content ?? [];
+  assert.equal(firstContent.some((block) => block.type === "image"), true);
+  assert.equal(secondContent.some((block) => block.type === "image"), false);
+});
+
 class QueueProvider implements ModelProvider {
   public readonly id = "fixture";
   public readonly requests: ProviderRequest[] = [];
