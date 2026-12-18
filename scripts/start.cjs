@@ -18,13 +18,15 @@ if (check.status !== 0) process.exit(check.status ?? 1);
 
 // Integration may provide the full Host entry. Until then, the core-only
 // entry proves that a clean product directory can start without a driver.
+const args = process.argv.slice(2);
+const coreOnly = args.includes("--core");
+if (coreOnly) args.splice(args.indexOf("--core"), 1);
 const fullEntries = [
   join(root, "dist", "src", "host", "cli.js"),
   join(root, "dist", "src", "host", "main.js"),
 ];
 const coreEntry = join(root, "dist", "src", "task", "standalone.js");
-const entry = fullEntries.find((candidate) => existsSync(candidate)) ?? coreEntry;
-const args = process.argv.slice(2);
+const entry = coreOnly ? coreEntry : (fullEntries.find((candidate) => existsSync(candidate)) ?? coreEntry);
 if (entry === coreEntry && !args.includes("--once")) args.push("--once");
 
 const hostRunner = join(root, "scripts", "run-host.cjs");
