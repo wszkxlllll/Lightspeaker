@@ -50,6 +50,34 @@ if (Test-Path -LiteralPath $phoneAccessSource) {
     if (Test-Path -LiteralPath $source) { Copy-Item -LiteralPath $source -Destination (Join-Path $phoneAccessTarget $phoneFile) }
   }
 }
+$mailPortableFiles = @(
+  'e2e/mail-lab/mail-lab.mjs',
+  'e2e/mail-lab/portable-drill.mjs',
+  'e2e/mail-lab/README.md',
+  'scripts/mail-lab/PORTABLE-CONTENTS.txt',
+  'scripts/mail-lab/mail-lab.ps1',
+  'scripts/mail-lab/start.cmd',
+  'scripts/mail-lab/reset.cmd',
+  'scripts/mail-lab/stop.cmd',
+  'scripts/mail-lab/health.cmd',
+  'scripts/mail-lab/check.cmd',
+  'scripts/mail-lab/smoke.cmd',
+  'scripts/mail-lab/prepare.cmd',
+  'scripts/mail-lab/drill.ps1',
+  'scripts/mail-lab/drill-start.cmd',
+  'scripts/mail-lab/drill-reset.cmd',
+  'scripts/mail-lab/drill-restart.cmd',
+  'scripts/mail-lab/drill-stop.cmd',
+  'scripts/mail-lab/drill-health.cmd',
+  'scripts/mail-lab/README.md'
+)
+foreach ($relative in $mailPortableFiles) {
+  $source = Join-Path $repoRoot ($relative -replace '/', '\')
+  if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { throw "Missing portable mail-lab source: $relative" }
+  $destination = Join-Path $target ($relative -replace '/', '\')
+  New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destination) | Out-Null
+  Copy-Item -LiteralPath $source -Destination $destination
+}
 
 $cmdTemplate = @"
 @echo off
@@ -103,6 +131,7 @@ The package uses only runtime/node/node.exe. npm, the source repository, and Des
 The default listener is local-only HTTP. On the same computer, open the printed http://127.0.0.1:<port>/phone (or let /manage generate a pairing link); no certificate is needed for this loopback path. A real phone must use the separately configured LAN HTTPS entry, with a user-owned certificate whose SAN covers the exact private address. Never ignore a phone TLS warning, copy the private key to the phone, install a certificate automatically, or expose the service publicly.
 In LAN HTTPS mode the phone listener and the computer management page are deliberately separate: the phone uses https://<private-host>:<port>/phone, while the computer page uses http://127.0.0.1:<port+1>/manage. The actual addresses are printed by start.cmd and check.cmd.
 The package includes scripts/phone-access/check.mjs for checking a public certificate fingerprint, validity and SAN with the bundled Node runtime; it never prints private-key contents. It does not generate or install certificates.
+For the optional isolated local mailbox, the package includes scripts/mail-lab/README.md and the listed mail-lab controls. It does not include Java, PHP, Roundcube, GreenMail, passwords or mail state; point MAIL_LAB_ROOT at a separately prepared E: directory, then use start.cmd, health.cmd, reset.cmd and stop.cmd. The mail lab is loopback-only and never represents external mail delivery.
 The package does not contain an external mailbox, mail account, credentials or test logs. Mail verification is available only when the user separately starts the isolated local mail lab and points the selected .env settings at it; do not use a real account for the preview.
 "@
 [IO.File]::WriteAllText((Join-Path $target 'FIRST-USE.txt'), $guide, [Text.UTF8Encoding]::new($false))
