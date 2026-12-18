@@ -141,21 +141,39 @@ export class BrowserExecutionPort implements ExecutionPort {
     const session = await this.ensureSession(context.signal);
     if (session === undefined || this.executor === undefined) return { status: "blocked", reason: "browser authorization requires an explicit browserUrl and browserOrigins" };
     if (context.task.controlGeneration > this.executor.taskControlGeneration(context.task.taskId)) this.executor.alignTaskControlGeneration(context.task.taskId, context.task.controlGeneration);
-    if (this.executor.taskPaused(context.task.taskId) && !["paused", "cancelled", "canceled", "failed"].includes(context.task.status.toLowerCase())) this.executor.resumeTask(context.task.taskId, context.task.controlGeneration);
+    if (this.executor.taskPaused(context.task.taskId) && !["paused", "cancelled", "canceled", "failed"].includes(context.task.status.toLowerCase())) {
+      // A Host stop advances the executor lane generation immediately. A
+      // clarification answer may only advance the durable Task revision, so
+      // the Task view's controlGeneration can legitimately lag the live lane.
+      // Resume the current executor generation; stale user generations remain
+      // rejected by the control/Task path before execution reaches here.
+      this.executor.resumeTask(context.task.taskId, this.executor.taskControlGeneration(context.task.taskId));
+    }
+    // The durable Task generation does not advance for a clarification answer,
+    // while stopping the previous model turn necessarily advances the local
+    // execution lane. Dispatch must use that live lane generation or the
+    // executor will reject the resumed action as stale even after resumeTask.
+    const liveGeneration = this.executor.taskControlGeneration(context.task.taskId);
+    const executionTask = liveGeneration === context.task.controlGeneration
+      ? context.task
+      : { ...context.task, controlGeneration: liveGeneration };
+    const executionContext = liveGeneration === context.task.controlGeneration
+      ? context
+      : { ...context, task: executionTask, proposal: { ...context.proposal, generation: liveGeneration } };
     const proposal = context.proposal as unknown as { readonly action?: unknown };
     const steps = extractSteps(proposal.action);
     if (steps.length === 0) return { status: "blocked", reason: "no executable GUI steps were proposed" };
     const actions: ExecutionAction[] = [];
     for (const step of steps) {
-      const action = toExecutionAction(step, context, context.permit);
+      const action = toExecutionAction(step, executionContext, context.permit);
       if (action === undefined) return { status: "blocked", reason: `unsupported or incomplete browser action: ${step.action}` };
       actions.push(action);
-      this.steps.set(action.operationId, { task: context.task, step, ...(context.permit === undefined ? {} : { permit: context.permit }) });
+      this.steps.set(action.operationId, { task: executionTask, step, ...(context.permit === undefined ? {} : { permit: context.permit }) });
     }
     const result = await this.executor.dispatchBatch(actions, {
       taskId: context.task.taskId,
       revision: context.task.revision,
-      controlGeneration: context.task.controlGeneration,
+      controlGeneration: liveGeneration,
       // The per-step final gate enforces approval for commit/unknown actions;
       // keeping the batch context open lets preceding ordinary draft steps
       // complete before the first protected step asks for confirmation.
@@ -181,8 +199,14 @@ export class BrowserExecutionPort implements ExecutionPort {
   public async stop(taskId: string, generation: number): Promise<{ confirmed: boolean; reason?: string }> {
     if (this.executor === undefined) return { confirmed: true };
     const current = this.taskGenerations.get(taskId);
-    if (current !== undefined && current !== generation) return { confirmed: false, reason: "stale stop generation" };
-    const pause = this.executor.pauseTask(taskId, generation, "Host stop command");
+    const liveGeneration = this.executor.taskControlGeneration(taskId);
+    // A clarification can keep the durable Task generation unchanged while a
+    // prior Host stop has already advanced this local lane. In that narrow
+    // case the caller's durable generation is still authoritative; pause the
+    // live lane instead of treating the answer as a stale stop.
+    if (current === undefined && liveGeneration !== generation) return { confirmed: false, reason: "stale stop generation" };
+    if (current !== undefined && current !== generation && liveGeneration !== generation) return { confirmed: false, reason: "stale stop generation" };
+    const pause = this.executor.pauseTask(taskId, liveGeneration, "Host stop command");
     if (!pause.accepted) return { confirmed: false, reason: "stale stop generation" };
     this.taskGenerations.set(taskId, generation + 1);
     if (pause.inFlightStatus === "dispatching") return { confirmed: false, reason: "new dispatch is closed, but the in-flight browser action may already have been sent; verify before retry" };

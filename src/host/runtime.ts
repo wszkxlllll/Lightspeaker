@@ -301,7 +301,29 @@ export class HostRuntime {
     const single = singleStepProposal(proposal);
     const decision = await this.services.review.evaluate({ task, proposal: single, signal });
     this.emit("review.finished", taskId, { kind: decision.kind });
-    if (decision.kind === "stop") return "wait";
+    if (decision.kind === "stop") {
+      const reason = (decision.reason?.trim() || "当前动作未通过安全检查").slice(0, 1_000);
+      // A stopped review is a user-visible state transition. Leaving the Task
+      // active here made the phone look like it was still working while the
+      // model had already lost its turn, and allowed a later resume to repeat
+      // a rejected proposal. Persist the bounded reason and wait for an
+      // explicit correction; no automatic retry is scheduled.
+      await this.services.task.recordFact?.(taskId, {
+        kind: "review.blocked",
+        source: "review",
+        payload: { reason, next: "revise_or_pause", automaticRetry: false },
+      });
+      let waiting = await this.services.task.view(taskId);
+      if (this.services.task.requestClarification !== undefined) {
+        try {
+          waiting = await this.services.task.requestClarification(taskId, `当前动作未执行：${reason}。请明确改口说明新的目标，或暂停任务；Host 不会自动重试。`);
+        } catch (error) {
+          this.emit("review.blocked", taskId, { reason, clarificationError: safeError(error) });
+        }
+      }
+      if (waiting) await this.publish(waiting);
+      return "wait";
+    }
     if (decision.kind === "observe") {
       this.services.agent.record?.(taskId, { kind: "review", status: "needs_evidence", reason: decision.reason });
       return "continue";
@@ -384,21 +406,29 @@ function safeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function readFact(result: { observation?: unknown; receipt?: unknown; status: string }, taskId?: string): unknown {
+function readFact(result: { observation?: unknown; receipt?: unknown; status: string; reason?: string }, taskId?: string): unknown {
   const observation = result.observation;
-  if (!observation || typeof observation !== "object") return { ...(taskId === undefined ? {} : { taskId }), status: result.status, receipt: redactReadValue(result.receipt) };
+  if (!observation || typeof observation !== "object") {
+    return {
+      ...(taskId === undefined ? {} : { taskId }),
+      source: "browser-visible-page",
+      status: result.status,
+      ...(safeReadText(result.reason) === undefined ? {} : { reason: safeReadText(result.reason) }),
+    };
+  }
   const record = observation as Record<string, unknown>;
   return {
     ...(taskId === undefined ? {} : { taskId }),
+    source: "browser-visible-page",
     status: result.status,
     observationId: typeof record.observationId === "string" ? record.observationId : undefined,
     pageId: typeof record.pageId === "string" ? record.pageId : undefined,
-    url: typeof record.url === "string" ? record.url : undefined,
-    title: typeof record.title === "string" ? record.title.slice(0, 300) : undefined,
+    url: safeReadUrl(record.url),
+    title: safeReadText(record.title, 300),
     complete: record.complete === true,
-    text: typeof record.text === "string" ? record.text.slice(0, 16_000) : undefined,
+    text: safeReadText(record.text, 12_000),
     fields: observationFields(record.elements),
-    receipt: redactReadValue(result.receipt),
+    ...(safeReadText(result.reason) === undefined ? {} : { reason: safeReadText(result.reason) }),
   };
 }
 
@@ -409,21 +439,44 @@ function observationFields(value: unknown): Record<string, unknown> | undefined 
     if (!item || typeof item !== "object") continue;
     const element = item as Record<string, unknown>;
     const index = typeof element.index === "number" ? element.index : undefined;
-    const fieldValue = typeof element.value === "string" ? element.value.slice(0, 1_000) : undefined;
-    if (index === undefined || fieldValue === undefined || /password|secret|token|cookie|authorization/iu.test(String(element.type ?? ""))) continue;
+    const descriptor = [element.type, element.role, element.name, element.fieldName, element.id].filter((part): part is string => typeof part === "string").join(" ");
+    const fieldValue = safeReadText(element.value, 2_000);
+    if (index === undefined || element.visible !== true || fieldValue === undefined || sensitiveReadDescriptor(descriptor)) continue;
     fields[`control:${index}`] = {
       value: fieldValue,
       ...(typeof element.role === "string" ? { role: element.role } : {}),
-      ...(typeof element.name === "string" ? { name: element.name } : {}),
+      ...(safeReadText(element.name, 300) === undefined ? {} : { name: safeReadText(element.name, 300) }),
     };
   }
   return Object.keys(fields).length ? fields : undefined;
 }
 
-function redactReadValue(value: unknown): unknown {
-  if (Array.isArray(value)) return value.slice(0, 20).map(redactReadValue);
-  if (!value || typeof value !== "object") return typeof value === "string" ? value.slice(0, 500) : value;
-  return Object.fromEntries(Object.entries(value).filter(([key]) => !/token|password|secret|cookie|authorization|body|raw|image|audio/iu.test(key)).map(([key, entry]) => [key, redactReadValue(entry)]));
+function safeReadUrl(value: unknown): string | undefined {
+  if (typeof value !== "string" || value.length === 0) return undefined;
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return `${parsed.protocol}${parsed.pathname}`.slice(0, 2_000);
+    const pathname = parsed.pathname.split("/").map((part) => sensitiveReadDescriptor(part) ? "[redacted]" : part).join("/") || "/";
+    return `${parsed.origin}${pathname}`.slice(0, 2_000);
+  } catch {
+    return undefined;
+  }
+}
+
+function safeReadText(value: unknown, limit = 500): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const normalized = value.replace(/\s+/gu, " ").trim();
+  if (!normalized) return undefined;
+  const redacted = normalized
+    .replace(/\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]+/giu, "$1 [redacted]")
+    .replace(/\b(?:password|passcode|secret|token|api[_-]?key|authorization|cookie|session(?:id)?|csrf)[\s:=]+[^\s,;]+/giu, "$1=[redacted]")
+    .replace(/\b(?:eyJ[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{12,})\b/gu, "[redacted]");
+  return redacted.slice(0, limit);
+}
+
+function sensitiveReadDescriptor(value: string): boolean {
+  return /^(?:hidden|password|secret|token|cookie|authorization|api[_-]?key|csrf|session(?:id)?|private[_-]?key)$/iu.test(value.trim())
+    || /(?:^|[\s_.:-])(?:password|passcode|secret|token|cookie|authorization|api[_-]?key|csrf|session(?:id)?|private[_-]?key)(?:$|[\s_.:-])/iu.test(value);
 }
 
 function postActionObservation(result: { receipt?: unknown }): Record<string, unknown> | undefined {

@@ -133,18 +133,31 @@ $env:MAIL_LAB_PASSWORD = '<本轮新合成密码>'
 
 验收脚本不会替操作者填写官网答案、猜收件人或自动批准。必须把操作者明确输入的任务传入 `--task`；若要测试批准或拒绝，显式选择 `--decision`。
 
+任务权限默认是只读。需要允许产生后果的任务时，必须由操作者明确选择 `--scope ask_before_commit`；这只提高任务上限，仍不替代当前确认单、手机决定或独立结果查证。`draft` 只允许草稿修改，`read` 不允许提交。
+
 ```powershell
 & .\e2e\host-smoke.ps1 `
   --base-url http://127.0.0.1:4780 `
   --pairing-url '<启动输出中的一次性配对 URL>' `
   --approve-pairing `
+  --scope read `
   --task '由操作者填写本次真实任务，包含只读范围和希望核对的来源' `
   --decision reject
 ```
 
 一项任务需要依次处理多张确认单时，用逗号分隔的 `--decisions`（例如登录批准后拒绝发送：`--decisions approve,reject`）。脚本只提交操作者指定的手机协议决定，不填写页面字段，也不替代独立邮箱查账。
 
+模型提出澄清问题时，操作者可用 `--answer '你的明确回答'`，或用 `--answers '第一条回答||第二条回答'` 逐条提交；脚本不会替你生成答案、改收件人或批准提交。
+
+`host-smoke` 默认在 60 秒没有手机状态/事件进展时报告 `stalled` 并退出；可用 `--stall-timeout <毫秒>` 调整。它只报告并保留可查状态，不会替模型继续操作。
+
 批准路径只在操作者已经听清并确认 Host 当前审批卡片后运行。不得把脚本中的示例文本当成真实业务答案，也不得对私人或外部收件人发送邮件。隔离邮件场景只能使用本次启动的 Roundcube/GreenMail 和合成账号；实际收件核验必须独立于模型工具。
+
+正式隔离邮箱联调可用 `e2e/host-mail-acceptance.mjs` 管理一轮本机 GreenMail、同进程登录前置条件和正式手机协议。首次使用新的 `--lab-root` 时同时传 `--source-root '<旧展览开源资产根目录>'`，脚本会先准备独立运行树。它要求操作者提供 `--task`、`--decision` 以及（批准时）独立查账所需的当前期望字段；脚本不会填写字段、替模型按键或生成决定。Roundcube 的已发送副本保存若导致长等待，应先按启动输出报告“核实中”，不要重发。
+
+最近一次受控回答→继续证据位于 `E:\Lightspeaker-Acceptance-20261219\host-answer-controlled-lane2\run`：模型先提出澄清，操作者通过正式手机命令提交带当前 `questionId` 的回答，随后 Terra 继续撰写并读回收件人、主题和正文；5 次请求共 30,283 tokens，独立 IMAP 三个合成账号均无新增。该目录只作脱敏诊断，重跑时必须换新的 `--lab-root`、`--run-root` 和端口。三轮拒绝确认演练分别位于 `host-mail-reject-formal`、`host-mail-reject-answer`、`host-mail-reject-double-answer`；它们均在模型重复澄清时由 60 秒 stall 保护停止，独立 IMAP 仍零新增，不能当作正式拒绝终态。
+
+如果模型回答后重复提出相同“批准/拒绝”问题，先检查 loop 的 fact projection 是否保留 `clarification.answer` 的 `text/questionId`，再重跑；不要用脚本继续代答或改写业务字段。Host Task 落库的 read facts 只保留可见语义、脱 query URL、观察引用、状态和失败原因，不保留 raw receipt、DOM、before/after 或隐藏控件。
 
 实时查看状态：
 

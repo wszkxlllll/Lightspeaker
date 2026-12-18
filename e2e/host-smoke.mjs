@@ -15,10 +15,19 @@ if (!pairingToken) fail("Pass --pairing-url from Host startup output, or --pairi
 const approvePairing = args["approve-pairing"] === true;
 const taskScope = parseTaskScope(args.scope ?? args["task-scope"]);
 const timeoutMs = Number(args.timeout ?? 900_000);
+const stallTimeoutMs = Number(args["stall-timeout"] ?? 60_000);
+if (!Number.isSafeInteger(stallTimeoutMs) || stallTimeoutMs < 5_000) fail("--stall-timeout must be at least 5000 ms");
 const decisionSequence = String(args.decisions ?? args.decision ?? "")
   .split(",")
   .map((value) => value.trim())
   .filter((value) => value === "approve" || value === "reject");
+// Clarification replies are explicit operator input. The harness never
+// invents an answer; `||` separates multiple replies while preserving commas
+// inside one natural-language reply.
+const answerSequence = String(args.answers ?? args.answer ?? "")
+  .split("||")
+  .map((value) => value.trim())
+  .filter(Boolean);
 
 const health = await request("/api/health");
 console.log(JSON.stringify({
@@ -72,6 +81,9 @@ let cursor = 0;
 let decisionSent = false;
 let decisionIndex = 0;
 let lastDecision;
+let answerIndex = 0;
+let lastProgressAt = Date.now();
+let lastStateSignature = "";
 while (Date.now() < deadline) {
   const state = await request(`/api/phone/state?taskId=${encodeURIComponent(taskId)}&after=${cursor}`, { headers: auth });
   const snapshot = state.snapshot;
@@ -80,6 +92,36 @@ while (Date.now() < deadline) {
     if (firstFeedbackAt === undefined && ["agent.proposal", "execution.observed", "task.waiting_for_user", "agent.failed", "notice", "playback.queued", "result"].includes(String(event.type))) firstFeedbackAt = Date.now();
     if (revisionChangedAt === undefined && event.type === "revision.changed") revisionChangedAt = Date.now();
     console.log(JSON.stringify({ phase: "event", type: event.type, sequence: event.sequence }));
+  }
+  const stateSignature = JSON.stringify({
+    status: snapshot?.status,
+    revision: snapshot?.revision,
+    controlGeneration: snapshot?.controlGeneration,
+    question: snapshot?.question?.question,
+    approval: snapshot?.approval?.approvalId,
+    result: snapshot?.result,
+  });
+  if ((state.events?.length ?? 0) > 0 || stateSignature !== lastStateSignature) {
+    lastProgressAt = Date.now();
+    lastStateSignature = stateSignature;
+  }
+  const question = snapshot?.question;
+  if (question?.question && answerIndex < answerSequence.length) {
+    const answer = answerSequence[answerIndex++];
+    await request("/api/phone/commands", {
+      method: "POST",
+      headers: auth,
+      body: {
+        taskId,
+        kind: "text",
+        commandId: crypto.randomUUID(),
+        text: answer,
+        revision: snapshot.revision,
+        controlGeneration: snapshot.controlGeneration,
+        ...(question.questionId === undefined ? {} : { questionId: question.questionId }),
+      },
+    });
+    console.log(JSON.stringify({ phase: "answer-sent", answerIndex }));
   }
   const approval = snapshot?.approval;
   const decision = decisionSequence[decisionIndex];
@@ -116,6 +158,19 @@ while (Date.now() < deadline) {
       },
     }));
     process.exitCode = snapshot.status === "completed" && snapshot.result?.outcome !== "unknown" ? 0 : 2;
+    process.exit();
+  }
+  if (Date.now() - lastProgressAt >= stallTimeoutMs) {
+    console.log(JSON.stringify({
+      phase: "stalled",
+      taskId,
+      status: snapshot?.status ?? null,
+      question: snapshot?.question?.question ?? null,
+      approval: snapshot?.approval?.approvalId ?? null,
+      stallTimeoutMs,
+      next: "Inspect the Host state or stop it; the harness will not dispatch a browser action or invent a reply.",
+    }));
+    process.exitCode = 2;
     process.exit();
   }
   await new Promise((resolve) => setTimeout(resolve, 1_000));
