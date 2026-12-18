@@ -14,11 +14,14 @@ const dom = {
   sendTaskButton: document.querySelector("#sendTaskButton"),
   micButton: document.querySelector("#micButton"),
   stopButton: document.querySelector("#stopButton"),
+  resumeButton: document.querySelector("#resumeButton"),
+  cancelButton: document.querySelector("#cancelButton"),
   newTaskButton: document.querySelector("#newTaskButton"),
   nextTaskButton: document.querySelector("#nextTaskButton"),
   taskStatus: document.querySelector("#taskStatus"),
   voiceStrip: document.querySelector("#voiceStrip"),
   voiceStatus: document.querySelector("#voiceStatus"),
+  voiceDisclosure: document.querySelector("#voiceDisclosure"),
   transcriptBox: document.querySelector("#transcriptBox"),
   transcriptText: document.querySelector("#transcriptText"),
   approvalCard: document.querySelector("#approvalCard"),
@@ -38,6 +41,7 @@ const dom = {
   connectionText: document.querySelector("#connectionText"),
   globalNotice: document.querySelector("#globalNotice"),
   connectionHelpButton: document.querySelector("#connectionHelpButton"),
+  disconnectButton: document.querySelector("#disconnectButton"),
 };
 
 const state = {
@@ -50,6 +54,7 @@ const state = {
   pairToken: new URLSearchParams(location.search).get("pair"),
   reconnectFailures: 0,
   voiceWanted: false,
+  voiceDisclosureAccepted: false,
   voiceCapabilities: undefined,
   voiceMode: undefined,
   recognition: undefined,
@@ -60,11 +65,37 @@ const state = {
   voicePendingBytes: [],
   voiceUploadTail: Promise.resolve(),
   voiceCapture: undefined,
+  pendingCommands: new Map(),
+  pendingTask: false,
   utteranceId: undefined,
   playbackStarted: new Set(),
   lastPlaybackId: undefined,
   sending: false,
+  voiceMetrics: {
+    source: new URLSearchParams(location.search).get("voiceSource") === "synthetic" ? "synthetic" : "microphone",
+    onsetAt: undefined,
+    playbackStoppedAt: undefined,
+    pauseCommandAt: undefined,
+    pauseResponseAt: undefined,
+    pauseResponseLatencyMs: undefined,
+    pauseReceiptStatus: undefined,
+    pauseReceiptAt: undefined,
+    finalTranscriptAt: undefined,
+    onsetToPlaybackStopMs: undefined,
+    pauseAckLatencyMs: undefined,
+    chunksQueued: 0,
+    chunksSent: 0,
+    uploadBacklogAtOnset: 0,
+  },
 };
+
+function publishVoiceMetrics() {
+  // Local-only diagnostics for product verification. No transcript or audio
+  // is included, and all latency deltas use this page's performance clock.
+  window.__LIGHTSPEAKER_VOICE_METRICS__ = { ...state.voiceMetrics };
+}
+
+publishVoiceMetrics();
 
 class PhoneError extends Error {
   constructor(message, code, status) { super(message); this.code = code; this.status = status; }
@@ -139,6 +170,7 @@ function statusText(snapshot) {
   if (snapshot.status === "paused") return "已暂停后续操作。你可以修改要求，或等待电脑核对在途结果。";
   if (snapshot.status === "waiting_user") return "请听完当前确认内容，再批准、拒绝或说出修改。";
   if (snapshot.status === "completed") return "这项任务已有结果。需要下一项时，可以重新开始。";
+  if (snapshot.status === "cancelled") return "当前任务已取消，没有继续派发。需要新任务时可以重新开始。";
   if (snapshot.status === "disconnected") return "手机与电脑暂时断开，旧确认不会自动恢复。";
   return "已连接，等待你的委托。";
 }
@@ -181,6 +213,14 @@ function renderApproval(approval) {
   dom.approvalTitle.textContent = approval.title || "确认这一步";
   dom.approvalConsequence.textContent = approval.consequence || "请核对这次操作的对象和后果。";
   dom.approvalFields.replaceChildren();
+  if (approval.target) {
+    const target = document.createElement("div");
+    target.className = "approval-field";
+    const label = document.createElement("dt"); label.textContent = "对象";
+    const value = document.createElement("dd"); value.textContent = `${approval.target.displayName || approval.target.kind}（${approval.target.kind}）`;
+    target.append(label, value);
+    dom.approvalFields.append(target);
+  }
   for (const field of approval.fields || []) {
     const row = document.createElement("div");
     row.className = "approval-field";
@@ -190,6 +230,19 @@ function renderApproval(approval) {
     row.append(label, value);
     dom.approvalFields.append(row);
   }
+  for (const difference of approval.differences || []) {
+    if (difference.kind === "unchanged") continue;
+    const row = document.createElement("div"); row.className = "approval-field"; row.dataset.changed = "true";
+    const label = document.createElement("dt"); label.textContent = `变化 · ${difference.label}`;
+    const value = document.createElement("dd"); value.textContent = `${difference.before || "无"} → ${difference.after || "无"}`;
+    row.append(label, value); dom.approvalFields.append(row);
+  }
+  for (const consequence of approval.consequences || []) {
+    const row = document.createElement("div"); row.className = "approval-field";
+    const label = document.createElement("dt"); label.textContent = `后果 · ${consequence.label}`;
+    const value = document.createElement("dd"); value.textContent = `${consequence.value}${consequence.requiresSeparateDecision ? "（需要另行确认）" : ""}`;
+    row.append(label, value); dom.approvalFields.append(row);
+  }
   dom.approveButton.disabled = !approval.buttonAvailable || state.snapshot?.controlPending;
   dom.rejectButton.disabled = state.snapshot?.controlPending;
   dom.replayButton.disabled = state.snapshot?.connection !== "connected";
@@ -198,7 +251,15 @@ function renderApproval(approval) {
 
 function renderSnapshot(snapshot) {
   state.snapshot = snapshot;
+  if (snapshot.connection === "offline") setConnection("offline", "等待重新连接");
+  else if (snapshot.connection === "reconnecting") setConnection("reconnecting", "暂停尚未确认");
+  else if (snapshot.connection === "connected") setConnection("connected", "已连接");
   dom.taskStatus.textContent = statusText(snapshot);
+  const canResume = snapshot.connection === "connected" && snapshot.status === "paused" && !snapshot.controlPending;
+  dom.resumeButton.classList.toggle("hidden", !canResume);
+  dom.resumeButton.disabled = !canResume;
+  const canCancel = snapshot.taskId !== "default" && !["completed", "cancelled", "error"].includes(snapshot.status);
+  dom.cancelButton.classList.toggle("hidden", !canCancel);
   if (snapshot.transcript?.text) {
     dom.transcriptBox.classList.remove("hidden");
     dom.transcriptText.textContent = snapshot.transcript.text;
@@ -217,6 +278,11 @@ function renderSnapshot(snapshot) {
 }
 
 function applyPayload(payload) {
+  if (payload?.snapshot?.taskId && payload.snapshot.taskId !== state.taskId) {
+    state.taskId = payload.snapshot.taskId;
+    state.pendingTask = false;
+    sessionStorage.setItem(TASK_KEY, state.taskId);
+  }
   if (payload?.snapshot) renderSnapshot(payload.snapshot);
   for (const event of payload?.events || []) {
     if (event.sequence <= state.lastSequence) continue;
@@ -254,31 +320,97 @@ async function playPlayback(playback) {
     window.speechSynthesis.speak(utterance);
   } else {
     // Visible text and aria-live remain usable when a browser lacks speech
-    // synthesis; this is not reported as a completed voice listening proof.
+    // synthesis. Do not report playback start/end: an accessible text fallback
+    // is not evidence that the confirmation was heard, so voice approval stays
+    // closed until a real audio adapter reports the bound playback events.
     dom.playbackText.textContent = "浏览器不支持自动朗读，请用读屏阅读上方内容。";
-    await markPlayback("started", playback.playbackId);
-    await markPlayback("ended", playback.playbackId);
   }
 }
 
 function stopLocalPlayback() {
   if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+  state.voiceMetrics.playbackStoppedAt = performance.now();
+  if (state.voiceMetrics.onsetAt !== undefined) state.voiceMetrics.onsetToPlaybackStopMs = state.voiceMetrics.playbackStoppedAt - state.voiceMetrics.onsetAt;
+  publishVoiceMetrics();
   if (state.lastPlaybackId) void markPlayback("interrupted", state.lastPlaybackId);
 }
 
 async function sendCommand(kind, extras = {}) {
   if (!state.session) { showNotice("手机还没有完成配对，请先打开电脑生成的配对链接。"); return undefined; }
-  const command = { commandId: crypto.randomUUID(), taskId: state.taskId, kind, ...extras };
+  const durable = !["speech_partial"].includes(kind);
+  const commandKey = durable ? commandKeyFor(state.taskId, kind, extras) : undefined;
+  const prior = commandKey === undefined ? undefined : state.pendingCommands.get(commandKey);
+  const command = { commandId: prior?.commandId || crypto.randomUUID(), taskId: state.taskId, kind, ...extras };
+  const controlCommand = kind === "pause" || kind === "urgent_stop" || kind === "speech_onset";
+  const commandAt = controlCommand ? performance.now() : undefined;
+  if (commandAt !== undefined) {
+    state.voiceMetrics.pauseCommandAt = commandAt;
+    state.voiceMetrics.pauseResponseAt = undefined;
+    state.voiceMetrics.pauseResponseLatencyMs = undefined;
+    state.voiceMetrics.pauseReceiptStatus = undefined;
+    state.voiceMetrics.pauseReceiptAt = undefined;
+    state.voiceMetrics.pauseAckLatencyMs = undefined;
+    publishVoiceMetrics();
+  }
+  if (commandKey !== undefined) state.pendingCommands.set(commandKey, { commandId: command.commandId, taskId: state.taskId, command });
   try {
     const payload = await requestJson("/api/phone/commands", { method: "POST", mutating: true, body: JSON.stringify(command) });
+    if (commandKey !== undefined) state.pendingCommands.delete(commandKey);
     state.reconnectFailures = 0;
     setConnection("connected", "已连接");
     applyPayload(payload);
+    if (commandAt !== undefined && payload?.receipt?.status) {
+      const responseAt = performance.now();
+      state.voiceMetrics.pauseResponseAt = responseAt;
+      state.voiceMetrics.pauseResponseLatencyMs = responseAt - commandAt;
+      state.voiceMetrics.pauseReceiptStatus = payload.receipt.status;
+      if (payload.receipt.status === "accepted" || payload.receipt.status === "applied") {
+      const receiptAt = performance.now();
+      state.voiceMetrics.pauseReceiptAt = receiptAt;
+      state.voiceMetrics.pauseAckLatencyMs = receiptAt - commandAt;
+      }
+      publishVoiceMetrics();
+    }
     return payload;
   } catch (error) {
+    if (commandAt !== undefined) {
+      const responseAt = performance.now();
+      state.voiceMetrics.pauseResponseAt = responseAt;
+      state.voiceMetrics.pauseResponseLatencyMs = responseAt - commandAt;
+      state.voiceMetrics.pauseReceiptStatus = error.status === 503 ? "outcome_unknown" : `http_${String(error.status || 0)}`;
+      publishVoiceMetrics();
+    }
+    if (commandKey !== undefined && [400, 401, 404, 409].includes(error.status)) state.pendingCommands.delete(commandKey);
     handleNetworkError(error);
+    if (commandKey !== undefined && ![400, 401, 404, 409].includes(error.status)) {
+      showNotice("命令收据尚未确认。连接恢复后会先查询同一编号，不会自动重发批准或提交。", "warning");
+    }
     if (error.status === 401) await enterPairing("手机授权已失效，请重新配对。");
     return undefined;
+  }
+}
+
+function commandKeyFor(taskId, kind, extras) {
+  const stable = {};
+  for (const key of ["approvalId", "revision", "controlGeneration", "playbackId", "utteranceId", "text"]) {
+    if (extras[key] !== undefined) stable[key] = extras[key];
+  }
+  return JSON.stringify({ taskId, kind, ...stable });
+}
+
+async function syncPendingReceipts() {
+  if (!state.session || state.pendingCommands.size === 0) return;
+  for (const [key, pending] of [...state.pendingCommands]) {
+    try {
+      const payload = await requestJson(`/api/phone/commands/${encodeURIComponent(pending.commandId)}?taskId=${encodeURIComponent(pending.taskId)}`);
+      state.pendingCommands.delete(key);
+      applyPayload(payload);
+    } catch (error) {
+      if (error.status === 401) { await enterPairing("手机授权已失效，请重新配对。"); return; }
+      // 404 means the Host has not retained a receipt for this command. Keep
+      // the same id in the outbox; a reconnect never silently creates a new
+      // approval or replays a protected action.
+    }
   }
 }
 
@@ -292,13 +424,18 @@ function applyVoiceSnapshot(payload) {
       dom.transcriptBox.classList.remove("hidden");
       dom.transcriptText.textContent = String(event.segment.text);
       setVoiceStatus(event.segment.state === "final" ? "已收到完整转写，请检查内容。" : "正在转写……", "listening");
+      if (event.segment.state === "final") {
+        state.voiceMetrics.finalTranscriptAt = performance.now();
+        publishVoiceMetrics();
+      }
     }
   }
 }
 
 async function pollState() {
-  if (!state.session) return;
+  if (!state.session || state.pendingTask) return;
   try {
+    await syncPendingReceipts();
     const payload = await requestJson(`/api/phone/state?taskId=${encodeURIComponent(state.taskId)}&after=${state.lastSequence}`);
     state.reconnectFailures = 0;
     setConnection("connected", "已连接");
@@ -355,9 +492,46 @@ async function urgentStop() {
   setVoiceStatus("已请求暂停；收到电脑确认前不会继续提交。", "error");
 }
 
+async function resumeTask() {
+  const snapshot = state.snapshot;
+  if (!snapshot || snapshot.status !== "paused" || snapshot.connection !== "connected") return;
+  await sendCommand("resume", { revision: snapshot.revision, controlGeneration: snapshot.controlGeneration });
+}
+
+async function cancelTask() {
+  const snapshot = state.snapshot;
+  if (!snapshot || snapshot.taskId === "default" || ["completed", "cancelled", "error"].includes(snapshot.status)) return;
+  if (typeof window.confirm === "function" && !window.confirm("确定取消当前任务吗？这会撤销当前确认并停止后续派发。")) return;
+  await sendCommand("cancel", { revision: snapshot.revision, controlGeneration: snapshot.controlGeneration });
+}
+
 function setVoiceStatus(text, mode = "idle") {
   dom.voiceStatus.textContent = text;
   dom.voiceStrip.dataset.state = mode;
+}
+
+function updateVoiceDisclosure(capabilities) {
+  if (!dom.voiceDisclosure) return;
+  if (capabilities?.available) {
+    const provider = String(capabilities.provider || "电脑配置的语音识别服务");
+    dom.voiceDisclosure.textContent = `开启后，麦克风音频会分包发送到 ${provider} 进行当前任务转写；不想发送音频时，可以直接输入文字。`;
+    return;
+  }
+  dom.voiceDisclosure.textContent = "电脑 Host 未配置可用的语音识别服务。若浏览器提供自身语音入口，音频将由浏览器的语音服务处理；不想发送音频时，可以直接输入文字。";
+}
+
+function confirmVoiceDestination() {
+  if (state.voiceDisclosureAccepted) return true;
+  const destination = state.voiceCapabilities?.available
+    ? String(state.voiceCapabilities.provider || "电脑配置的语音识别服务")
+    : "浏览器的语音识别服务";
+  const message = `开启语音会把本次麦克风音频分包发送到${destination}，用于当前任务的转写；不想发送音频可以直接输入文字。是否开启？`;
+  if (typeof window.confirm === "function" && !window.confirm(message)) {
+    setVoiceStatus("未开启语音；文字入口仍可用。", "idle");
+    return false;
+  }
+  state.voiceDisclosureAccepted = true;
+  return true;
 }
 
 function speechApi() { return window.SpeechRecognition || window.webkitSpeechRecognition; }
@@ -366,6 +540,9 @@ function onSpeechOnset() {
   const snapshot = state.snapshot;
   const approval = snapshot?.approval;
   const playback = snapshot?.playback;
+  state.voiceMetrics.onsetAt = performance.now();
+  state.voiceMetrics.uploadBacklogAtOnset = Math.max(0, state.voiceMetrics.chunksQueued - state.voiceMetrics.chunksSent);
+  publishVoiceMetrics();
   stopLocalPlayback();
   const extras = { utteranceId: state.utteranceId || crypto.randomUUID() };
   state.utteranceId = extras.utteranceId;
@@ -471,8 +648,12 @@ function queueServerVoiceChunk(samples, force = false) {
   const sequence = state.voiceChunkSequence++;
   const sessionId = state.voiceSessionId;
   if (!sessionId || (!state.voiceWanted && !force)) return;
+  state.voiceMetrics.chunksQueued += 1;
+  publishVoiceMetrics();
   state.voiceUploadTail = state.voiceUploadTail.then(async () => {
     const payload = await requestJson(`/api/voice/sessions/${encodeURIComponent(sessionId)}/chunks`, { method: "POST", mutating: true, body: JSON.stringify({ sequence, dataBase64: bytes, afterEventSequence: state.voiceEventCursor }) });
+    state.voiceMetrics.chunksSent += 1;
+    publishVoiceMetrics();
     applyVoiceSnapshot(payload);
   }).catch((error) => {
     setVoiceStatus(error.message || "语音上传中断，请改用文字。", "error");
@@ -489,6 +670,20 @@ async function startServerVoice() {
     state.voiceEventCursor = started.eventCursor || 0;
     state.voiceChunkSequence = 0;
     state.voicePendingBytes = [];
+    state.voiceMetrics.onsetAt = undefined;
+    state.voiceMetrics.playbackStoppedAt = undefined;
+    state.voiceMetrics.pauseCommandAt = undefined;
+    state.voiceMetrics.pauseResponseAt = undefined;
+    state.voiceMetrics.pauseResponseLatencyMs = undefined;
+    state.voiceMetrics.pauseReceiptStatus = undefined;
+    state.voiceMetrics.pauseReceiptAt = undefined;
+    state.voiceMetrics.finalTranscriptAt = undefined;
+    state.voiceMetrics.onsetToPlaybackStopMs = undefined;
+    state.voiceMetrics.pauseAckLatencyMs = undefined;
+    state.voiceMetrics.chunksQueued = 0;
+    state.voiceMetrics.chunksSent = 0;
+    state.voiceMetrics.uploadBacklogAtOnset = 0;
+    publishVoiceMetrics();
     const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true }, video: false });
     if (!state.voiceWanted) {
       stream.getTracks().forEach((track) => track.stop());
@@ -591,6 +786,7 @@ function toggleVoice() {
     showNotice("浏览器不会在普通 HTTP 页面授予麦克风。请使用 HTTPS 配对链接；本应用不会自动安装证书。");
     return;
   }
+  if (!confirmVoiceDestination()) return;
   state.voiceWanted = true;
   if (state.voiceCapabilities?.available) {
     void startServerVoice().then((started) => { if (!started) state.voiceWanted = false; });
@@ -608,6 +804,16 @@ async function enterPairing(message) {
   setConnection("offline", "需要配对");
   if (message) setPairingProgress(message);
   if (state.pairToken) await beginPairing(state.pairToken);
+}
+
+async function disconnectPhone() {
+  if (!state.session) return enterPairing("这台手机尚未配对。");
+  if (typeof window.confirm === "function" && !window.confirm("退出这台手机并撤销当前会话吗？当前任务会暂停，之后需要电脑重新批准。")) return;
+  await requestJson("/api/phone/disconnect", { method: "POST", mutating: true, body: JSON.stringify({}) }).catch(() => undefined);
+  sessionStorage.removeItem(TASK_KEY);
+  state.taskId = "default";
+  state.snapshot = undefined;
+  await enterPairing("已退出这台手机；如需继续，请让电脑重新生成配对链接。");
 }
 
 async function beginPairing(token) {
@@ -650,9 +856,12 @@ async function enterTaskView() {
     if (bootstrap.pairingRequired) return enterPairing("手机授权已失效，请重新配对。");
     dom.pairingCard.classList.add("hidden");
     dom.taskCard.classList.remove("hidden");
+    state.pendingTask = false;
     setConnection("connected", "已连接");
     state.voiceCapabilities = bootstrap.voice;
-    if (!bootstrap.voice?.available) setVoiceStatus("电脑端没有配置语音识别；可以直接输入文字，或使用浏览器自身的语音入口。", "idle");
+    state.voiceDisclosureAccepted = false;
+    updateVoiceDisclosure(bootstrap.voice);
+    if (!bootstrap.voice?.available) setVoiceStatus("电脑端没有配置语音识别；可以直接输入文字，或尝试浏览器自身语音入口。", "idle");
     await pollState();
     clearInterval(state.pollTimer);
     state.pollTimer = window.setInterval(() => void pollState(), 900);
@@ -664,10 +873,15 @@ async function enterTaskView() {
 }
 
 async function startNextTask() {
+  if (state.pendingTask || (state.snapshot && !["idle", "completed", "cancelled", "error"].includes(state.snapshot.status))) {
+    showNotice("当前任务还没有结束，请先继续、修改、暂停或等待结果。", "warning");
+    return;
+  }
   try {
     const result = await requestJson("/api/phone/tasks/new", { method: "POST", mutating: true, body: JSON.stringify({}) });
     if (result.taskId) {
       state.taskId = result.taskId;
+      state.pendingTask = true;
       sessionStorage.setItem(TASK_KEY, state.taskId);
       state.lastSequence = 0;
       dom.timeline.replaceChildren();
@@ -687,11 +901,14 @@ dom.approveButton.addEventListener("click", () => void approve());
 dom.rejectButton.addEventListener("click", () => void reject());
 dom.replayButton.addEventListener("click", () => void replay());
 dom.stopButton.addEventListener("click", () => void urgentStop());
+dom.resumeButton.addEventListener("click", () => void resumeTask());
+dom.cancelButton.addEventListener("click", () => void cancelTask());
 dom.micButton.addEventListener("click", toggleVoice);
 dom.newTaskButton.addEventListener("click", () => void startNextTask());
 dom.nextTaskButton.addEventListener("click", () => void startNextTask());
 dom.pairRetryButton.addEventListener("click", () => state.pairToken ? void beginPairing(state.pairToken) : setPairingProgress("请从电脑生成的配对链接进入此页面。"));
 dom.connectionHelpButton.addEventListener("click", () => showNotice("请确认电脑 Host 仍在运行、手机仍打开配对链接，并检查当前网络是否允许手机访问电脑。连接恢复后，手机会先同步状态；旧批准不会自动恢复。", "warning"));
+dom.disconnectButton.addEventListener("click", () => void disconnectPhone());
 
 if (!state.pairToken && !state.session) setPairingProgress("请从电脑上的一次性 HTTPS 配对链接进入此页。没有链接时，手机不能自行发现电脑。");
 if (state.pairToken) void beginPairing(state.pairToken);

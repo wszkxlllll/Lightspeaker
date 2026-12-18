@@ -15,6 +15,7 @@ function approval(revision: number): ApprovalView {
     consequence: "邮件会发到陈老师的隔离收件箱。",
     fields: [{ label: "收件人", value: "陈老师" }, { label: "场次", value: "下午三点二十分" }],
     speakText: "准备发送给陈老师，下午三点二十分。确认发送吗？",
+    speechComplete: true,
     expiresAt: 10_000,
     buttonAvailable: true,
     voiceAvailable: false,
@@ -62,6 +63,17 @@ test("speech onset invalidates playback, raises generation, and late approval ca
   assert.equal(late.status, "rejected");
 });
 
+test("explicit cancel is distinct from the urgent pause control", async () => {
+  const controls: string[] = [];
+  const controller = new InteractionController("task-cancel", {
+    requestControl: async (request) => { controls.push(request.kind); return { applied: true }; },
+  });
+  const cancelled = await controller.handle(command("task-cancel", "cancel-1", "cancel"));
+  assert.equal(cancelled.status, "applied");
+  assert.deepEqual(controls, ["cancel"]);
+  assert.equal(controller.snapshot().status, "cancelled");
+});
+
 test("speech onset after a complete approval playback stays bound to that approval", async () => {
   let now = 1_000;
   const decisions: string[] = [];
@@ -78,6 +90,24 @@ test("speech onset after a complete approval playback stays bound to that approv
   const final = await controller.handle(command("task-approval", "final", "speech_final", { approvalId: "approval-1", playbackId: playback.playbackId, utteranceId: "u1", text: "同意" }));
   assert.equal(final.status, "applied");
   assert.deepEqual(decisions, ["approve"]);
+});
+
+test("incomplete or absent speech proof never becomes voice-eligible on playback ended", async () => {
+  const incomplete: ApprovalView = { ...approval(0), speechComplete: false };
+  const controller = new InteractionController("task-incomplete-speech", { now: () => 1_000 });
+  controller.presentApproval(incomplete);
+  const playback = controller.queuePlayback("不完整的播报", incomplete.approvalId);
+  controller.markPlaybackStarted(playback.playbackId);
+  controller.markPlaybackEnded(playback.playbackId);
+  assert.equal(controller.snapshot().approval?.voiceAvailable, false);
+  const rejected = await controller.handle(command("task-incomplete-speech", "voice-incomplete", "speech_final", { approvalId: incomplete.approvalId, playbackId: playback.playbackId, utteranceId: "u-incomplete", text: "同意" }));
+  assert.equal(rejected.status, "rejected");
+
+  const queued = new InteractionController("task-no-playback", { now: () => 1_000 });
+  queued.presentApproval({ ...approval(0), speechComplete: true });
+  const notPlayed = queued.queuePlayback("尚未播放", "approval-1");
+  const noPlayback = await queued.handle(command("task-no-playback", "voice-no-playback", "speech_final", { approvalId: "approval-1", playbackId: notPlayed.playbackId, utteranceId: "u-no-playback", text: "同意" }));
+  assert.equal(noPlayback.status, "rejected");
 });
 
 test("same command is idempotent and conflicting reuse is rejected", async () => {
@@ -115,6 +145,41 @@ test("Host approval projection queues exactly one phone playback for the current
   const firstSequence = controller.snapshot().eventSequence;
   controller.syncTaskView({ taskId: "task-projection", status: "waiting_approval", revision: 0, controlGeneration: 0, pendingApproval: { approvalId: "approval-projection", operationId: "operation-projection", summary: "准备发送通知" } });
   assert.equal(controller.snapshot().eventSequence, firstSequence);
+});
+
+test("Host approval projection preserves public target fields, differences, consequences, and speech segments", () => {
+  const controller = new InteractionController("task-rich-approval");
+  controller.syncTaskView({
+    taskId: "task-rich-approval",
+    status: "waiting_approval",
+    revision: 0,
+    controlGeneration: 0,
+    pendingApproval: {
+      approvalId: "approval-rich",
+      operationId: "operation-rich",
+      title: "确认发送通知",
+      action: "send",
+      target: { kind: "联系人", displayName: "公开测试联系人" },
+      fields: [{ label: "内容", value: "公开测试文本", required: true }],
+      differences: [{ key: "body", label: "内容", kind: "changed", before: "旧内容", after: "公开测试文本" }],
+      consequences: [{ label: "外部通知", value: "会发送一条通知", status: "possible", requiresSeparateDecision: false }],
+      speech: { text: "请确认发送公开测试文本", segments: ["请确认", "发送公开测试文本"], complete: true },
+    },
+  });
+  const snapshot = controller.snapshot();
+  assert.equal(snapshot.approval?.title, "确认发送通知");
+  assert.equal(snapshot.approval?.target?.displayName, "公开测试联系人");
+  assert.equal(snapshot.approval?.differences?.[0]?.after, "公开测试文本");
+  assert.equal(snapshot.approval?.consequences?.[0]?.label, "外部通知");
+  assert.deepEqual(snapshot.approval?.speechSegments, ["请确认", "发送公开测试文本"]);
+  assert.equal(snapshot.playback?.text, "请确认发送公开测试文本");
+});
+
+test("Host succeeded view closes the public phone task instead of leaving it working", () => {
+  const controller = new InteractionController("task-completed-projection");
+  controller.syncTaskView({ taskId: "task-completed-projection", status: "succeeded", revision: 1, controlGeneration: 1, lastResult: { text: "已完成" } });
+  assert.equal(controller.snapshot().status, "completed");
+  assert.equal(controller.snapshot().result?.text, "已完成");
 });
 
 test("a stale approval command cannot pass even when its approval id is still visible", async () => {

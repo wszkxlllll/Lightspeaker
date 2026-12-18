@@ -1,5 +1,5 @@
-import { InteractionController, type InteractionCallbacks } from "./protocol.js";
-import { PhoneApi } from "../phone/api.js";
+import { InteractionController, type ApprovalConsequence, type ApprovalDifference, type ApprovalField, type InteractionCallbacks } from "./protocol.js";
+import { PhoneApi, type SessionExpiryReason } from "../phone/api.js";
 import { UnavailableVoiceProvider, VoiceSessionManager, type VoiceProvider } from "../phone/audio.js";
 import { PairingService, type PairingSession } from "../phone/pairing.js";
 
@@ -8,7 +8,19 @@ interface PublicTaskView {
   readonly status?: string;
   readonly revision?: number;
   readonly controlGeneration?: number;
-  readonly pendingApproval?: { readonly approvalId: string; readonly operationId?: string; readonly summary: string; readonly expiresAt?: number };
+  readonly pendingApproval?: {
+    readonly approvalId: string;
+    readonly operationId?: string;
+    readonly summary?: string;
+    readonly expiresAt?: number;
+    readonly title?: string;
+    readonly action?: string;
+    readonly target?: { readonly kind: string; readonly displayName: string };
+    readonly fields?: readonly ApprovalField[];
+    readonly differences?: readonly ApprovalDifference[];
+    readonly consequences?: readonly ApprovalConsequence[];
+    readonly speech?: { readonly text: string; readonly segments?: readonly string[]; readonly complete?: boolean };
+  };
   readonly lastResult?: unknown;
 }
 
@@ -30,6 +42,11 @@ export interface PhonePortContext {
   readonly createTaskFromText?: (session: PairingSession, text: string) => Promise<{ readonly taskId: string }>;
   readonly voiceProvider?: VoiceProvider;
   readonly pairingService?: PairingService;
+  readonly controlLeaseMs?: number;
+  readonly onSessionConnected?: (session: PairingSession) => void;
+  readonly onSessionExpired?: (session: PairingSession, reason: SessionExpiryReason) => void;
+  readonly onTaskClaimed?: (taskId: string, deviceId: string) => void;
+  readonly now?: () => number;
 }
 
 /**
@@ -61,6 +78,7 @@ export function createInteractionPort(context: PhonePortContext = {}): Interacti
       port.controller(view.taskId).syncTaskView(view);
     },
     async close() {
+      port.phoneApi.close();
       await voice.close();
       controllers.clear();
     },
@@ -71,6 +89,11 @@ export function createInteractionPort(context: PhonePortContext = {}): Interacti
     getInteraction: (session, taskId) => getController(session, taskId),
     createTask: context.createTask,
     createTaskFromText: context.createTaskFromText,
+    controlLeaseMs: context.controlLeaseMs,
+    onSessionConnected: context.onSessionConnected,
+    onSessionExpired: context.onSessionExpired,
+    onTaskClaimed: context.onTaskClaimed,
+    now: context.now,
     defaultOrigin: context.config?.phoneOrigin ?? (context.config?.port ? `https://localhost:${context.config.port}` : "https://localhost"),
   });
   return port;

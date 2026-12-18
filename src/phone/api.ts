@@ -3,6 +3,8 @@ import { InteractionController, INTERACTION_PROTOCOL, type InteractionCommand } 
 import { PairingError, PairingService, type PairingSession } from "./pairing.js";
 import { VoiceAdapterError, VoiceSessionManager } from "./audio.js";
 
+export type SessionExpiryReason = "control_lease_expired" | "session_revoked" | "session_disconnected" | "session_expired";
+
 export interface PhoneApiRequest {
   readonly method: string;
   readonly path: string;
@@ -27,6 +29,13 @@ export interface PhoneApiOptions {
   readonly getPublicBootstrap?: (session?: PairingSession) => Readonly<Record<string, unknown>>;
   readonly createTask?: (session: PairingSession) => Promise<{ readonly taskId: string; readonly snapshot?: unknown }> | { readonly taskId: string; readonly snapshot?: unknown };
   readonly createTaskFromText?: (session: PairingSession, text: string) => Promise<{ readonly taskId: string }> | { readonly taskId: string };
+  /** Short control lease independent from the long-lived pairing session. */
+  readonly controlLeaseMs?: number;
+  readonly onSessionConnected?: (session: PairingSession) => void;
+  readonly onSessionExpired?: (session: PairingSession, reason: SessionExpiryReason) => void;
+  /** Host-side ownership index. Called only after a task is assigned to a device. */
+  readonly onTaskClaimed?: (taskId: string, deviceId: string) => void;
+  readonly now?: () => number;
   readonly defaultOrigin?: string;
 }
 
@@ -43,8 +52,17 @@ export class PhoneApi {
   private readonly getPublicBootstrap?: PhoneApiOptions["getPublicBootstrap"];
   private readonly createTask?: PhoneApiOptions["createTask"];
   private readonly createTaskFromText?: PhoneApiOptions["createTaskFromText"];
+  private readonly controlLeaseMs: number;
+  private readonly onSessionConnected?: PhoneApiOptions["onSessionConnected"];
+  private readonly onSessionExpired?: PhoneApiOptions["onSessionExpired"];
+  private readonly onTaskClaimed?: PhoneApiOptions["onTaskClaimed"];
+  private readonly now: () => number;
   private readonly defaultOrigin: string;
   private readonly taskOwners = new Map<string, string>();
+  private readonly leaseUntil = new Map<string, number>();
+  private readonly leaseTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly commandTaskIds = new Map<string, string>();
+  private readonly unsubscribePairingExpiry: () => void;
 
   public constructor(options: PhoneApiOptions) {
     this.pairing = options.pairing;
@@ -54,7 +72,15 @@ export class PhoneApi {
     this.getPublicBootstrap = options.getPublicBootstrap;
     this.createTask = options.createTask;
     this.createTaskFromText = options.createTaskFromText;
+    this.controlLeaseMs = positiveLease(options.controlLeaseMs, 30_000);
+    this.onSessionConnected = options.onSessionConnected;
+    this.onSessionExpired = options.onSessionExpired;
+    this.onTaskClaimed = options.onTaskClaimed;
+    this.now = options.now ?? Date.now;
     this.defaultOrigin = options.defaultOrigin ?? "https://localhost";
+    this.unsubscribePairingExpiry = this.pairing.onSessionExpired((session) => {
+      this.onSessionExpired?.(session, "session_expired");
+    });
   }
 
   /** Host assigns a task to the paired device that requested it. */
@@ -62,10 +88,18 @@ export class PhoneApi {
     const owner = this.taskOwners.get(taskId);
     if (owner !== undefined && owner !== deviceId) return false;
     this.taskOwners.set(taskId, deviceId);
+    this.onTaskClaimed?.(taskId, deviceId);
     return true;
   }
 
   public releaseTask(taskId: string): void { this.taskOwners.delete(taskId); }
+
+  public close(): void {
+    for (const timer of this.leaseTimers.values()) clearTimeout(timer);
+    this.leaseTimers.clear();
+    this.leaseUntil.clear();
+    this.unsubscribePairingExpiry();
+  }
 
   public async handle(request: PhoneApiRequest): Promise<PhoneApiResponse> {
     const method = request.method.toUpperCase();
@@ -81,8 +115,12 @@ export class PhoneApi {
       if (pairingRequestMatch && method === "POST" && this.bodyKind(request) === "approve") return this.pairingApprove(request, pairingRequestMatch[1]!);
       if (pairingRequestMatch && method === "POST" && this.bodyKind(request) === "reject") return this.pairingReject(request, pairingRequestMatch[1]!);
       if (path === "/api/pairing/sessions" && method === "GET") return this.pairingSessions(request);
+      const pairingSessionMatch = /^\/api\/pairing\/sessions\/([^/]+)$/u.exec(path);
+      if (pairingSessionMatch && method === "POST" && this.bodyKind(request) === "revoke") return this.pairingRevoke(request, pairingSessionMatch[1]!);
       if (path === "/api/phone/state" && method === "GET") return this.state(request, url);
       if (path === "/api/phone/events" && method === "GET") return this.events(request, url);
+      const receiptMatch = /^\/api\/phone\/commands\/([^/]+)$/u.exec(path);
+      if (receiptMatch && method === "GET") return this.commandReceipt(request, url, receiptMatch[1]!);
       if (path === "/api/phone/commands" && method === "POST") return await this.command(request);
       if (path === "/api/phone/playback" && method === "POST") return this.playback(request);
       if (path === "/api/phone/tasks/new" && method === "POST") return await this.newTask(request);
@@ -152,6 +190,16 @@ export class PhoneApi {
     return response(200, { devices: this.pairing.sessionsList(), pending: this.pairing.pendingRequests() });
   }
 
+  private pairingRevoke(request: PhoneApiRequest, sessionId: string): PhoneApiResponse {
+    this.requireLocal(request);
+    const session = this.pairing.revoke(sessionId);
+    if (session === undefined) return errorResponse(404, "SESSION_NOT_FOUND", "这台设备已经退出或不存在。");
+    this.leaseUntil.delete(session.sessionId);
+    this.clearLeaseTimer(session.sessionId);
+    this.onSessionExpired?.(session, "session_revoked");
+    return response(200, { revoked: true, sessionId: session.sessionId, deviceId: session.deviceId });
+  }
+
   private state(request: PhoneApiRequest, url: URL): PhoneApiResponse {
     const session = this.authorize(request);
     const taskId = url.searchParams.get("taskId") ?? "default";
@@ -167,6 +215,17 @@ export class PhoneApi {
     return this.state(request, url);
   }
 
+  private commandReceipt(request: PhoneApiRequest, url: URL, commandId: string): PhoneApiResponse {
+    const session = this.authorize(request);
+    const taskId = url.searchParams.get("taskId") ?? this.commandTaskIds.get(`${session.sessionId}:${commandId}`) ?? "default";
+    const owner = this.taskOwners.get(taskId);
+    if (owner !== undefined && owner !== session.deviceId) return errorResponse(403, "TASK_NOT_OWNED", "这项任务属于另一台已配对设备。");
+    const controller = this.controllerFor(session, taskId);
+    const receipt = controller?.receipt(commandId);
+    if (!controller || !receipt) return errorResponse(404, "COMMAND_NOT_FOUND", "电脑尚未保存这项命令的回执，请先同步任务状态。");
+    return response(200, { receipt, snapshot: controller.snapshot() });
+  }
+
   private async command(request: PhoneApiRequest): Promise<PhoneApiResponse> {
     const session = this.authorize(request);
     this.requireCsrf(request, session);
@@ -174,19 +233,28 @@ export class PhoneApi {
     const taskId = stringValue(body.taskId) ?? "default";
     const owner = this.taskOwners.get(taskId);
     if (owner !== undefined && owner !== session.deviceId) return errorResponse(403, "TASK_NOT_OWNED", "这项任务属于另一台已配对设备。");
-    let controller = this.controllerFor(session, taskId);
-    if (!controller && this.createTaskFromText && stringValue(body.kind) === "text" && stringValue(body.text)) {
+    // A /tasks/new reservation is only a phone-side slot. Even if a previous
+    // reconnect materialized a placeholder controller, the first text must
+    // create the durable Host task instead of being treated as a revise.
+    let controller = taskId.startsWith("pending-") ? undefined : this.controllerFor(session, taskId);
+    const initialInput = stringValue(body.kind) === "text" || stringValue(body.kind) === "speech_final";
+    if (!controller && this.createTaskFromText && initialInput && stringValue(body.text)) {
       const created = await this.createTaskFromText(session, stringValue(body.text)!);
       if (created.taskId) {
-        this.taskOwners.set(created.taskId, session.deviceId);
+        if (taskId.startsWith("pending-")) this.releaseTask(taskId);
+        this.claimTask(created.taskId, session.deviceId);
         controller = this.controllerFor(session, created.taskId);
         if (controller) body.taskId = created.taskId;
       }
     }
     if (!controller) return errorResponse(404, "TASK_NOT_FOUND", "当前没有可控制的任务。");
     const activeTaskId = controller.taskId;
-    this.taskOwners.set(activeTaskId, session.deviceId);
-    const command = { ...body, sessionId: session.sessionId, taskId: activeTaskId, protocol: body.protocol ?? INTERACTION_PROTOCOL } as unknown as InteractionCommand;
+    this.claimTask(activeTaskId, session.deviceId);
+    // Never trust a client-supplied pairing id. The Host bridge uses this
+    // authenticated device id for task ownership and audit attribution.
+    const command = { ...body, sessionId: session.sessionId, pairingId: session.deviceId, taskId: activeTaskId, protocol: body.protocol ?? INTERACTION_PROTOCOL } as unknown as InteractionCommand;
+    this.commandTaskIds.set(`${session.sessionId}:${command.commandId}`, activeTaskId);
+    if (this.commandTaskIds.size > 2_048) this.commandTaskIds.delete(this.commandTaskIds.keys().next().value!);
     const receipt = await controller.handle(command);
     return response(receipt.status === "rejected" ? 409 : receipt.status === "outcome_unknown" ? 503 : 200, { receipt, snapshot: controller.snapshot() });
   }
@@ -195,6 +263,9 @@ export class PhoneApi {
     const session = this.authorize(request);
     this.requireCsrf(request, session);
     this.pairing.revoke(session.sessionId);
+    this.leaseUntil.delete(session.sessionId);
+    this.clearLeaseTimer(session.sessionId);
+    this.onSessionExpired?.(session, "session_disconnected");
     return response(200, { disconnected: true });
   }
 
@@ -255,13 +326,41 @@ export class PhoneApi {
   private authorize(request: PhoneApiRequest): PairingSession {
     const token = bearer(request);
     if (!token) throw new PairingError("SESSION_INVALID");
-    return this.pairing.authorize(token);
+    const session = this.pairing.authorize(token);
+    const now = this.now();
+    const lease = this.leaseUntil.get(session.sessionId);
+    if (lease !== undefined && lease <= now) {
+      this.leaseUntil.delete(session.sessionId);
+      this.onSessionExpired?.(session, "control_lease_expired");
+    }
+    this.leaseUntil.set(session.sessionId, now + this.controlLeaseMs);
+    this.armLease(session);
+    this.onSessionConnected?.(session);
+    return session;
+  }
+
+  private armLease(session: PairingSession): void {
+    this.clearLeaseTimer(session.sessionId);
+    const timer = setTimeout(() => {
+      this.leaseTimers.delete(session.sessionId);
+      if ((this.leaseUntil.get(session.sessionId) ?? 0) > this.now()) return;
+      this.leaseUntil.delete(session.sessionId);
+      this.onSessionExpired?.(session, "control_lease_expired");
+    }, this.controlLeaseMs + 10);
+    timer.unref?.();
+    this.leaseTimers.set(session.sessionId, timer);
+  }
+
+  private clearLeaseTimer(sessionId: string): void {
+    const timer = this.leaseTimers.get(sessionId);
+    if (timer !== undefined) clearTimeout(timer);
+    this.leaseTimers.delete(sessionId);
   }
 
   private authorizeOptional(request: PhoneApiRequest): PairingSession | undefined {
     const token = bearer(request);
     if (!token) return undefined;
-    try { return this.pairing.authorize(token); } catch { return undefined; }
+    try { return this.authorize(request); } catch { return undefined; }
   }
 
   private requireCsrf(request: PhoneApiRequest, session: PairingSession, required = true): void {
@@ -341,4 +440,8 @@ function decodeAudio(value: unknown): Uint8Array {
 
 function publicPhoneSession(session: PairingSession): Readonly<Record<string, unknown>> {
   return { sessionId: session.sessionId, deviceId: session.deviceId, deviceName: session.deviceName, sessionToken: session.sessionToken, csrfToken: session.csrfToken, expiresAt: session.expiresAt };
+}
+
+function positiveLease(value: number | undefined, fallback: number): number {
+  return value !== undefined && Number.isSafeInteger(value) && value >= 1_000 ? value : fallback;
 }

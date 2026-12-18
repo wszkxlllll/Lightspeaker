@@ -76,6 +76,7 @@ export class PairingService {
   private readonly challenges = new Map<string, ChallengeRecord>();
   private readonly requests = new Map<string, RequestRecord>();
   private readonly sessions = new Map<string, SessionRecord>();
+  private readonly sessionExpiryListeners = new Set<(session: PairingSession) => void>();
 
   public constructor(options: PairingServiceOptions = {}) {
     this.now = options.now ?? Date.now;
@@ -84,6 +85,12 @@ export class PairingService {
     this.maxPendingRequests = positive(options.maxPendingRequests, 3);
     this.maxSessions = positive(options.maxSessions, 4);
     this.randomToken = options.randomToken ?? (() => randomUUID().replaceAll("-", "") + randomUUID().replaceAll("-", ""));
+  }
+
+  /** Notify the owner when the long-lived pairing session itself expires. */
+  public onSessionExpired(listener: (session: PairingSession) => void): () => void {
+    this.sessionExpiryListeners.add(listener);
+    return () => this.sessionExpiryListeners.delete(listener);
   }
 
   public createChallenge(origin: string): PairingChallenge {
@@ -207,8 +214,11 @@ export class PairingService {
     return publicSession(record);
   }
 
-  public revoke(sessionId: string): void {
+  public revoke(sessionId: string): PairingSession | undefined {
+    const session = this.sessions.get(sessionId);
+    if (session === undefined) return undefined;
     this.sessions.delete(sessionId);
+    return publicSession(session);
   }
 
   public sweep(): void {
@@ -218,7 +228,13 @@ export class PairingService {
       if (request.expiresAt <= now && request.status === "pending") this.requests.set(id, { ...request, status: "expired" });
       if (request.status !== "pending" && request.expiresAt + this.sessionTtlMs <= now) this.requests.delete(id);
     }
-    for (const [id, session] of this.sessions) if (session.expiresAt <= now) this.sessions.delete(id);
+    for (const [id, session] of this.sessions) {
+      if (session.expiresAt <= now) {
+        this.sessions.delete(id);
+        const expired = publicSession(session);
+        for (const listener of this.sessionExpiryListeners) listener(expired);
+      }
+    }
   }
 }
 

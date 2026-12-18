@@ -10,7 +10,8 @@ test("phone API exposes a real pairing flow, guarded commands, and an explicit v
   const pairing = new PairingService({ randomToken: () => `token-${String(++tokenCounter).padStart(2, "0")}-abcdefghijklmnopqrstuvwxyz` });
   const interaction = new InteractionController("default", { onUserText: () => undefined });
   const voice = new VoiceSessionManager(new UnavailableVoiceProvider());
-  const api = new PhoneApi({ pairing, voice, interaction, defaultOrigin: "https://localhost:4123" });
+  const claimed: string[] = [];
+  const api = new PhoneApi({ pairing, voice, interaction, defaultOrigin: "https://localhost:4123", onTaskClaimed: (taskId, deviceId) => claimed.push(`${taskId}:${deviceId}`) });
 
   const challenge = await api.handle({ method: "GET", path: "/api/pairing/challenge", local: true, origin: "https://localhost:4123" });
   const pairingUrl = (challenge.body as { pairingUrl: string }).pairingUrl;
@@ -30,6 +31,7 @@ test("phone API exposes a real pairing flow, guarded commands, and an explicit v
   const command = await api.handle({ method: "POST", path: "/api/phone/commands", headers: { authorization: `Bearer ${session.sessionToken}`, "x-csrf-token": session.csrfToken }, body: { commandId: "c1", kind: "text", text: "查询东馆" } });
   assert.equal(command.status, 200);
   assert.equal(api.claimTask("default", session.deviceId), true);
+  assert.ok(claimed.some((entry) => entry === `default:${session.deviceId}`));
   assert.equal(api.claimTask("default", "another-device"), false);
   const capabilities = await api.handle({ method: "GET", path: "/api/voice/capabilities", headers: { authorization: `Bearer ${session.sessionToken}` } });
   assert.equal((capabilities.body as { available: boolean }).available, false);
@@ -45,5 +47,81 @@ test("phone API never accepts a non-HTTPS pairing origin except loopback develop
   const result = await api.handle({ method: "GET", path: "/api/pairing/challenge", local: true, origin: "http://192.168.1.10:4123" });
   assert.equal(result.status, 400);
   assert.equal((result.body as { error: { code: string } }).error.code, "PAIRING_ORIGIN_INSECURE");
+  await voice.close();
+});
+
+test("control lease expiry revokes the phone session and notifies the interaction layer", async () => {
+  let now = 1_000;
+  let expired = false;
+  let expiryReason = "";
+  let tokenCounter = 0;
+  const pairing = new PairingService({ now: () => now, randomToken: () => `token-${String(++tokenCounter).padStart(2, "0")}-abcdefghijklmnopqrstuvwxyz` });
+  const voice = new VoiceSessionManager(new UnavailableVoiceProvider());
+  const api = new PhoneApi({ pairing, voice, controlLeaseMs: 2_000, now: () => now, onSessionExpired: (_session, reason) => { expired = true; expiryReason = reason; } });
+  const challenge = await api.handle({ method: "GET", path: "/api/pairing/challenge", local: true, origin: "https://localhost:4123" });
+  const token = new URL((challenge.body as { pairingUrl: string }).pairingUrl).searchParams.get("pair")!;
+  const pending = await api.handle({ method: "POST", path: "/api/pairing/request", body: { token, deviceName: "lease-test" } });
+  const requestId = (pending.body as { requestId: string }).requestId;
+  await api.handle({ method: "POST", path: `/api/pairing/requests/${requestId}`, local: true, body: { action: "approve" } });
+  const status = await api.handle({ method: "GET", path: `/api/pairing/requests/${requestId}?token=${encodeURIComponent(token)}` });
+  const session = (status.body as { session: { sessionToken: string; csrfToken: string } }).session;
+  await api.handle({ method: "GET", path: "/api/phone/bootstrap", headers: { authorization: `Bearer ${session.sessionToken}` } });
+  now += 2_001;
+  const expiredResponse = await api.handle({ method: "GET", path: "/api/phone/bootstrap", headers: { authorization: `Bearer ${session.sessionToken}` } });
+  assert.equal(expiredResponse.status, 200);
+  assert.equal((expiredResponse.body as { pairingRequired: boolean }).pairingRequired, false);
+  assert.equal(expired, true);
+  assert.equal(expiryReason, "control_lease_expired");
+  await voice.close();
+});
+
+test("local management can revoke a device separately from a short control lease", async () => {
+  const pairing = new PairingService({ randomToken: () => "revoke-token-abcdefghijklmnopqrstuvwxyz" });
+  const voice = new VoiceSessionManager(new UnavailableVoiceProvider());
+  let expiryReason = "";
+  const api = new PhoneApi({ pairing, voice, onSessionExpired: (_session, reason) => { expiryReason = reason; } });
+  const challenge = await api.handle({ method: "GET", path: "/api/pairing/challenge", local: true, origin: "https://localhost:4123" });
+  const token = new URL((challenge.body as { pairingUrl: string }).pairingUrl).searchParams.get("pair")!;
+  const pending = await api.handle({ method: "POST", path: "/api/pairing/request", body: { token, deviceName: "revoke-test" } });
+  const requestId = (pending.body as { requestId: string }).requestId;
+  await api.handle({ method: "POST", path: `/api/pairing/requests/${requestId}`, local: true, body: { action: "approve" } });
+  const status = await api.handle({ method: "GET", path: `/api/pairing/requests/${requestId}?token=${encodeURIComponent(token)}` });
+  const session = (status.body as { session: { sessionId: string; sessionToken: string } }).session;
+  const revoked = await api.handle({ method: "POST", path: `/api/pairing/sessions/${session.sessionId}`, local: true, body: { action: "revoke" } });
+  assert.equal(revoked.status, 200);
+  assert.equal(expiryReason, "session_revoked");
+  const bootstrap = await api.handle({ method: "GET", path: "/api/phone/bootstrap", headers: { authorization: `Bearer ${session.sessionToken}` } });
+  assert.equal((bootstrap.body as { pairingRequired: boolean }).pairingRequired, true);
+  await voice.close();
+});
+
+test("long-lived pairing expiry is distinct from a short control lease", async () => {
+  let now = 1_000;
+  let expiryReason = "";
+  const pairing = new PairingService({
+    now: () => now,
+    sessionTtlMs: 2_000,
+    randomToken: () => "long-expiry-token-abcdefghijklmnopqrstuvwxyz",
+  });
+  const voice = new VoiceSessionManager(new UnavailableVoiceProvider());
+  const api = new PhoneApi({
+    pairing,
+    voice,
+    controlLeaseMs: 30_000,
+    now: () => now,
+    onSessionExpired: (_session, reason) => { expiryReason = reason; },
+  });
+  const challenge = await api.handle({ method: "GET", path: "/api/pairing/challenge", local: true, origin: "https://localhost:4123" });
+  const token = new URL((challenge.body as { pairingUrl: string }).pairingUrl).searchParams.get("pair")!;
+  const pending = await api.handle({ method: "POST", path: "/api/pairing/request", body: { token, deviceName: "long-expiry" } });
+  const requestId = (pending.body as { requestId: string }).requestId;
+  await api.handle({ method: "POST", path: `/api/pairing/requests/${requestId}`, local: true, body: { action: "approve" } });
+  const status = await api.handle({ method: "GET", path: `/api/pairing/requests/${requestId}?token=${encodeURIComponent(token)}` });
+  const session = (status.body as { session: { sessionToken: string } }).session;
+  now += 2_001;
+  await api.handle({ method: "GET", path: "/api/pairing/sessions", local: true });
+  assert.equal(expiryReason, "session_expired");
+  const bootstrap = await api.handle({ method: "GET", path: "/api/phone/bootstrap", headers: { authorization: `Bearer ${session.sessionToken}` } });
+  assert.equal((bootstrap.body as { pairingRequired: boolean }).pairingRequired, true);
   await voice.close();
 });

@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#102a43">
+    <title>光语者 · 电脑配对管理</title>
+    <link rel="stylesheet" href="./styles.css">
+  </head>
+  <body>
+    <main class="app-shell manage-shell">
+      <header class="app-header">
+        <div>
+          <p class="eyebrow">LIGHTSPEAKER HOST</p>
+          <h1>配对管理</h1>
+          <p class="tagline">只在这台电脑上批准手机控制权。</p>
+        </div>
+        <div class="connection-pill" id="manageConnection" data-state="reconnecting" role="status" aria-live="polite"><span class="connection-dot" aria-hidden="true"></span><span id="manageConnectionText">检查 Host</span></div>
+      </header>
+
+      <section class="card" aria-labelledby="challengeTitle">
+        <div class="section-heading">
+          <div><p class="section-kicker">第一步</p><h2 id="challengeTitle">生成一次性手机链接</h2></div>
+          <span class="step-chip">仅本机</span>
+        </div>
+        <p class="body-copy">在电脑上点击生成，然后用手机扫描或复制链接打开。链接只用于提出请求，必须在下方明确批准后才会建立会话。</p>
+        <button class="button button-primary" id="newChallengeButton" type="button">生成新链接</button>
+        <div class="challenge-result hidden" id="challengeResult" role="status" aria-live="polite">
+          <p class="mini-label">手机配对链接</p>
+          <div class="code-display" id="challengeCode">——</div>
+          <div class="copy-row"><input id="challengeUrl" type="text" readonly aria-label="手机配对链接"><button class="button button-secondary" id="copyChallengeButton" type="button">复制</button></div>
+          <p class="help-text" id="challengeExpiry"></p>
+        </div>
+      </section>
+
+      <section class="card" aria-labelledby="requestsTitle">
+        <div class="section-heading compact"><div><p class="section-kicker">第二步</p><h2 id="requestsTitle">等待中的手机</h2></div><button class="text-button" id="refreshRequestsButton" type="button">刷新</button></div>
+        <p class="help-text" id="requestsMessage" role="status" aria-live="polite">还没有新的配对请求。</p>
+        <div class="request-list" id="requestList"></div>
+      </section>
+
+      <section class="card" aria-labelledby="devicesTitle">
+        <div class="section-heading compact"><div><p class="section-kicker">已授权设备</p><h2 id="devicesTitle">手机控制权</h2></div><button class="text-button" id="refreshDevicesButton" type="button">刷新</button></div>
+        <p class="help-text" id="devicesMessage" role="status" aria-live="polite">还没有已授权手机。</p>
+        <div class="request-list" id="deviceList"></div>
+      </section>
+
+      <section class="card manage-safety" aria-labelledby="manageSafetyTitle">
+        <p class="section-kicker">安全提示</p>
+        <h2 id="manageSafetyTitle">配对只在当前 Host 生效</h2>
+        <p class="body-copy">不要把链接或会话令牌发给别人。没有 HTTPS 时，手机麦克风会被浏览器拒绝；本页面不会自动安装证书，也不会打开公网入口。</p>
+      </section>
+    </main>
+    <script type="module" src="./manage.js"></script>
+  </body>
+</html>

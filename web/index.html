@@ -32,7 +32,7 @@
           </div>
           <span class="step-chip">1 / 2</span>
         </div>
-        <p class="body-copy">请在电脑上的光语者 Host 页面生成配对链接，用手机扫描二维码或直接打开链接。电脑端确认后，这台手机才有权发送暂停、改口和决定。</p>
+        <p class="body-copy">请在电脑上的光语者 Host 配对管理页（<code>/manage</code>）生成配对链接，用手机扫描二维码或直接打开链接。电脑端确认后，这台手机才有权发送暂停、改口和决定。</p>
         <ol class="instruction-list">
           <li>电脑生成一次性配对链接。</li>
           <li>手机打开链接并输入一个容易辨认的设备名称。</li>
@@ -65,12 +65,15 @@
             <button class="button button-primary" id="sendTaskButton" type="submit">发送委托</button>
             <button class="button button-secondary" id="micButton" type="button" aria-pressed="false">开启边播边听</button>
             <button class="button button-stop" id="stopButton" type="button">立即暂停</button>
+            <button class="button button-secondary hidden" id="resumeButton" type="button">继续任务</button>
           </div>
         </form>
         <div class="voice-strip" id="voiceStrip" role="status" aria-live="polite">
           <span class="voice-led" aria-hidden="true"></span>
           <span id="voiceStatus">麦克风未开启。你也可以直接输入文字。</span>
         </div>
+        <p class="help-text" id="voiceDisclosure">语音入口默认关闭。开启前会说明识别服务和音频去向；不想发送音频时，可以直接输入文字。</p>
+        <button class="text-button hidden" id="cancelButton" type="button">取消当前任务</button>
         <div class="transcript-box hidden" id="transcriptBox">
           <p class="mini-label">实时转写</p>
           <p id="transcriptText"></p>
@@ -120,6 +123,7 @@
 
       <footer class="app-footer">
         <button class="text-button" id="connectionHelpButton" type="button">连接遇到问题？</button>
+        <button class="text-button" id="disconnectButton" type="button">退出这台手机</button>
         <span>控制命令与语音上传分开，暂停优先。</span>
       </footer>
     </main>
