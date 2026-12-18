@@ -311,22 +311,45 @@ function openIsolatedManage(url) {
 }
 
 function closeManagedBrowser() {
-  if (!fs.existsSync(browserPidPath)) return false;
   let metadata;
-  try { metadata = JSON.parse(fs.readFileSync(browserPidPath, "utf8")); } catch { metadata = undefined; }
+  if (fs.existsSync(browserPidPath)) {
+    try { metadata = JSON.parse(fs.readFileSync(browserPidPath, "utf8")); } catch { metadata = undefined; }
+  }
   const expectedProfile = path.resolve(path.join(runDirectory, "manage-profile"));
   const profile = metadata && typeof metadata.profile === "string" ? path.resolve(metadata.profile) : undefined;
   let closed = false;
+  const candidates = processesForProfile(expectedProfile);
   if (profile === expectedProfile && Number.isInteger(metadata?.pid)) {
     const info = processInfo(metadata.pid);
     if (info && isOwnedBrowserProcess(info, expectedProfile)) {
-      const result = spawnSync("taskkill.exe", ["/PID", String(metadata.pid), "/T", "/F"], { encoding: "utf8", windowsHide: true });
-      closed = result.status === 0 || !processInfo(metadata.pid);
+      taskkillTree(metadata.pid);
     }
   }
+  for (const candidate of candidates) {
+    const pid = Number(candidate.ProcessId);
+    if (Number.isInteger(pid) && isOwnedBrowserProcess(candidate, expectedProfile)) taskkillTree(pid);
+  }
+  closed = processesForProfile(expectedProfile).length === 0;
   fs.rmSync(browserPidPath, { force: true });
   if (closed) console.log("已关闭本包登记的隔离 Edge 管理页；未触碰默认浏览器用户资料。");
   return closed;
+}
+
+function taskkillTree(pid) {
+  const result = spawnSync("taskkill.exe", ["/PID", String(pid), "/T", "/F"], { encoding: "utf8", windowsHide: true });
+  return result.status === 0 || !processInfo(pid);
+}
+
+function processesForProfile(profile) {
+  const script = "$OutputEncoding=[Console]::OutputEncoding=[Text.UTF8Encoding]::new(); $profile=$env:LIGHTSPEAKER_MANAGED_PROFILE; Get-CimInstance Win32_Process -Filter \"Name='msedge.exe'\" | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($profile) } | Select-Object ProcessId,ExecutablePath,CommandLine | ConvertTo-Json -Compress";
+  const result = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], { encoding: "utf8", windowsHide: true, env: { ...process.env, LIGHTSPEAKER_MANAGED_PROFILE: profile } });
+  if (result.status !== 0 || !result.stdout.trim()) return [];
+  try {
+    const parsed = JSON.parse(result.stdout);
+    return Array.isArray(parsed) ? parsed : [parsed];
+  } catch {
+    return [];
+  }
 }
 
 function isOwnedBrowserProcess(info, profile) {
