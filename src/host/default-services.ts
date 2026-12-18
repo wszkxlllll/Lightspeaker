@@ -68,7 +68,10 @@ export async function createDefaultHostServices(config: HostConfig): Promise<Hos
     };
     setSafetyHooks?.call(execution, safetyHooks);
     const verifier = new GenericVerifierPort(mailbox?.reader);
-    await recoverOutstandingVerifications({ snapshot: await task.recover?.(), task, verifier });
+    // Recovery is a read-only background reconciliation. Do not hold Host
+    // startup or the stop/pause control path while an IMAP adapter waits for
+    // delivery indexing; the operation is already durable and cannot replay.
+    void recoverOutstandingVerifications({ snapshot: await task.recover?.(), task, verifier }).catch(() => undefined);
     return {
       task,
       agent,
