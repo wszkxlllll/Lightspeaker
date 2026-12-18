@@ -1,5 +1,4 @@
 import { OpenAiResponsesProvider } from "../provider/openai-responses.js";
-import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
 import { createExecutionPort } from "../execution/port.js";
 import { createTaskPort } from "../task/index.js";
@@ -45,7 +44,7 @@ export async function createDefaultHostServices(config: HostConfig): Promise<Hos
     }
     const review = new BrowserReviewPort(browser, config);
     const setSafetyHooks = (execution as unknown as { setSafetyHooks?: (hooks: Record<string, unknown>) => void }).setSafetyHooks;
-    const mailbox = createMailIntegrationForConfig(config);
+    const mailbox = await createMailIntegrationForConfig(config);
     const safetyHooks = {
       captureEvidence: async (input: { task: any; step: any }) => browser.evidenceFor(input.step, input.task),
       authorize: async (input: { task: any; step: any; permit: unknown; evidence: unknown }) => {
@@ -121,7 +120,7 @@ function createReadOnlyPreparation(execution: any, task: any) {
   };
 }
 
-function createMailIntegrationForConfig(config: HostConfig): MailIntegration | undefined {
+async function createMailIntegrationForConfig(config: HostConfig): Promise<MailIntegration | undefined> {
   const configured = config.mailbox;
   const password = configured?.password ?? process.env.LIGHTSPEAKER_MAIL_PASSWORD ?? process.env.MAIL_LAB_PASSWORD;
   const portValue = configured?.port ?? process.env.LIGHTSPEAKER_MAIL_IMAP_PORT ?? process.env.MAIL_LAB_IMAP_PORT;
@@ -130,26 +129,12 @@ function createMailIntegrationForConfig(config: HostConfig): MailIntegration | u
   if (!Number.isInteger(port) || port < 1 || port > 65_535) return undefined;
   const host = configured?.host ?? "127.0.0.1";
   const accounts = configured?.accounts?.map((address) => ({ address })) ?? [];
-  // `dataDir` is the durable boundary of one isolated rehearsal: restarts of
-  // that rehearsal retain the same encrypted ledger, while a new run with a
-  // different data directory gets a different key even when a lab reuses its
-  // mailbox password. The password is trusted local configuration only; it is
-  // hashed into the in-memory key and is never logged, persisted, or exposed to
-  // the model/client. The recovery ledger itself remains AES-GCM encrypted.
+  // `dataDir` is part of the recovery context bound by the adapter's scrypt
+  // derivation. The trusted local mailbox password is only the KDF input; it is
+  // never logged, persisted, or exposed to the model/client. The adapter adds
+  // a fresh per-ledger salt and keeps the AES-GCM ledger encrypted at rest.
   const recoveryFile = resolve(join(config.dataDir, "mailbox-recovery.json"));
-  const recoveryKey = createHash("sha256")
-    .update("lightspeaker-mail-recovery-v2\u0000", "utf8")
-    .update(recoveryFile, "utf8")
-    .update("\u0000", "utf8")
-    .update(host, "utf8")
-    .update("\u0000", "utf8")
-    .update(String(port), "utf8")
-    .update("\u0000", "utf8")
-    .update(accounts.map((account) => account.address.toLowerCase()).sort().join(","), "utf8")
-    .update("\u0000", "utf8")
-    .update(password, "utf8")
-    .digest();
-  return createMailIntegration({ host, port, password, ...(configured?.username ? { username: configured.username } : {}), ...(configured?.mailbox ? { mailbox: configured.mailbox } : {}), ...(accounts.length === 0 ? {} : { accounts }), channel: configured?.channel ?? "greenmail", rejectUnauthorized: false, recoveryFile, recoveryKey });
+  return createMailIntegration({ host, port, password, ...(configured?.username ? { username: configured.username } : {}), ...(configured?.mailbox ? { mailbox: configured.mailbox } : {}), ...(accounts.length === 0 ? {} : { accounts }), channel: configured?.channel ?? "greenmail", rejectUnauthorized: false, recoveryFile, recoveryKey: password });
 }
 
 function createCachedAgentBrowser(browser: HostBrowserFacade): {

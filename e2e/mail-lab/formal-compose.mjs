@@ -4,6 +4,7 @@
 // This script never clicks Send and uses only the synthetic loopback mail lab.
 import { BrowserExecutionPort } from "../../dist/src/execution/port.js";
 import { HostBrowserFacade } from "../../dist/src/host/browser-port.js";
+import { BrowserReviewPort } from "../../dist/src/host/review-port.js";
 
 const origin = process.env.MAIL_WEB_ORIGIN ?? "http://127.0.0.1:15180/";
 const password = process.env.MAIL_LAB_PASSWORD;
@@ -16,7 +17,7 @@ const execution = new BrowserExecutionPort({
   allowSensitiveFields: true,
 });
 const facade = new HostBrowserFacade(execution);
-const task = { taskId: "mail-lab-compose", status: "running", revision: 0, controlGeneration: 0, userRequest: "fill the isolated compose form without sending" };
+const task = { taskId: "mail-lab-compose", status: "running", revision: 0, controlGeneration: 0, scope: { maxEffect: "commit", allowCommit: true, explicit: true }, userRequest: "fill the isolated compose form without sending" };
 const signal = new AbortController().signal;
 
 function proposal(steps) {
@@ -118,14 +119,51 @@ try {
   const finalProjection = facade.projectObservation(current);
   const sendCandidates = current.elements.filter((item) => item.visible && (item.role === "button" || item.role === "link" || item.type === "submit") && /send|submit|发送|投递/iu.test(`${item.id ?? ""} ${item.fieldName ?? ""} ${item.name ?? ""} ${item.type ?? ""}`));
   const sendEvidence = [];
+  let sendReference;
+  let sendSurfaceEvidence;
   for (const candidate of sendCandidates) {
     const projected = finalProjection.fields[`control:${candidate.index}`];
     if (typeof projected?.reference !== "string") continue;
     const evidence = await facade.evidenceFor({ action: "click", effect: "read", arguments: {}, target: { reference: projected.reference } }, task);
+    if (sendReference === undefined) {
+      sendReference = projected.reference;
+      sendSurfaceEvidence = evidence;
+    }
     sendEvidence.push({ id: candidate.id, fieldName: candidate.fieldName, tag: candidate.tag, role: candidate.role, name: candidate.name, type: candidate.type, observed: evidence.facts.observed, submitBoundary: evidence.facts.submitBoundary, controlKind: evidence.control.kind });
   }
   if (sendEvidence.length > 0 && sendEvidence.some((evidence) => evidence.observed !== "commit" || evidence.submitBoundary !== "confirmed" || evidence.controlKind !== "submit")) throw new Error(`send control was not classified as a reviewed commit boundary: ${JSON.stringify(sendEvidence)}`);
-  console.log(JSON.stringify({ mode, url: current.url, textPreview: current.text?.slice(0, 240), values, credentialEvidenceSafe: true, comboboxReadback: current.elements.filter((item) => item.role === "combobox").map((item) => ({ id: item.id, fieldName: item.fieldName, visible: item.visible, value: item.value, name: item.name })), receiptStatuses: receipts.map((item) => item.status), recipientReferenceKind: toSelector.startsWith("control-ref:") ? "temporary" : toSelector, candidateSelection: { status: enterResult.status, key: "Enter" }, recipientReceipts: receipts.map((item) => ({ status: item.status, actualValue: item.browser?.actualValue, comboboxes: item.browser?.after?.elements?.filter((candidate) => candidate.role === "combobox").map((candidate) => ({ id: candidate.id, fieldName: candidate.fieldName, visible: candidate.visible, value: candidate.value, name: candidate.name })) })), sendClicked: false, sendControls: sendCandidates.map((item) => ({ id: item.id, fieldName: item.fieldName, tag: item.tag, role: item.role, name: item.name, type: item.type, actionSignals: item.actionSignals })), sendEvidence }));
+  if (sendReference === undefined || sendSurfaceEvidence === undefined) throw new Error("Roundcube send control did not receive live evidence");
+  const expectedConfirmationFields = ["account", "from", "recipients", "cc", "bcc", "replyTo", "followupTo", "subject", "body", "attachments"];
+  const reviewConfig = { allowCommit: true };
+  const reviewStep = { id: "compose-send", action: "click", effect: "commit", arguments: {}, target: { reference: sendReference } };
+  const reviewProposal = { kind: "act", taskId: task.taskId, revision: task.revision, generation: task.controlGeneration, action: { steps: [reviewStep] } };
+  const rejectedReviewPort = new BrowserReviewPort(facade, reviewConfig);
+  const firstReview = await rejectedReviewPort.evaluate({ task, proposal: reviewProposal });
+  if (firstReview.kind !== "approval") throw new Error(`complete compose evidence did not request approval: ${JSON.stringify({ review: firstReview, evidence: sendSurfaceEvidence, forms: current.forms, composeControls: current.elements.filter((item) => /(?:_to|_from|_subject|_message|cc|bcc|reply|follow|attach|file)/iu.test(`${item.fieldName ?? ""} ${item.id ?? ""} ${item.name ?? ""} ${item.type ?? ""}`)).map((item) => ({ index: item.index, id: item.id, fieldName: item.fieldName, name: item.name, tag: item.tag, type: item.type, role: item.role, value: item.value })) })}`);
+  const confirmation = firstReview.approval.confirmation;
+  const confirmationKeys = confirmation.fields.map((field) => field.key);
+  if (!confirmation.completeness.complete || !confirmation.speech.complete || expectedConfirmationFields.some((key) => !confirmationKeys.includes(key))) throw new Error(`confirmation is incomplete: ${JSON.stringify({ completeness: confirmation.completeness, speechComplete: confirmation.speech.complete, confirmationKeys })}`);
+  const rejection = await rejectedReviewPort.decide({ task, approvalId: firstReview.approval.approvalId, decision: "reject", channel: "button", readback: { playbackId: "formal-compose-rejection", completed: true } });
+  if (!rejection.accepted) throw new Error(`explicit rejection was not recorded: ${JSON.stringify(rejection)}`);
+  const afterRejection = await rejectedReviewPort.evaluate({ task, proposal: reviewProposal });
+  if (afterRejection.kind !== "stop") throw new Error(`rejected approval remained usable: ${JSON.stringify(afterRejection)}`);
+
+  // A second isolated Review instance exercises the approved path. Changing
+  // the subject after approval must invalidate the old permit at the final
+  // live evidence gate; this script still never clicks Send.
+  const approvedReviewPort = new BrowserReviewPort(facade, reviewConfig);
+  const pendingApproved = await approvedReviewPort.evaluate({ task, proposal: reviewProposal });
+  if (pendingApproved.kind !== "approval") throw new Error(`approved-path review did not request approval: ${JSON.stringify(pendingApproved)}`);
+  const decision = await approvedReviewPort.decide({ task, approvalId: pendingApproved.approval.approvalId, decision: "approve", channel: "button", readback: { playbackId: "formal-compose-approval", completed: true } });
+  if (!decision.accepted) throw new Error(`approval decision was not recorded: ${JSON.stringify(decision)}`);
+  const authorizedReview = await approvedReviewPort.evaluate({ task, proposal: reviewProposal });
+  if (authorizedReview.kind !== "allow" || authorizedReview.permit === undefined) throw new Error(`current approved permit was not returned: ${JSON.stringify(authorizedReview)}`);
+  const changedSubject = await execution.execute({ task, proposal: proposal([inputStep("change-after-approval", `#${subject.id}`, "修改后主题")]), signal });
+  if (changedSubject.status !== "executed") throw new Error(`subject change after approval did not execute: ${JSON.stringify(changedSubject)}`);
+  execution.setSafetyHooks(facade.executionHooks({ authorize: (input) => approvedReviewPort.authorize(input), registerIntent: async () => ({ accepted: true }) }));
+  const stalePermit = await execution.execute({ task, permit: authorizedReview.permit, proposal: reviewProposal, signal });
+  if (stalePermit.status !== "blocked" || stalePermit.receipt?.receipts?.[0]?.status !== "not-dispatched") throw new Error(`modified compose was still dispatchable: ${JSON.stringify(stalePermit)}`);
+  console.log(JSON.stringify({ mode, url: current.url, textPreview: current.text?.slice(0, 240), values, credentialEvidenceSafe: true, comboboxReadback: current.elements.filter((item) => item.role === "combobox").map((item) => ({ id: item.id, fieldName: item.fieldName, visible: item.visible, value: item.value, name: item.name })), receiptStatuses: receipts.map((item) => item.status), recipientReferenceKind: toSelector.startsWith("control-ref:") ? "temporary" : toSelector, candidateSelection: { status: enterResult.status, key: "Enter" }, recipientReceipts: receipts.map((item) => ({ status: item.status, actualValue: item.browser?.actualValue, comboboxes: item.browser?.after?.elements?.filter((candidate) => candidate.role === "combobox").map((candidate) => ({ id: candidate.id, fieldName: candidate.fieldName, visible: candidate.visible, value: candidate.value, name: candidate.name })) })), sendClicked: false, sendControls: sendCandidates.map((item) => ({ id: item.id, fieldName: item.fieldName, tag: item.tag, role: item.role, name: item.name, type: item.type, actionSignals: item.actionSignals })), sendEvidence, confirmation: { status: firstReview.kind, complete: confirmation.completeness.complete, speechComplete: confirmation.speech.complete, fields: confirmationKeys }, rejection: { status: afterRejection.kind }, stalePermit: { status: stalePermit.status, receipt: stalePermit.receipt?.receipts?.[0]?.status } }));
 } finally {
   await execution.close();
 }

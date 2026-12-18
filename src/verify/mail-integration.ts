@@ -1,6 +1,7 @@
-import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes } from "node:crypto";
-import { dirname } from "node:path";
+import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, scrypt as scryptCallback } from "node:crypto";
+import { dirname, resolve } from "node:path";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { setTimeout as delay } from "node:timers/promises";
 import { captureMailboxBaselineSnapshot, createIsolatedMailboxResultReader, type IsolatedMailboxConfig, type IsolatedMailboxResultReader, type MailboxExpectation } from "./isolated-mailbox.js";
 import { publicVerificationSummary } from "./adapters.js";
 import { stableJson } from "../shared/ids.js";
@@ -25,19 +26,57 @@ export interface MailIntegration {
   discard(input: MailIntegrationStageInput): void;
 }
 
+const RECOVERY_VERSION = 2 as const;
+const RECOVERY_PURPOSE = "lightspeaker-mailbox-business-result-recovery";
+const RECOVERY_KEY_BYTES = 32;
+const RECOVERY_SALT_BYTES = 16;
+const RECOVERY_KDF = Object.freeze({ name: "scrypt", N: 32_768, r: 8, p: 1, maxmem: 64 * 1024 * 1024 });
+
+function scryptAsync(password: Buffer, salt: Buffer): Promise<Buffer> {
+  return new Promise((resolvePromise, reject) => {
+    scryptCallback(password, salt, RECOVERY_KEY_BYTES, { N: RECOVERY_KDF.N, r: RECOVERY_KDF.r, p: RECOVERY_KDF.p, maxmem: RECOVERY_KDF.maxmem }, (error, key) => {
+      if (error) reject(error);
+      else resolvePromise(key as Buffer);
+    });
+  });
+}
+
+interface RecoveryRuntime {
+  readonly available: boolean;
+  readonly secret?: Buffer;
+  readonly salt?: Buffer;
+  readonly contextDigest: string;
+  readonly expectations: readonly [string, MailboxExpectation][];
+}
+
 /**
  * Host composition adapter for an isolated mailbox. It has no send API and no
  * model-facing tool: only the final execution hook can prepare an expectation,
  * and the reader later performs an independent IMAP read.
  */
-export function createMailIntegration(config: IsolatedMailboxConfig): MailIntegration {
+export async function createMailIntegration(config: IsolatedMailboxConfig): Promise<MailIntegration> {
+  const recovery = await prepareRecovery(config);
   const expectations = new Map<string, MailboxExpectation>();
-  for (const [key, expectation] of loadRecovery(config)) expectations.set(key, expectation);
-  const reader = createIsolatedMailboxResultReader(config, async (input) => {
+  for (const [key, expectation] of recovery.expectations) expectations.set(key, expectation);
+  const immediateReader = createIsolatedMailboxResultReader(config, async (input) => {
     const taskId = taskIdFromView(input.task);
     const operationId = operationIdFromProposal(input.proposal, taskId);
     return operationId === undefined || taskId === undefined ? undefined : expectations.get(expectationKey(taskId, operationId));
   });
+  const reader: IsolatedMailboxResultReader = {
+    async read(input) {
+      let result: Awaited<ReturnType<IsolatedMailboxResultReader["read"]>> | undefined;
+      // SMTP delivery and IMAP indexing are asynchronous. Re-read only the
+      // independent mailbox; never replay the browser operation. A missing
+      // message remains unconfirmed after this bounded window.
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        result = await immediateReader.read(input);
+        if (result.evidence?.completeness.complete === true || attempt === 4) return result;
+        await delay(500);
+      }
+      throw new Error("MAILBOX_VERIFICATION_POLL_EXHAUSTED");
+    },
+  };
   return {
     reader,
     async prepare(input) {
@@ -55,7 +94,7 @@ export function createMailIntegration(config: IsolatedMailboxConfig): MailIntegr
       const recipientAddresses = recipients.filter((value): value is string => typeof value === "string");
       const configured = (config.accounts ?? []).map((account) => account.address.trim().toLowerCase());
       const forbidden = configured.filter((address) => !recipientAddresses.some((recipient) => recipient.trim().toLowerCase() === address));
-      if (!config.recoveryFile || !config.recoveryKey) return { prepared: false, reason: "MAILBOX_RECOVERY_UNAVAILABLE" };
+      if (!recovery.available) return { prepared: false, reason: "MAILBOX_RECOVERY_UNAVAILABLE" };
       try {
         const snapshots = await captureMailboxBaselineSnapshot(config, [...recipientAddresses, ...forbidden]);
         const baselineUids = Object.fromEntries(Object.entries(snapshots).map(([address, snapshot]) => [address, snapshot.uids]));
@@ -70,7 +109,7 @@ export function createMailIntegration(config: IsolatedMailboxConfig): MailIntegr
         };
         expectations.set(expectationKey(taskId, operationId), expectation);
         try {
-          persistRecovery(config, expectations);
+          persistRecovery(config, recovery, expectations);
         } catch (error) {
           expectations.delete(expectationKey(taskId, operationId));
           return { prepared: false, reason: `MAILBOX_RECOVERY_PERSIST_FAILED:${safeError(error)}` };
@@ -85,8 +124,8 @@ export function createMailIntegration(config: IsolatedMailboxConfig): MailIntegr
       const operationId = operationIdFromStep(input.step, taskId);
       if (taskId !== undefined && operationId !== undefined) {
         expectations.delete(expectationKey(taskId, operationId));
-        if (config.recoveryFile && config.recoveryKey) {
-          try { persistRecovery(config, expectations); } catch { /* stale recovery remains fail-closed */ }
+        if (recovery.available) {
+          try { persistRecovery(config, recovery, expectations); } catch { /* stale recovery remains fail-closed */ }
         }
       }
     },
@@ -94,7 +133,19 @@ export function createMailIntegration(config: IsolatedMailboxConfig): MailIntegr
 }
 
 interface RecoveryEnvelope {
-  readonly version: 1;
+  readonly version: typeof RECOVERY_VERSION;
+  readonly purpose: typeof RECOVERY_PURPOSE;
+  readonly contextDigest: string;
+  readonly salt: string;
+  readonly integrity: string;
+  readonly kdf: {
+    readonly name: "scrypt";
+    readonly N: number;
+    readonly r: number;
+    readonly p: number;
+    readonly maxmem: number;
+    readonly keyLength: number;
+  };
   readonly records: readonly RecoveryRecord[];
 }
 
@@ -120,15 +171,51 @@ interface RecoveryPayload {
   readonly forbiddenRecipients?: readonly string[];
 }
 
-function recoverySecret(config: IsolatedMailboxConfig): Buffer | undefined {
+function recoveryContext(config: IsolatedMailboxConfig): Record<string, unknown> {
+  return {
+    purpose: RECOVERY_PURPOSE,
+    file: config.recoveryFile === undefined ? "" : resolve(config.recoveryFile),
+    host: config.host.trim().toLocaleLowerCase(),
+    port: config.port,
+    username: config.username?.trim().toLocaleLowerCase() ?? "",
+    mailbox: config.mailbox?.trim() ?? "INBOX",
+    channel: config.channel ?? "greenmail",
+    accounts: [...(config.accounts ?? [])].map((account) => account.address.trim().toLocaleLowerCase()).sort(),
+  };
+}
+
+function recoveryContextDigest(config: IsolatedMailboxConfig): string {
+  return createHash("sha256").update(stableJson(recoveryContext(config)), "utf8").digest("hex");
+}
+
+function recoverySource(config: IsolatedMailboxConfig, contextDigest: string): Buffer | undefined {
   if (!config.recoveryKey) return undefined;
   const source = typeof config.recoveryKey === "string" ? Buffer.from(config.recoveryKey, "utf8") : Buffer.from(config.recoveryKey);
-  if (source.length === 0) return undefined;
-  return createHash("sha256").update("lightspeaker-mailbox-recovery\u0000", "utf8").update(source).digest();
+  return source.length === 0 ? undefined : Buffer.concat([
+    Buffer.from(RECOVERY_PURPOSE, "utf8"),
+    Buffer.from([0]),
+    Buffer.from(contextDigest, "ascii"),
+    Buffer.from([0]),
+    source,
+  ]);
+}
+
+async function deriveRecoverySecret(config: IsolatedMailboxConfig, salt: Buffer, contextDigest: string): Promise<Buffer | undefined> {
+  const source = recoverySource(config, contextDigest);
+  if (source === undefined || salt.length !== RECOVERY_SALT_BYTES) return undefined;
+  try {
+    return await scryptAsync(source, salt);
+  } catch {
+    return undefined;
+  }
 }
 
 function expectedDigest(expected: ExpectedResult, secret: Buffer): string {
   return createHmac("sha256", secret).update(stableJson(expected), "utf8").digest("hex");
+}
+
+function recoveryIntegrity(envelope: Omit<RecoveryEnvelope, "integrity">, secret: Buffer): string {
+  return createHmac("sha256", secret).update(stableJson(envelope), "utf8").digest("hex");
 }
 
 function encryptPayload(payload: RecoveryPayload, secret: Buffer): { readonly iv: string; readonly tag: string; readonly ciphertext: string } {
@@ -152,16 +239,30 @@ function decryptPayload(record: RecoveryRecord, secret: Buffer): RecoveryPayload
   }
 }
 
-function loadRecovery(config: IsolatedMailboxConfig): readonly [string, MailboxExpectation][] {
-  const secret = recoverySecret(config);
-  if (!config.recoveryFile || secret === undefined || !existsSync(config.recoveryFile)) return [];
+async function prepareRecovery(config: IsolatedMailboxConfig): Promise<RecoveryRuntime> {
+  const contextDigest = recoveryContextDigest(config);
+  if (!config.recoveryFile || recoverySource(config, contextDigest) === undefined) return { available: false, contextDigest, expectations: [] };
+  if (!existsSync(config.recoveryFile)) {
+    const salt = randomBytes(RECOVERY_SALT_BYTES);
+    const secret = await deriveRecoverySecret(config, salt, contextDigest);
+    return secret === undefined ? { available: false, contextDigest, expectations: [] } : { available: true, secret, salt, contextDigest, expectations: [] };
+  }
   try {
-    const envelope = JSON.parse(readFileSync(config.recoveryFile, "utf8")) as RecoveryEnvelope;
-    if (envelope.version !== 1 || !Array.isArray(envelope.records)) return [];
+    const envelopeValue: unknown = JSON.parse(readFileSync(config.recoveryFile, "utf8"));
+    const envelope = validRecoveryEnvelope(envelopeValue);
+    if (envelope === undefined || envelope.contextDigest !== contextDigest) return { available: false, contextDigest, expectations: [] };
+    const salt = Buffer.from(envelope.salt, "base64");
+    const secret = await deriveRecoverySecret(config, salt, contextDigest);
+    if (secret === undefined) return { available: false, contextDigest, expectations: [] };
+    const { integrity: _integrity, ...unsignedEnvelope } = envelope;
+    if (recoveryIntegrity(unsignedEnvelope, secret) !== envelope.integrity) return { available: false, contextDigest, expectations: [] };
     const output: [string, MailboxExpectation][] = [];
     for (const record of envelope.records) {
+      if (!validRecoveryRecord(record)) return { available: false, contextDigest, expectations: [] };
       const payload = decryptPayload(record, secret);
-      if (payload === undefined) continue;
+      // A damaged or wrongly-keyed record invalidates the complete ledger. Do
+      // not silently drop it and then overwrite evidence on the next attempt.
+      if (payload === undefined) return { available: false, contextDigest, expectations: [] };
       output.push([record.key, {
         taskId: payload.taskId,
         expected: payload.expected,
@@ -171,16 +272,44 @@ function loadRecovery(config: IsolatedMailboxConfig): readonly [string, MailboxE
         ...(payload.forbiddenRecipients === undefined ? {} : { forbiddenRecipients: payload.forbiddenRecipients }),
       }]);
     }
-    return output;
+    return { available: true, secret, salt, contextDigest, expectations: output };
   } catch {
-    return [];
+    return { available: false, contextDigest, expectations: [] };
   }
 }
 
-function persistRecovery(config: IsolatedMailboxConfig, expectations: ReadonlyMap<string, MailboxExpectation>): void {
+function validRecoveryEnvelope(value: unknown): RecoveryEnvelope | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const envelope = value as Partial<RecoveryEnvelope>;
+  if (envelope.version !== RECOVERY_VERSION || envelope.purpose !== RECOVERY_PURPOSE || typeof envelope.contextDigest !== "string" || !/^[a-f0-9]{64}$/u.test(envelope.contextDigest) || typeof envelope.salt !== "string" || typeof envelope.integrity !== "string" || !/^[a-f0-9]{64}$/u.test(envelope.integrity) || typeof envelope.kdf !== "object" || envelope.kdf === null || !Array.isArray(envelope.records)) return undefined;
+  const kdf = envelope.kdf as Partial<RecoveryEnvelope["kdf"]>;
+  if (kdf.name !== RECOVERY_KDF.name || kdf.N !== RECOVERY_KDF.N || kdf.r !== RECOVERY_KDF.r || kdf.p !== RECOVERY_KDF.p || kdf.maxmem !== RECOVERY_KDF.maxmem || kdf.keyLength !== RECOVERY_KEY_BYTES) return undefined;
+  const salt = Buffer.from(envelope.salt, "base64");
+  if (salt.length !== RECOVERY_SALT_BYTES || !/^[A-Za-z0-9+/]+={0,2}$/u.test(envelope.salt)) return undefined;
+  return envelope as RecoveryEnvelope;
+}
+
+function validRecoveryRecord(value: unknown): value is RecoveryRecord {
+  if (!value || typeof value !== "object") return false;
+  const record = value as Partial<RecoveryRecord>;
+  return typeof record.key === "string"
+    && typeof record.taskId === "string"
+    && typeof record.operationId === "string"
+    && Array.isArray(record.accounts)
+    && typeof record.expectedDigest === "string"
+    && /^[a-f0-9]{64}$/u.test(record.expectedDigest)
+    && typeof record.iv === "string"
+    && typeof record.tag === "string"
+    && typeof record.ciphertext === "string"
+    && Buffer.from(record.iv, "base64").length === 12
+    && Buffer.from(record.tag, "base64").length === 16
+    && Buffer.from(record.ciphertext, "base64").length > 0;
+}
+
+function persistRecovery(config: IsolatedMailboxConfig, recovery: RecoveryRuntime, expectations: ReadonlyMap<string, MailboxExpectation>): void {
   if (!config.recoveryFile) throw new Error("MAILBOX_RECOVERY_FILE_REQUIRED");
-  const secret = recoverySecret(config);
-  if (secret === undefined) throw new Error("MAILBOX_RECOVERY_KEY_REQUIRED");
+  if (!recovery.available || recovery.secret === undefined || recovery.salt === undefined) throw new Error("MAILBOX_RECOVERY_KEY_REQUIRED");
+  const secret = recovery.secret;
   const records: RecoveryRecord[] = [];
   for (const [key, expectation] of expectations) {
     const encrypted = encryptPayload({
@@ -202,7 +331,15 @@ function persistRecovery(config: IsolatedMailboxConfig, expectations: ReadonlyMa
       ...encrypted,
     });
   }
-  const envelope: RecoveryEnvelope = { version: 1, records };
+  const unsignedEnvelope: Omit<RecoveryEnvelope, "integrity"> = {
+    version: RECOVERY_VERSION,
+    purpose: RECOVERY_PURPOSE,
+    contextDigest: recovery.contextDigest,
+    salt: recovery.salt.toString("base64"),
+    kdf: { ...RECOVERY_KDF, keyLength: RECOVERY_KEY_BYTES },
+    records,
+  };
+  const envelope: RecoveryEnvelope = { ...unsignedEnvelope, integrity: recoveryIntegrity(unsignedEnvelope, secret) };
   mkdirSync(dirname(config.recoveryFile), { recursive: true });
   const temporary = `${config.recoveryFile}.${process.pid}.${Date.now()}.tmp`;
   writeFileSync(temporary, `${JSON.stringify(envelope)}\n`, { encoding: "utf8", flag: "wx" });
