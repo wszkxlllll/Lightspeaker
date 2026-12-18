@@ -133,8 +133,8 @@ $manifest = [ordered]@{
 $guide = @"
 Lightspeaker V2 portable preview
 
-首次使用：双击 setup.cmd，依次选择已有 .env 文件、填写目标页面 URL 和模型标识（可留空沿用 .env/Host 默认）。输入 b 会打开 Windows 文件选择器，也可直接按 Enter 保留已保存的路径；它只保存 .env 路径，不复制密钥内容。
-正常电脑体验：双击 start.cmd。启动成功后会用独立 Edge 用户资料自动打开本机 /manage；健康检查：check.cmd；关闭：stop.cmd；重开：restart.cmd；核心离线自检：core.cmd。
+First use: double-click setup.cmd, choose an existing .env file, and enter the target page URL and optional model name. Enter b to open the Windows file picker, or press Enter to keep the saved path. Only the .env path is saved; secret contents are never copied.
+Normal computer use: double-click start.cmd. After a successful start it opens /manage with an isolated Edge profile. Use check.cmd for diagnostics, stop.cmd to close, restart.cmd to reopen, and core.cmd for the driver-free smoke check.
 
 1. Double-click setup.cmd once. Choose an existing .env file with the Windows file picker by entering b, or press Enter to keep the saved path. It saves only the path, the target page URL and an optional model name; it never copies .env contents or prints a secret.
 2. Double-click start.cmd for the normal computer-local Host. The /manage page is opened with an isolated Edge profile under run/manage-profile; it does not use your default browser profile.
