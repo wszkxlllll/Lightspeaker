@@ -73,6 +73,15 @@ export interface BrowserObservation {
   readonly fingerprint: string;
   readonly complete: boolean;
   readonly capturedAt: string;
+  readonly observationMode?: "focused" | "page";
+  readonly query?: string;
+  readonly capturedBytes?: number;
+}
+
+export interface BrowserObserveOptions {
+  readonly scope?: "focused" | "page";
+  readonly query?: string;
+  readonly maxElements?: number;
 }
 
 export interface BrowserInspection {

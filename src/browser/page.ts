@@ -8,6 +8,7 @@ import type {
   BrowserLocator,
   BrowserObservation,
   BrowserOperationResult,
+  BrowserObserveOptions,
   BrowserRect,
   BrowserTarget,
 } from "./types.js";
@@ -179,7 +180,8 @@ function resolveLocator(locator: BrowserLocator): RawResolution {
       const current = nameOf(element);
       return locator.exactName === false ? current.toLocaleLowerCase().includes(name.toLocaleLowerCase()) : current === name;
     });
-    return matches.length === 1 ? matches[0] : undefined;
+    const visibleMatches = matches.filter((element) => visibleOf(element, rectOf(element)));
+    return visibleMatches.length === 1 ? visibleMatches[0] : matches.length === 1 ? matches[0] : undefined;
   };
   const element = resolve();
   const ready = root.readyState === "complete" || root.readyState === "interactive";
@@ -275,7 +277,11 @@ export class BrowserPage implements BrowserBackend {
         if (isRecord(frame) && frame.parentId === undefined) {
           this.pageGeneration += 1;
           const url = asString(frame.url);
-          if (url !== "about:blank" && !this.approvedOrigins.has(new URL(url).origin)) void options.cdp.command("Page.stopLoading").catch(() => undefined);
+          // A new profile can emit data:/new-tab while the requested page is
+          // attaching. Do not stop that startup placeholder; the explicit
+          // initial URL is still checked once it becomes the document. Real
+          // HTTP(S) origins outside the allow-list remain stopped immediately.
+          if (!isStartupPlaceholder(url) && url !== "about:blank" && !this.approvedOrigins.has(new URL(url).origin)) void options.cdp.command("Page.stopLoading").catch(() => undefined);
         }
       }
       if (event.method === "Page.javascriptDialogOpening") {
@@ -299,14 +305,20 @@ export class BrowserPage implements BrowserBackend {
     this.assertNavigable(url);
     const beforeGeneration = this.pageGeneration;
     await this.options.cdp.command("Page.navigate", { url }, signal);
-    await this.waitForReady(signal, beforeGeneration + 1);
+    await this.waitForReady(signal, beforeGeneration + 1, 10_000, url);
     return this.observe(signal);
   }
 
   public async observe(signal?: AbortSignal): Promise<BrowserObservation> {
+    return this.observeWithOptions({}, signal);
+  }
+
+  /** Read-only, compact observation for the model loop; never dispatches input. */
+  public async observeWithOptions(options: BrowserObserveOptions = {}, signal?: AbortSignal): Promise<BrowserObservation> {
     this.assertOpen();
     const raw = await this.options.cdp.evaluate<RawObservation>(snapshotExpression(), signal);
     this.assertAuthorizedUrl(raw.url);
+    const selected = selectObservation(raw, options);
     const observationId = `${this.pageId}:${this.pageGeneration}:${++this.observationSequence}`;
     return {
       observationId,
@@ -314,18 +326,21 @@ export class BrowserPage implements BrowserBackend {
       url: raw.url,
       origin: raw.origin,
       title: raw.title,
-      text: raw.text,
+      text: selected.text,
       readyState: raw.readyState,
       viewport: raw.viewport,
       scroll: raw.scroll,
       domMutationVersion: raw.domMutationVersion,
       ...(raw.focused === undefined ? {} : { focused: raw.focused }),
       ...(this.modal === undefined ? {} : { modal: this.modal }),
-      elements: raw.elements,
-      forms: raw.forms,
+      elements: selected.elements,
+      forms: selected.forms,
       fingerprint: stableHash(raw.pageFingerprint),
       complete: raw.complete,
       capturedAt: new Date().toISOString(),
+      observationMode: options.scope ?? "page",
+      ...(options.query === undefined ? {} : { query: options.query }),
+      capturedBytes: JSON.stringify(selected).length,
     };
   }
 
@@ -411,7 +426,10 @@ export class BrowserPage implements BrowserBackend {
       if (signal?.aborted) return { status: "possibly-dispatched", pageId: this.pageId, observationId: before.observationId, pageGeneration: inspection.pageGeneration, before, actualValue, reason: "pause arrived after text input was handed to the driver" };
       throw error;
     }
-    return { status: "performed", pageId: this.pageId, observationId: before.observationId, pageGeneration: inspection.pageGeneration, before, after, ...(actualValue === undefined ? {} : { actualValue }) };
+    // Even with the explicit isolated-login opt-in, never return a password
+    // value in an execution receipt or model continuation.
+    const safeActualValue = inspection.element.type === "password" ? undefined : actualValue;
+    return { status: "performed", pageId: this.pageId, observationId: before.observationId, pageGeneration: inspection.pageGeneration, before, after, ...(safeActualValue === undefined ? {} : { actualValue: safeActualValue }) };
   }
 
   public async press(target: BrowserTarget, key: string, signal?: AbortSignal): Promise<BrowserOperationResult> {
@@ -446,15 +464,33 @@ export class BrowserPage implements BrowserBackend {
     return Uint8Array.from(Buffer.from(data, "base64"));
   }
 
-  public async waitForReady(signal?: AbortSignal, minimumGeneration = this.pageGeneration, timeoutMs = 10_000): Promise<void> {
+  public async waitForReady(signal?: AbortSignal, minimumGeneration = this.pageGeneration, timeoutMs = 10_000, expectedUrl?: string): Promise<void> {
     const deadline = Date.now() + timeoutMs;
+    let lastUrl = "unknown";
+    let lastComplete = false;
+    let lastGeneration = this.pageGeneration;
     while (Date.now() < deadline) {
       signal?.throwIfAborted();
-      const observation = await this.observe(signal);
-      if (this.pageGeneration >= minimumGeneration && observation.complete && observation.modal === undefined) return;
+      let observation: BrowserObservation;
+      try {
+        observation = await this.observe(signal);
+      } catch (error) {
+        // Edge may expose a data:,/new-tab document for one or more CDP
+        // ticks while Page.navigate attaches the explicitly approved URL.
+        // Only this opaque-origin startup placeholder is retryable; a real
+        // unauthorized HTTP(S) origin must still fail closed immediately.
+        if (!isTransientStartupOriginError(error)) throw error;
+        await delay(50, undefined, { signal });
+        continue;
+      }
+      lastUrl = observation.url;
+      lastComplete = observation.complete;
+      lastGeneration = this.pageGeneration;
+      const sameRequestedPage = expectedUrl !== undefined && observation.url === expectedUrl && this.approvedOrigins.has(new URL(observation.url).origin);
+      if ((this.pageGeneration >= minimumGeneration || sameRequestedPage) && observation.complete && observation.modal === undefined) return;
       await delay(50, undefined, { signal });
     }
-    throw new Error("browser page did not become ready");
+    throw new Error(`browser page did not become ready (url=${lastUrl}; complete=${lastComplete}; generation=${lastGeneration}; minimum=${minimumGeneration})`);
   }
 
   public close(): void {
@@ -470,6 +506,13 @@ export class BrowserPage implements BrowserBackend {
 
   private assertAuthorizedPage(signal?: AbortSignal): Promise<void> {
     return this.options.cdp.evaluate<string>("location.href", signal).then((url) => {
+      // A new Edge profile can expose a transient `data:,`/new-tab target
+      // before the requested URL is attached. It is a startup placeholder,
+      // never an authorized source: hand it off to the explicitly authorized
+      // initial URL before returning a usable BrowserPage.
+      if (isStartupPlaceholder(url)) {
+        return this.navigate(this.options.initialUrl ?? "about:blank", signal).then(() => undefined);
+      }
       this.assertAuthorizedUrl(url);
     });
   }
@@ -507,10 +550,61 @@ export class BrowserPage implements BrowserBackend {
   }
 }
 
+function isStartupPlaceholder(url: string): boolean {
+  return url === "about:blank" || url.startsWith("data:") || url === "chrome://newtab/" || url === "edge://newtab/";
+}
+
+function isTransientStartupOriginError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const code = (error as Error & { code?: unknown }).code;
+  return code === "BROWSER_SOURCE_NOT_AUTHORIZED" && /origin is not authorized: null$/u.test(error.message);
+}
+
 /** An observation capture id changes on every read; the page generation is the invalidation boundary. */
 function sameObservationGeneration(left: string, right: string): boolean {
   const leftParts = left.split(":");
   const rightParts = right.split(":");
   return leftParts.length >= 2 && rightParts.length >= 2 && leftParts[0] === rightParts[0] && leftParts[1] === rightParts[1];
+}
+
+const QUERY_STOP_WORDS = new Set(["a", "an", "and", "are", "as", "at", "by", "for", "from", "in", "is", "it", "of", "on", "or", "the", "to", "with"]);
+
+function queryTerms(value: string | undefined): readonly string[] {
+  const normalized = value?.trim().toLocaleLowerCase() ?? "";
+  if (!normalized) return [];
+  const latin = normalized.match(/[a-z0-9][a-z0-9_-]{1,}/gu) ?? [];
+  const cjk = (normalized.match(/\p{Script=Han}+/gu) ?? []).flatMap((run) => {
+    if (run.length <= 4) return [run];
+    return Array.from({ length: run.length - 1 }, (_, index) => run.slice(index, index + 2));
+  });
+  return [...new Set([...latin, ...cjk])].filter((term) => !QUERY_STOP_WORDS.has(term));
+}
+
+function matchesQuery(value: string | undefined, terms: readonly string[]): boolean {
+  if (typeof value !== "string" || terms.length === 0) return false;
+  const normalized = value.toLocaleLowerCase();
+  return terms.some((term) => normalized.includes(term));
+}
+
+function selectObservation(raw: RawObservation, options: BrowserObserveOptions): { readonly text: string; readonly elements: BrowserElementSnapshot[]; readonly forms: RawObservation["forms"] } {
+  const maxElements = Math.max(1, Math.min(options.maxElements ?? 160, 320));
+  const query = options.query?.trim().toLocaleLowerCase();
+  const terms = queryTerms(query);
+  const metadata = (element: BrowserElementSnapshot): readonly (string | undefined)[] => [element.name, element.id, element.fieldName, element.value, element.role, element.type];
+  const matchedElementTerms = terms.filter((term) => raw.elements.some((element) => metadata(element).some((value) => matchesQuery(value, [term]))));
+  const candidates = terms.length === 0 || matchedElementTerms.length !== terms.length
+    ? raw.elements.filter((element) => element.visible)
+    : raw.elements.filter((element) => metadata(element).some((value) => matchesQuery(value, terms)));
+  // A natural-language query may use terms that are not present verbatim in
+  // an English page. Keep the observation useful instead of returning an
+  // empty page, while still bounding the fallback to visible controls.
+  const available = candidates.length > 0 ? candidates : raw.elements.filter((element) => element.visible);
+  const elements = (options.scope === "focused" ? available.filter((element) => element.visible && (element.editable || element.obstructed === false)).slice(0, maxElements) : available.slice(0, maxElements));
+  const indexes = new Set(elements.map((element) => element.index));
+  const forms = raw.forms.filter((form) => form.controls.some((index) => indexes.has(index)));
+  const lines = terms.length === 0 ? [] : raw.text.split(/(?<=[.!?。！？])\s+/u).filter((line) => terms.some((term) => line.toLocaleLowerCase().includes(term)));
+  const matchedTextTerms = terms.filter((term) => raw.text.toLocaleLowerCase().includes(term));
+  const text = terms.length === 0 || matchedTextTerms.length !== terms.length ? raw.text : (lines.join(" ").slice(0, 16_000) || raw.text);
+  return { text, elements, forms };
 }
 

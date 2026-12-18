@@ -13,3 +13,16 @@ test("formal execution port requires an authorized non-blank entry URL", async (
   assert.match(blank.reason ?? "", /authorization|blank/u);
 });
 
+test("read-only preparation requires an authorized source and does not invent a candidate action", async () => {
+  const result = await new BrowserExecutionPort({}).prepareRead({
+    taskId: task.taskId,
+    revision: task.revision,
+    controlGeneration: task.controlGeneration,
+    request: { scope: "focused", query: "subject", maxElements: 4 },
+    signal: new AbortController().signal,
+  });
+  assert.equal(result.status, "blocked");
+  assert.match(result.reason ?? "", /authorization|origin/u);
+  assert.equal(result.receipt, undefined);
+});
+

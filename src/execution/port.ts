@@ -1,5 +1,5 @@
 import { ManagedBrowserHost, type ManagedBrowserSession } from "../browser/managed-browser-host.js";
-import { isCommitEffect, type BrowserEffect, type BrowserLocator, type BrowserTarget } from "../browser/types.js";
+import { isCommitEffect, type BrowserEffect, type BrowserLocator, type BrowserObserveOptions, type BrowserTarget } from "../browser/types.js";
 import { SerialExecutor, type ExecutionAction, type ExecutionApproval, type ExecutionIntent, type ExecutionReceipt } from "./serial-executor.js";
 
 export interface ExecutionTaskView {
@@ -41,8 +41,17 @@ export interface ExecutionResult {
   readonly reason?: string;
 }
 
+/** Read-only request accepted by the browser loop before an act proposal exists. */
+export interface BrowserReadRequest {
+  readonly query?: string;
+  readonly scope?: "focused" | "page";
+  readonly maxElements?: number;
+  readonly includeScreenshot?: boolean;
+}
+
 export interface ExecutionPort {
   observe?(input: { readonly task: ExecutionTaskView; readonly proposal: { readonly kind: "observe"; readonly taskId: string; readonly revision: number; readonly generation: number; readonly request?: unknown }; readonly signal: AbortSignal }): Promise<ExecutionResult>;
+  prepareRead?(input: { readonly taskId: string; readonly revision: number; readonly controlGeneration: number; readonly request?: BrowserReadRequest; readonly signal: AbortSignal }): Promise<ExecutionResult>;
   execute(context: BrowserExecutionContext): Promise<ExecutionResult>;
   stop(taskId: string, generation: number): Promise<{ readonly confirmed: boolean; readonly reason?: string }>;
   resume?(generation: number): void;
@@ -105,14 +114,25 @@ export class BrowserExecutionPort implements ExecutionPort {
     const session = await this.ensureSession(input.signal);
     if (session === undefined) return { status: "blocked", reason: "browser authorization requires an explicit browserUrl and browserOrigins" };
     try {
-      const observation = await session.observe(input.signal);
-      const request = input.proposal.request && typeof input.proposal.request === "object" ? input.proposal.request as { readonly includeScreenshot?: unknown; readonly query?: unknown } : {};
+      const request = input.proposal.request && typeof input.proposal.request === "object" ? input.proposal.request as { readonly includeScreenshot?: unknown; readonly query?: unknown; readonly scope?: unknown; readonly maxElements?: unknown } : {};
+      const scope: BrowserObserveOptions["scope"] = request.scope === "focused" ? "focused" : "page";
+      const maxElements = typeof request.maxElements === "number" && Number.isFinite(request.maxElements) ? Math.floor(request.maxElements) : undefined;
+      const options: BrowserObserveOptions = { scope, ...(typeof request.query === "string" ? { query: request.query } : {}), ...(maxElements === undefined ? {} : { maxElements }) };
+      const observation = await session.page.observeWithOptions(options, input.signal);
       const screenshot = request.includeScreenshot === true ? await session.page.screenshot(input.signal) : undefined;
       const modelObservation = screenshot === undefined ? observation : { ...observation, screenshot: { mediaType: "image/png", dataBase64: Buffer.from(screenshot).toString("base64") } };
-      return { status: "executed", observation: modelObservation, receipt: { kind: "browser-observation", observationId: observation.observationId, pageId: observation.pageId, ...(typeof request.query === "string" ? { query: request.query } : {}), ...(screenshot === undefined ? {} : { screenshot: true }) } };
+      return { status: "executed", observation: modelObservation, receipt: { kind: "browser-observation", observationId: observation.observationId, pageId: observation.pageId, scope, ...(typeof request.query === "string" ? { query: request.query } : {}), ...(screenshot === undefined ? {} : { screenshot: true }) } };
     } catch (error) {
       return { status: "failed", reason: safeError(error) };
     }
+  }
+
+  /**
+   * Prepares a compact, read-only browser observation. This path never calls
+   * click/input/press and is safe to run before a model candidate exists.
+   */
+  public async prepareRead(input: { readonly taskId: string; readonly revision: number; readonly controlGeneration: number; readonly request?: BrowserReadRequest; readonly signal: AbortSignal }): Promise<ExecutionResult> {
+    return this.observe({ task: { taskId: input.taskId, status: "running", revision: input.revision, controlGeneration: input.controlGeneration }, proposal: { kind: "observe", taskId: input.taskId, revision: input.revision, generation: input.controlGeneration, request: input.request }, signal: input.signal });
   }
 
   public async execute(context: BrowserExecutionContext): Promise<ExecutionResult> {
