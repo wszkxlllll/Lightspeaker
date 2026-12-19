@@ -9,6 +9,7 @@ import type {
 } from "./contracts.js";
 import type { PublicTaskContinuation, TaskScopeInput } from "../task/types.js";
 import type { ProgressInput } from "../interaction/protocol.js";
+import { TaskExperienceCoordinator, actualStageEvidence } from "./task-experience.js";
 import { scheduleVerificationRecheck, shouldScheduleVerification, type VerificationRecheckHandle } from "./recovery.js";
 
 type Listener = (event: HostEvent) => void;
@@ -57,6 +58,7 @@ export class HostRuntime {
   private readonly pendingBatches = new Map<string, PendingBatch>();
   private readonly observationFailures = new Map<string, ObservationFailure>();
   private readonly verificationRechecks = new Map<string, VerificationRecheckHandle>();
+  private readonly taskExperience: TaskExperienceCoordinator;
   private readonly listeners = new Set<Listener>();
   private sequence = 0;
   private closed = false;
@@ -64,7 +66,12 @@ export class HostRuntime {
   constructor(
     private readonly services: HostServices,
     private readonly options: { maxTurns?: number } = {},
-  ) {}
+  ) {
+    this.taskExperience = new TaskExperienceCoordinator({
+      experience: services.experience,
+      emit: (type, taskId, data) => this.emit(type, taskId, data),
+    });
+  }
 
   onEvent(listener: Listener): () => void {
     this.listeners.add(listener);
@@ -84,6 +91,7 @@ export class HostRuntime {
   async createTask(input: { text: string; pairingId?: string; scope?: TaskScopeInput; continuation?: PublicTaskContinuation }): Promise<TaskView> {
     this.ensureOpen();
     const view = await this.services.task.create(input);
+    await this.taskExperience.bindTask(view, input.pairingId);
     this.emit("task.created", view.taskId, { status: view.status, revision: view.revision });
     await this.publish(view);
     this.requestRun(view.taskId);
@@ -203,7 +211,11 @@ export class HostRuntime {
       reason: result.reason,
     });
     await this.publish(result.view);
+    if (terminalTask(result.view.status)) this.taskExperience.terminal(result.view);
     if (result.accepted && (isStop || command.type === "reject")) this.pendingBatches.delete(command.taskId);
+    if (result.accepted && command.type === "revise") {
+      this.taskExperience.revise(command.taskId, result.view);
+    }
     if (result.accepted && (command.type === "approve" || command.type === "reject")) {
       const decided = await this.services.review.decide?.({
         task: result.view,
@@ -246,11 +258,13 @@ export class HostRuntime {
     this.pendingRuns.clear();
     this.pendingBatches.clear();
     this.observationFailures.clear();
+    this.taskExperience.close();
     for (const handle of this.verificationRechecks.values()) handle.cancel();
     this.verificationRechecks.clear();
     await this.services.execution.close();
     await this.services.interaction?.close();
     await this.services.agent.close?.();
+    await this.services.experience?.close?.();
     await this.services.task.close?.();
   }
 
@@ -262,7 +276,11 @@ export class HostRuntime {
       const maxTurns = this.options.maxTurns ?? 80;
       for (let turn = 0; turn < maxTurns && !controller.signal.aborted; turn += 1) {
         const task = await this.services.task.view(taskId);
-        if (!task || terminalTask(task.status)) return;
+        if (!task) return;
+        if (terminalTask(task.status)) {
+          this.taskExperience.terminal(task);
+          return;
+        }
         this.emit("agent.turn.started", taskId, {
           turn,
           revision: task.revision,
@@ -270,7 +288,12 @@ export class HostRuntime {
         });
         let response;
         try {
-          response = await this.services.agent.next({ task, signal: controller.signal });
+          const experienceHints = await this.taskExperience.hintsFor(task, controller.signal);
+          response = await this.services.agent.next({
+            task,
+            signal: controller.signal,
+            ...(experienceHints === undefined ? {} : { experienceHints }),
+          });
         } catch (error) {
           if (controller.signal.aborted) return;
           const message = safeError(error);
@@ -322,6 +345,9 @@ export class HostRuntime {
             const report = publicFinishResult(response.proposal.result);
             const terminal = ["succeeded", "completed", "failed", "cancelled", "canceled"].includes(finished.status.toLowerCase());
             await this.publish(report !== undefined && terminal ? { ...finished, lastResult: report } : finished);
+            // Learning is an optional local side effect. Do not hold the
+            // successful task/result card on a disk write or retrieval lock.
+            void this.taskExperience.finish(finished);
           }
           return;
         }
@@ -382,6 +408,13 @@ export class HostRuntime {
       ...(reason === undefined ? {} : { reason }),
     });
     if (result.status === "executed") {
+      this.taskExperience.appendStage(task, {
+        action: "observe",
+        effect: "read",
+        status: result.status,
+        dispatched: true,
+        verified: true,
+      });
       this.observationFailures.delete(taskId);
       return "continue";
     }
@@ -592,6 +625,7 @@ export class HostRuntime {
       });
     }
     const verification = await this.services.verifier.verify({ task, proposal: single, execution: result });
+    const stage = proposalStage(single);
     if (!proposalHasCommit(single)) {
       // Read/draft progress has no durable write operation. Never pass a
       // receipt-generated id to Task verification: those ids are local driver
@@ -607,6 +641,10 @@ export class HostRuntime {
         verification,
         ...(proposalOperationId(single) === undefined ? {} : { operationId: proposalOperationId(single) }),
       });
+      if (stage !== undefined) this.taskExperience.appendStage(task, actualStageEvidence(stage, result, verification.status));
+      if (postObservation !== undefined && result.status === "executed" && verification.status === "confirmed") {
+        this.taskExperience.appendStage(task, { action: "read", effect: "read", status: "executed", dispatched: true, verified: true });
+      }
       const updated = await this.services.task.view(taskId);
       if (updated) await this.publish(updated);
       const notDispatched = definitelyNotDispatched(result);
@@ -655,6 +693,10 @@ export class HostRuntime {
       verification: durableVerification,
       ...(operationId === undefined ? {} : { operationId }),
     });
+    if (stage !== undefined) this.taskExperience.appendStage(task, actualStageEvidence(stage, result, durableVerification.status));
+    if (postObservation !== undefined && result.status === "executed" && durableVerification.status === "confirmed") {
+      this.taskExperience.appendStage(task, { action: "read", effect: "read", status: "executed", dispatched: true, verified: true });
+    }
     const updated = await this.services.task.view(taskId);
     if (updated) await this.publish(updated);
     return {
@@ -704,7 +746,10 @@ export class HostRuntime {
   private async failTask(taskId: string, reason: string): Promise<void> {
     await this.services.task.fail?.(taskId, reason);
     const view = await this.services.task.view(taskId);
-    if (view) await this.publish(view);
+    if (view) {
+      await this.publish(view);
+      if (terminalTask(view.status)) this.taskExperience.terminal(view);
+    }
   }
 
   private async handleFinishRejection(taskId: string, reason: string | undefined, suppliedView?: TaskView): Promise<void> {
@@ -718,7 +763,10 @@ export class HostRuntime {
       await this.services.task.fail?.(taskId, `当前获准页面没有足够证据结案：${bounded}`);
     }
     const view = verificationWait ? suppliedView ?? await this.services.task.view(taskId) : await this.services.task.view(taskId);
-    if (view) await this.publish(view);
+    if (view) {
+      await this.publish(view);
+      if (terminalTask(view.status)) this.taskExperience.terminal(view);
+    }
   }
 
   private emit(type: string, taskId?: string, data?: unknown): void {
@@ -753,6 +801,16 @@ export class HostRuntime {
 function actionSteps(proposal: Extract<AgentProposal, { kind: "act" }>): readonly unknown[] {
   const action = proposal.action as { readonly steps?: readonly unknown[] };
   return Array.isArray(action.steps) ? action.steps : [];
+}
+
+function proposalStage(proposal: Extract<AgentProposal, { kind: "act" }>): { action: string; effect: string } | undefined {
+  const action = proposal.action as { readonly steps?: readonly unknown[] };
+  const first = Array.isArray(action.steps) ? action.steps[0] : undefined;
+  if (!first || typeof first !== "object" || Array.isArray(first)) return undefined;
+  const record = first as Record<string, unknown>;
+  const name = typeof record.action === "string" ? record.action.trim() : "";
+  const effect = typeof record.effect === "string" ? record.effect.trim() : "";
+  return name && effect ? { action: name, effect } : undefined;
 }
 
 function stepProposal(

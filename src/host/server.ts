@@ -8,6 +8,7 @@ import type { HostRuntime } from "./runtime.js";
 import type { HostConfig } from "./config.js";
 import { createSecureEntry, isLoopbackAddress, type SecureEntry } from "./secure-entry.js";
 import { contentTypeForAsset, isPhoneModuleAssetName, type HostStaticAssetName } from "./static-assets.js";
+import type { TrustedExperienceManagement } from "./experience-management.js";
 
 export interface HostServer {
   server: Server;
@@ -24,10 +25,10 @@ export interface HostStaticAsset {
   readonly body: string;
 }
 
-export async function startHostServer(runtime: HostRuntime, config: HostConfig, interaction?: InteractionPort, staticAsset?: (pathname: string) => HostStaticAsset | undefined): Promise<HostServer> {
+export async function startHostServer(runtime: HostRuntime, config: HostConfig, interaction?: InteractionPort, staticAsset?: (pathname: string) => HostStaticAsset | undefined, trustedExperience?: TrustedExperienceManagement): Promise<HostServer> {
   let secureEntry = config.secureEntry ?? createSecureEntry({ port: config.port, bindHost: config.host, publicOrigin: config.phoneOrigin });
   const phonePortWasEphemeral = secureEntry.port === 0;
-  const handler = createHandler(() => secureEntry, () => secureEntry.pairingOrigin(), runtime, config, interaction, staticAsset);
+  const handler = createHandler(() => secureEntry, () => secureEntry.pairingOrigin(), runtime, config, interaction, staticAsset, trustedExperience);
   const server = createListener(secureEntry, handler);
   const actualPhonePort = await listen(server, secureEntry.port, secureEntry.bindHost, "phone");
   if (secureEntry.port === 0) secureEntry = secureEntry.withPort(actualPhonePort);
@@ -44,7 +45,7 @@ export async function startHostServer(runtime: HostRuntime, config: HostConfig, 
         port: requestedManagementPort,
         publicOrigin: `http://127.0.0.1:${requestedManagementPort}`,
       });
-      managementServer = createListener(managementEntry, createHandler(() => managementEntry, () => secureEntry.pairingOrigin(), runtime, config, interaction, staticAsset));
+      managementServer = createListener(managementEntry, createHandler(() => managementEntry, () => secureEntry.pairingOrigin(), runtime, config, interaction, staticAsset, trustedExperience));
       const actualManagementPort = await listen(managementServer, managementEntry.port, "127.0.0.1", "local management");
       if (managementEntry.port === 0) managementEntry = managementEntry.withPort(actualManagementPort);
       managementOrigin = managementEntry.origin;
@@ -77,6 +78,7 @@ function createHandler(
   config: HostConfig,
   interaction?: InteractionPort,
   staticAsset?: (pathname: string) => HostStaticAsset | undefined,
+  trustedExperience?: TrustedExperienceManagement,
 ): (request: IncomingMessage, response: ServerResponse) => void {
   return (request, response) => {
     const entry = typeof entrySource === "function" ? entrySource() : entrySource;
@@ -96,7 +98,7 @@ function createHandler(
       return;
     }
     for (const [key, value] of Object.entries(entry.responseHeaders(origin))) response.setHeader(key, value);
-    void route(request, response, runtime, config, interaction, staticAsset, entry, phoneOrigin()).catch((error: unknown) => {
+    void route(request, response, runtime, config, interaction, staticAsset, entry, phoneOrigin(), trustedExperience).catch((error: unknown) => {
       writeJson(response, 500, { error: "HOST_INTERNAL_ERROR", message: safeError(error) });
     });
   };
@@ -138,7 +140,17 @@ function isManagementSurface(path: string | undefined): boolean {
   if (path === undefined) return false;
   try {
     const pathname = new URL(path, "http://lightspeaker.invalid").pathname.replace(/\/{2,}/gu, "/").replace(/\/$/u, "") || "/";
-    return pathname === "/manage" || pathname === "/manage.html" || pathname === "/manage.js" || pathname === "/phone/manage" || pathname === "/phone/manage.js";
+    return pathname === "/manage" || pathname === "/manage.html" || pathname === "/manage.js" || pathname === "/phone/manage" || pathname === "/phone/manage.js" || isExperienceManagementPath(pathname);
+  } catch {
+    return false;
+  }
+}
+
+function isExperienceManagementPath(path: string | undefined): boolean {
+  if (path === undefined) return false;
+  try {
+    const pathname = new URL(path, "http://lightspeaker.invalid").pathname.replace(/\/{2,}/gu, "/").replace(/\/$/u, "") || "/";
+    return pathname === "/api/management/experience";
   } catch {
     return false;
   }
@@ -153,6 +165,7 @@ async function route(
   staticAsset?: (pathname: string) => HostStaticAsset | undefined,
   entry?: SecureEntry,
   phoneOrigin?: string,
+  trustedExperience?: TrustedExperienceManagement,
 ): Promise<void> {
   const url = new URL(request.url ?? "/", `http://${request.headers.host ?? "127.0.0.1"}`);
   if (request.method === "OPTIONS") {
@@ -169,6 +182,14 @@ async function route(
     if (asset === undefined) { writeJson(response, 404, { error: "PHONE_ASSET_NOT_FOUND" }); return; }
     response.writeHead(200, { ...corsHeaders(), "content-type": asset.contentType, "cache-control": "no-store" });
     response.end(asset.body);
+    return;
+  }
+  if (isExperienceManagementPath(url.pathname)) {
+    const body = request.method === "GET" || request.method === "HEAD" ? undefined : await readJson(request);
+    const result = trustedExperience === undefined
+      ? { status: 503, headers: undefined, body: { error: { code: "EXPERIENCE_UNAVAILABLE", message: "本机经验服务尚未接入；当前不会读取或写入任何经验。" } } }
+      : await trustedExperience.handle({ method: request.method ?? "GET", path: `${url.pathname}${url.search}`, body, local: isLoopbackAddress(request.socket.remoteAddress) });
+    writeJson(response, result.status, result.body, result.headers);
     return;
   }
   const phoneModuleName = url.pathname.replace(/^\/phone\//u, "").replace(/^\//u, "");

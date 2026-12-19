@@ -8,6 +8,7 @@ import { HostRuntime } from "./runtime.js";
 import { startHostServer } from "./server.js";
 import { loadHostServices } from "./wiring.js";
 import { createPhoneBridge } from "./phone-bridge.js";
+import { createProductionExperience } from "./experience-production.js";
 
 interface IpcShutdownProcess {
   readonly send?: unknown;
@@ -57,10 +58,18 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     return;
   }
 
-  const services = await loadHostServices(config);
+  // Compose one durable experience instance before the backend and phone
+  // bridge. The same port goes into Runtime and the same management adapter
+  // goes into the loopback page; no second in-memory learning path exists.
+  const experience = await createProductionExperience(config);
+  const services = await loadHostServices(config, { experience: experience.port });
   const runtime = new HostRuntime(services, { maxTurns: config.maxTurns });
   const bridge = createPhoneBridge({ runtime, services, config });
-  const host = await startHostServer(runtime, config, bridge.interaction, (pathname) => bridge.staticAsset(pathname));
+  experience.setPairingResolver((pairingId) => {
+    const sessions = bridge.interaction.pairing?.sessionsList?.() ?? [];
+    return sessions.some((session) => isPairingSession(session) && session.deviceId === pairingId);
+  });
+  const host = await startHostServer(runtime, config, bridge.interaction, (pathname) => bridge.staticAsset(pathname), experience.management);
   const phoneUrl = `${config.secureEntry!.origin}${host.pairingUrlPath}`;
   // In LAN mode the phone listener is intentionally isolated from the local
   // management surface.  Keep the two addresses explicit so an operator does
@@ -94,6 +103,10 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
   installIpcShutdownHandlers(shutdown, process as unknown as IpcShutdownProcess, () => process.exit(0));
   process.once("SIGINT", stop);
   process.once("SIGTERM", stop);
+}
+
+function isPairingSession(value: unknown): value is { readonly deviceId: string } {
+  return value !== null && typeof value === "object" && !Array.isArray(value) && typeof (value as { deviceId?: unknown }).deviceId === "string";
 }
 export async function preflight(config: ReturnType<typeof loadHostConfig>): Promise<Record<string, unknown>> {
   const edgeCandidates = [

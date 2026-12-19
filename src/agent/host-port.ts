@@ -1,6 +1,6 @@
 import { appendFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
-import { buildProviderRequest, projectObservationForModel } from "./context.js";
+import { buildProviderRequest, projectExperienceHints, projectObservationForModel } from "./context.js";
 import { checkStatusClaims } from "./evidence.js";
 import { validateActProposal } from "./tool-schema.js";
 import { stableDigest } from "../shared/ids.js";
@@ -162,6 +162,7 @@ export class HostAgentPort {
     };
     const requestId = `model-${randomUUID()}`;
     const request = buildProviderRequest(taskInput, taskInput.history ?? [], requestId);
+    const projectedExperienceHints = projectExperienceHints(input.experienceHints);
     await this.trace({
       type: "model.request",
       taskId: task.taskId,
@@ -172,6 +173,8 @@ export class HostAgentPort {
       currentInputBytes: JSON.stringify(request.input.at(-1) ?? null).length,
       requestBytes: JSON.stringify(request).length,
       tools: request.tools.map((tool) => tool.name),
+      experienceHintCount: projectedExperienceHints?.length ?? 0,
+      experienceHintShape: projectedExperienceHints === undefined ? "none" : "intent-method-public-origin",
       observation: { id: observation.id, summary: observation.summary, complete: observation.complete, fieldKeys: Object.keys(observation.fields ?? {}), textLength: observationTextLength(observation), imageAttached: modelObservation.image !== undefined, repeated: repeatedObservation },
     });
     const response = await this.provider.decide(request, { signal: input.signal });
