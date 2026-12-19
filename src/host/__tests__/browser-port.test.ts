@@ -335,6 +335,21 @@ test("Host reuses a queried target beyond the first page, then keeps it through 
   assert.deepEqual(calls, ["mdn-link", "mdn-link"]);
 });
 
+test("the latest task observation replaces the initial page binding for Review", async () => {
+  const current = observation();
+  const oldPage = { ...current, observationId: "page:0:initial", elements: current.elements };
+  const target = { index: 277, tag: "a", role: "link", name: "Web Storage API", id: "storage-link", type: "a", disabled: false, editable: false, rect: { x: 10, y: 200, width: 100, height: 20 }, visible: true, inViewport: true, obstructed: false, fingerprint: "same-anchor" };
+  const latest = { ...current, observationId: "page:1:query", query: "storage-link", elements: [target] };
+  const calls: string[] = [];
+  const execution = { observe: async (input: any) => { calls.push(input.proposal.request.query ?? "page"); return { status: "executed" as const, observation: latest }; } } as unknown as ExecutionPort;
+  const facade = new HostBrowserFacade(execution);
+  facade.rememberObservation(task, oldPage);
+  facade.rememberObservationForTaskId(task.taskId, latest);
+  const evidence = await facade.evidenceFor({ action: "click", effect: "read", target: { reference: "css:#storage-link" }, arguments: {} }, task);
+  assert.equal(evidence.facts.observed, "read");
+  assert.deepEqual(calls, ["storage-link"]);
+});
+
 test("Host rejects ambiguous role/name and expired temporary references without exposing a user-facing stop", async () => {
   const current = observation();
   const duplicate = { ...current, observationId: "page:0:query-ambiguous", elements: [

@@ -12,8 +12,7 @@ import type { AgentProposal, ExecutionPort, ExecutionResult, TaskView } from "./
 
 /** Host-side browser view projection. Dispatch remains owned by execution/port.ts. */
 export class HostBrowserFacade {
-  private readonly agentObservations = new Map<string, BrowserObservation>();
-  private readonly agentObservationsByTask = new Map<string, BrowserObservation>();
+  private readonly agentObservations = new Map<string, AgentObservationBinding>();
 
   public constructor(private readonly execution: ExecutionPort) {}
 
@@ -53,14 +52,14 @@ export class HostBrowserFacade {
    * only receives projectObservation; Review may use this binding to issue one
    * targeted live re-observation for a queried control. */
   public rememberObservation(task: Pick<TaskView, "taskId" | "revision" | "controlGeneration">, observation: BrowserObservation): void {
-    this.agentObservations.set(observationKey(task), observation);
-    this.agentObservationsByTask.set(task.taskId, observation);
+    this.rememberObservationInternal(task.taskId, observation, task.revision, task.controlGeneration);
   }
 
   /** Runtime's compact continuation cache has only taskId; retain its raw
    * observation too, while target generation/fingerprint checks remain strict. */
   public rememberObservationForTaskId(taskId: string, observation: BrowserObservation): void {
-    this.agentObservationsByTask.set(taskId, observation);
+    const previous = this.agentObservations.get(taskId);
+    this.rememberObservationInternal(taskId, observation, previous?.revision, previous?.controlGeneration);
   }
 
   public projectObservation(observation: BrowserObservation): AgentObservation {
@@ -73,6 +72,7 @@ export class HostBrowserFacade {
     const modelElements = dedupeElements([...queryMatches, ...ordinaryElements]).slice(0, 160);
     const queryMeta = observation.queryMeta;
     const nextOffset = queryNextOffset(queryMeta);
+    const screenshotUnavailable = screenshotStatusOf(observation);
     const omittedControlCount = queryMeta?.omittedCandidateCount ?? Math.max(0, observation.elements.length - modelElements.length);
     const textTruncated = observation.textComplete === false || observation.textLength !== undefined && observation.textLength > pageText.length;
     const matchedControlCount = queryMeta?.matchingCandidateCount ?? queryMatches.length;
@@ -93,6 +93,7 @@ export class HostBrowserFacade {
       matchedControlCount,
       omittedControlCount,
       hasText: pageText.trim().length > 0,
+      ...(screenshotUnavailable === undefined ? {} : { screenshotUnavailable }),
       ...(queryMeta === undefined ? {} : {
         resultOffset: queryMeta.resultOffset,
         resultLimit: queryMeta.resultLimit,
@@ -255,7 +256,12 @@ export class HostBrowserFacade {
   }
 
   private async observeForEvidence(step: any, task: TaskView, signal: AbortSignal): Promise<{ readonly result: ExecutionResult; readonly recoverable: boolean }> {
-    const remembered = this.agentObservations.get(observationKey(task)) ?? this.agentObservationsByTask.get(task.taskId);
+    const binding = this.agentObservations.get(task.taskId);
+    const remembered = binding !== undefined
+      && (binding.revision === undefined || binding.revision === task.revision)
+      && (binding.controlGeneration === undefined || binding.controlGeneration === task.controlGeneration)
+      ? binding.observation
+      : undefined;
     const hint = targetHintForStep(step, remembered);
     if (hint?.invalid === true) {
       return { result: { status: "executed", observation: remembered }, recoverable: true };
@@ -272,14 +278,46 @@ export class HostBrowserFacade {
     }
     return { result: await this.observeExecution(task, signal), recoverable: false };
   }
+
+  private rememberObservationInternal(taskId: string, observation: BrowserObservation, revision?: number, controlGeneration?: number): void {
+    const previous = this.agentObservations.get(taskId);
+    if (previous !== undefined && !isNewerObservation(previous.observation, observation)) return;
+    this.agentObservations.set(taskId, { observation, ...(revision === undefined ? {} : { revision }), ...(controlGeneration === undefined ? {} : { controlGeneration }) });
+  }
 }
 
 function isObservation(value: unknown): value is BrowserObservation {
   return Boolean(value && typeof value === "object" && Array.isArray((value as BrowserObservation).elements) && typeof (value as BrowserObservation).url === "string");
 }
 
-function observationKey(task: Pick<TaskView, "taskId" | "revision" | "controlGeneration">): string {
-  return `${task.taskId}\u0000${task.revision}\u0000${task.controlGeneration}`;
+function screenshotStatusOf(observation: BrowserObservation): { readonly status: "unavailable"; readonly reason: string; readonly recoverable: true } | undefined {
+  const value = (observation as BrowserObservation & { readonly screenshotUnavailable?: unknown }).screenshotUnavailable;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const candidate = value as { readonly status?: unknown; readonly reason?: unknown; readonly recoverable?: unknown };
+  return candidate.status === "unavailable" && typeof candidate.reason === "string" && candidate.recoverable === true
+    ? { status: "unavailable", reason: candidate.reason, recoverable: true }
+    : undefined;
+}
+
+interface AgentObservationBinding {
+  readonly observation: BrowserObservation;
+  readonly revision?: number;
+  readonly controlGeneration?: number;
+}
+
+function isNewerObservation(previous: BrowserObservation, next: BrowserObservation): boolean {
+  if (previous.observationId === next.observationId) return false;
+  if (previous.pageId !== next.pageId) return true;
+  const previousParts = previous.observationId.split(":");
+  const nextParts = next.observationId.split(":");
+  const previousGeneration = Number(previousParts.at(-2));
+  const nextGeneration = Number(nextParts.at(-2));
+  const previousSequence = Number(previousParts.at(-1));
+  const nextSequence = Number(nextParts.at(-1));
+  if ([previousGeneration, nextGeneration, previousSequence, nextSequence].every(Number.isSafeInteger)) {
+    return nextGeneration > previousGeneration || nextGeneration === previousGeneration && nextSequence > previousSequence;
+  }
+  return true;
 }
 
 interface TargetHint {
