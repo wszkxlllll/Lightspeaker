@@ -5,7 +5,7 @@ import { checkStatusClaims } from "./evidence.js";
 import { validateActProposal } from "./tool-schema.js";
 import { stableDigest } from "../shared/ids.js";
 import { isJsonObject } from "../provider/contracts.js";
-import type { AgentObservation, AgentTaskInput, AgentTaskMemory } from "./contracts.js";
+import type { AgentObservation, AgentProgressItem, AgentTaskInput, AgentTaskMemory, AgentTaskProgress } from "./contracts.js";
 import type {
   GuiBackendCapabilities,
   GuiProposal,
@@ -48,6 +48,10 @@ interface PendingTurn {
   noProgressCount: number;
   blocked: boolean;
   resumeApproved?: boolean;
+  /** Several real Host steps can be reported for one model tool call. */
+  readonly recordedStepKeys: Set<string>;
+  readonly feedbackOutputs: JsonValue[];
+  historyRecorded: boolean;
 }
 
 interface ProgressState {
@@ -76,6 +80,7 @@ interface TaskMemoryState {
   previousRequests: string[];
   latestAnswer?: NonNullable<AgentTaskMemory["latestAnswer"]>;
   latestProgress?: string;
+  progress?: AgentTaskProgress;
   revision: number;
 }
 
@@ -197,7 +202,18 @@ export class HostAgentPort {
     // later batch step, so a repeated blocked click with a rewritten
     // description cannot consume the whole turn budget.
     const proposalSignature = stableJson(decisionSignature(response.decision));
-    this.pending.set(task.taskId, { response, observation, revision: task.revision, generation: task.controlGeneration, proposalSignature, noProgressCount: 0, blocked: false });
+    this.pending.set(task.taskId, {
+      response,
+      observation,
+      revision: task.revision,
+      generation: task.controlGeneration,
+      proposalSignature,
+      noProgressCount: 0,
+      blocked: false,
+      recordedStepKeys: new Set<string>(),
+      feedbackOutputs: [],
+      historyRecorded: false,
+    });
     await this.trace({ type: "model.response", taskId: task.taskId, revision: task.revision, requestId, responseId: response.responseId, usage: response.usage ?? null, decision: decisionSummary(response.decision) });
     return { requestId, proposal: toHostProposal(task.taskId, task.revision, task.controlGeneration, response.decision, observation, task) };
   }
@@ -207,7 +223,8 @@ export class HostAgentPort {
     if (turn === undefined) return;
     const result = toJson(output);
     const resultRecordForObservation = result && typeof result === "object" && !Array.isArray(result) ? result as JsonObject : undefined;
-    const signature = stableJson({ proposal: turn.proposalSignature, result: normalizeProgress(result) });
+    const stepIndex = stepIndexForFeedback(taskId, turn, result);
+    const signature = stableJson({ proposal: turn.proposalSignature, stepIndex, result: normalizeProgress(result) });
     const previous = this.progress.get(taskId);
     const resultRecord = result && typeof result === "object" && !Array.isArray(result) ? result as JsonObject : undefined;
     const reviewNeedsEvidence = resultRecord?.kind === "review" && resultRecord.status === "needs_evidence";
@@ -242,12 +259,23 @@ export class HostAgentPort {
           ? { signature, count: previous!.count + 1, blocked: true }
           : { signature, count: 0, blocked: false };
     this.progress.set(taskId, progress);
+    this.rememberProgressFromFeedback(taskId, turn, result, stepIndex);
     void this.trace({ type: "execution.feedback", taskId, noProgress: progress.blocked, result: normalizeProgress(result) });
     const call = turn.response.toolCall;
     if (call === undefined) return;
+    turn.feedbackOutputs.push(compactHistoryOutput(result));
     const history = this.histories.get(taskId) ?? [];
-    history.push({ role: "assistant", ...(turn.response.continuation?.length ? { continuation: turn.response.continuation } : { calls: [call] }) });
-    history.push({ role: "tool", content: [{ type: "tool_result", result: { callId: call.id, output: compactHistoryOutput(result) } }] });
+    const outputValue: JsonValue = turn.feedbackOutputs.length === 1
+      ? turn.feedbackOutputs[0]!
+      : { kind: "batch", steps: [...turn.feedbackOutputs] };
+    if (!turn.historyRecorded) {
+      history.push({ role: "assistant", ...(turn.response.continuation?.length ? { continuation: turn.response.continuation } : { calls: [call] }) });
+      history.push({ role: "tool", content: [{ type: "tool_result", result: { callId: call.id, output: outputValue } }] });
+      turn.historyRecorded = true;
+    } else {
+      const last = history.at(-1);
+      if (last?.role === "tool") history[history.length - 1] = { role: "tool", content: [{ type: "tool_result", result: { callId: call.id, output: outputValue } }] };
+    }
     this.histories.set(taskId, history.slice(-MAX_HISTORY_ITEMS));
   }
 
@@ -296,6 +324,7 @@ export class HostAgentPort {
         ...(task.continuation?.originalRequest === undefined ? {} : { originalRequest: task.continuation.originalRequest }),
         ...(task.continuation?.latestAnswer === undefined ? {} : { latestAnswer: task.continuation.latestAnswer }),
         ...(task.continuation?.latestProgress === undefined ? {} : { latestProgress: task.continuation.latestProgress }),
+        ...(task.continuation?.progress === undefined ? {} : { progress: task.continuation.progress }),
         previousRequests: [...(task.continuation?.previousRequests ?? [])].slice(-4),
         revision: task.revision,
       };
@@ -312,13 +341,39 @@ export class HostAgentPort {
       }
     }
     state.revision = Math.max(state.revision, task.revision);
-    const hasContinuation = state.previousRequests.length > 0 || state.latestAnswer !== undefined;
+    const factProgress = deriveTaskProgress(task.facts, task.revision);
+    if (factProgress !== undefined) state.progress = mergeTaskProgress(state.progress, factProgress);
+    if (state.progress !== undefined && state.progress.revision < task.revision) state.progress = { ...state.progress, revision: task.revision };
+    // An unverified hint is useful for the one model turn immediately after a
+    // real receipt, but it is not a durable operation status.  Consume it once
+    // so an asynchronous verifier update or a later revision cannot resurrect
+    // a stale "verify" instruction without a fresh Host callback.
+    const progressForModel = state.progress === undefined ? undefined : { ...state.progress, ...(state.progress.executed === undefined ? {} : { executed: [...state.progress.executed] }), ...(state.progress.unverified === undefined ? {} : { unverified: [...state.progress.unverified] }), ...(state.progress.notDone === undefined ? {} : { notDone: [...state.progress.notDone] }) };
+    if (state.progress?.unverified?.length) {
+      const { unverified: _discarded, ...retained } = state.progress;
+      const next = retained.notDone?.length || retained.executed?.length ? "continue" : undefined;
+      state.progress = next === undefined && retained.executed === undefined && retained.notDone === undefined
+        ? undefined
+        : { ...retained, ...(next === undefined ? {} : { next }) };
+    }
+    const hasContinuation = state.previousRequests.length > 0 || state.latestAnswer !== undefined || state.latestProgress !== undefined || state.progress !== undefined || progressForModel !== undefined;
     if (!hasContinuation && state.originalRequest === currentRequest) return undefined;
     return {
       ...(state.originalRequest === undefined ? {} : { originalRequest: state.originalRequest }),
       ...(state.previousRequests.length ? { previousRequests: [...state.previousRequests] } : {}),
       ...(state.latestAnswer === undefined ? {} : { latestAnswer: { ...state.latestAnswer } }),
+      ...(state.latestProgress === undefined ? {} : { latestProgress: state.latestProgress }),
+      ...(progressForModel === undefined ? {} : { progress: { ...progressForModel } }),
     };
+  }
+
+  private rememberProgressFromFeedback(taskId: string, turn: PendingTurn, result: JsonValue, stepIndex: number): void {
+    const progress = progressFromFeedback(taskId, turn, result, stepIndex);
+    if (progress === undefined) return;
+    const state = this.memories.get(taskId) ?? { previousRequests: [], revision: turn.revision };
+    state.progress = mergeTaskProgress(state.progress, progress);
+    state.revision = Math.max(state.revision, turn.revision);
+    this.memories.set(taskId, state);
   }
 
   private rememberAnswer(task: HostTaskView, proposal: Extract<HostProposal, { kind: "finish" }>, observation: AgentObservation): void {
@@ -350,6 +405,219 @@ type HostProposal =
   | { readonly kind: "act"; readonly taskId: string; readonly revision: number; readonly generation: number; readonly action: unknown }
   | { readonly kind: "clarify"; readonly taskId: string; readonly revision: number; readonly generation: number; readonly question: string }
   | { readonly kind: "finish"; readonly taskId: string; readonly revision: number; readonly generation: number; readonly result: unknown };
+
+/**
+ * Derive a small progress view from the facts already exposed by Task.  This
+ * is intentionally a projection, not a second state machine: missing facts
+ * produce no claim, and the projection never carries a target, argument,
+ * approval, or write permission.
+ */
+function deriveTaskProgress(
+  facts: readonly { readonly key: string; readonly value: unknown; readonly source?: string }[] | undefined,
+  currentRevision: number,
+): AgentTaskProgress | undefined {
+  let progress: AgentTaskProgress | undefined;
+  for (const fact of facts ?? []) {
+    const value = asRecord(fact.value);
+    let update: AgentTaskProgress | undefined;
+    // Only an explicitly revision-bound execution fact is safe to reuse after
+    // a Host restart.  `verification.pending` is deliberately not enough:
+    // asynchronous verification updates the operation ledger, not that old
+    // fact, so treating it as current would resurrect a completed retry hint.
+    if (fact.key === "execution" && value !== undefined) update = progressFromFactRecord(value, currentRevision);
+    if (update !== undefined) progress = mergeTaskProgress(progress, update);
+  }
+  return progress;
+}
+
+function progressFromFactRecord(record: Record<string, unknown>, currentRevision: number): AgentTaskProgress | undefined {
+  const proposal = asRecord(record.proposal);
+  const action = asRecord(proposal?.action);
+  const firstStep = Array.isArray(action?.steps) ? asRecord(action.steps[0]) : undefined;
+  const rawRevision = proposal?.revision ?? record.revision;
+  if (!(typeof rawRevision === "number" && Number.isSafeInteger(rawRevision) && rawRevision >= 0)) return undefined;
+  const revision = safeRevision(rawRevision, currentRevision);
+  const label = progressLabel(firstStep?.action, firstStep?.effect) ?? "GUI step";
+  const effect = progressEffect(firstStep?.effect);
+  const execution = asRecord(record.result);
+  const executionStatus = lowerText(record.executionStatus ?? execution?.status ?? record.status);
+  const verificationStatus = lowerText(record.verificationStatus ?? asRecord(record.verification)?.status);
+  // A historical fact can document a confirmed execution, but it cannot
+  // recreate an unresolved retry/verification state after a revision.
+  if (revision < currentRevision && (isUnverifiedStatus(executionStatus) || isUnverifiedStatus(verificationStatus) || isFailedStatus(executionStatus) || isFailedStatus(verificationStatus))) return undefined;
+  const operationId = operationIdFromRecord(record);
+  const key = operationId === undefined ? undefined : `operation:${operationId}`;
+  // Task's persisted execution fact is not a live operation ledger.  Do not
+  // resurrect an unverified/failed retry hint from it; the current Host
+  // callback below is the only short-lived source for those statuses.
+  if (isUnverifiedStatus(executionStatus) || isFailedStatus(executionStatus) || isUnverifiedStatus(verificationStatus) || isFailedStatus(verificationStatus)) return undefined;
+  if (isExecutedStatus(executionStatus) && (verificationStatus === "" || isConfirmedStatus(verificationStatus) || effect === "read" || effect === "draft")) {
+    return { revision: currentRevision, executed: [{ revision, label, ...(effect === undefined ? {} : { effect }), ...(key === undefined ? {} : { key }) }], next: "continue" };
+  }
+  if (executionStatus !== "") {
+    return { revision: currentRevision, notDone: [{ revision, label, ...(effect === undefined ? {} : { effect }), ...(key === undefined ? {} : { key }) }], next: "clarify" };
+  }
+  return undefined;
+}
+
+/** Pick the operation identity from a real Host/Execution receipt. */
+function operationIdFromRecord(record: Record<string, unknown> | undefined): string | undefined {
+  if (record === undefined) return undefined;
+  const candidates: unknown[] = [record.operationId, asRecord(record.execution)?.operationId, asRecord(record.verification)?.operationId];
+  const execution = asRecord(record.execution) ?? record;
+  const receipt = asRecord(execution.receipt);
+  const receipts = receipt?.receipts;
+  if (Array.isArray(receipts)) {
+    for (let index = receipts.length - 1; index >= 0; index -= 1) candidates.push(asRecord(receipts[index])?.operationId);
+  }
+  for (const candidate of candidates) if (typeof candidate === "string" && candidate.trim()) return candidate.trim();
+  return undefined;
+}
+
+function stepIndexForFeedback(taskId: string, turn: PendingTurn, result: JsonValue): number {
+  const record = asRecord(result);
+  const explicit = record?.stepIndex;
+  const steps = turn.response.decision.kind === "act" ? turn.response.decision.steps : [];
+  if (typeof explicit === "number" && Number.isSafeInteger(explicit) && explicit >= 0 && explicit < steps.length) return explicit;
+  const operationId = operationIdFromRecord(record);
+  if (operationId !== undefined && steps.length > 0) {
+    for (const [index, step] of steps.entries()) {
+      const expected = expectedOperationIds(taskId, turn, index, step);
+      if (operationId === expected.rebound || operationId === expected.original) return index;
+    }
+  }
+  const next = turn.recordedStepKeys.size;
+  return steps.length === 0 ? 0 : Math.min(next, steps.length - 1);
+}
+
+function expectedOperationIds(
+  taskId: string,
+  turn: PendingTurn,
+  index: number,
+  step: { readonly id: string; readonly action: string; readonly effect: string; readonly target: unknown; readonly arguments: JsonObject },
+): { readonly original: string; readonly rebound: string } {
+  const original = `${taskId}:${step.id}:${stableDigest({ action: step.action, effect: step.effect, target: step.target, arguments: step.arguments }).slice(0, 24)}`;
+  const rebound = `${taskId}:${turn.revision}:${turn.generation}:${stableDigest({ sourceId: original, action: step.action, effect: step.effect, target: step.target, arguments: step.arguments }).slice(0, 24)}`;
+  return { original, rebound };
+}
+
+function progressFromFeedback(taskId: string, turn: PendingTurn, result: JsonValue, stepIndex: number): AgentTaskProgress | undefined {
+  const decision = turn.response.decision;
+  const revision = turn.revision;
+  const record = asRecord(result);
+  if (decision.kind !== "observe" && decision.kind !== "act") return undefined;
+  const execution = asRecord(record?.execution);
+  const verification = asRecord(record?.verification);
+  const executionStatus = lowerText(execution?.status ?? record?.status);
+  const verificationStatus = lowerText(verification?.status);
+  const steps = decision.kind === "act" ? decision.steps : [];
+  const currentStep = steps[stepIndex] ?? steps[0];
+  const operationId = operationIdFromRecord(record);
+  const expected = decision.kind === "act" && currentStep === steps[stepIndex]
+    ? expectedOperationIds(taskId, turn, stepIndex, currentStep)
+    : undefined;
+  const canonicalOperationId = operationId === expected?.rebound || operationId === expected?.original
+    ? operationId
+    : operationId ?? expected?.rebound;
+  const feedbackKey = canonicalOperationId === undefined
+    ? `${turn.response.toolCall?.id ?? turn.response.responseId ?? "turn"}:${stepIndex}`
+    : `operation:${canonicalOperationId}`;
+  turn.recordedStepKeys.add(feedbackKey);
+  const currentItem = {
+    revision,
+    label: decision.kind === "observe" ? "page observation" : progressLabel(currentStep?.action, currentStep?.effect) ?? "GUI step",
+    ...(decision.kind === "act" && currentStep?.effect !== undefined ? { effect: currentStep.effect } : {}),
+    key: feedbackKey,
+  } satisfies AgentProgressItem;
+  const remaining = steps.slice(stepIndex + 1).map((step, offset) => ({
+    revision,
+    label: progressLabel(step.action, step.effect) ?? "GUI step",
+    effect: step.effect,
+    key: `operation:${expectedOperationIds(taskId, turn, stepIndex + offset + 1, step).rebound}`,
+  } satisfies AgentProgressItem));
+  const failed = isFailedStatus(executionStatus) || isFailedStatus(verificationStatus) || record?.kind === "review" || record?.kind === "blocked";
+  const uncertain = isUnverifiedStatus(executionStatus) || isUnverifiedStatus(verificationStatus);
+  const executed = !failed && !uncertain && isExecutedStatus(executionStatus)
+    && (decision.kind === "observe" || verificationStatus === "" || isConfirmedStatus(verificationStatus) || currentStep?.effect === "read" || currentStep?.effect === "draft");
+  const unverified = uncertain || (!failed && !executed && (currentStep?.effect === "commit" || currentStep?.effect === "unknown") && isExecutedStatus(executionStatus));
+  const next = unverified ? "verify" : failed ? "clarify" : "continue";
+  return {
+    revision,
+    ...(executed ? { executed: [currentItem] } : {}),
+    ...(unverified ? { unverified: [currentItem] } : {}),
+    ...(failed || !executed && !unverified ? { notDone: [currentItem] } : {}),
+    ...(remaining.length ? { notDone: [...(failed || !executed && !unverified ? [currentItem] : []), ...remaining] } : {}),
+    next,
+  };
+}
+
+function mergeTaskProgress(left: AgentTaskProgress | undefined, right: AgentTaskProgress): AgentTaskProgress {
+  if (left === undefined) return right;
+  const resolved = new Set((right.executed ?? []).map(progressIdentity));
+  const unverified = mergeProgressItems(left.unverified, right.unverified).filter((item) => !resolved.has(progressIdentity(item)));
+  const notDone = mergeProgressItems(left.notDone, right.notDone).filter((item) => !resolved.has(progressIdentity(item)));
+  return {
+    revision: Math.max(left.revision, right.revision),
+    ...(mergeProgressItems(left.executed, right.executed).length ? { executed: mergeProgressItems(left.executed, right.executed) } : {}),
+    ...(unverified.length ? { unverified } : {}),
+    ...(notDone.length ? { notDone } : {}),
+    ...(right.next === undefined ? (left.next === undefined ? {} : { next: left.next }) : { next: right.next }),
+  };
+}
+
+function mergeProgressItems(left: readonly AgentProgressItem[] | undefined, right: readonly AgentProgressItem[] | undefined): AgentProgressItem[] {
+  const result: AgentProgressItem[] = [];
+  for (const item of [...(left ?? []), ...(right ?? [])]) {
+    if (!Number.isSafeInteger(item.revision) || item.revision < 0 || typeof item.label !== "string" || !item.label.trim()) continue;
+    const identity = progressIdentity(item);
+    const previous = result.findIndex((candidate) => progressIdentity(candidate) === identity);
+    if (previous >= 0) result.splice(previous, 1);
+    result.push({ revision: item.revision, label: item.label.trim().slice(0, 120), ...(item.effect === undefined ? {} : { effect: item.effect }), ...(item.key === undefined ? {} : { key: item.key }) });
+  }
+  return result.slice(-8);
+}
+
+function progressIdentity(item: AgentProgressItem): string {
+  return item.key === undefined ? `${item.revision}\u0000${item.label}\u0000${item.effect ?? ""}` : `key\u0000${item.key}`;
+}
+
+function progressLabel(action: unknown, effect: unknown): string | undefined {
+  if (typeof action !== "string" || !action.trim()) return undefined;
+  const cleanAction = action.replace(/[\u0000-\u001f\u007f]/gu, " ").trim().slice(0, 80);
+  return cleanAction ? `${cleanAction} (${progressEffect(effect) ?? "unknown"})` : undefined;
+}
+
+function progressEffect(value: unknown): "read" | "draft" | "commit" | "unknown" | undefined {
+  return value === "read" || value === "draft" || value === "commit" || value === "unknown" ? value : undefined;
+}
+
+function safeRevision(value: unknown, fallback: number): number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : fallback;
+}
+
+function lowerText(value: unknown): string {
+  return typeof value === "string" ? value.trim().toLocaleLowerCase() : "";
+}
+
+function isExecutedStatus(value: string): boolean {
+  return ["executed", "performed", "accepted", "confirmed", "verified"].includes(value);
+}
+
+function isConfirmedStatus(value: string): boolean {
+  return ["confirmed", "verified", "success", "succeeded"].includes(value);
+}
+
+function isUnverifiedStatus(value: string): boolean {
+  return ["unknown", "uncertain", "unconfirmed", "pending", "possibly-dispatched", "possibly_dispatched", "verification_pending"].includes(value);
+}
+
+function isFailedStatus(value: string): boolean {
+  return ["failed", "blocked", "not_sent", "not-sent", "rejected", "mismatch", "cancelled", "canceled", "not_dispatched", "not-dispatched"].includes(value);
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+}
 
 function isHostAgentContext(value: unknown): value is HostAgentContext {
   if (!value || typeof value !== "object") return false;
@@ -730,6 +998,10 @@ function compactHistoryOutput(value: JsonValue): JsonValue {
   const result: JsonObject = {};
   for (const [key, entry] of Object.entries(record)) {
     if (/^(?:body|raw|image|screenshot|audio|cookie|authorization|token|password|secret|dataBase64|base64|html|dom|elements|forms)$/iu.test(key)) continue;
+    // Verification is exposed through the one-turn progress projection. Do
+    // not replay an old unconfirmed envelope from tool history after an
+    // asynchronous verifier may have settled the durable operation.
+    if (key === "verification") continue;
     if ((key === "observation" || key === "before" || key === "after") && entry && typeof entry === "object" && !Array.isArray(entry)) {
       result[key] = looksLikeObservation(entry as JsonObject) ? compactRawObservation(entry as JsonObject) : compactHistoryOutput(entry);
     } else {

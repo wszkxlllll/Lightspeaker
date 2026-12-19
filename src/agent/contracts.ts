@@ -1,4 +1,5 @@
 import type {
+  ActionEffect,
   FinishProposal,
   GuiBackendCapabilities,
   GuiProposal,
@@ -25,6 +26,29 @@ export interface AgentObservation {
 }
 
 /**
+ * A model-only view of work already attempted in this task.  It is derived
+ * from Task facts (or the current Host feedback before those facts are
+ * visible), never used as permission or business-result evidence.
+ */
+export interface AgentProgressItem {
+  readonly revision: number;
+  readonly label: string;
+  readonly effect?: ActionEffect;
+  /** Host-local identity used only to reconcile one real receipt. */
+  readonly key?: string;
+}
+
+export interface AgentTaskProgress {
+  /** Revision of the task view that produced the latest projection. */
+  readonly revision: number;
+  readonly executed?: readonly AgentProgressItem[];
+  readonly unverified?: readonly AgentProgressItem[];
+  readonly notDone?: readonly AgentProgressItem[];
+  /** A bounded scheduling hint; it never authorizes an action. */
+  readonly next?: "verify" | "continue" | "clarify";
+}
+
+/**
  * Small, model-safe state carried across ordinary follow-up turns.  This is
  * deliberately not a second task state machine: Task remains the durable
  * source of facts and approvals, while Agent only remembers enough of the
@@ -42,6 +66,7 @@ export interface AgentTaskMemory {
     readonly sourceKind?: "body" | "controls" | "authorized-screen";
   };
   readonly latestProgress?: string;
+  readonly progress?: AgentTaskProgress;
 }
 
 export interface AgentTaskInput {

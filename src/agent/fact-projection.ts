@@ -12,7 +12,7 @@ const CREDENTIAL_LABEL_PATTERN = "(?:password|passwd|passcode|token|secret|api[_
 const QUOTED_CREDENTIAL_VALUE_PATTERN = `(?:\"[^\"\\r\\n]*\"|'[^'\\r\\n]*'|“[^”\\r\\n]*”|‘[^’\\r\\n]*’|[^\\r\\n,，;；。.!！?？]+)`;
 
 const SAFE_FACT_KEYS = new Set([
-  "kind", "status", "source", "taskId", "revision", "controlGeneration", "generation", "observationId", "pageId", "url", "sourceUrl", "title", "complete", "relevant", "fieldCount", "elementCount", "formCount", "textLength", "outcome", "executionStatus", "verificationStatus", "businessVerified", "operationId", "actionKind", "dispatched", "uncertain", "reason", "message", "scope", "query", "observationMode", "domMutationVersion", "fingerprint", "targetIsTopmost", "pageComplete", "sourceExcerpts", "excerpts", "objectiveClaims", "relatedFields", "fields", "receipt",
+  "kind", "status", "source", "taskId", "revision", "controlGeneration", "generation", "observationId", "pageId", "url", "sourceUrl", "title", "complete", "relevant", "fieldCount", "elementCount", "formCount", "textLength", "outcome", "executionStatus", "businessVerified", "operationId", "actionKind", "dispatched", "uncertain", "reason", "message", "scope", "query", "observationMode", "domMutationVersion", "fingerprint", "targetIsTopmost", "pageComplete", "sourceExcerpts", "excerpts", "objectiveClaims", "relatedFields", "fields", "receipt",
 ]);
 
 /** Model-only fact projection. The durable Task fact remains untouched. */
@@ -31,6 +31,11 @@ export function projectFactsForModel(facts: readonly AgentFact[]): readonly Json
   const seen = new Set<string>();
   const projected: JsonObject[] = [];
   for (const fact of candidates) {
+    // A pending verifier fact is a durable event, not a live operation
+    // ledger.  The Host memory projection carries the one current callback;
+    // replaying this fact after asynchronous verification would tell the
+    // model to verify an operation that may already be settled.
+    if (fact.key === "verification.pending") continue;
     const key = safeString(fact.key, 120);
     if (!key || isSensitiveKey(key)) continue;
     const value = projectFactValue(fact.value);

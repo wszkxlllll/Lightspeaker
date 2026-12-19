@@ -103,6 +103,16 @@ test("model fact projection preserves only the newest trusted clarification answ
   assert.equal(serialized.includes("AUTH_SENTINEL"), false);
 });
 
+test("model facts do not replay a stale pending-verification event", () => {
+  const projected = projectFactsForModel([
+    { key: "verification.pending", source: "verifier", value: { operationId: "old-operation", status: "unconfirmed", next: "waiting_verification" } },
+    { key: "execution", source: "host", value: { executionStatus: "executed", verificationStatus: "unconfirmed", operationId: "old-operation" } },
+  ]);
+  assert.equal(projected.some((fact) => fact.key === "verification.pending"), false);
+  const execution = projected.find((fact) => fact.key === "execution");
+  assert.equal(JSON.stringify(execution).includes("verificationStatus"), false);
+});
+
 test("trusted clarification redacts common credential sentences but keeps ordinary user details", () => {
   const cases = [
     ["密码是 CHINESE_PASSWORD_SENTINEL", "密码是 [redacted]"],
@@ -171,4 +181,49 @@ test("task memory is compact, source-bound, and available for a revised follow-u
   const envelope = JSON.parse(content?.type === "text" ? content.text : "") as { memory?: { originalRequest?: string; latestAnswer?: { summary?: string } } };
   assert.equal(envelope.memory?.originalRequest, "找官网上的会议列表");
   assert.equal(envelope.memory?.latestAnswer?.summary, "最近三个会议是 A、B、C。");
+});
+
+test("task memory projects step outcomes without targets, receipts, or permission", () => {
+  const memory = projectTaskMemory({
+    originalRequest: "整理页面上的两项信息",
+    progress: {
+      revision: 4,
+      executed: [{ revision: 3, label: "click (read)", effect: "read" }],
+      unverified: [{ revision: 3, label: "click (commit)", effect: "commit" }],
+      notDone: [{ revision: 4, label: "type (draft)", effect: "draft" }],
+      next: "verify",
+    },
+  }, "继续");
+  assert.deepEqual(memory, {
+    originalRequest: "整理页面上的两项信息",
+    progress: {
+      revision: 4,
+      executed: [{ revision: 3, label: "click (read)", effect: "read" }],
+      unverified: [{ revision: 3, label: "click (commit)", effect: "commit" }],
+      notDone: [{ revision: 4, label: "type (draft)", effect: "draft" }],
+      next: "verify",
+    },
+  });
+  const serialized = JSON.stringify(memory);
+  assert.equal(serialized.includes("reference"), false);
+  assert.equal(serialized.includes("approval"), false);
+  assert.equal(serialized.includes("coordinates"), false);
+});
+
+test("current screenshot is attached as model content and coordinate actions stay capability-bound", () => {
+  const request = buildProviderRequest({
+    taskId: "task-visual",
+    revision: 1,
+    controlGeneration: 1,
+    userRequest: "看一下画面",
+    facts: [],
+    observations: [{ id: "obs-visual", summary: "visual page", complete: true, fields: {}, image: { mediaType: "image/png", dataBase64: "cGl4ZWw=" } }],
+    capabilities: {
+      observe: { scopes: ["page"], supportsText: true, supportsStructured: true, supportsScreenshot: true },
+      actions: [{ name: "click", description: "click by coordinate", inputSchema: { type: "object" }, effects: ["read"], target: "coordinates" }],
+    },
+  }, [], "request-visual");
+  const current = request.input.at(-1)?.content ?? [];
+  assert.equal(current.some((block) => block.type === "image" && block.dataBase64 === "cGl4ZWw="), true);
+  assert.equal(request.instructions.includes("Screenshots are available on request"), true);
 });

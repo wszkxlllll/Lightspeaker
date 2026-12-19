@@ -1,4 +1,4 @@
-import { type AgentObservation, type AgentTaskInput, type AgentTaskMemory } from "./contracts.js";
+import { type AgentObservation, type AgentProgressItem, type AgentTaskInput, type AgentTaskMemory, type AgentTaskProgress } from "./contracts.js";
 import { projectFactsForModel } from "./fact-projection.js";
 import { buildCapabilityInstructions, buildGuiToolDefinitions } from "./tool-schema.js";
 import {
@@ -25,6 +25,7 @@ const BASE_INSTRUCTIONS = [
   "Do not claim that a click, submission, send, or save succeeded merely because you proposed it or received a driver acknowledgement. Report only evidence supplied by the latest observation/result.",
   "For a read-only question, do not ask for structured fields merely because the page has no schema or because a value is visible only in body text or a screenshot. Clarify only a missing user choice that changes the authorized work, or when another observation can resolve a concrete source gap. If the available source cannot answer, return finish with status=partial and state exactly what is missing; never invent a value.",
   "If an object, field, consequence, or user choice is missing or ambiguous for an action or protected write, return a structured clarify decision. If the current read facts are sufficient, return finish whose summary distinguishes known, unknown, and conflicting items.",
+  "Task memory may include latestProgress and progress with executed, unverified, notDone, and next entries. latestProgress is a public recap only, never evidence or permission. progress is a compact projection of earlier task facts: executed means a GUI step returned an execution outcome, unverified means the business result still needs read-only verification, and notDone means the step was not completed. Treat entries from an older revision as history, use the current observation before acting, and never turn progress, effect, or the permission ceiling into submission intent. If next=verify, verify before any retry; if next=continue, continue only after the live target is current; if next=clarify, ask the user for the missing choice.",
 ].join("\n");
 
 /** Bounds the model projection without changing the underlying browser fact. */
@@ -89,17 +90,60 @@ export function projectTaskMemory(memory: AgentTaskMemory | undefined, currentRe
     ...(latestAnswer.sourceKind === undefined ? {} : { sourceKind: latestAnswer.sourceKind }),
   };
   const progress = compactMemoryText(memory.latestProgress, 500);
+  const stepProgress = projectTaskProgress(memory.progress);
   // On the first turn the current request is already present.  Do not charge
   // the model for a duplicate copy; retain the original only once a revision
   // makes the current utterance shorter or otherwise different.
   const includeOriginal = originalRequest !== undefined && originalRequest !== current;
-  if (!includeOriginal && previousRequests.length === 0 && answer === undefined && progress === undefined) return undefined;
+  if (!includeOriginal && previousRequests.length === 0 && answer === undefined && progress === undefined && stepProgress === undefined) return undefined;
   return {
     ...(includeOriginal ? { originalRequest } : {}),
     ...(previousRequests.length ? { previousRequests } : {}),
     ...(answer === undefined ? {} : { latestAnswer: answer }),
     ...(progress === undefined ? {} : { latestProgress: progress }),
+    ...(stepProgress === undefined ? {} : { progress: stepProgress }),
   };
+}
+
+/**
+ * Keep the execution projection small and model-safe.  Targets, arguments,
+ * receipts, screenshots, and approval bindings remain at their owning
+ * boundaries; only a generic step label and its durable revision cross here.
+ */
+export function projectTaskProgress(progress: AgentTaskProgress | undefined): JsonObject | undefined {
+  if (progress === undefined || !Number.isSafeInteger(progress.revision) || progress.revision < 0) return undefined;
+  const executed = projectProgressItems(progress.executed);
+  const unverified = projectProgressItems(progress.unverified);
+  const notDone = projectProgressItems(progress.notDone);
+  const next = progress.next === "verify" || progress.next === "continue" || progress.next === "clarify" ? progress.next : undefined;
+  if (executed === undefined && unverified === undefined && notDone === undefined && next === undefined) return undefined;
+  return {
+    revision: progress.revision,
+    ...(executed === undefined ? {} : { executed }),
+    ...(unverified === undefined ? {} : { unverified }),
+    ...(notDone === undefined ? {} : { notDone }),
+    ...(next === undefined ? {} : { next }),
+  };
+}
+
+function projectProgressItems(items: readonly AgentProgressItem[] | undefined): readonly JsonObject[] | undefined {
+  if (!items?.length) return undefined;
+  const projected: JsonObject[] = [];
+  const seen = new Set<string>();
+  for (const item of items.slice(-4)) {
+    if (!Number.isSafeInteger(item.revision) || item.revision < 0 || typeof item.label !== "string") continue;
+    const label = compactMemoryText(item.label, 120);
+    if (label === undefined) continue;
+    const effect = item.effect === "read" || item.effect === "draft" || item.effect === "commit" || item.effect === "unknown" ? item.effect : undefined;
+    // Host-local keys distinguish two same-looking steps in one batch.  They
+    // are intentionally not exposed to the model; they only prevent this
+    // projection from collapsing separate real receipts.
+    const identity = item.key === undefined ? `${item.revision}\u0000${label}\u0000${effect ?? ""}` : `key\u0000${item.key}`;
+    if (seen.has(identity)) continue;
+    seen.add(identity);
+    projected.push({ revision: item.revision, label, ...(effect === undefined ? {} : { effect }) });
+  }
+  return projected.length ? projected : undefined;
 }
 
 /**

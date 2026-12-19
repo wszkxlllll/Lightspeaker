@@ -1,4 +1,4 @@
-import { newId } from "../shared/ids.js";
+import { newId, stableDigest } from "../shared/ids.js";
 import type {
   AgentProposal,
   HostCommand,
@@ -13,6 +13,21 @@ import { scheduleVerificationRecheck, shouldScheduleVerification, type Verificat
 
 type Listener = (event: HostEvent) => void;
 
+interface PendingBatch {
+  readonly revision: number;
+  readonly controlGeneration: number;
+  readonly signature: string;
+  readonly nextIndex: number;
+}
+
+interface StepActResult {
+  readonly status: "continue" | "wait";
+  readonly protected: boolean;
+  readonly approvalPending?: boolean;
+  readonly stopBatch?: boolean;
+  readonly agentOutput?: unknown;
+}
+
 /**
  * Product-level orchestration.  It does not know a web site, a mail field or a
  * model vendor.  All durable task facts stay in TaskPort; the runtime only
@@ -23,6 +38,13 @@ export class HostRuntime {
   private readonly controllers = new Map<string, AbortController>();
   /** A revision may arrive while the old model turn is still unwinding. */
   private readonly pendingRuns = new Set<string>();
+  /**
+   * A model act may contain a safe prefix followed by a protected step. Keep
+   * only the next index while that step waits for the user; an approval replay
+   * must resume at the protected step, never replay the already performed
+   * prefix or run the old tail automatically.
+   */
+  private readonly pendingBatches = new Map<string, PendingBatch>();
   private readonly verificationRechecks = new Map<string, VerificationRecheckHandle>();
   private readonly listeners = new Set<Listener>();
   private sequence = 0;
@@ -101,6 +123,7 @@ export class HostRuntime {
     this.emit("task.clarification.answered", input.taskId, { accepted: result.accepted, reason: result.reason });
     await this.publish(result.view);
     if (result.accepted) {
+      this.pendingBatches.delete(input.taskId);
       this.services.execution.resume?.(result.view.controlGeneration);
       this.requestRun(input.taskId);
     }
@@ -169,6 +192,7 @@ export class HostRuntime {
       reason: result.reason,
     });
     await this.publish(result.view);
+    if (result.accepted && (isStop || command.type === "reject")) this.pendingBatches.delete(command.taskId);
     if (result.accepted && (command.type === "approve" || command.type === "reject")) {
       const decided = await this.services.review.decide?.({
         task: result.view,
@@ -185,6 +209,11 @@ export class HostRuntime {
         // second confirmation for the same user decision.
         this.services.agent.resumeApproved?.(command.taskId);
         this.requestRun(command.taskId);
+      } else if (command.type === "approve" && result.accepted) {
+        // Task may have accepted the command before Review accepted the
+        // current readback. Do not retain a batch cursor that could skip into
+        // a later step without a current permit.
+        this.pendingBatches.delete(command.taskId);
       }
     }
     if (result.accepted && command.type === "revise") {
@@ -204,6 +233,7 @@ export class HostRuntime {
     for (const controller of this.controllers.values()) controller.abort();
     this.controllers.clear();
     this.pendingRuns.clear();
+    this.pendingBatches.clear();
     for (const handle of this.verificationRechecks.values()) handle.cancel();
     this.verificationRechecks.clear();
     await this.services.execution.close();
@@ -342,15 +372,90 @@ export class HostRuntime {
     proposal: Extract<AgentProposal, { kind: "act" }>,
     signal: AbortSignal,
   ): Promise<"continue" | "wait"> {
-    // Review and Execution authorize one business operation at a time. A
-    // model may return an ordered batch, but Host advances only its first step
-    // and asks the model for the next step after the live receipt is recorded.
-    const single = singleStepProposal(proposal);
+    const steps = actionSteps(proposal);
+    if (steps.length === 0) return "wait";
+    const signature = batchSignature(proposal);
+    const pending = this.pendingBatches.get(taskId);
+    const startIndex = pending !== undefined
+      && pending.revision === task.revision
+      && pending.controlGeneration === task.controlGeneration
+      && pending.signature === signature
+      && pending.nextIndex >= 0
+      && pending.nextIndex < steps.length
+      ? pending.nextIndex
+      : 0;
+    if (startIndex === 0 && pending !== undefined) this.pendingBatches.delete(taskId);
+
+    // Review and Execution still authorize one business operation at a time,
+    // but a safe model batch is now consumed in this Host turn. Re-read the
+    // durable task before every step so a revise/pause or a stale target stops
+    // the prefix immediately. A commit step is a hard boundary: it waits for
+    // approval and any tail in the old model proposal is never auto-run.
+    for (let index = startIndex; index < steps.length; index += 1) {
+      if (signal.aborted) return "wait";
+      const current = await this.services.task.view(taskId);
+      if (
+        current === undefined
+        || stale(proposal, current)
+        || terminalTask(current.status)
+        || current.status === "paused"
+        || current.status === "waiting_approval"
+        || current.status === "waiting_verification"
+      ) {
+        this.pendingBatches.delete(taskId);
+        return "wait";
+      }
+      const single = bindOperationId(current, stepProposal(proposal, index));
+      const stepResult = await this.actStep(taskId, current, single, signal);
+      if (stepResult.agentOutput !== undefined) {
+        this.services.agent.record?.(taskId, {
+          ...(asRecord(stepResult.agentOutput) ?? {}),
+          stepIndex: index,
+          ...(stepIdOf(single) === undefined ? {} : { stepId: stepIdOf(single) }),
+          ...(proposalOperationId(single) === undefined ? {} : { operationId: proposalOperationId(single) }),
+        });
+      }
+      if (stepResult.stopBatch) {
+        this.pendingBatches.delete(taskId);
+        return stepResult.status;
+      }
+      if (stepResult.status === "wait") {
+        if (stepResult.approvalPending) {
+          this.pendingBatches.set(taskId, {
+            revision: current.revision,
+            controlGeneration: current.controlGeneration,
+            signature,
+            nextIndex: index,
+          });
+        } else {
+          this.pendingBatches.delete(taskId);
+        }
+        return "wait";
+      }
+      if (stepResult.protected) {
+        // A protected operation was approved and executed. Do not replay the
+        // old proposal's tail; ask the model for a fresh current proposal.
+        this.pendingBatches.delete(taskId);
+        return "continue";
+      }
+    }
+    this.pendingBatches.delete(taskId);
+    return "continue";
+  }
+
+  private async actStep(
+    taskId: string,
+    task: TaskView,
+    single: Extract<AgentProposal, { kind: "act" }>,
+    signal: AbortSignal,
+  ): Promise<StepActResult> {
+    const protectedStep = proposalHasCommit(single);
     const decision = await this.services.review.evaluate({ task, proposal: single, signal });
     this.emit("review.finished", taskId, {
       kind: decision.kind,
       revision: task.revision,
       controlGeneration: task.controlGeneration,
+      ...(proposalOperationId(single) === undefined ? {} : { operationId: proposalOperationId(single) }),
     });
     if (decision.kind === "stop") {
       const reason = (decision.reason?.trim() || "当前动作未通过安全检查").slice(0, 1_000);
@@ -373,11 +478,10 @@ export class HostRuntime {
         }
       }
       if (waiting) await this.publish(waiting);
-      return "wait";
+      return { status: "wait", protected: protectedStep };
     }
     if (decision.kind === "observe") {
-      this.services.agent.record?.(taskId, { kind: "review", status: "needs_evidence", reason: decision.reason });
-      return "continue";
+      return { status: "continue", protected: protectedStep, stopBatch: true, agentOutput: { kind: "review", status: "needs_evidence", reason: decision.reason } };
     }
     if (decision.kind === "approval") {
       await this.services.task.requestApproval?.(taskId, decision.approval);
@@ -385,11 +489,14 @@ export class HostRuntime {
       if (waiting) await this.publish(waiting);
       this.emit("approval.requested", taskId, {
         approvalId: decision.approval.approvalId,
+        ...(decision.approval.operationId === undefined && proposalOperationId(single) === undefined
+          ? {}
+          : { operationId: decision.approval.operationId ?? proposalOperationId(single) }),
         summary: decision.approval.summary,
         revision: task.revision,
         controlGeneration: task.controlGeneration,
       });
-      return "wait";
+      return { status: "wait", protected: true, approvalPending: true };
     }
 
     const result = await this.services.execution.execute({ task, proposal: single, permit: decision.permit, signal });
@@ -418,11 +525,19 @@ export class HostRuntime {
         revision: task.revision,
         controlGeneration: task.controlGeneration,
       });
-      this.services.agent.record?.(taskId, { kind: "act", execution: result, verification });
-      await this.services.task.recordExecution?.(taskId, { proposal: single, result, verification });
+      await this.services.task.recordExecution?.(taskId, {
+        proposal: single,
+        result,
+        verification,
+        ...(proposalOperationId(single) === undefined ? {} : { operationId: proposalOperationId(single) }),
+      });
       const updated = await this.services.task.view(taskId);
       if (updated) await this.publish(updated);
-      return result.status === "executed" && verification.status === "confirmed" ? "continue" : "wait";
+      return {
+        status: result.status === "executed" && verification.status === "confirmed" ? "continue" : "wait",
+        protected: false,
+        agentOutput: { kind: "act", execution: result, verification },
+      };
     }
     const operationId = operationIdForExecution(single, result);
     const durableProposal = operationId === undefined ? single : { ...single, operationId };
@@ -456,11 +571,19 @@ export class HostRuntime {
       });
     }
     if (operationId !== undefined && shouldScheduleVerification(durableVerification)) this.scheduleVerificationRecheck(task, operationId);
-    this.services.agent.record?.(taskId, { kind: "act", execution: result, verification: durableVerification });
-    await this.services.task.recordExecution?.(taskId, { proposal: durableProposal, result, verification: durableVerification });
+    await this.services.task.recordExecution?.(taskId, {
+      proposal: durableProposal,
+      result,
+      verification: durableVerification,
+      ...(operationId === undefined ? {} : { operationId }),
+    });
     const updated = await this.services.task.view(taskId);
     if (updated) await this.publish(updated);
-    return result.status === "executed" && durableVerification.status === "confirmed" ? "continue" : "wait";
+    return {
+      status: result.status === "executed" && durableVerification.status === "confirmed" ? "continue" : "wait",
+      protected: true,
+      agentOutput: { kind: "act", execution: result, verification: durableVerification },
+    };
   }
 
   private async publish(view: TaskView): Promise<void> {
@@ -549,10 +672,88 @@ export class HostRuntime {
     if (this.closed) throw new Error("HOST_CLOSED");
   }
 }
-function singleStepProposal(proposal: Extract<AgentProposal, { kind: "act" }>): Extract<AgentProposal, { kind: "act" }> {
-  const action = proposal.action as { steps?: readonly unknown[] };
-  if (!Array.isArray(action.steps) || action.steps.length <= 1) return proposal;
-  return { ...proposal, action: { ...action, steps: [action.steps[0]] } };
+function actionSteps(proposal: Extract<AgentProposal, { kind: "act" }>): readonly unknown[] {
+  const action = proposal.action as { readonly steps?: readonly unknown[] };
+  return Array.isArray(action.steps) ? action.steps : [];
+}
+
+function stepProposal(
+  proposal: Extract<AgentProposal, { kind: "act" }>,
+  index: number,
+): Extract<AgentProposal, { kind: "act" }> {
+  const action = proposal.action as { readonly steps?: readonly unknown[] };
+  const steps = actionSteps(proposal);
+  return { ...proposal, action: { ...action, steps: [steps[index]] } };
+}
+
+function batchSignature(proposal: Extract<AgentProposal, { kind: "act" }>): string {
+  return stableDigest({
+    taskId: proposal.taskId,
+    revision: proposal.revision,
+    generation: proposal.generation,
+    action: proposal.action,
+  });
+}
+
+function bindOperationId(
+  task: TaskView,
+  proposal: Extract<AgentProposal, { kind: "act" }>,
+): Extract<AgentProposal, { kind: "act" }> {
+  const action = proposal.action as { readonly steps?: readonly unknown[] };
+  if (!Array.isArray(action.steps) || action.steps.length === 0) return proposal;
+  const first = action.steps[0];
+  if (!first || typeof first !== "object" || Array.isArray(first)) return proposal;
+  const step = first as Record<string, unknown>;
+  const existing = typeof step.operationId === "string" && step.operationId.trim()
+    ? step.operationId.trim()
+    : undefined;
+  // Explicit non-model operation ids are already owned by an adapter/recovery
+  // path and must remain stable. HostAgent-generated ids have the exact
+  // `${taskId}:${stepId}[:24-hex-fingerprint]` shape; only those proposal ids
+  // are rebound to the current revision/generation.
+  if (existing !== undefined && !isHostProposalOperationId(existing, task.taskId, String(step.id ?? "step"))) return proposal;
+  const sourceId = existing ?? `${task.taskId}:${String(step.id ?? "step")}`;
+  const operationId = `${task.taskId}:${task.revision}:${task.controlGeneration}:${stableDigest({
+    sourceId,
+    action: step.action,
+    effect: step.effect,
+    target: step.target,
+    arguments: step.arguments,
+  }).slice(0, 24)}`;
+  return {
+    ...proposal,
+    action: { ...action, steps: [{ ...step, operationId }] },
+  };
+}
+
+function isHostProposalOperationId(value: string, taskId: string, stepId: string): boolean {
+  const prefix = `${taskId}:${stepId}`;
+  if (value === prefix) return true;
+  return new RegExp(`^${escapeRegExp(prefix)}:[0-9a-f]{24}$`, "u").test(value);
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+}
+
+function proposalOperationId(proposal: Extract<AgentProposal, { kind: "act" }>): string | undefined {
+  const action = proposal.action as { readonly steps?: readonly unknown[] };
+  const first = Array.isArray(action.steps) ? action.steps[0] : undefined;
+  if (!first || typeof first !== "object" || Array.isArray(first)) return undefined;
+  const operationId = (first as Record<string, unknown>).operationId;
+  return typeof operationId === "string" && operationId.trim() ? operationId.trim() : undefined;
+}
+
+function stepIdOf(proposal: Extract<AgentProposal, { kind: "act" }>): string | undefined {
+  const action = proposal.action as { readonly steps?: readonly unknown[] };
+  const first = Array.isArray(action.steps) ? action.steps[0] : undefined;
+  if (!first || typeof first !== "object" || Array.isArray(first)) return undefined;
+  const id = (first as Record<string, unknown>).id;
+  return typeof id === "string" && id.trim() ? id.trim() : undefined;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 }
 
 function stale(proposal: AgentProposal, task: TaskView): boolean {

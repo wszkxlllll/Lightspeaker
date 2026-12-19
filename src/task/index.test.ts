@@ -335,12 +335,46 @@ test("task public view preserves the structured approval card without Review pri
     };
     await port.requestApproval(created.taskId, { approvalId: card.approvalId, operationId: card.operationId, summary: card.speech.text, confirmation: card });
     const view = await port.view(created.taskId, "pair-a");
+    assert.equal(view?.pendingApproval?.operationId, card.operationId);
     assert.deepEqual(view?.pendingApproval?.title, card.title);
     assert.deepEqual(view?.pendingApproval?.fields, card.fields);
     assert.deepEqual(view?.pendingApproval?.differences, card.differences);
     assert.deepEqual(view?.pendingApproval?.consequences, card.consequences);
     assert.deepEqual(view?.pendingApproval?.speech, card.speech);
     assert.equal("privateBindingId" in (view?.pendingApproval?.confirmation ?? {}), false);
+  } finally {
+    port.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("a revised approval revokes the old card and consumes the new decision once", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "lightspeaker-task-revised-approval-"));
+  const port = createTaskPort({ config: { dataDir: directory, allowCommit: true } });
+  try {
+    const created = await port.create({ text: "send the first version", pairingId: "pair-revised", scope: commitScope });
+    await port.requestApproval(created.taskId, { approvalId: "approval-old", operationId: "operation-old", summary: "send old" });
+    const revised = await port.command({ type: "revise", taskId: created.taskId, commandId: "revise-approval", pairingId: "pair-revised", text: "send the revised version" });
+    assert.equal(revised.accepted, true);
+    assert.equal(revised.view.pendingApproval, undefined);
+
+    const staleDecision = await port.command({ type: "approve", taskId: created.taskId, commandId: "approve-old", pairingId: "pair-revised", approvalId: "approval-old" });
+    assert.equal(staleDecision.accepted, false);
+
+    await port.requestApproval(created.taskId, { approvalId: "approval-new", operationId: "operation-new", summary: "send new" });
+    const current = await port.view(created.taskId, "pair-revised");
+    assert.equal(current?.pendingApproval?.approvalId, "approval-new");
+    assert.equal(current?.pendingApproval?.operationId, "operation-new");
+    const approved = await port.command({ type: "approve", taskId: created.taskId, commandId: "approve-new", pairingId: "pair-revised", approvalId: "approval-new" });
+    assert.equal(approved.accepted, true);
+    const replay = await port.command({ type: "approve", taskId: created.taskId, commandId: "approve-new-replay", pairingId: "pair-revised", approvalId: "approval-new" });
+    assert.equal(replay.accepted, false);
+
+    assert.equal((await port.recordIntent(created.taskId, { operationId: "operation-new", approvalId: "approval-new", effect: "commit" })).accepted, true);
+    await port.recordDispatch({ taskId: created.taskId, operationId: "operation-new", attempt: 1 });
+    await port.recordReceipt({ taskId: created.taskId, operationId: "operation-new", attempt: 1, outcome: "accepted" });
+    await port.recordVerification({ taskId: created.taskId, operationId: "operation-new", result: "verified", details: { summary: "new operation verified" } });
+    assert.equal((await port.view(created.taskId, "pair-revised"))?.status, "succeeded");
   } finally {
     port.close();
     rmSync(directory, { recursive: true, force: true });

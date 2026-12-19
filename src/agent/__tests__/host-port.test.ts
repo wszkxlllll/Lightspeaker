@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createHostAgentPort } from "../host-port.js";
 import type { GuiBackendCapabilities, ModelProvider, ProviderRequest, ProviderResponse } from "../../provider/contracts.js";
+import { stableDigest } from "../../shared/ids.js";
 
 const capabilities: GuiBackendCapabilities = {
   observe: { scopes: ["page"], supportsText: true, supportsStructured: true, supportsScreenshot: false },
@@ -394,6 +395,109 @@ test("Host agent keeps the latest answer and original request across a revised f
   assert.equal(envelope.memory?.latestAnswer?.sourceKind, "body");
 });
 
+test("Host agent keeps the executed head and unexecuted tail of a multi-step proposal as a projection", async () => {
+  const provider = new QueueProvider([
+    response("multi-step", {
+      kind: "act",
+      steps: [
+        { id: "first", action: "click", arguments: {}, effect: "read", target: { reference: "control:1" } },
+        { id: "tail", action: "click", arguments: {}, effect: "read", target: { reference: "control:2" } },
+        { id: "tail-again", action: "click", arguments: {}, effect: "read", target: { reference: "control:3" } },
+      ],
+    }),
+    response("after-head", { kind: "clarify", question: "继续当前步骤吗？" }),
+  ]);
+  const browser = {
+    capabilities: () => capabilities,
+    async observeForAgent() { return { id: "obs-multi-step", summary: "Page · https://example.test", complete: true, fields: { "page:text": { value: "当前页面" } } }; },
+  };
+  const port = createHostAgentPort({ provider, browser });
+  const task = { taskId: "task-multi-step-memory", revision: 1, controlGeneration: 1, userRequest: "先看第一项再看第二项", facts: [] };
+  await port.next({ task, signal: new AbortController().signal });
+  // HostRuntime records the real single-step receipt after Review/Execution;
+  // the second model turn must still know that the tail was not dispatched.
+  port.record(task.taskId, { kind: "act", execution: { status: "executed", receipt: { receipts: [{ operationId: operationIdForStep(task.taskId, task.revision, task.controlGeneration, "first", "click", "read", { reference: "control:1" }) }] } } });
+  port.record(task.taskId, { kind: "act", execution: { status: "executed", receipt: { receipts: [{ operationId: operationIdForStep(task.taskId, task.revision, task.controlGeneration, "tail", "click", "read", { reference: "control:2" }) }] } } });
+  await port.next({ task, signal: new AbortController().signal });
+  const content = provider.requests[1]?.input.at(-1)?.content?.[0];
+  const envelope = JSON.parse(content?.type === "text" ? content.text : "") as { memory?: { progress?: { executed?: readonly { label?: string }[]; notDone?: readonly { label?: string }[]; next?: string } } };
+  assert.equal(envelope.memory?.progress?.executed?.filter((item) => item.label === "click (read)").length, 2);
+  assert.equal(envelope.memory?.progress?.notDone?.filter((item) => item.label === "click (read)").length, 1);
+  assert.equal(envelope.memory?.progress?.next, "continue");
+  assert.equal(JSON.stringify(envelope.memory?.progress).includes("control:1"), false);
+  assert.equal(JSON.stringify(envelope.memory?.progress).includes("control:2"), false);
+  const assistantCalls = provider.requests[1]?.input.filter((item) => item.role === "assistant").flatMap((item) => item.calls ?? []);
+  assert.equal(assistantCalls?.filter((call) => call.id === "call-multi-step").length, 1);
+});
+
+test("Host agent exposes an unverified commit outcome without turning scope into intent", async () => {
+  const commitCapabilities = {
+    ...capabilities,
+    actions: [{ ...capabilities.actions[0], effects: ["read", "commit"] as const }],
+  };
+  const provider = new QueueProvider([
+    response("commit-step", { kind: "act", steps: [{ id: "send", action: "click", arguments: {}, effect: "commit", target: { reference: "control:send" } }] }),
+    response("after-commit", { kind: "clarify", question: "结果还需要核对哪一项？" }),
+    response("after-async-verifier", { kind: "clarify", question: "继续当前要求吗？" }),
+  ]);
+  const browser = {
+    capabilities: () => commitCapabilities,
+    async observeForAgent() { return { id: "obs-commit-progress", summary: "Compose · https://example.test", complete: true, fields: { "page:text": { value: "send" } } }; },
+  };
+  const port = createHostAgentPort({ provider, browser });
+  const task = { taskId: "task-unverified-progress", revision: 2, controlGeneration: 2, scope: { maxEffect: "commit", allowCommit: true }, userRequest: "提交已准备好的内容", facts: [] };
+  await port.next({ task, signal: new AbortController().signal });
+  port.record(task.taskId, { kind: "act", execution: { status: "executed" }, verification: { status: "unconfirmed" } });
+  await port.next({ task, signal: new AbortController().signal });
+  const content = provider.requests[1]?.input.at(-1)?.content?.[0];
+  const envelope = JSON.parse(content?.type === "text" ? content.text : "") as { memory?: { progress?: { unverified?: readonly { effect?: string }[]; next?: string } } };
+  assert.equal(envelope.memory?.progress?.unverified?.[0]?.effect, "commit");
+  assert.equal(envelope.memory?.progress?.next, "verify");
+  assert.equal(JSON.stringify(envelope).includes("allowCommit"), false);
+  assert.equal(JSON.stringify(envelope).includes("approval"), false);
+  // A later Host turn without a fresh receipt must not resurrect the old
+  // unverified hint after an asynchronous verifier has had a chance to update
+  // the durable operation ledger.
+  await port.next({ task, signal: new AbortController().signal });
+  const laterContent = provider.requests[2]?.input.at(-1)?.content?.[0];
+  const laterEnvelope = JSON.parse(laterContent?.type === "text" ? laterContent.text : "") as { memory?: { progress?: { unverified?: readonly unknown[]; next?: string } } };
+  assert.equal(laterEnvelope.memory?.progress?.unverified, undefined);
+  assert.notEqual(laterEnvelope.memory?.progress?.next, "verify");
+  assert.equal(JSON.stringify(provider.requests[2]).includes("unconfirmed"), false);
+});
+
+test("Host agent clears a verified operation from the retry hint before a revision", async () => {
+  const commitCapabilities = {
+    ...capabilities,
+    actions: [{ ...capabilities.actions[0], effects: ["read", "commit"] as const }],
+  };
+  const provider = new QueueProvider([
+    response("verified-transition", { kind: "act", steps: [{ id: "send", action: "click", arguments: {}, effect: "commit", target: { reference: "control:send" } }] }),
+    response("revised-follow-up", { kind: "clarify", question: "需要查看哪个当前页面？" }),
+  ]);
+  const browser = {
+    capabilities: () => commitCapabilities,
+    async observeForAgent() { return { id: "obs-verified-transition", summary: "Compose · https://example.test", complete: true, fields: { "page:text": { value: "send" } } }; },
+  };
+  const port = createHostAgentPort({ provider, browser });
+  const task = { taskId: "task-verified-transition", revision: 1, controlGeneration: 1, userRequest: "提交内容", facts: [] };
+  await port.next({ task, signal: new AbortController().signal });
+  const operationId = operationIdForStep(task.taskId, task.revision, task.controlGeneration, "send", "click", "commit", { reference: "control:send" });
+  port.record(task.taskId, { kind: "act", execution: { status: "executed", receipt: { receipts: [{ operationId }] } }, verification: { status: "unconfirmed" } });
+  // A verifier callback may arrive without another model turn. It updates the
+  // same pending tool call and must resolve, rather than append, the operation.
+  port.record(task.taskId, { kind: "act", execution: { status: "executed", receipt: { receipts: [{ operationId }] } }, verification: { status: "confirmed" } });
+  port.cancel(task.taskId);
+  const revisedTask = { ...task, revision: 2, controlGeneration: 2, userRequest: "刚才的结果保留，继续查当前页面" };
+  await port.next({ task: revisedTask, signal: new AbortController().signal });
+  const content = provider.requests[1]?.input.at(-1)?.content?.[0];
+  const envelope = JSON.parse(content?.type === "text" ? content.text : "") as { memory?: { progress?: { revision?: number; executed?: readonly unknown[]; unverified?: readonly unknown[]; next?: string } } };
+  assert.equal(envelope.memory?.progress?.revision, 2);
+  assert.equal((envelope.memory?.progress?.executed?.length ?? 0) >= 1, true);
+  assert.equal(envelope.memory?.progress?.unverified, undefined);
+  assert.notEqual(envelope.memory?.progress?.next, "verify");
+});
+
 test("Host agent consumes only an explicit public continuation on a new task id", async () => {
   const provider = new QueueProvider([response("new-task-follow-up", { kind: "clarify", question: "哪一项？" })]);
   const browser = {
@@ -410,15 +514,17 @@ test("Host agent consumes only an explicit public continuation on a new task id"
     continuation: {
       originalRequest: "列出最近两个会议",
       latestAnswer: { status: "success" as const, summary: "第一项是 A，第二项是 B。", revision: 0, sourceKind: "body" as const, sourceUrl: "https://example.test/calendar?private=1" },
+      latestProgress: "上一轮列表已读取，当前任务没有继承旧授权。",
     },
   };
   const result = await port.next({ task, signal: new AbortController().signal });
   assert.equal(result.proposal.kind, "clarify");
   const content = provider.requests[0]?.input.at(-1)?.content?.[0];
-  const envelope = JSON.parse(content?.type === "text" ? content.text : "") as { memory?: { originalRequest?: string; latestAnswer?: { summary?: string; sourceUrl?: string } } };
+  const envelope = JSON.parse(content?.type === "text" ? content.text : "") as { memory?: { originalRequest?: string; latestAnswer?: { summary?: string; sourceUrl?: string }; latestProgress?: string } };
   assert.equal(envelope.memory?.originalRequest, "列出最近两个会议");
   assert.equal(envelope.memory?.latestAnswer?.summary, "第一项是 A，第二项是 B。");
   assert.equal(envelope.memory?.latestAnswer?.sourceUrl, "https://example.test/calendar");
+  assert.equal(envelope.memory?.latestProgress, "上一轮列表已读取，当前任务没有继承旧授权。");
 });
 
 test("Host agent uses an authorized screenshot as the source basis without fabricating a quote", async () => {
@@ -468,6 +574,12 @@ class QueueProvider implements ModelProvider {
     if (!response) throw new Error("fixture queue exhausted");
     return response;
   }
+}
+
+function operationIdForStep(taskId: string, revision: number, generation: number, id: string, action: string, effect: string, target: Record<string, unknown>): string {
+  const argumentsValue = {};
+  const sourceId = `${taskId}:${id}:${stableDigest({ action, effect, target, arguments: argumentsValue }).slice(0, 24)}`;
+  return `${taskId}:${revision}:${generation}:${stableDigest({ sourceId, action, effect, target, arguments: argumentsValue }).slice(0, 24)}`;
 }
 
 function response(id: string, decision: ProviderResponse["decision"]): ProviderResponse {

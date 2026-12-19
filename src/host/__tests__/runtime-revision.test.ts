@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { HostRuntime } from "../runtime.js";
 import type { HostServices, TaskView } from "../contracts.js";
+import { createHostAgentPort } from "../../agent/host-port.js";
+import type { GuiBackendCapabilities, ModelProvider, ProviderRequest, ProviderResponse } from "../../provider/contracts.js";
 
 test("a revise arriving while the old model turn unwinds starts the new revision after cleanup", async () => {
   let current: TaskView = { taskId: "task-revise", status: "active", revision: 0, controlGeneration: 0, userRequest: "first" };
@@ -51,6 +53,512 @@ test("a revise arriving while the old model turn unwinds starts the new revision
   await waitFor(() => finished);
   assert.equal(modelCalls, 2);
   assert.equal(current.revision, 1);
+});
+
+test("a revised commit proposal receives a fresh operation id and approval card", async () => {
+  let current: TaskView = {
+    taskId: "task-revised-commit-id",
+    status: "active",
+    revision: 0,
+    controlGeneration: 0,
+    scope: { maxEffect: "commit", allowCommit: true, explicit: true },
+  };
+  let approvalCount = 0;
+  const operationIds: string[] = [];
+  const published: TaskView[] = [];
+  const services = {
+    task: {
+      async create() { return current; },
+      async view() { return current; },
+      async command(command: { type: string; text?: string }) {
+        if (command.type === "revise") current = { ...current, status: "active", revision: 1, controlGeneration: 1, userRequest: command.text };
+        return { accepted: true, view: current };
+      },
+      async requestApproval(_taskId: string, approval: { approvalId: string; operationId?: string; summary: string }) {
+        approvalCount += 1;
+        current = {
+          ...current,
+          status: "waiting_approval",
+          pendingApproval: {
+            approvalId: approval.approvalId,
+            operationId: approval.operationId,
+            revision: current.revision,
+            summary: approval.summary,
+          },
+        };
+      },
+      async close() {},
+    },
+    agent: {
+      async next(input: { task: TaskView }) {
+        return {
+          requestId: `commit-${input.task.revision}`,
+          proposal: {
+            kind: "act" as const,
+            taskId: input.task.taskId,
+            revision: input.task.revision,
+            generation: input.task.controlGeneration,
+            action: {
+              steps: [{ id: "send", operationId: `${input.task.taskId}:send:0123456789abcdef01234567`, action: "click", effect: "commit", arguments: {}, target: { reference: "css:#send" } }],
+            },
+          },
+        };
+      },
+      cancel() {},
+      async close() {},
+    },
+    review: {
+      async evaluate(input: { proposal: { action: { steps: readonly { operationId?: string }[] } }; task: TaskView }) {
+        operationIds.push(input.proposal.action.steps[0]?.operationId ?? "");
+        return { kind: "approval" as const, approval: { approvalId: `approval-${input.task.revision}`, operationId: input.proposal.action.steps[0]?.operationId, summary: "send" } };
+      },
+    },
+    execution: {
+      async stop() { return { confirmed: true }; },
+      async execute() { return { status: "blocked" as const }; },
+      async health() { return {}; },
+      async close() {},
+    },
+    verifier: { async verify() { return { status: "unconfirmed" as const }; } },
+    interaction: { async publish(view: TaskView) { published.push(view); }, async close() {} },
+  } as unknown as HostServices;
+  const runtime = new HostRuntime(services, { maxTurns: 1 });
+  await runtime.createTask({ text: "send the first version", pairingId: "device-revised-commit-id" });
+  await waitFor(() => approvalCount === 1);
+  const firstCard = published.at(-1)?.pendingApproval;
+  assert.equal(firstCard?.operationId, operationIds[0]);
+
+  const revised = await runtime.command({
+    type: "revise",
+    taskId: current.taskId,
+    commandId: "revise-commit-id",
+    pairingId: "device-revised-commit-id",
+    text: "send the revised version",
+  });
+  assert.equal(revised.accepted, true);
+  await waitFor(() => approvalCount === 2);
+  const secondCard = published.at(-1)?.pendingApproval;
+  assert.notEqual(operationIds[0], operationIds[1]);
+  assert.equal(secondCard?.operationId, operationIds[1]);
+  assert.equal(secondCard?.revision, 1);
+  const approvalEvents = runtime.events(current.taskId).filter((event) => event.type === "approval.requested");
+  assert.deepEqual(approvalEvents.map((event) => (event.data as { operationId?: string }).operationId), operationIds);
+  await runtime.close();
+});
+
+test("Host consumes two safe batch steps with one model turn and two independent reviews", async () => {
+  let current: TaskView = { taskId: "task-safe-batch", status: "active", revision: 0, controlGeneration: 0, userRequest: "prepare the two fields" };
+  let modelCalls = 0;
+  let reviewCalls = 0;
+  let driverCalls = 0;
+  const services = {
+    task: {
+      async create() { return current; },
+      async view() { return current; },
+      async recordReceipt() {},
+      async recordExecution() { if (driverCalls === 2) current = { ...current, status: "succeeded" }; },
+      async close() {},
+    },
+    agent: {
+      async next(input: { task: TaskView }) {
+        modelCalls += 1;
+        assert.equal(modelCalls, 1);
+        return {
+          requestId: "safe-batch-response",
+          proposal: {
+            kind: "act" as const,
+            taskId: input.task.taskId,
+            revision: input.task.revision,
+            generation: input.task.controlGeneration,
+            action: { steps: [
+              { id: "read-one", action: "click", effect: "read", arguments: {}, target: { reference: "css:#one" } },
+              { id: "draft-two", action: "type", effect: "draft", arguments: { text: "two" }, target: { reference: "css:#two" } },
+            ] },
+          },
+        };
+      },
+      cancel() {},
+      async close() {},
+    },
+    review: {
+      async evaluate(input: { proposal: { action: { steps: readonly unknown[] } } }) {
+        reviewCalls += 1;
+        assert.equal(input.proposal.action.steps.length, 1);
+        return { kind: "allow" as const, permit: undefined };
+      },
+    },
+    execution: {
+      async stop() { return { confirmed: true }; },
+      async execute() { driverCalls += 1; return { status: "executed" as const, receipt: { status: "performed" } }; },
+      async health() { return {}; },
+      async close() {},
+    },
+    verifier: { async verify() { return { status: "confirmed" as const }; } },
+    interaction: { async publish() {}, async close() {} },
+  } as unknown as HostServices;
+  const runtime = new HostRuntime(services, { maxTurns: 2 });
+  await runtime.createTask({ text: "prepare the two fields", pairingId: "device-safe-batch" });
+  await waitFor(() => current.status === "succeeded");
+  assert.equal(modelCalls, 1);
+  assert.equal(reviewCalls, 2);
+  assert.equal(driverCalls, 2);
+  await runtime.close();
+});
+
+test("real HostAgentPort receives two execution facts in one next-model memory", async () => {
+  const capabilities: GuiBackendCapabilities = {
+    observe: { scopes: ["page"], supportsText: true, supportsStructured: true, supportsScreenshot: false },
+    actions: [
+      { name: "click", description: "click", inputSchema: { type: "object" }, effects: ["read"], target: "reference" },
+      { name: "type", description: "type", inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] }, effects: ["draft"], target: "reference" },
+    ],
+  };
+  const batchDecision: ProviderResponse["decision"] = {
+    kind: "act",
+    steps: [
+      { id: "read-one", action: "click", arguments: {}, effect: "read", target: { reference: "control:1" } },
+      { id: "draft-two", action: "type", arguments: { text: "two" }, effect: "draft", target: { reference: "control:2" } },
+    ],
+  };
+  const provider = new class implements ModelProvider {
+    readonly id = "runtime-batch-fixture";
+    readonly requests: ProviderRequest[] = [];
+    private responses: ProviderResponse[] = [
+      { responseId: "batch-act", decision: batchDecision, toolCall: { id: "call-batch-act", name: "act", arguments: { steps: [] } }, rawResponse: { id: "batch-act" } },
+      { responseId: "batch-finish", decision: { kind: "finish", status: "success", summary: "两个步骤都完成。" }, toolCall: undefined, rawResponse: { id: "batch-finish" } },
+    ];
+    async decide(request: ProviderRequest): Promise<ProviderResponse> {
+      this.requests.push(request);
+      const response = this.responses.shift();
+      if (!response) throw new Error("runtime batch fixture exhausted");
+      return response;
+    }
+  }();
+  const browser = {
+    capabilities: () => capabilities,
+    async observeForAgent() {
+      return { id: "obs-runtime-batch", summary: "fixture page", complete: true, fields: {
+        "page:text": { value: "fixture" },
+        "control:1": { reference: "control:1", role: "button", name: "one" },
+        "control:2": { reference: "control:2", role: "textbox", name: "two", editable: true },
+      } };
+    },
+  };
+  const agent = createHostAgentPort({ provider, browser });
+  let current: TaskView = { taskId: "task-real-agent-batch", status: "active", revision: 0, controlGeneration: 0, userRequest: "do both steps", facts: [] };
+  let driverCalls = 0;
+  const services = {
+    task: {
+      async create() { return current; },
+      async view() { return current; },
+      async recordReceipt() {},
+      async recordExecution(_taskId: string, value: unknown) {
+        const fact = { key: "execution", value, source: "host" };
+        current = { ...current, facts: [...(current.facts ?? []), fact] };
+      },
+      async finish() { current = { ...current, status: "succeeded" }; },
+      async close() {},
+    },
+    agent,
+    review: { async evaluate() { return { kind: "allow" as const, permit: undefined }; } },
+    execution: {
+      async stop() { return { confirmed: true }; },
+      async execute() { driverCalls += 1; return { status: "executed" as const, receipt: { status: "performed" } }; },
+      async health() { return {}; },
+      async close() {},
+    },
+    verifier: { async verify() { return { status: "confirmed" as const }; } },
+    interaction: { async publish() {}, async close() {} },
+  } as unknown as HostServices;
+  const runtime = new HostRuntime(services, { maxTurns: 3 });
+  await runtime.createTask({ text: "do both steps", pairingId: "device-real-agent-batch" });
+  await waitFor(() => current.status === "succeeded");
+  assert.equal(driverCalls, 2, "real-agent driver call count");
+  assert.equal(provider.requests.length, 2, "real-agent provider call count");
+  const content = provider.requests[1]?.input.at(-1)?.content?.[0];
+  const envelope = JSON.parse(content?.type === "text" ? content.text : "{}") as { memory?: { progress?: { executed?: readonly unknown[]; notDone?: readonly unknown[] } } };
+  assert.equal(envelope.memory?.progress?.executed?.length, 2);
+  assert.equal(envelope.memory?.progress?.notDone, undefined);
+  await runtime.close();
+});
+
+test("real HostAgentPort commit replay records the resumed step in model memory", async () => {
+  const capabilities: GuiBackendCapabilities = {
+    observe: { scopes: ["page"], supportsText: true, supportsStructured: true, supportsScreenshot: false },
+    actions: [
+      { name: "click", description: "click", inputSchema: { type: "object" }, effects: ["read", "commit"], target: "reference" },
+      { name: "type", description: "type", inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] }, effects: ["draft"], target: "reference" },
+    ],
+  };
+  const provider = new class implements ModelProvider {
+    readonly id = "runtime-approval-fixture";
+    readonly requests: ProviderRequest[] = [];
+    private responses: ProviderResponse[] = [
+      {
+        responseId: "approval-act",
+        decision: { kind: "act", steps: [
+          { id: "draft", action: "type", arguments: { text: "draft" }, effect: "draft", target: { reference: "control:1" } },
+          { id: "send", action: "click", arguments: {}, effect: "commit", target: { reference: "control:2" } },
+        ] },
+        toolCall: { id: "call-approval-act", name: "act", arguments: { steps: [] } },
+        rawResponse: { id: "approval-act" },
+      },
+      { responseId: "approval-finish", decision: { kind: "finish", status: "success", summary: "草稿和提交步骤均已处理。" }, toolCall: undefined, rawResponse: { id: "approval-finish" } },
+    ];
+    async decide(request: ProviderRequest): Promise<ProviderResponse> {
+      this.requests.push(request);
+      const response = this.responses.shift();
+      if (!response) throw new Error("runtime approval fixture exhausted");
+      return response;
+    }
+  }();
+  const browser = {
+    capabilities: () => capabilities,
+    async observeForAgent() {
+      return { id: "obs-runtime-approval", summary: "fixture page", complete: true, fields: {
+        "page:text": { value: "fixture" },
+        "control:1": { reference: "control:1", role: "textbox", name: "draft", editable: true },
+        "control:2": { reference: "control:2", role: "button", name: "send" },
+      } };
+    },
+  };
+  const agent = createHostAgentPort({ provider, browser });
+  let current: TaskView = { taskId: "task-real-agent-approval", status: "active", revision: 0, controlGeneration: 0, userRequest: "draft then send", scope: { maxEffect: "commit", allowCommit: true, explicit: true }, facts: [] };
+  let driverCalls = 0;
+  let approvalCount = 0;
+  let approved = false;
+  const services = {
+    task: {
+      async create() { return current; },
+      async view() { return current; },
+      async requestApproval(_taskId: string, approval: { approvalId: string; operationId?: string; summary: string }) {
+        approvalCount += 1;
+        current = { ...current, status: "waiting_approval", pendingApproval: { approvalId: approval.approvalId, operationId: approval.operationId, revision: current.revision, summary: approval.summary } };
+      },
+      async command(command: { type: string; approvalId?: string }) {
+        if (command.type === "reject" && command.approvalId !== "approval-current") return { accepted: false, reason: "stale approval", view: current };
+        if (command.type === "approve") current = { ...current, status: "active", pendingApproval: undefined };
+        return { accepted: true, view: current };
+      },
+      async recordReceipt() {},
+      async recordExecution(_taskId: string, value: unknown) {
+        current = { ...current, facts: [...(current.facts ?? []), { key: "execution", value, source: "host" }] };
+      },
+      async finish() { current = { ...current, status: "succeeded" }; },
+      async close() {},
+    },
+    agent,
+    review: {
+      async evaluate(input: { proposal: { action: { steps: readonly { effect?: string; operationId?: string }[] } } }) {
+        const step = input.proposal.action.steps[0];
+        if (step?.effect === "draft") return { kind: "allow" as const, permit: undefined };
+        assert.equal(step?.effect, "commit");
+        return approved
+          ? { kind: "allow" as const, permit: { approvalId: "permit-real" } }
+          : { kind: "approval" as const, approval: { approvalId: "approval-real", operationId: step.operationId, summary: "send" } };
+      },
+      async decide() { approved = true; return { accepted: true, permit: { approvalId: "permit-real" } }; },
+    },
+    execution: {
+      async stop() { return { confirmed: true }; },
+      async execute() { driverCalls += 1; return { status: "executed" as const, receipt: { status: "performed" } }; },
+      async health() { return {}; },
+      async close() {},
+    },
+    verifier: { async verify() { return { status: "confirmed" as const, result: { status: "verified", businessVerified: true } }; } },
+    interaction: { async publish() {}, async close() {} },
+  } as unknown as HostServices;
+  const runtime = new HostRuntime(services, { maxTurns: 3 });
+  await runtime.createTask({ text: "draft then send", pairingId: "device-real-agent-approval" });
+  await waitFor(() => approvalCount === 1);
+  const approvedCommand = await runtime.command({ type: "approve", taskId: current.taskId, commandId: "approve-real", approvalId: "approval-real", pairingId: "device-real-agent-approval", decisionChannel: "button", readback: { completed: true } });
+  assert.equal(approvedCommand.accepted, true);
+  await waitFor(() => current.status === "succeeded");
+  assert.equal(driverCalls, 2);
+  assert.equal(provider.requests.length, 2);
+  const content = provider.requests[1]?.input.at(-1)?.content?.[0];
+  const envelope = JSON.parse(content?.type === "text" ? content.text : "{}") as { memory?: { progress?: { executed?: readonly unknown[]; notDone?: readonly unknown[] } } };
+  assert.equal(envelope.memory?.progress?.executed?.length, 2);
+  assert.equal(envelope.memory?.progress?.notDone, undefined);
+  await runtime.close();
+});
+
+test("Host stops before a batch tail when the task revision changes", async () => {
+  let current: TaskView = { taskId: "task-batch-revise", status: "active", revision: 0, controlGeneration: 0, userRequest: "prepare the two fields" };
+  let driverCalls = 0;
+  let reviewCalls = 0;
+  const services = {
+    task: {
+      async create() { return current; },
+      async view() { return current; },
+      async recordReceipt() {},
+      async recordExecution() {},
+      async close() {},
+    },
+    agent: {
+      async next(input: { task: TaskView }) {
+        return {
+          requestId: "revise-before-tail",
+          proposal: {
+            kind: "act" as const,
+            taskId: input.task.taskId,
+            revision: input.task.revision,
+            generation: input.task.controlGeneration,
+            action: { steps: [
+              { id: "first", action: "click", effect: "draft", arguments: {}, target: { reference: "css:#first" } },
+              { id: "tail", action: "click", effect: "draft", arguments: {}, target: { reference: "css:#tail" } },
+            ] },
+          },
+        };
+      },
+      cancel() {},
+      async close() {},
+    },
+    review: { async evaluate() { reviewCalls += 1; return { kind: "allow" as const, permit: undefined }; } },
+    execution: {
+      async stop() { return { confirmed: true }; },
+      async execute() {
+        driverCalls += 1;
+        current = { ...current, revision: 1, controlGeneration: 1, userRequest: "changed before tail" };
+        return { status: "executed" as const, receipt: { status: "performed" } };
+      },
+      async health() { return {}; },
+      async close() {},
+    },
+    verifier: { async verify() { return { status: "confirmed" as const }; } },
+    interaction: { async publish() {}, async close() {} },
+  } as unknown as HostServices;
+  const runtime = new HostRuntime(services, { maxTurns: 1 });
+  await runtime.createTask({ text: "prepare the two fields", pairingId: "device-batch-revise" });
+  await waitFor(() => driverCalls === 1);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(reviewCalls, 1);
+  assert.equal(driverCalls, 1);
+  await runtime.close();
+});
+
+test("approval replay resumes the protected step once and never runs the old tail", async () => {
+  let current: TaskView = { taskId: "task-batch-approval", status: "active", revision: 0, controlGeneration: 0, scope: { maxEffect: "commit", allowCommit: true, explicit: true } };
+  let modelCalls = 0;
+  let driverCalls = 0;
+  let approvalCount = 0;
+  let approved = false;
+  const effects: string[] = [];
+  const services = {
+    task: {
+      async create() { return current; },
+      async view() { return current; },
+      async requestApproval(_taskId: string, approval: { approvalId: string; operationId?: string; summary: string }) {
+        approvalCount += 1;
+        current = { ...current, status: "waiting_approval", pendingApproval: { approvalId: approval.approvalId, operationId: approval.operationId, revision: current.revision, summary: approval.summary } };
+      },
+      async command(command: { type: string; approvalId?: string }) {
+        if (command.type === "reject" && command.approvalId !== "approval-current") return { accepted: false, reason: "stale approval", view: current };
+        if (command.type === "approve") current = { ...current, status: "active", pendingApproval: undefined };
+        return { accepted: true, view: current };
+      },
+      async recordReceipt() {},
+      async recordExecution(_taskId: string, value: unknown) {
+        const proposal = (value as { proposal?: { action?: { steps?: readonly { effect?: string }[] } } }).proposal;
+        const effect = proposal?.action?.steps?.[0]?.effect;
+        if (effect) effects.push(effect);
+        if (effect === "commit") current = { ...current, status: "succeeded" };
+      },
+      async close() {},
+    },
+    agent: {
+      async next(input: { task: TaskView }) {
+        modelCalls += 1;
+        return {
+          requestId: `approval-batch-${modelCalls}`,
+          proposal: {
+            kind: "act" as const,
+            taskId: input.task.taskId,
+            revision: input.task.revision,
+            generation: input.task.controlGeneration,
+            action: { steps: [
+              { id: "draft", action: "type", effect: "draft", arguments: { text: "draft" }, target: { reference: "css:#draft" } },
+              { id: "send", action: "click", effect: "commit", arguments: {}, target: { reference: "css:#send" } },
+              { id: "old-tail", action: "click", effect: "draft", arguments: {}, target: { reference: "css:#old-tail" } },
+            ] },
+          },
+        };
+      },
+      cancel() {},
+      resumeApproved() { approved = true; },
+      async close() {},
+    },
+    review: {
+      async evaluate(input: { proposal: { action: { steps: readonly { effect?: string }[] } } }) {
+        const effect = input.proposal.action.steps[0]?.effect;
+        assert.notEqual(effect, "unknown");
+        if (effect === "draft") return { kind: "allow" as const, permit: undefined };
+        assert.equal(effect, "commit");
+        return approved
+          ? { kind: "allow" as const, permit: { approvalId: "permit-current" } }
+          : { kind: "approval" as const, approval: { approvalId: "approval-current", operationId: "operation-current", summary: "send" } };
+      },
+      async decide() { return { accepted: true, permit: { approvalId: "permit-current" } }; },
+    },
+    execution: {
+      async stop() { return { confirmed: true }; },
+      async execute(input: { proposal: { action: { steps: readonly { effect?: string }[] } } }) {
+        driverCalls += 1;
+        effects.push(`driver:${input.proposal.action.steps[0]?.effect ?? "unknown"}`);
+        return { status: "executed" as const, receipt: { status: "performed" } };
+      },
+      async health() { return {}; },
+      async close() {},
+    },
+    verifier: { async verify() { return { status: "confirmed" as const }; } },
+    interaction: { async publish() {}, async close() {} },
+  } as unknown as HostServices;
+  const runtime = new HostRuntime(services, { maxTurns: 2 });
+  await runtime.createTask({ text: "prepare and send", pairingId: "device-batch-approval" });
+  await waitFor(() => approvalCount === 1);
+  const staleReject = await runtime.command({ type: "reject", taskId: current.taskId, commandId: "reject-old", approvalId: "approval-old", pairingId: "device-batch-approval", decisionChannel: "button", readback: { completed: true } });
+  assert.equal(staleReject.accepted, false);
+  const decision = await runtime.command({ type: "approve", taskId: current.taskId, commandId: "approve-current", approvalId: "approval-current", pairingId: "device-batch-approval", decisionChannel: "button", readback: { completed: true } });
+  assert.equal(decision.accepted, true);
+  await waitFor(() => current.status === "succeeded");
+  assert.equal(modelCalls, 2);
+  assert.equal(driverCalls, 2);
+  assert.deepEqual(effects, ["driver:draft", "draft", "driver:commit", "commit"]);
+  await runtime.close();
+});
+
+test("Review needs_evidence yields a fresh model turn instead of permanently stopping", async () => {
+  let current: TaskView = { taskId: "task-needs-evidence", status: "active", revision: 0, controlGeneration: 0, userRequest: "read" };
+  let modelCalls = 0;
+  let reviewCalls = 0;
+  let finished = false;
+  const services = {
+    task: {
+      async create() { return current; },
+      async view() { return current; },
+      async finish() { finished = true; current = { ...current, status: "succeeded" }; },
+      async close() {},
+    },
+    agent: {
+      async next(input: { task: TaskView }) {
+        modelCalls += 1;
+        if (modelCalls === 1) return { requestId: "needs-evidence-1", proposal: { kind: "act" as const, taskId: input.task.taskId, revision: input.task.revision, generation: input.task.controlGeneration, action: { steps: [{ id: "read", action: "click", effect: "read", arguments: {}, target: { reference: "css:#read" } }] } } };
+        return { requestId: "needs-evidence-2", proposal: { kind: "finish" as const, taskId: input.task.taskId, revision: input.task.revision, generation: input.task.controlGeneration, result: { status: "success", summary: "新的证据已可用" } } };
+      },
+      cancel() {},
+      async close() {},
+    },
+    review: { async evaluate() { reviewCalls += 1; return { kind: "observe" as const, reason: "refresh evidence" }; } },
+    execution: { async stop() { return { confirmed: true }; }, async execute() { return { status: "blocked" as const }; }, async health() { return {}; }, async close() {} },
+    verifier: { async verify() { return { status: "unconfirmed" as const }; } },
+    interaction: { async publish() {}, async close() {} },
+  } as unknown as HostServices;
+  const runtime = new HostRuntime(services, { maxTurns: 2 });
+  await runtime.createTask({ text: "read", pairingId: "device-needs-evidence" });
+  await waitFor(() => finished);
+  assert.equal(modelCalls, 2);
+  assert.equal(reviewCalls, 1);
+  await runtime.close();
 });
 
 test("a pause aborts live review evidence before Host waits", async () => {

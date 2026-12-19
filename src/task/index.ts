@@ -31,6 +31,7 @@ type TaskView = {
   pendingQuestion?: { questionId: string; question: string; revision: number; controlGeneration: number };
   pendingApproval?: {
     approvalId: string;
+    operationId?: string;
     revision: number;
     summary: string;
     confirmation?: TaskApprovalCard;
@@ -551,6 +552,7 @@ function toView(state: TaskState | undefined): TaskView {
       ? {
           pendingApproval: {
             approvalId: pending.approvalId,
+            operationId: pending.operationId,
             revision: pending.revision,
             summary: summaryText(pending.summary),
             ...(pending.confirmation === undefined ? {} : { confirmation: pending.confirmation }),
