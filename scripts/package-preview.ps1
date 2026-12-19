@@ -51,6 +51,7 @@ Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts/portable-launch.cjs') -Dest
 Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts/run-host.cjs') -Destination (Join-Path $target 'scripts/run-host.cjs')
 Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts/portable-stop-policy.cjs') -Destination (Join-Path $target 'scripts/portable-stop-policy.cjs')
 Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts/portable-lifecycle-lock.cjs') -Destination (Join-Path $target 'scripts/portable-lifecycle-lock.cjs')
+Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts/portable-launch-options.cjs') -Destination (Join-Path $target 'scripts/portable-launch-options.cjs')
 $phoneAccessSource = Join-Path $repoRoot 'scripts/phone-access'
 if (Test-Path -LiteralPath $phoneAccessSource) {
   $phoneAccessTarget = Join-Path $target 'scripts/phone-access'
@@ -116,7 +117,7 @@ if not exist "%NODE%" (
   echo Missing portable Node24: %NODE%
   exit /b 1
 )
-"%NODE%" "%ROOT%scripts\portable-launch.cjs" {0}
+"%NODE%" "%ROOT%scripts\portable-launch.cjs" {0} %*
 exit /b %ERRORLEVEL%
 "@
 foreach ($commandName in @('setup','check','start','core','stop','restart')) {
@@ -174,6 +175,7 @@ $requiredFiles = @(
   'scripts/portable-launch.cjs',
   'scripts/portable-stop-policy.cjs',
   'scripts/portable-lifecycle-lock.cjs',
+  'scripts/portable-launch-options.cjs',
   'web/index.html',
   'web/app.js',
   'web/manage.html',
@@ -215,6 +217,7 @@ $guide = @"
 
 常用入口：
 1. “启动光语者.cmd”：用包内 Node 24 启动本机 Host；健康检查通过后用独立 Edge 用户资料打开电脑管理页。
+   Job Object 无界面冷启动使用 `start.cmd --headless`；该选项只覆盖本轮浏览器模式并跳过管理页，不修改 config/user.json。停止仍使用 `stop.cmd`。
 2. “首次设置光语者.cmd”：重新选择配置文件、起始网页、模型和本机端口。不要把真实账号或私钥放入包目录。
 3. “检查光语者.cmd”：检查 Node 24、Edge、Host 文件、配置和健康状态。没有 Edge 只会给出提示；这不等于网页执行已通过。
 4. “重开光语者.cmd”：只关闭并重新启动本包登记的 Host。

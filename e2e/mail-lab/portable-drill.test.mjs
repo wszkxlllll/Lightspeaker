@@ -2,7 +2,7 @@ import { strict as assert } from "node:assert";
 import { EventEmitter } from "node:events";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
-import { createHostControl, requestGracefulHostShutdown, sendHostShutdown } from "./portable-drill.mjs";
+import { createHostControl, hostProcessBelongsToRound, requestGracefulHostShutdown, sendHostShutdown, waitForHost } from "./portable-drill.mjs";
 
 const hostInfo = {
   ExecutablePath: "E:\\portable\\runtime\\node\\node.exe",
@@ -14,6 +14,13 @@ const metadata = {
   entry: "E:\\portable\\dist\\src\\host\\main.js",
   processIdentity: { executablePath: hostInfo.ExecutablePath, commandLine: hostInfo.CommandLine },
   control: { protocol: "lightspeaker-host-control-v1", pipe: "mock-host-pipe", controlId: "mock-control-id" },
+};
+const hostConfig = {
+  node: "E:\\portable\\runtime\\node\\node.exe",
+  hostRoot: "E:\\portable",
+  hostEntry: "E:\\portable\\dist\\src\\host\\main.js",
+  hostPort: 14890,
+  intelligent: false,
 };
 
 class MockSocket extends EventEmitter {
@@ -78,6 +85,33 @@ test("Host control descriptors are per-round and use the run-host protocol", () 
   assert.equal(first.pipe.includes("lightspeaker-mail-drill"), true);
   assert.notEqual(first.controlId, second.controlId);
   assert.notEqual(first.pipe, second.pipe);
+});
+
+test("health cannot pass when Host identity is unavailable, even if the API is healthy", async () => {
+  let clock = 0;
+  const goodHealth = { ok: true, json: async () => ({ ok: true, capabilities: { mailboxVerification: true } }) };
+  await assert.rejects(
+    waitForHost(hostConfig, { pid: 42, exitCode: null }, { info: undefined }, {
+      processInfo: async () => undefined,
+      fetchHealth: async () => goodHealth,
+      sleep: async () => undefined,
+      now: () => clock++ === 0 ? 0 : 100,
+      timeoutMs: 10,
+    }),
+    /Host identity was not confirmed/u,
+  );
+});
+
+test("delayed Host identity can be confirmed inside the same health wait", async () => {
+  const goodHealth = { ok: true, json: async () => ({ ok: true, capabilities: { mailboxVerification: true } }) };
+  const result = await waitForHost(hostConfig, { pid: 42, exitCode: null }, { info: undefined }, {
+    processInfo: async () => hostInfo,
+    fetchHealth: async () => goodHealth,
+    now: () => 0,
+    timeoutMs: 10,
+  });
+  assert.equal(result.info.CommandLine, hostInfo.CommandLine);
+  assert.equal(hostProcessBelongsToRound(hostConfig, hostInfo), true);
 });
 
 test("portable drill no longer contains the process-tree taskkill path", async () => {

@@ -9,6 +9,7 @@ const { spawn, spawnSync } = require("node:child_process");
 const { createConnection, createServer } = require("node:net");
 const { browserEndpointMatches, browserIdentityMatches, hostIdentityMatches } = require("./portable-stop-policy.cjs");
 const { acquireLifecycleLock } = require("./portable-lifecycle-lock.cjs");
+const { applyLaunchOptions, parseLaunchOptions } = require("./portable-launch-options.cjs");
 
 const root = path.resolve(__dirname, "..");
 const runtimePath = path.join(root, "runtime", "node", "node.exe");
@@ -21,6 +22,7 @@ const browserPidPath = path.join(runDirectory, "manage-browser.json");
 const logPath = path.join(runDirectory, "host.log");
 const lifecycleLockPath = path.join(runDirectory, "lifecycle.lock");
 const command = process.argv[2] ?? "start";
+const launchOptions = parseLaunchOptions(process.argv.slice(3));
 
 main().catch((error) => {
   console.error(`[portable] FAIL: ${error instanceof Error ? error.message : String(error)}`);
@@ -31,10 +33,10 @@ async function main() {
   switch (command) {
     case "setup": await withLifecycleLock("setup", () => setup()); return;
     case "check": await check(); return;
-    case "start": await withLifecycleLock("start", () => start(false)); return;
-    case "core": await withLifecycleLock("core", () => start(true)); return;
+    case "start": await withLifecycleLock("start", () => start(false, launchOptions)); return;
+    case "core": await withLifecycleLock("core", () => start(true, launchOptions)); return;
     case "stop": await withLifecycleLock("stop", () => stop()); return;
-    case "restart": await withLifecycleLock("restart", async () => { if (!await stop()) throw new Error("本包 Host 未安全停止，未重启。"); await delay(300); await start(false); }); return;
+    case "restart": await withLifecycleLock("restart", async () => { if (!await stop()) throw new Error("本包 Host 未安全停止，未重启。"); await delay(300); await start(false, launchOptions); }); return;
     default: throw new Error(`未知命令: ${command}。可用命令：setup、check、start、core、stop、restart`);
   }
 }
@@ -138,7 +140,7 @@ async function check() {
   if (problems.length) process.exitCode = 2;
 }
 
-async function start(coreOnly) {
+async function start(coreOnly, options = {}) {
   ensureRuntime();
   const existing = readPidState();
   if (existing.state === "query-failed") throw new Error("无法确认已有 Host 的进程状态；未启动第二个 Host。");
@@ -151,7 +153,7 @@ async function start(coreOnly) {
   if (existing.metadata) fs.rmSync(pidPath, { force: true });
   if (!readConfig() && !coreOnly) await setup();
   const storedConfig = readConfig() ?? { dataDir: "data" };
-  const config = resolveRuntimeConfig(storedConfig);
+  const config = applyLaunchOptions(resolveRuntimeConfig(storedConfig), options);
   if (coreOnly) {
     const standalone = path.join(root, "dist", "src", "task", "standalone.js");
     if (!fs.existsSync(standalone)) throw new Error("缺少无驱动核心入口 dist/src/task/standalone.js");
@@ -215,9 +217,11 @@ async function start(coreOnly) {
   const healthy = healthResult.healthy;
   const finalProcessQuery = child.pid === undefined ? { state: "query-failed" } : processInfo(child.pid);
   if (!healthy && finalProcessQuery.state === "absent") fs.rmSync(pidPath, { force: true });
-  if (healthy) {
+  if (healthy && options.headless !== true) {
     const management = await openIsolatedManage(manageUrl);
     if (!management.opened && management.reason === "identity-timeout") throw new Error("管理页 Edge 已启动但本轮 PID/DevTools endpoint 未能确认；Host 保持运行，未猜测关闭任何窗口。");
+  } else if (healthy) {
+    console.log("本轮 headless 启动：未打开管理 Edge；Host 业务浏览器保持 headless，配置文件未修改。" );
   }
 }
 

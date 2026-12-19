@@ -4,7 +4,7 @@
 // Passwords stay in this process environment and are never part of argv,
 // metadata, logs, or evidence. This entry never performs a mail task.
 import { randomUUID } from "node:crypto";
-import { createWriteStream, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { promises as fs } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
@@ -142,38 +142,21 @@ async function startRound(config) {
   const mailChild = spawn(env.NODE ?? config.node, mailArgs(config), { cwd: config.labRoot, env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
   pipeToLog(mailChild, config.mailLog);
   let hostChild;
-  let hostInfo;
+  const hostState = { info: undefined };
   try {
     await waitForMail(config, mailChild);
     const hostEnv = { ...env, LIGHTSPEAKER_HOST_CONTROL_PIPE: hostControl.pipe, LIGHTSPEAKER_HOST_CONTROL_ID: hostControl.controlId };
     hostChild = spawn(config.node, hostArgs(config, roundData), { cwd: config.hostRoot, env: hostEnv, windowsHide: true, stdio: ["ignore", config.intelligent ? "pipe" : "ignore", "pipe"] });
-    hostInfo = hostChild.pid === undefined ? undefined : processInfo(hostChild.pid);
+    hostState.info = hostChild.pid === undefined ? undefined : processInfo(hostChild.pid);
     pipeToLog(hostChild, config.hostLog, true);
     const hostOutput = [];
     if (config.intelligent) hostChild.stdout.on("data", (chunk) => { hostOutput.push(chunk.toString("utf8")); if (hostOutput.join("").length > 20_000) hostOutput.splice(0, hostOutput.length - 1); });
-    const metadata = {
-      schemaVersion: 1,
-      roundId,
-      mode: config.intelligent ? "smart" : "offline",
-      model: config.model,
-      voiceConfigured: config.voiceConfigured,
-      hostPid: hostChild.pid,
-      mailPid: mailChild.pid,
-      hostPort: config.hostPort,
-      mailPorts: { smtp: config.smtpPort, imap: config.imapPort, http: config.httpPort },
-      hostRoot: config.hostRoot,
-      hostEntry: config.hostEntry,
-      root: config.hostRoot,
-      entry: config.hostEntry,
-      control: hostControl,
-      ...(hostInfo ? { processIdentity: { executablePath: hostInfo.ExecutablePath, commandLine: hostInfo.CommandLine } } : {}),
-      labRoot: config.labRoot,
-      dataDir: roundData,
-      startedAt: new Date().toISOString(),
-    };
-    writeFileSync(config.metadata, JSON.stringify(metadata, null, 2) + "\n", "utf8");
-    writeFileSync(config.history, JSON.stringify({ ...metadata, hostPid: undefined, mailPid: undefined }) + "\n", { encoding: "utf8", flag: "a" });
-    await waitForHost(config, hostChild);
+    const metadata = roundMetadata(config, roundId, roundData, mailChild, hostChild, hostControl, hostState.info);
+    writeJsonAtomically(config.metadata, metadata);
+    const ready = await waitForHost(config, hostChild, hostState);
+    const confirmedMetadata = roundMetadata(config, roundId, roundData, mailChild, hostChild, hostControl, ready.info);
+    writeJsonAtomically(config.metadata, confirmedMetadata);
+    writeFileSync(config.history, JSON.stringify({ ...confirmedMetadata, hostPid: undefined, mailPid: undefined }) + "\n", { encoding: "utf8", flag: "a" });
     console.log(JSON.stringify({ ok: true, mode: config.intelligent ? "smart" : "offline", roundId, host: `http://127.0.0.1:${config.hostPort}/`, manage: `http://127.0.0.1:${config.hostPort}/manage`, phone: `http://127.0.0.1:${config.hostPort}/phone`, pairingUrl: parsePairingUrl(hostOutput.join("")), roundcube: `http://127.0.0.1:${config.httpPort}/`, smtp: `127.0.0.1:${config.smtpPort}`, imap: `127.0.0.1:${config.imapPort}`, mailboxVerification: true, modelConfigured: config.intelligent, model: config.model, voiceConfigured: config.voiceConfigured, visibleBrowser: config.intelligent, commitScope: config.intelligent ? "loopback Roundcube origin only; Review/Execution/Verifier gates remain active" : "disabled", loopbackOnly: true }, null, 2));
     watchChild(hostChild, config, "host", roundId);
     watchChild(mailChild, config, "mail", roundId);
@@ -186,7 +169,7 @@ async function startRound(config) {
           root: config.hostRoot,
           entry: config.hostEntry,
           control: hostControl,
-          ...(hostInfo ? { processIdentity: { executablePath: hostInfo.ExecutablePath, commandLine: hostInfo.CommandLine } } : {}),
+        ...(hostState.info ? { processIdentity: { executablePath: hostState.info.ExecutablePath, commandLine: hostState.info.CommandLine } } : {}),
         });
         if (!hostStopped) failures.push("Host graceful shutdown was not confirmed");
       } catch (stopError) {
@@ -284,6 +267,47 @@ function safeChildEnv(config, password) {
   return env;
 }
 
+function roundMetadata(config, roundId, roundData, mailChild, hostChild, hostControl, hostInfo) {
+  return {
+    schemaVersion: 1,
+    roundId,
+    mode: config.intelligent ? "smart" : "offline",
+    model: config.model,
+    voiceConfigured: config.voiceConfigured,
+    hostPid: hostChild.pid,
+    mailPid: mailChild.pid,
+    hostPort: config.hostPort,
+    mailPorts: { smtp: config.smtpPort, imap: config.imapPort, http: config.httpPort },
+    hostRoot: config.hostRoot,
+    hostEntry: config.hostEntry,
+    root: config.hostRoot,
+    entry: config.hostEntry,
+    control: hostControl,
+    ...(hostInfo ? { processIdentity: { executablePath: hostInfo.ExecutablePath, commandLine: hostInfo.CommandLine } } : {}),
+    labRoot: config.labRoot,
+    dataDir: roundData,
+    startedAt: new Date().toISOString(),
+  };
+}
+
+function writeJsonAtomically(file, value) {
+  const temporary = `${file}.${randomUUID()}.tmp`;
+  try {
+    writeFileSync(temporary, `${JSON.stringify(value, null, 2)}\n`, "utf8");
+    try { renameSync(temporary, file); }
+    catch (error) {
+      // Windows can reject replacing an existing file with rename. The target
+      // is this drill's own metadata, so replace only that exact file and keep
+      // the temp cleanup bounded to the same directory.
+      if (error?.code !== "EEXIST" && error?.code !== "EPERM") throw error;
+      try { unlinkSync(file); } catch (removeError) { if (removeError?.code !== "ENOENT") throw removeError; }
+      renameSync(temporary, file);
+    }
+  } finally {
+    try { unlinkSync(temporary); } catch (error) { if (error?.code !== "ENOENT") throw error; }
+  }
+}
+
 async function waitForMail(config, child) {
   const deadline = Date.now() + 35_000;
   while (Date.now() < deadline) {
@@ -295,17 +319,32 @@ async function waitForMail(config, child) {
   throw new Error("mail-lab did not become healthy within 35 seconds");
 }
 
-async function waitForHost(config, child) {
-  const deadline = Date.now() + 45_000;
-  while (Date.now() < deadline) {
+async function waitForHost(config, child, hostState, options = {}) {
+  const inspect = options.processInfo ?? processInfo;
+  const probe = options.fetchHealth ?? (async (port) => fetch(`http://127.0.0.1:${port}/api/health`));
+  const wait = options.sleep ?? sleep;
+  const now = options.now ?? Date.now;
+  const deadline = now() + (options.timeoutMs ?? 45_000);
+  while (now() < deadline) {
     if (child.exitCode !== null) throw new Error("Host exited before becoming healthy; inspect run/mail-drill/host.stderr.log");
+    const currentInfo = child.pid === undefined ? undefined : await inspect(child.pid);
+    let identityConfirmed = false;
+    if (currentInfo !== undefined) {
+      if (!hostProcessBelongsToRound(config, currentInfo)) throw new Error("Host process identity did not match this portable round; refusing to report health");
+      if (hostState.info === undefined) hostState.info = currentInfo;
+      else if (!hostIdentityMatches({ root: config.hostRoot, entry: config.hostEntry, processIdentity: { executablePath: hostState.info.ExecutablePath, commandLine: hostState.info.CommandLine } }, currentInfo)) {
+        throw new Error("Host process identity changed while waiting for health; refusing to report success");
+      }
+      identityConfirmed = true;
+    }
     try {
-      const response = await fetch(`http://127.0.0.1:${config.hostPort}/api/health`);
+      const response = await probe(config.hostPort);
       const body = await response.json();
-      if (response.ok && body.ok === true && body.capabilities?.mailboxVerification === true && (!config.intelligent || body.capabilities?.modelConfigured === true)) return body;
+      if (identityConfirmed && response.ok && body.ok === true && body.capabilities?.mailboxVerification === true && (!config.intelligent || body.capabilities?.modelConfigured === true)) return { body, info: hostState.info };
     } catch {}
-    await sleep(250);
+    await wait(250);
   }
+  if (hostState.info === undefined) throw new Error("Host identity was not confirmed before the health timeout; refusing to report success");
   throw new Error("Host did not expose a healthy mailbox-enabled API within 45 seconds");
 }
 
@@ -422,6 +461,15 @@ function processInfo(pid) {
   const result = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `Get-CimInstance Win32_Process -Filter \"ProcessId=${Number(pid)}\" | Select-Object ProcessId,ExecutablePath,CommandLine | ConvertTo-Json -Compress`], { encoding: "utf8", windowsHide: true });
   try { return JSON.parse(result.stdout); } catch { return undefined; }
 }
+function hostProcessBelongsToRound(config, info) {
+  const executable = normalizePath(info?.ExecutablePath);
+  const commandLine = normalizePath(info?.CommandLine);
+  return executable === normalizePath(config.node)
+    && commandLine.includes(normalizePath(config.hostRoot))
+    && commandLine.includes(normalizePath(config.hostEntry))
+    && commandLine.includes("run-host.cjs");
+}
+function normalizePath(value) { return typeof value === "string" ? value.replace(/[\\/]+/gu, "\\").replace(/\\$/u, "").toLowerCase() : ""; }
 async function waitForProcessExit(pid, timeout, isAlive = processAlive) { const end = Date.now() + timeout; while (pid && isAlive(pid) && Date.now() < end) await sleep(100); return !(pid && isAlive(pid)); }
 async function waitForMailStopped(config, timeout) {
   const end = Date.now() + timeout;
@@ -436,4 +484,4 @@ function sleep(ms) { return new Promise((resolve) => setTimeout(resolve, ms)); }
 function numberArg(value, envValue, fallback) { return Number(value ?? envValue ?? fallback); }
 function parseArgs(argv) { const result = { _: [] }; for (let i = 0; i < argv.length; i += 1) { const item = argv[i]; if (!item.startsWith("--")) { result._.push(item); continue; } const eq = item.indexOf("="); if (eq > 2) result[item.slice(2, eq)] = item.slice(eq + 1); else if (argv[i + 1] && !argv[i + 1].startsWith("--")) result[item.slice(2)] = argv[++i]; else result[item.slice(2)] = true; } return result; }
 
-export { createHostControl, requestGracefulHostShutdown, sendHostShutdown };
+export { createHostControl, hostProcessBelongsToRound, requestGracefulHostShutdown, sendHostShutdown, waitForHost };
