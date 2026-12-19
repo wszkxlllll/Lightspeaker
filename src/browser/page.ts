@@ -1,17 +1,29 @@
 import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { CdpClient } from "./cdp.js";
+import { clampScrollDelta, isAllowedBrowserKeyChord, normalizeClickOptions, normalizeModifiers, normalizeTextMode } from "./actions.js";
+import { adjacentHistoryEntry, assertApprovedNavigationUrl, assertSafeHistoryEntry, isSafeGetMethod, navigationError, normalizeNavigationRequest, parseNavigationHistory, type BrowserHistoryEntry, type NavigationMethodEvidence } from "./navigation.js";
+import { ambiguousNameCounts, countTextMatches, paginateBrowserElements, paginateRankedBrowserElements, rankBrowserElements, textNeighborhoods } from "./query-ranking.js";
 import type {
   BrowserBackend,
+  BrowserClickOptions,
+  BrowserDragOptions,
   BrowserElementSnapshot,
   BrowserInspection,
+  BrowserKeyModifier,
   BrowserLocator,
   BrowserObservation,
   BrowserOperationResult,
   BrowserObserveOptions,
+  BrowserQueryMetadata,
   BrowserRect,
+  BrowserScrollRequest,
+  BrowserSelectOption,
+  BrowserTextMode,
+  BrowserTextOptions,
   BrowserTarget,
   BrowserNamedKey,
+  BrowserNavigationRequest,
 } from "./types.js";
 
 type RawObservation = {
@@ -29,7 +41,12 @@ type RawObservation = {
   readonly forms: { readonly index: number; readonly id?: string; readonly name?: string; readonly action: string; readonly method: string; readonly controls: number[] }[];
   readonly complete: boolean;
   readonly pageFingerprint: string;
+  readonly textLength?: number;
+  readonly textComplete?: boolean;
 };
+
+const MAX_CAPTURE_TEXT_CHARS = 120_000;
+const MAX_PROJECTED_TEXT_CHARS = 16_000;
 
 type RawResolution = {
   readonly error?: string;
@@ -122,7 +139,9 @@ function sanitizeObservation(raw: RawObservation): RawObservation {
     ...raw,
     url: redactBrowserUrl(raw.url),
     title: redactBrowserText(raw.title, 300),
-    text: redactBrowserText(raw.text),
+    text: redactBrowserText(raw.text, MAX_CAPTURE_TEXT_CHARS),
+    ...(raw.textLength === undefined ? {} : { textLength: raw.textLength }),
+    ...(raw.textComplete === undefined ? {} : { textComplete: raw.textComplete }),
     ...(focused === undefined ? {} : { focused }),
     elements: raw.elements.map((element) => sanitizeElementSnapshot(element, baseUrl)),
     forms: raw.forms.map((form) => ({ ...form, action: redactBrowserUrl(form.action) })),
@@ -223,10 +242,14 @@ function resolveLocator(locator: BrowserLocator): RawResolution {
   const descriptor = (element: HTMLElement, index: number): BrowserElementSnapshot => {
     const rect = rectOf(element);
     const visible = visibleOf(element, rect);
+    const inViewport = visible && rect.y + rect.height > 0 && rect.x + rect.width > 0 && rect.y < innerHeight && rect.x < innerWidth;
     const cx = Math.min(Math.max(rect.x + rect.width / 2, 0), Math.max(innerWidth - 1, 0));
     const cy = Math.min(Math.max(rect.y + rect.height / 2, 0), Math.max(innerHeight - 1, 0));
-    const hit = document.elementFromPoint(cx, cy);
-    const topmost = hit === element || hit instanceof Node && element.contains(hit);
+    // Do not clamp an entirely off-viewport element into a fake edge hit.
+    // Scrolling may still inspect and move it, but dispatchable actions must
+    // observe it in the viewport first.
+    const hit = inViewport ? document.elementFromPoint(cx, cy) : null;
+    const topmost = inViewport && (hit === element || hit instanceof Node && element.contains(hit));
     const obstruction = !topmost && hit instanceof HTMLElement ? { tag: hit.tagName.toLowerCase(), ...(hit.id ? { id: hit.id } : {}), ...(hit.getAttribute("role") ? { role: hit.getAttribute("role") ?? undefined } : {}) } : undefined;
     const role = roleOf(element);
     const name = nameOf(element);
@@ -266,12 +289,14 @@ function resolveLocator(locator: BrowserLocator): RawResolution {
       editable: isEditable(element),
       rect,
       visible,
+      inViewport,
       obstructed: visible && !topmost,
       ...(obstruction === undefined ? {} : { obstruction }),
       fingerprint,
     };
   };
   const resolve = (): HTMLElement | undefined => {
+    if (locator.kind === "page") return undefined;
     if (locator.kind === "css") {
       let candidates: HTMLElement[];
       try { candidates = Array.from(root.querySelectorAll<HTMLElement>(locator.selector)); }
@@ -327,8 +352,8 @@ function snapshotExpression(): string {
     const nameOf = (element) => { const aria = element.getAttribute("aria-label")?.trim(); if (aria) return aria; const by = element.getAttribute("aria-labelledby")?.trim(); if (by) { const text = by.split(/\\s+/u).map((id) => document.getElementById(id)?.textContent ?? "").join(" ").trim(); if (text) return text; } const html = element; if ("labels" in html && html.labels?.length) { const text = Array.from(html.labels).map((label) => label.textContent ?? "").join(" ").trim(); if (text) return text; } const title = element.getAttribute("title")?.trim(); if (title) return title; const placeholder = element.getAttribute("placeholder")?.trim(); if (placeholder) return placeholder; const text = (element.textContent ?? "").replace(/\\s+/gu, " ").trim(); if (text) return text.slice(0,300); if (element instanceof HTMLInputElement && element.value && ["button","submit","reset"].includes(element.type.toLowerCase())) return element.value.slice(0,300); return ""; };
     const valueOf = (element) => { if (sensitiveOf(element)) return undefined; if (element instanceof HTMLInputElement) return element.value; if (element instanceof HTMLTextAreaElement) return element.value; if (element instanceof HTMLSelectElement) return Array.from(element.selectedOptions).map((option) => option.textContent?.trim() ?? option.value).join(", "); if (element.isContentEditable) return element.textContent ?? ""; return undefined; };
     const editableOf = (element) => element.isContentEditable || element instanceof HTMLInputElement && !["button","submit","reset","checkbox","radio","file","hidden","password"].includes(element.type.toLowerCase()) || element instanceof HTMLTextAreaElement || element instanceof HTMLSelectElement;
-    const one = (element, index) => { const r = element.getBoundingClientRect(); const style = getComputedStyle(element); const visible = r.width > 0 && r.height > 0 && style.visibility !== "hidden" && style.display !== "none" && style.opacity !== "0"; const x = Math.min(Math.max(r.x + r.width/2,0),Math.max(innerWidth-1,0)); const y = Math.min(Math.max(r.y + r.height/2,0),Math.max(innerHeight-1,0)); const hit = document.elementFromPoint(x,y); const topmost = hit === element || hit instanceof Node && element.contains(hit); const role = roleOf(element); const name = nameOf(element); const fieldName = element.getAttribute("name") ?? undefined; const controlledIds = (element.getAttribute("aria-controls") || "").trim().split(/\s+/u).filter(Boolean); const displayRelation = controlledIds.length > 0 && controlledIds.every((id) => { const controlled = document.getElementById(id); const controlledRole = controlled?.getAttribute("role")?.trim().toLowerCase(); const controlledTag = controlled?.tagName.toLowerCase(); return controlled !== null && (["region", "tabpanel", "dialog", "menu", "listbox", "tree", "grid", "group"].includes(controlledRole || "") || ["section", "dialog", "details"].includes(controlledTag || "")); }); const type = element instanceof HTMLInputElement ? element.type.toLowerCase() : element instanceof HTMLButtonElement ? element.type.toLowerCase() : element.tagName.toLowerCase(); const sensitive = sensitiveOf(element); const value = valueOf(element); const autoSaveSignals = ["data-autosave","data-auto-save","hx-post","formaction","oninput","onchange"].filter((name) => element.hasAttribute(name)); const actionSignals = ["command","data-command","data-action","data-event","onclick","formaction","href","download","class","data-content-button","aria-controls","aria-expanded","aria-selected"].flatMap((name) => { const value = element.getAttribute(name)?.trim(); return value ? [name+"="+value.slice(0,160)] : []; }); const fingerprint = JSON.stringify({tag:element.tagName.toLowerCase(),id:element.id||undefined,fieldName,type,role,form:element.closest("form")?.id||element.closest("form")?.getAttribute("name")||undefined}); return {index,tag:element.tagName.toLowerCase(),role,...(name?{name}:{}),...(element.id?{id:element.id}:{}),...(fieldName?{fieldName}:{}),...(displayRelation?{displayRelation:true}:{}),...(type?{type}:{}),...(sensitive?{sensitive:true}:{}),...(value===undefined?{}:{value}),...(element instanceof HTMLInputElement && ["checkbox","radio"].includes(type)?{checked:element.checked}:{}),...(element instanceof HTMLSelectElement?{selected:value??""}:{}),...(autoSaveSignals.length?{autoSaveSignals}:{}),...(actionSignals.length?{actionSignals}:{}),disabled:element.disabled===true,editable:editableOf(element),rect:{x:r.x,y:r.y,width:r.width,height:r.height},visible,obstructed:visible&&!topmost,...(!topmost&&hit instanceof HTMLElement?{obstruction:{tag:hit.tagName.toLowerCase(),...(hit.id?{id:hit.id}:{}),...(hit.getAttribute("role")?{role:hit.getAttribute("role")}: {})}}:{}),fingerprint}; };
-    const elements = controls.map(one); const forms = Array.from(document.forms).map((form,index) => ({index,...(form.id?{id:form.id}:{}),...(form.getAttribute("name")?{name:form.getAttribute("name")}:{}),action:form.action,method:(form.method||"get").toLowerCase(),controls:Array.from(form.elements).map((element)=>controls.indexOf(element)).filter((item)=>item>=0)})); const active = document.activeElement; const focused = active instanceof HTMLElement ? (() => { const i = controls.indexOf(active); const item = i >= 0 ? elements[i] : undefined; return item === undefined ? {tag:active.tagName.toLowerCase(),...(active.id?{id:active.id}: {})} : {tag:item.tag,...(item.id?{id:item.id}:{}),...(item.fieldName?{fieldName:item.fieldName}:{}),...(item.value===undefined?{}:{value:item.value})}; })() : undefined; const viewport = {width:innerWidth,height:innerHeight,deviceScaleFactor:devicePixelRatio||1,zoom:visualViewport?.scale||1}; const text = (document.body?.innerText || "").replace(/\\s+/gu, " ").trim().slice(0, 16000); return {url:location.href,origin:location.origin,title:document.title,text,readyState:document.readyState,viewport,scroll:{x:scrollX,y:scrollY},domMutationVersion:Number(window.__lightspeakerDomMutationVersion||0),...(focused?{focused}:{}),elements,forms,complete:document.readyState === "complete",pageFingerprint:JSON.stringify({url:location.href,title:document.title,readyState:document.readyState,viewport,scroll:{x:scrollX,y:scrollY},elements:elements.map((item)=>({fingerprint:item.fingerprint,value:item.value,checked:item.checked,selected:item.selected,rect:item.rect,visible:item.visible,obstructed:item.obstructed})),forms})};
+    const one = (element, index) => { const r = element.getBoundingClientRect(); const style = getComputedStyle(element); const visible = r.width > 0 && r.height > 0 && style.visibility !== "hidden" && style.display !== "none" && style.opacity !== "0"; const inViewport = visible && r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth; const x = Math.min(Math.max(r.x + r.width/2,0),Math.max(innerWidth-1,0)); const y = Math.min(Math.max(r.y + r.height/2,0),Math.max(innerHeight-1,0)); const hit = inViewport ? document.elementFromPoint(x,y) : null; const topmost = inViewport && (hit === element || hit instanceof Node && element.contains(hit)); const role = roleOf(element); const name = nameOf(element); const fieldName = element.getAttribute("name") ?? undefined; const controlledIds = (element.getAttribute("aria-controls") || "").trim().split(/\s+/u).filter(Boolean); const displayRelation = controlledIds.length > 0 && controlledIds.every((id) => { const controlled = document.getElementById(id); const controlledRole = controlled?.getAttribute("role")?.trim().toLowerCase(); const controlledTag = controlled?.tagName.toLowerCase(); return controlled !== null && (["region", "tabpanel", "dialog", "menu", "listbox", "tree", "grid", "group"].includes(controlledRole || "") || ["section", "dialog", "details"].includes(controlledTag || "")); }); const type = element instanceof HTMLInputElement ? element.type.toLowerCase() : element instanceof HTMLButtonElement ? element.type.toLowerCase() : element.tagName.toLowerCase(); const sensitive = sensitiveOf(element); const value = valueOf(element); const autoSaveSignals = ["data-autosave","data-auto-save","hx-post","formaction","oninput","onchange"].filter((name) => element.hasAttribute(name)); const actionSignals = ["command","data-command","data-action","data-event","onclick","formaction","href","download","class","data-content-button","aria-controls","aria-expanded","aria-selected"].flatMap((name) => { const value = element.getAttribute(name)?.trim(); return value ? [name+"="+value.slice(0,160)] : []; }); const fingerprint = JSON.stringify({tag:element.tagName.toLowerCase(),id:element.id||undefined,fieldName,type,role,form:element.closest("form")?.id||element.closest("form")?.getAttribute("name")||undefined}); return {index,tag:element.tagName.toLowerCase(),role,...(name?{name}:{}),...(element.id?{id:element.id}:{}),...(fieldName?{fieldName}:{}),...(displayRelation?{displayRelation:true}:{}),...(type?{type}:{}),...(sensitive?{sensitive:true}:{}),...(value===undefined?{}:{value}),...(element instanceof HTMLInputElement && ["checkbox","radio"].includes(type)?{checked:element.checked}:{}),...(element instanceof HTMLSelectElement?{selected:value??""}:{}),...(autoSaveSignals.length?{autoSaveSignals}:{}),...(actionSignals.length?{actionSignals}:{}),disabled:element.disabled===true,editable:editableOf(element),rect:{x:r.x,y:r.y,width:r.width,height:r.height},visible,inViewport,obstructed:inViewport&&visible&&!topmost,...(!topmost&&hit instanceof HTMLElement?{obstruction:{tag:hit.tagName.toLowerCase(),...(hit.id?{id:hit.id}:{}),...(hit.getAttribute("role")?{role:hit.getAttribute("role")}: {})}}:{}),fingerprint}; };
+    const elements = controls.map(one); const forms = Array.from(document.forms).map((form,index) => ({index,...(form.id?{id:form.id}:{}),...(form.getAttribute("name")?{name:form.getAttribute("name")}:{}),action:form.action,method:(form.method||"get").toLowerCase(),controls:Array.from(form.elements).map((element)=>controls.indexOf(element)).filter((item)=>item>=0)})); const active = document.activeElement; const focused = active instanceof HTMLElement ? (() => { const i = controls.indexOf(active); const item = i >= 0 ? elements[i] : undefined; return item === undefined ? {tag:active.tagName.toLowerCase(),...(active.id?{id:active.id}: {})} : {tag:item.tag,...(item.id?{id:item.id}:{}),...(item.fieldName?{fieldName:item.fieldName}:{}),...(item.value===undefined?{}:{value:item.value})}; })() : undefined; const viewport = {width:innerWidth,height:innerHeight,deviceScaleFactor:devicePixelRatio||1,zoom:visualViewport?.scale||1}; const bodyText = (document.body?.innerText || "").replace(/\\s+/gu, " ").trim(); const text = bodyText.slice(0, ${MAX_CAPTURE_TEXT_CHARS}); return {url:location.href,origin:location.origin,title:document.title,text,textLength:bodyText.length,textComplete:bodyText.length <= ${MAX_CAPTURE_TEXT_CHARS},readyState:document.readyState,viewport,scroll:{x:scrollX,y:scrollY},domMutationVersion:Number(window.__lightspeakerDomMutationVersion||0),...(focused?{focused}:{}),elements,forms,complete:document.readyState === "complete",pageFingerprint:JSON.stringify({url:location.href,title:document.title,readyState:document.readyState,viewport,scroll:{x:scrollX,y:scrollY},elements:elements.map((item)=>({fingerprint:item.fingerprint,value:item.value,checked:item.checked,selected:item.selected,rect:item.rect,visible:item.visible,obstructed:item.obstructed})),forms})};
   })()`;
 }
 
@@ -336,8 +361,70 @@ function focusExpression(locator: BrowserLocator): string {
   return `(() => { const result = ${locatorExpression(locator)}; if (result.error || result.element === undefined) return result; const items = Array.from(document.querySelectorAll("button,a,input,select,textarea,[role],[contenteditable='true']")); const element = items[result.element.index]; if (!(element instanceof HTMLElement)) return {error:"target missing",focused:false,targetIsTopmost:false,pageComplete:document.readyState === "complete"}; element.focus({preventScroll:true}); if (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) element.select(); else if (element.isContentEditable) { const range=document.createRange(); range.selectNodeContents(element); const selection=getSelection(); selection?.removeAllRanges(); selection?.addRange(range); } return ${locatorExpression(locator)}; })()`;
 }
 
+function focusWithoutSelectionExpression(locator: BrowserLocator): string {
+  return `(() => { const result = ${locatorExpression(locator)}; if (result.error || result.element === undefined) return result; const items = Array.from(document.querySelectorAll("button,a,input,select,textarea,[role],[contenteditable='true']")); const element = items[result.element.index]; if (!(element instanceof HTMLElement)) return {error:"target missing",focused:false,targetIsTopmost:false,pageComplete:document.readyState === "complete"}; element.focus({preventScroll:true}); return ${locatorExpression(locator)}; })()`;
+}
+
 function readElementValueExpression(locator: BrowserLocator): string {
   return `(() => { const result = ${locatorExpression(locator)}; return result.element?.value; })()`;
+}
+
+function selectOptionExpression(locator: BrowserLocator, option: BrowserSelectOption): string {
+  const wanted = JSON.stringify({ label: option.label, value: option.value });
+  return `(() => { const result = ${locatorExpression(locator)}; if (result.error || result.element === undefined) return result; const items = Array.from(document.querySelectorAll("button,a,input,select,textarea,[role],[contenteditable='true']")); const element = items[result.element.index]; if (!(element instanceof HTMLSelectElement)) return {error:"target is not a native select"}; const wanted = ${wanted}; const match = Array.from(element.options).find((candidate) => (wanted.value !== undefined && candidate.value === wanted.value) || (wanted.label !== undefined && candidate.textContent?.trim() === wanted.label)); if (!match) return {error:"select option not found"}; element.value = match.value; element.dispatchEvent(new Event("input", { bubbles: true })); element.dispatchEvent(new Event("change", { bubbles: true })); return { value: element.value, label: match.textContent?.trim() ?? match.value }; })()`;
+}
+
+function scrollExpression(request: BrowserScrollRequest): string {
+  const target = request.target?.locator;
+  const region = request.region;
+  const options = JSON.stringify({
+    deltaX: clampScrollDelta(request.deltaX),
+    deltaY: clampScrollDelta(request.deltaY),
+    intoView: request.intoView === true,
+    block: request.block ?? "nearest",
+    inline: request.inline ?? "nearest",
+    region,
+  });
+  if (target?.kind === "page" || target === undefined && region === undefined) {
+    return `(() => { const options = ${options}; const before = { x: scrollX, y: scrollY }; if (options.intoView) window.scrollTo({ left: options.deltaX ?? before.x, top: options.deltaY ?? before.y, behavior: "instant" }); else window.scrollBy({ left: options.deltaX, top: options.deltaY, behavior: "instant" }); const after = { x: scrollX, y: scrollY }; return { before, after, moved: before.x !== after.x || before.y !== after.y, targetVisible: true }; })()`;
+  }
+  const locator = target === undefined ? "undefined" : locatorExpression(target);
+  const targetElement = target?.kind === "css"
+    ? `(() => { const matches = Array.from(document.querySelectorAll(${JSON.stringify(target.selector)})); return matches.length === 1 ? matches[0] : undefined; })()`
+    : target?.kind === "point"
+      ? `(() => { const hit = document.elementFromPoint(${target.x}, ${target.y}); if (!(hit instanceof HTMLElement)) return undefined; return hit.closest("button,a,input,select,textarea,[role],[contenteditable='true']") ?? hit; })()`
+      : "undefined";
+  return `(() => {
+    const result = ${locator};
+    if (result?.error) return result;
+    const items = Array.from(document.querySelectorAll("button,a,input,select,textarea,[role],[contenteditable='true']"));
+    const element = ${targetElement === "undefined" ? "(result?.element === undefined ? undefined : items[result.element.index])" : targetElement};
+    const options = ${options};
+    const rect = options.region;
+    let container = options.intoView ? element?.parentElement : element;
+    if (rect) {
+      const hit = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+      if (hit instanceof HTMLElement) container = hit;
+    }
+    while (container && container !== document.body && container !== document.documentElement) {
+      const style = getComputedStyle(container);
+      const canY = /(auto|scroll|overlay)/u.test(style.overflowY) && container.scrollHeight > container.clientHeight;
+      const canX = /(auto|scroll|overlay)/u.test(style.overflowX) && container.scrollWidth > container.clientWidth;
+      if (canX || canY) break;
+      container = container.parentElement;
+    }
+    const scroller = container && container !== document.body && container !== document.documentElement ? container : document.scrollingElement;
+    if (!scroller) return { error: "scroll container missing" };
+    const before = { x: scroller === document.scrollingElement ? scrollX : scroller.scrollLeft, y: scroller === document.scrollingElement ? scrollY : scroller.scrollTop };
+    if (options.intoView) {
+      if (!element) return { error: "scroll target missing" };
+      element.scrollIntoView({ block: options.block, inline: options.inline, behavior: "instant" });
+    } else scroller.scrollBy({ left: options.deltaX, top: options.deltaY, behavior: "instant" });
+    const after = { x: scroller === document.scrollingElement ? scrollX : scroller.scrollLeft, y: scroller === document.scrollingElement ? scrollY : scroller.scrollTop };
+    const elementRect = element?.getBoundingClientRect();
+    const targetVisible = elementRect === undefined ? true : elementRect.width > 0 && elementRect.height > 0 && elementRect.bottom > 0 && elementRect.right > 0 && elementRect.top < innerHeight && elementRect.left < innerWidth;
+    return { before, after, moved: before.x !== after.x || before.y !== after.y, targetVisible };
+  })()`;
 }
 
 export interface BrowserKeyInfo {
@@ -375,6 +462,29 @@ export function browserKeyInfo(input: string): BrowserKeyInfo {
   throw fail("UNSUPPORTED_KEY", `unsupported browser key: ${input}`);
 }
 
+function parseKeyChord(input: string, modifiers: readonly BrowserKeyModifier[] = []): { readonly info: BrowserKeyInfo; readonly mask: number } {
+  const parts = input.split("+").map((part) => part.trim()).filter(Boolean);
+  const key = parts.pop() ?? input;
+  const names = [...parts, ...normalizeModifiers(modifiers)].map((part) => part.toUpperCase());
+  const parsedModifiers: BrowserKeyModifier[] = [];
+  let mask = 0;
+  for (const name of names) {
+    if (name === "CTRL" || name === "CONTROL") { mask |= 2; parsedModifiers.push("CTRL"); }
+    else if (name === "ALT" || name === "OPTION") { mask |= 1; parsedModifiers.push("ALT"); }
+    else if (name === "SHIFT") { mask |= 8; parsedModifiers.push("SHIFT"); }
+    else if (name === "META" || name === "CMD" || name === "COMMAND") { mask |= 4; parsedModifiers.push("META"); }
+    else throw fail("UNSUPPORTED_KEY_MODIFIER", `unsupported browser key modifier: ${name}`);
+  }
+  const info = browserKeyInfo(key);
+  if (!isAllowedBrowserKeyChord(info.code, parsedModifiers)) throw fail("UNSUPPORTED_KEY_CHORD", `unsupported browser key chord: ${input}`);
+  return { info, mask };
+}
+
+/** Pure contract helper for tests and the low-level action bridge. */
+export function browserKeyChordInfo(input: string, modifiers: readonly BrowserKeyModifier[] = []): { readonly info: BrowserKeyInfo; readonly mask: number } {
+  return parseKeyChord(input, modifiers);
+}
+
 export interface BrowserPageOptions {
   readonly environmentId: string;
   readonly pageId: string;
@@ -390,6 +500,8 @@ export class BrowserPage implements BrowserBackend {
   private observationSequence = 0;
   private pageGeneration = 0;
   private modal: { readonly type: string; readonly message?: string } | undefined;
+  private mainFrameId: string | undefined;
+  private readonly navigationMethods = new Map<string, NavigationMethodEvidence>();
   private closed = false;
 
   public readonly environmentId: string;
@@ -402,9 +514,16 @@ export class BrowserPage implements BrowserBackend {
     this.pageId = options.pageId;
     this.approvedOrigins = new Set(options.approvedOrigins);
     this.unsubscribe = options.cdp.onEvent((event) => {
+      if (event.method === "Network.requestWillBeSent") {
+        const request = event.params.request;
+        if (isRecord(request) && event.params.type === "Document" && typeof request.url === "string" && typeof request.method === "string") {
+          this.recordNavigationEvidence(request.url, isSafeGetMethod(request.method));
+        }
+      }
       if (event.method === "Page.frameNavigated") {
         const frame = event.params.frame;
         if (isRecord(frame) && frame.parentId === undefined) {
+          this.mainFrameId = typeof frame.id === "string" ? frame.id : this.mainFrameId;
           this.pageGeneration += 1;
           const url = asString(frame.url);
           // A new profile can emit data:/new-tab while the requested page is
@@ -412,6 +531,14 @@ export class BrowserPage implements BrowserBackend {
           // initial URL is still checked once it becomes the document. Real
           // HTTP(S) origins outside the allow-list remain stopped immediately.
           if (!isStartupPlaceholder(url) && url !== "about:blank" && !this.approvedOrigins.has(new URL(url).origin)) void options.cdp.command("Page.stopLoading").catch(() => undefined);
+        }
+      }
+      if (event.method === "Page.navigatedWithinDocument") {
+        const frameId = typeof event.params.frameId === "string" ? event.params.frameId : undefined;
+        if (this.mainFrameId === undefined || frameId === this.mainFrameId) {
+          this.pageGeneration += 1;
+          const url = asString(event.params.url);
+          if (url && !isStartupPlaceholder(url) && !this.approvedOrigins.has(new URL(url).origin)) void options.cdp.command("Page.stopLoading").catch(() => undefined);
         }
       }
       if (event.method === "Page.javascriptDialogOpening") {
@@ -425,17 +552,67 @@ export class BrowserPage implements BrowserBackend {
     await this.options.cdp.command("Page.enable", {}, signal);
     await this.options.cdp.command("Runtime.enable", {}, signal);
     await this.options.cdp.command("DOM.enable", {}, signal);
+    // Without Network evidence, reload/history stay fail-closed unless this
+    // session explicitly opened the current URL as a GET.
+    await this.options.cdp.command("Network.enable", {}, signal).catch(() => undefined);
     await this.options.cdp.command("Page.setLifecycleEventsEnabled", { enabled: true }, signal).catch(() => undefined);
     await this.options.cdp.command("Page.setDownloadBehavior", { behavior: "deny" }, signal).catch(() => undefined);
     await this.installDomMutationObserver(signal);
     await this.assertAuthorizedPage(signal);
   }
 
-  public async navigate(url: string, signal?: AbortSignal): Promise<BrowserObservation> {
-    this.assertNavigable(url);
+  public async navigate(request: BrowserNavigationRequest, signal?: AbortSignal): Promise<BrowserObservation>;
+  /** @deprecated Internal startup compatibility; Host bridges should pass an object with source. */
+  public async navigate(url: string, signal?: AbortSignal): Promise<BrowserObservation>;
+  public async navigate(request: BrowserNavigationRequest | string, signal?: AbortSignal): Promise<BrowserObservation> {
+    const normalized = normalizeNavigationRequest(request);
+    if (normalized.mode === "open") return this.navigateOpen(normalized, signal);
+    if (normalized.mode === "reload") return this.navigateReload(signal);
+    return this.navigateHistory(normalized.mode, signal);
+  }
+
+  private async navigateOpen(request: BrowserNavigationRequest, signal?: AbortSignal): Promise<BrowserObservation> {
+    const parsed = this.assertNavigable(request.url!);
+    if (request.source === undefined) throw navigationError("NAVIGATION_PROVENANCE_REQUIRED", "open navigation requires Host-owned URL provenance");
+    if (request.source === "startup" && request.url !== this.options.initialUrl) throw navigationError("NAVIGATION_STARTUP_URL_MISMATCH", "startup navigation must use the configured initial URL");
+    if (request.source === "observed" && request.target === undefined) throw navigationError("NAVIGATION_TARGET_REQUIRED", "observed navigation requires a current page reference");
+    if (request.target !== undefined) {
+      if (request.target.locator.kind !== "page") throw navigationError("NAVIGATION_TARGET_INVALID", "navigation target must be page:viewport");
+      const current = await this.observe(signal);
+      this.assertTargetContext(request.target, current);
+      if (request.source === "observed" && parsed.origin !== current.origin) throw navigationError("BROWSER_SOURCE_NOT_AUTHORIZED", "observed navigation must stay on the current origin");
+    }
+    this.recordNavigationEvidence(parsed.href, "get");
     const beforeGeneration = this.pageGeneration;
-    await this.options.cdp.command("Page.navigate", { url }, signal);
-    await this.waitForReady(signal, beforeGeneration + 1, 10_000, url);
+    const result = await this.options.cdp.command("Page.navigate", { url: parsed.href }, signal);
+    const errorText = typeof result.errorText === "string" ? result.errorText : undefined;
+    if (errorText) throw navigationError("BROWSER_NAVIGATION_FAILED", errorText);
+    await this.waitForReady(signal, beforeGeneration + 1, 10_000, parsed.href);
+    await this.installDomMutationObserver(signal);
+    return this.observe(signal);
+  }
+
+  private async navigateHistory(mode: Extract<BrowserNavigationRequest["mode"], "back" | "forward">, signal?: AbortSignal): Promise<BrowserObservation> {
+    const history = parseNavigationHistory(await this.options.cdp.command("Page.getNavigationHistory", {}, signal));
+    const entry = adjacentHistoryEntry(mode, history);
+    assertSafeHistoryEntry(entry, this.approvedOrigins, this.navigationMethodFor(entry));
+    const beforeGeneration = this.pageGeneration;
+    const result = await this.options.cdp.command("Page.navigateToHistoryEntry", { entryId: entry.id }, signal);
+    const errorText = typeof result.errorText === "string" ? result.errorText : undefined;
+    if (errorText) throw navigationError("BROWSER_NAVIGATION_FAILED", errorText);
+    await this.waitForReady(signal, beforeGeneration + 1, 10_000, entry.url);
+    await this.installDomMutationObserver(signal);
+    return this.observe(signal);
+  }
+
+  private async navigateReload(signal?: AbortSignal): Promise<BrowserObservation> {
+    const current = await this.observe(signal);
+    if (this.navigationMethodFor({ url: current.url }) !== "get") throw navigationError("BROWSER_RELOAD_METHOD_UNSAFE", "reload requires proven GET navigation evidence");
+    const beforeGeneration = this.pageGeneration;
+    const result = await this.options.cdp.command("Page.reload", { ignoreCache: false }, signal);
+    const errorText = typeof result.errorText === "string" ? result.errorText : undefined;
+    if (errorText) throw navigationError("BROWSER_NAVIGATION_FAILED", errorText);
+    await this.waitForReady(signal, beforeGeneration + 1, 10_000, current.url);
     await this.installDomMutationObserver(signal);
     return this.observe(signal);
   }
@@ -463,6 +640,8 @@ export class BrowserPage implements BrowserBackend {
       origin: publicRaw.origin,
       title: publicRaw.title,
       text: selected.text,
+      ...(publicRaw.textLength === undefined ? {} : { textLength: publicRaw.textLength }),
+      ...(publicRaw.textComplete === undefined ? {} : { textComplete: publicRaw.textComplete }),
       readyState: publicRaw.readyState,
       viewport: publicRaw.viewport,
       scroll: publicRaw.scroll,
@@ -476,6 +655,7 @@ export class BrowserPage implements BrowserBackend {
       capturedAt: new Date().toISOString(),
       observationMode: options.scope ?? "page",
       ...(options.query === undefined ? {} : { query: options.query }),
+      ...(selected.queryMeta === undefined ? {} : { queryMeta: selected.queryMeta }),
       capturedBytes: JSON.stringify(selected).length,
     };
   }
@@ -503,6 +683,10 @@ export class BrowserPage implements BrowserBackend {
   }
 
   public async click(target: BrowserTarget, signal?: AbortSignal): Promise<BrowserOperationResult> {
+    return this.clickWithOptions(target, undefined, signal);
+  }
+
+  public async clickWithOptions(target: BrowserTarget, options: BrowserClickOptions = {}, signal?: AbortSignal): Promise<BrowserOperationResult> {
     const before = await this.observe(signal);
     this.assertTargetContext(target, before);
     const inspection = await this.inspect(target, signal);
@@ -515,8 +699,9 @@ export class BrowserPage implements BrowserBackend {
     try {
       await this.options.cdp.command("Input.dispatchMouseEvent", { type: "mouseMoved", x, y }, signal);
       dispatched = true;
-      await this.options.cdp.command("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 }, signal);
-      await this.options.cdp.command("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 }, signal);
+      const { button, clickCount } = normalizeClickOptions(options);
+      await this.options.cdp.command("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button, clickCount }, signal);
+      await this.options.cdp.command("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button, clickCount }, signal);
     } catch (error) {
       if (dispatched) return { status: "possibly-dispatched", pageId: this.pageId, observationId: before.observationId, pageGeneration: inspection.pageGeneration, before, reason: error instanceof Error ? error.message : String(error) };
       throw error;
@@ -529,7 +714,15 @@ export class BrowserPage implements BrowserBackend {
     return { status: "performed", pageId: this.pageId, observationId: before.observationId, pageGeneration: inspection.pageGeneration, before, ...(after === undefined ? {} : { after }) };
   }
 
+  public async clickVariant(target: BrowserTarget, options: BrowserClickOptions = {}, signal?: AbortSignal): Promise<BrowserOperationResult> {
+    return this.clickWithOptions(target, options, signal);
+  }
+
   public async inputText(target: BrowserTarget, text: string, signal?: AbortSignal): Promise<BrowserOperationResult> {
+    return this.inputTextWithOptions(target, text, undefined, signal);
+  }
+
+  public async inputTextWithOptions(target: BrowserTarget, text: string, options: BrowserTextOptions = {}, signal?: AbortSignal): Promise<BrowserOperationResult> {
     const before = await this.observe(signal);
     this.assertTargetContext(target, before);
     const inspection = await this.inspect(target, signal);
@@ -537,16 +730,25 @@ export class BrowserPage implements BrowserBackend {
     if (isSensitiveSnapshot(inspection.element) && !(inspection.element.type === "password" && this.options.allowSensitiveFields === true)) throw fail("SENSITIVE_FIELD", "sensitive fields require an explicit isolated-login opt-in");
     if (!inspection.element.editable && !(this.options.allowSensitiveFields === true && inspection.element.type === "password")) throw fail("TARGET_NOT_EDITABLE", "browser target is not an editable field");
     if (inspection.element.type === "password" && this.options.allowSensitiveFields !== true) throw fail("SENSITIVE_FIELD", "password fields require an explicit isolated-login opt-in");
-    await this.options.cdp.evaluate(focusExpression(target.locator), signal);
+    const mode = normalizeTextMode(options.mode);
+    if (mode === "replace") await this.options.cdp.evaluate(focusExpression(target.locator), signal);
+    else await this.options.cdp.evaluate(focusWithoutSelectionExpression(target.locator), signal);
     if (this.pageGeneration !== inspection.pageGeneration) throw fail("TARGET_STALE", "page changed before text input");
     let dispatched = false;
     try {
-      const modifiers = 2;
       dispatched = true;
-      await this.options.cdp.command("Input.dispatchKeyEvent", { type: "keyDown", key: "a", code: "KeyA", modifiers, windowsVirtualKeyCode: 65, nativeVirtualKeyCode: 65 }, signal);
-      await this.options.cdp.command("Input.dispatchKeyEvent", { type: "keyUp", key: "a", code: "KeyA", modifiers, windowsVirtualKeyCode: 65, nativeVirtualKeyCode: 65 }, signal);
-      await this.options.cdp.command("Input.dispatchKeyEvent", { type: "keyDown", key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8, nativeVirtualKeyCode: 8 }, signal);
-      await this.options.cdp.command("Input.dispatchKeyEvent", { type: "keyUp", key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8, nativeVirtualKeyCode: 8 }, signal);
+      if (mode === "replace") {
+        await this.options.cdp.command("Input.dispatchKeyEvent", { type: "keyDown", key: "a", code: "KeyA", modifiers: 2, windowsVirtualKeyCode: 65, nativeVirtualKeyCode: 65 }, signal);
+        await this.options.cdp.command("Input.dispatchKeyEvent", { type: "keyUp", key: "a", code: "KeyA", modifiers: 2, windowsVirtualKeyCode: 65, nativeVirtualKeyCode: 65 }, signal);
+        await this.options.cdp.command("Input.dispatchKeyEvent", { type: "keyDown", key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8, nativeVirtualKeyCode: 8 }, signal);
+        await this.options.cdp.command("Input.dispatchKeyEvent", { type: "keyUp", key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8, nativeVirtualKeyCode: 8 }, signal);
+      } else if (mode === "append") {
+        const end = browserKeyInfo("END");
+        await this.options.cdp.command("Input.dispatchKeyEvent", { type: "keyDown", key: end.key, code: end.code, windowsVirtualKeyCode: end.keyCode, nativeVirtualKeyCode: end.keyCode }, signal);
+        await this.options.cdp.command("Input.dispatchKeyEvent", { type: "keyUp", key: end.key, code: end.code, windowsVirtualKeyCode: end.keyCode, nativeVirtualKeyCode: end.keyCode }, signal);
+      } else if (mode !== "insert") {
+        throw fail("UNSUPPORTED_TEXT_MODE", `unsupported text mode: ${mode}`);
+      }
       await this.options.cdp.command("Input.insertText", { text }, signal);
     } catch (error) {
       if (dispatched) return { status: "possibly-dispatched", pageId: this.pageId, observationId: before.observationId, pageGeneration: inspection.pageGeneration, before, reason: error instanceof Error ? error.message : String(error) };
@@ -579,20 +781,29 @@ export class BrowserPage implements BrowserBackend {
     return { status: "performed", pageId: this.pageId, observationId: before.observationId, pageGeneration: inspection.pageGeneration, before, after, ...(safeActualValue === undefined ? {} : { actualValue: safeActualValue }) };
   }
 
+  public async inputTextMode(target: BrowserTarget, text: string, mode: BrowserTextMode, signal?: AbortSignal): Promise<BrowserOperationResult> {
+    return this.inputTextWithOptions(target, text, { mode }, signal);
+  }
+
   public async press(target: BrowserTarget, key: string, signal?: AbortSignal): Promise<BrowserOperationResult> {
+    return this.pressWithOptions(target, key, undefined, signal);
+  }
+
+  public async pressWithOptions(target: BrowserTarget, key: string, options: { readonly modifiers?: readonly BrowserKeyModifier[] } = {}, signal?: AbortSignal): Promise<BrowserOperationResult> {
     const before = await this.observe(signal);
     this.assertTargetContext(target, before);
     const inspection = await this.inspect(target, signal);
     this.assertDispatchable(inspection, target);
     if (isSensitiveSnapshot(inspection.element) && !(inspection.element.type === "password" && this.options.allowSensitiveFields === true)) throw fail("SENSITIVE_FIELD", "sensitive fields require an explicit isolated-login opt-in");
-    const info = browserKeyInfo(key);
+    const chord = parseKeyChord(key, options.modifiers);
+    const info = chord.info;
     await this.options.cdp.evaluate(focusExpression(target.locator), signal);
     if (this.pageGeneration !== inspection.pageGeneration) throw fail("TARGET_STALE", "page changed before key press");
     let dispatched = false;
     try {
       dispatched = true;
-      await this.options.cdp.command("Input.dispatchKeyEvent", { type: "keyDown", key: info.key, code: info.code, text: info.text, windowsVirtualKeyCode: info.keyCode, nativeVirtualKeyCode: info.keyCode }, signal);
-      await this.options.cdp.command("Input.dispatchKeyEvent", { type: "keyUp", key: info.key, code: info.code, windowsVirtualKeyCode: info.keyCode, nativeVirtualKeyCode: info.keyCode }, signal);
+      await this.options.cdp.command("Input.dispatchKeyEvent", { type: "keyDown", key: info.key, code: info.code, ...(info.text === undefined ? {} : { text: info.text }), modifiers: chord.mask, windowsVirtualKeyCode: info.keyCode, nativeVirtualKeyCode: info.keyCode }, signal);
+      await this.options.cdp.command("Input.dispatchKeyEvent", { type: "keyUp", key: info.key, code: info.code, modifiers: chord.mask, windowsVirtualKeyCode: info.keyCode, nativeVirtualKeyCode: info.keyCode }, signal);
     } catch (error) {
       if (dispatched) return { status: "possibly-dispatched", pageId: this.pageId, observationId: before.observationId, pageGeneration: inspection.pageGeneration, before, reason: error instanceof Error ? error.message : String(error) };
       throw error;
@@ -603,6 +814,146 @@ export class BrowserPage implements BrowserBackend {
     });
     if (after === undefined && signal?.aborted) return { status: "possibly-dispatched", pageId: this.pageId, observationId: before.observationId, pageGeneration: inspection.pageGeneration, before, reason: "pause arrived after browser input was handed to the driver" };
     return { status: "performed", pageId: this.pageId, observationId: before.observationId, pageGeneration: inspection.pageGeneration, before, ...(after === undefined ? {} : { after }) };
+  }
+
+  public async pressCombo(target: BrowserTarget, key: string, modifiers: readonly BrowserKeyModifier[], signal?: AbortSignal): Promise<BrowserOperationResult> {
+    return this.pressWithOptions(target, key, { modifiers }, signal);
+  }
+
+  public async hover(target: BrowserTarget, signal?: AbortSignal): Promise<BrowserOperationResult> {
+    const before = await this.observe(signal);
+    this.assertTargetContext(target, before);
+    const inspection = await this.inspect(target, signal);
+    this.assertDispatchable(inspection, target);
+    const rect = inspection.element.rect;
+    await this.options.cdp.command("Input.dispatchMouseEvent", { type: "mouseMoved", x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 }, signal);
+    const after = await this.observe(signal);
+    return { status: "performed", pageId: this.pageId, observationId: before.observationId, pageGeneration: inspection.pageGeneration, before, after };
+  }
+
+  public async focus(target: BrowserTarget, signal?: AbortSignal): Promise<BrowserOperationResult> {
+    const before = await this.observe(signal);
+    this.assertTargetContext(target, before);
+    const inspection = await this.inspect(target, signal);
+    this.assertDispatchable(inspection, target);
+    const result = await this.options.cdp.evaluate<RawResolution>(focusWithoutSelectionExpression(target.locator), signal);
+    if (result.error || result.element === undefined) throw fail("TARGET_NOT_FOUND", result.error ?? "browser target not found");
+    const after = await this.observe(signal);
+    return { status: "performed", pageId: this.pageId, observationId: before.observationId, pageGeneration: inspection.pageGeneration, before, after };
+  }
+
+  public async selectOption(target: BrowserTarget, option: BrowserSelectOption, signal?: AbortSignal): Promise<BrowserOperationResult> {
+    const before = await this.observe(signal);
+    this.assertTargetContext(target, before);
+    const inspection = await this.inspect(target, signal);
+    this.assertDispatchable(inspection, target);
+    if (inspection.element.type !== "select") throw fail("TARGET_NOT_SELECT", "selectOption requires a native select target");
+    // Runtime.evaluate executes the input/change dispatch in the page.  A
+    // transport error can arrive after the page handled the events, so once
+    // the call is handed to CDP the outcome is deliberately conservative.
+    let result: { readonly error?: string; readonly value?: string };
+    try {
+      result = await this.options.cdp.evaluate<{ readonly error?: string; readonly value?: string }>(selectOptionExpression(target.locator, option), signal);
+    } catch (error) {
+      return {
+        status: "possibly-dispatched",
+        pageId: this.pageId,
+        observationId: before.observationId,
+        pageGeneration: inspection.pageGeneration,
+        before,
+        reason: error instanceof Error ? error.message : String(error),
+      };
+    }
+    if (result.error) throw fail("SELECT_OPTION_NOT_FOUND", result.error);
+    let after: BrowserObservation;
+    try {
+      after = await this.observe(signal);
+    } catch (error) {
+      return {
+        status: "possibly-dispatched",
+        pageId: this.pageId,
+        observationId: before.observationId,
+        pageGeneration: inspection.pageGeneration,
+        before,
+        ...(result.value === undefined ? {} : { actualValue: result.value }),
+        reason: error instanceof Error ? error.message : String(error),
+      };
+    }
+    return { status: "performed", pageId: this.pageId, observationId: before.observationId, pageGeneration: inspection.pageGeneration, before, after, ...(result.value === undefined ? {} : { actualValue: result.value }) };
+  }
+
+  private async scrollRequest(request: BrowserScrollRequest, signal?: AbortSignal): Promise<BrowserOperationResult> {
+    const before = await this.observe(signal);
+    const target = request.target;
+    let inspection: BrowserInspection | undefined;
+    if (target !== undefined) {
+      this.assertTargetContext(target, before);
+      if (target.locator.kind !== "page") inspection = await this.inspect(target, signal);
+    }
+    const result = await this.options.cdp.evaluate<{ readonly error?: string; readonly moved?: boolean; readonly targetVisible?: boolean }>(scrollExpression(request), signal);
+    if (result.error) throw fail("SCROLL_TARGET_NOT_FOUND", result.error);
+    if (request.target !== undefined && request.intoView === true && result.targetVisible !== true) throw fail("SCROLL_TARGET_NOT_VISIBLE", "scroll target did not enter the viewport");
+    if (request.target === undefined && request.intoView !== true && result.moved !== true) throw fail("SCROLL_NO_EFFECT", "scroll did not change the page or region offset");
+    const after = await this.observe(signal);
+    return { status: "performed", pageId: this.pageId, observationId: before.observationId, pageGeneration: inspection?.pageGeneration ?? this.pageGeneration, before, after };
+  }
+
+  public async scroll(target: BrowserTarget, deltaX: number, deltaY: number, viewport: boolean, signal?: AbortSignal): Promise<BrowserOperationResult> {
+    return this.scrollRequest({ target: viewport ? { locator: { kind: "page" } } : target, deltaX, deltaY }, signal);
+  }
+
+  public async scrollIntoView(target: BrowserTarget, signal?: AbortSignal): Promise<BrowserOperationResult> {
+    return this.scrollRequest({ target, intoView: true, block: "nearest", inline: "nearest" }, signal);
+  }
+
+  public async dragWithOptions(source: BrowserTarget, destination: BrowserTarget, options: BrowserDragOptions = {}, signal?: AbortSignal): Promise<BrowserOperationResult> {
+    const before = await this.observe(signal);
+    this.assertTargetContext(source, before);
+    this.assertTargetContext(destination, before);
+    const sourceInspection = await this.inspect(source, signal);
+    const destinationInspection = await this.inspect(destination, signal);
+    this.assertDispatchable(sourceInspection, source);
+    this.assertDispatchable(destinationInspection, destination);
+    if (sourceInspection.pageGeneration !== destinationInspection.pageGeneration) throw fail("TARGET_STALE", "drag endpoints belong to different page generations");
+    const sourceRect = sourceInspection.element.rect;
+    const destinationRect = destinationInspection.element.rect;
+    const button = options.button ?? "left";
+    let dispatched = false;
+    try {
+      await this.options.cdp.command("Input.dispatchMouseEvent", { type: "mouseMoved", x: sourceRect.x + sourceRect.width / 2, y: sourceRect.y + sourceRect.height / 2 }, signal);
+      // From mousePressed onward the page may have begun a drag even when a
+      // later CDP command or release reports an error.  Mark the hand-off
+      // before that command so Serial never treats the result as not sent.
+      dispatched = true;
+      await this.options.cdp.command("Input.dispatchMouseEvent", { type: "mousePressed", x: sourceRect.x + sourceRect.width / 2, y: sourceRect.y + sourceRect.height / 2, button, clickCount: 1 }, signal);
+      await this.options.cdp.command("Input.dispatchMouseEvent", { type: "mouseMoved", x: destinationRect.x + destinationRect.width / 2, y: destinationRect.y + destinationRect.height / 2, button, buttons: button === "left" ? 1 : button === "right" ? 2 : 4 }, signal);
+      await this.options.cdp.command("Input.dispatchMouseEvent", { type: "mouseReleased", x: destinationRect.x + destinationRect.width / 2, y: destinationRect.y + destinationRect.height / 2, button, clickCount: 1 }, signal);
+    } catch (error) {
+      if (dispatched) return { status: "possibly-dispatched", pageId: this.pageId, observationId: before.observationId, pageGeneration: sourceInspection.pageGeneration, before, reason: error instanceof Error ? error.message : String(error) };
+      throw error;
+    }
+    let after: BrowserObservation;
+    try {
+      after = await this.observe(signal);
+    } catch (error) {
+      return {
+        status: "possibly-dispatched",
+        pageId: this.pageId,
+        observationId: before.observationId,
+        pageGeneration: sourceInspection.pageGeneration,
+        before,
+        reason: error instanceof Error ? error.message : String(error),
+      };
+    }
+    return { status: "performed", pageId: this.pageId, observationId: before.observationId, pageGeneration: sourceInspection.pageGeneration, before, after };
+  }
+
+  public async drag(source: BrowserTarget, destination: BrowserTarget, signal?: AbortSignal): Promise<BrowserOperationResult> {
+    return this.dragWithOptions(source, destination, {}, signal);
+  }
+
+  public async select(target: BrowserTarget, option: BrowserSelectOption, signal?: AbortSignal): Promise<BrowserOperationResult> {
+    return this.selectOption(target, option, signal);
   }
 
   public async screenshot(signal?: AbortSignal): Promise<Uint8Array> {
@@ -636,6 +987,7 @@ export class BrowserPage implements BrowserBackend {
       lastUrl = observation.url;
       lastComplete = observation.complete;
       lastGeneration = this.pageGeneration;
+      if (observation.modal !== undefined) throw navigationError("BROWSER_MODAL_BLOCKED", "browser dialog blocks navigation; no dialog decision was dispatched");
       const sameRequestedPage = expectedUrl !== undefined && observation.url === expectedUrl && this.approvedOrigins.has(new URL(observation.url).origin);
       if ((this.pageGeneration >= minimumGeneration || sameRequestedPage) && observation.complete && observation.modal === undefined) return;
       await delay(50, undefined, { signal });
@@ -664,6 +1016,7 @@ export class BrowserPage implements BrowserBackend {
         return this.navigate(this.options.initialUrl ?? "about:blank", signal).then(() => undefined);
       }
       this.assertAuthorizedUrl(url);
+      if (this.options.initialUrl !== undefined && url === this.options.initialUrl) this.recordNavigationEvidence(url, "get");
     });
   }
 
@@ -678,12 +1031,21 @@ export class BrowserPage implements BrowserBackend {
     }
   }
 
-  private assertNavigable(url: string): void {
-    let parsed: URL;
-    try { parsed = new URL(url); }
-    catch { throw fail("BROWSER_SOURCE_NOT_AUTHORIZED", "navigation URL is invalid"); }
-    if (parsed.href !== "about:blank" && !this.approvedOrigins.has(parsed.origin)) throw fail("BROWSER_SOURCE_NOT_AUTHORIZED", `navigation origin is not authorized: ${parsed.origin}`);
-    if (!["about:", "http:", "https:"].includes(parsed.protocol)) throw fail("BROWSER_SOURCE_NOT_AUTHORIZED", "browser backend accepts only web URLs");
+  private assertNavigable(url: string): URL {
+    return assertApprovedNavigationUrl(url, this.approvedOrigins);
+  }
+
+  private recordNavigationEvidence(url: string, method: NavigationMethodEvidence): void {
+    const key = url.split("#", 1)[0];
+    const previous = this.navigationMethods.get(key);
+    if (previous === "post" || previous === "other") return;
+    if (method !== "get") this.navigationMethods.set(key, method);
+    else if (previous === undefined) this.navigationMethods.set(key, "get");
+  }
+
+  private navigationMethodFor(entry: Pick<BrowserHistoryEntry, "url">): NavigationMethodEvidence {
+    const key = entry.url.split("#", 1)[0];
+    return this.navigationMethods.get(key) ?? "unknown";
   }
 
   private assertTargetContext(target: BrowserTarget, observation: BrowserObservation): void {
@@ -695,6 +1057,7 @@ export class BrowserPage implements BrowserBackend {
   private assertDispatchable(inspection: BrowserInspection, target: BrowserTarget): void {
     if (!inspection.pageComplete) throw fail("PAGE_NOT_READY", "browser page is not ready");
     if (!inspection.element.visible) throw fail("TARGET_NOT_VISIBLE", "browser target is not visible");
+    if (inspection.element.inViewport === false) throw fail("TARGET_NOT_IN_VIEWPORT", "browser target is outside the viewport; scroll it into view and observe again");
     if (inspection.element.disabled) throw fail("TARGET_DISABLED", "browser target is disabled");
     if (!inspection.targetIsTopmost || inspection.element.obstructed) throw fail("TARGET_OBSTRUCTED", "browser target is covered by another element");
     if (target.expectedValue !== undefined && target.expectedValue !== inspection.element.value) throw fail("TARGET_VALUE_CHANGED", "browser target value changed");
@@ -718,44 +1081,63 @@ function sameObservationGeneration(left: string, right: string): boolean {
   return leftParts.length >= 2 && rightParts.length >= 2 && leftParts[0] === rightParts[0] && leftParts[1] === rightParts[1];
 }
 
-const QUERY_STOP_WORDS = new Set(["a", "an", "and", "are", "as", "at", "by", "for", "from", "in", "is", "it", "of", "on", "or", "the", "to", "with"]);
+type ObservationSelection = {
+  readonly text: string;
+  readonly elements: BrowserElementSnapshot[];
+  readonly forms: RawObservation["forms"];
+  readonly queryMeta?: BrowserQueryMetadata;
+};
 
-function queryTerms(value: string | undefined): readonly string[] {
-  const normalized = value?.trim().toLocaleLowerCase() ?? "";
-  if (!normalized) return [];
-  const latin = normalized.match(/[a-z0-9][a-z0-9_-]{1,}/gu) ?? [];
-  const cjk = (normalized.match(/\p{Script=Han}+/gu) ?? []).flatMap((run) => {
-    if (run.length <= 4) return [run];
-    return Array.from({ length: run.length - 1 }, (_, index) => run.slice(index, index + 2));
-  });
-  return [...new Set([...latin, ...cjk])].filter((term) => !QUERY_STOP_WORDS.has(term));
-}
-
-function matchesQuery(value: string | undefined, terms: readonly string[]): boolean {
-  if (typeof value !== "string" || terms.length === 0) return false;
-  const normalized = value.toLocaleLowerCase();
-  return terms.some((term) => normalized.includes(term));
-}
-
-function selectObservation(raw: RawObservation, options: BrowserObserveOptions): { readonly text: string; readonly elements: BrowserElementSnapshot[]; readonly forms: RawObservation["forms"] } {
+function selectObservation(raw: RawObservation, options: BrowserObserveOptions): ObservationSelection {
   const maxElements = Math.max(1, Math.min(options.maxElements ?? 160, 320));
-  const query = options.query?.trim().toLocaleLowerCase();
-  const terms = queryTerms(query);
-  const metadata = (element: BrowserElementSnapshot): readonly (string | undefined)[] => [element.name, element.id, element.fieldName, element.value, element.role, element.type];
-  const matchedElementTerms = terms.filter((term) => raw.elements.some((element) => metadata(element).some((value) => matchesQuery(value, [term]))));
-  const candidates = terms.length === 0 || matchedElementTerms.length !== terms.length
-    ? raw.elements.filter((element) => element.visible)
-    : raw.elements.filter((element) => metadata(element).some((value) => matchesQuery(value, terms)));
-  // A natural-language query may use terms that are not present verbatim in
-  // an English page. Keep the observation useful instead of returning an
-  // empty page, while still bounding the fallback to visible controls.
-  const available = candidates.length > 0 ? candidates : raw.elements.filter((element) => element.visible);
-  const elements = (options.scope === "focused" ? available.filter((element) => element.visible && (element.editable || element.obstructed === false)).slice(0, maxElements) : available.slice(0, maxElements));
+  const query = options.query?.trim() ?? "";
+  const hasQuery = query.length > 0;
+  const ranking = rankBrowserElements(raw.elements, query);
+  const matching = ranking.ranked.filter((candidate) => candidate.score > 0);
+  const querySource = matching.length > 0 ? matching : ranking.ranked;
+  const source = options.scope === "focused" && !hasQuery
+    ? querySource.filter((candidate) => candidate.element.editable || candidate.element.obstructed === false)
+    : querySource;
+  const page = hasQuery
+    ? paginateRankedBrowserElements(source, options.offset, maxElements)
+    : paginateBrowserElements(source, 0, maxElements);
+  const offset = page.offset;
+  const elements = page.items.map((candidate) => candidate.element);
   const indexes = new Set(elements.map((element) => element.index));
   const forms = raw.forms.filter((form) => form.controls.some((index) => indexes.has(index)));
-  const lines = terms.length === 0 ? [] : raw.text.split(/(?<=[.!?。！？])\s+/u).filter((line) => terms.some((term) => line.toLocaleLowerCase().includes(term)));
-  const matchedTextTerms = terms.filter((term) => raw.text.toLocaleLowerCase().includes(term));
-  const text = terms.length === 0 || matchedTextTerms.length !== terms.length ? raw.text : (lines.join(" ").slice(0, 16_000) || raw.text);
-  return { text, elements, forms };
+  const textMatches = hasQuery ? countTextMatches(raw.text, ranking.terms) : 0;
+  const neighborhoods = hasQuery && textMatches > 0 ? textNeighborhoods(raw.text, ranking.terms, { radius: 180, maxWindows: 8 }) : [];
+  const text = neighborhoods.length > 0
+    ? neighborhoods.map((window) => window.text).join(" … ").slice(0, MAX_PROJECTED_TEXT_CHARS)
+    : raw.text.slice(0, MAX_PROJECTED_TEXT_CHARS);
+  if (!hasQuery) return { text, elements, forms };
+  const ambiguity = ambiguousNameCounts(matching);
+  const hasMore = page.hasMore;
+  const textComplete = raw.textComplete !== false;
+  const queryMeta: BrowserQueryMetadata = {
+    query,
+    terms: ranking.terms,
+    matchedTerms: ranking.matchedTerms,
+    unmatchedTerms: ranking.unmatchedTerms,
+    resultOffset: offset,
+    resultLimit: maxElements,
+    totalCandidateCount: source.length,
+    matchingCandidateCount: matching.length,
+    returnedCandidateCount: elements.length,
+    omittedCandidateCount: Math.max(0, source.length - elements.length),
+    hasMore,
+    complete: raw.complete && textComplete && !hasMore,
+    converged: raw.complete && textComplete && !hasMore,
+    textComplete,
+    textLength: raw.textLength ?? raw.text.length,
+    projectedTextLength: text.length,
+    textNeighborhoodCount: neighborhoods.length,
+    textMatchCount: textMatches,
+    offscreenCandidateCount: source.filter((candidate) => candidate.element.inViewport === false).length,
+    returnedOffscreenCount: page.items.filter((candidate) => candidate.element.inViewport === false).length,
+    ambiguousNameGroups: ambiguity.groups,
+    ambiguousNameCandidateCount: ambiguity.candidates,
+  };
+  return { text, elements, forms, queryMeta };
 }
 

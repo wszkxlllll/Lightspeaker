@@ -1,7 +1,7 @@
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
 import { BROWSER_NAMED_KEYS } from "../types.js";
-import { browserKeyInfo } from "../page.js";
+import { browserKeyChordInfo, browserKeyInfo } from "../page.js";
 
 test("browser key table supports the named navigation keys exposed to the model", () => {
   assert.deepEqual(BROWSER_NAMED_KEYS.slice(-4), ["HOME", "END", "PAGEUP", "PAGEDOWN"]);
@@ -11,10 +11,18 @@ test("browser key table supports the named navigation keys exposed to the model"
   assert.deepEqual(browserKeyInfo("PageDown"), { key: "PageDown", code: "PageDown", keyCode: 34 });
 });
 
-test("browser key table keeps modifier combinations unavailable", () => {
+test("browser key table keeps bare key validation and parses safe modifier combinations", () => {
   assert.deepEqual(browserKeyInfo("A"), { key: "a", code: "KeyA", keyCode: 65 });
   assert.deepEqual(browserKeyInfo("7"), { key: "7", code: "Digit7", keyCode: 55 });
-  assert.throws(() => browserKeyInfo("Ctrl+End"), /unsupported browser key/u);
-  assert.throws(() => browserKeyInfo("Alt+PageDown"), /unsupported browser key/u);
+  assert.deepEqual(browserKeyChordInfo("Ctrl+End"), { info: { key: "End", code: "End", keyCode: 35 }, mask: 2 });
+  assert.deepEqual(browserKeyChordInfo("Shift+Tab"), { info: { key: "Tab", code: "Tab", keyCode: 9 }, mask: 8 });
+  assert.deepEqual(browserKeyChordInfo("Ctrl+Shift+ArrowLeft"), { info: { key: "ArrowLeft", code: "ArrowLeft", keyCode: 37 }, mask: 10 });
+  assert.deepEqual(browserKeyChordInfo("Home", ["CTRL"]), { info: { key: "Home", code: "Home", keyCode: 36 }, mask: 2 });
+  assert.deepEqual(browserKeyChordInfo("Ctrl+A"), { info: { key: "a", code: "KeyA", keyCode: 65 }, mask: 2 });
+  assert.deepEqual(browserKeyChordInfo("Ctrl+F"), { info: { key: "f", code: "KeyF", keyCode: 70 }, mask: 2 });
+  assert.throws(() => browserKeyChordInfo("Alt+PageDown+Unknown"), /unsupported browser key modifier/u);
+  assert.throws(() => browserKeyChordInfo("Ctrl+Enter"), /unsupported browser key chord/u);
+  assert.throws(() => browserKeyChordInfo("Ctrl+S"), /unsupported browser key chord/u);
+  assert.throws(() => browserKeyChordInfo("Alt+ArrowLeft"), /unsupported browser key chord/u);
   assert.throws(() => browserKeyInfo("Page Down"), /unsupported browser key/u);
 });

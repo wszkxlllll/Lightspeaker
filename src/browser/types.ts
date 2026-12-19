@@ -12,7 +12,9 @@ export type BrowserLocator =
   | { readonly kind: "css"; readonly selector: string }
   | { readonly kind: "role"; readonly role: string; readonly name?: string; readonly exactName?: boolean }
   | { readonly kind: "control"; readonly observationId: string; readonly index: number; readonly fingerprint: string }
-  | { readonly kind: "point"; readonly x: number; readonly y: number };
+  | { readonly kind: "point"; readonly x: number; readonly y: number }
+  /** The document viewport, used only by the read-only scroll action. */
+  | { readonly kind: "page" };
 
 /** A short-lived reference projected from one live observation. */
 export interface BrowserControlReference {
@@ -56,6 +58,60 @@ export interface BrowserTarget {
   readonly expectedFocused?: boolean;
 }
 
+/** Read-only navigation requested against the currently attached page. */
+export type BrowserNavigationMode = "open" | "back" | "forward" | "reload";
+
+export interface BrowserNavigationRequest {
+  readonly mode: BrowserNavigationMode;
+  /** Required for `open`; never accepted for history/reload. */
+  readonly url?: string;
+  /** Optional current-page reference, normally `page:viewport`, for stale checks. */
+  readonly target?: BrowserTarget;
+  /** Host-owned provenance; model text/tool arguments never grant this value. */
+  readonly source?: "explicit" | "startup" | "observed";
+}
+
+export type BrowserMouseButton = "left" | "middle" | "right";
+export type BrowserClickCount = 1 | 2;
+export type BrowserTextMode = "replace" | "insert" | "append";
+export type BrowserKeyModifier = "CTRL" | "ALT" | "SHIFT" | "META";
+export type BrowserScrollAlignment = "start" | "center" | "end" | "nearest";
+
+export interface BrowserClickOptions {
+  readonly button?: BrowserMouseButton;
+  readonly clickCount?: BrowserClickCount;
+}
+
+export interface BrowserTextOptions {
+  readonly mode?: BrowserTextMode;
+}
+
+export interface BrowserPressOptions {
+  readonly modifiers?: readonly BrowserKeyModifier[];
+}
+
+export interface BrowserSelectOption {
+  readonly label?: string;
+  readonly value?: string;
+}
+
+/** Read-only viewport/container scrolling; never carries arbitrary script. */
+export interface BrowserScrollRequest {
+  /** Omit for the document viewport. A target means scroll that object into view. */
+  readonly target?: BrowserTarget;
+  /** Optional live region rectangle for a bounded scroll container. */
+  readonly region?: BrowserRect;
+  readonly deltaX?: number;
+  readonly deltaY?: number;
+  readonly intoView?: boolean;
+  readonly block?: BrowserScrollAlignment;
+  readonly inline?: BrowserScrollAlignment;
+}
+
+export interface BrowserDragOptions {
+  readonly button?: BrowserMouseButton;
+}
+
 export interface BrowserRect {
   readonly x: number;
   readonly y: number;
@@ -86,6 +142,8 @@ export interface BrowserElementSnapshot {
   readonly editable: boolean;
   readonly rect: BrowserRect;
   readonly visible: boolean;
+  /** CSS-visible is distinct from being inside the current viewport. */
+  readonly inViewport?: boolean;
   readonly obstructed: boolean;
   readonly obstruction?: { readonly tag: string; readonly id?: string; readonly role?: string };
   readonly fingerprint: string;
@@ -100,6 +158,32 @@ export interface BrowserFormSnapshot {
   readonly controls: readonly number[];
 }
 
+export interface BrowserQueryMetadata {
+  readonly query: string;
+  readonly terms: readonly string[];
+  readonly matchedTerms: readonly string[];
+  readonly unmatchedTerms: readonly string[];
+  readonly resultOffset: number;
+  readonly resultLimit: number;
+  readonly totalCandidateCount: number;
+  readonly matchingCandidateCount: number;
+  readonly returnedCandidateCount: number;
+  readonly omittedCandidateCount: number;
+  readonly hasMore: boolean;
+  /** False when the loaded page/body or candidate window was not exhausted. */
+  readonly complete: boolean;
+  readonly converged: boolean;
+  readonly textComplete: boolean;
+  readonly textLength: number;
+  readonly projectedTextLength: number;
+  readonly textNeighborhoodCount: number;
+  readonly textMatchCount: number;
+  readonly offscreenCandidateCount: number;
+  readonly returnedOffscreenCount: number;
+  readonly ambiguousNameGroups: number;
+  readonly ambiguousNameCandidateCount: number;
+}
+
 export interface BrowserObservation {
   readonly observationId: string;
   readonly pageId: string;
@@ -108,6 +192,9 @@ export interface BrowserObservation {
   readonly title: string;
   /** Bounded readable body text from the authorized page. */
   readonly text?: string;
+  /** Length and completeness of the sanitized page-body capture before query projection. */
+  readonly textLength?: number;
+  readonly textComplete?: boolean;
   readonly readyState: string;
   readonly viewport: { readonly width: number; readonly height: number; readonly deviceScaleFactor: number; readonly zoom: number };
   readonly scroll: { readonly x: number; readonly y: number };
@@ -122,6 +209,7 @@ export interface BrowserObservation {
   readonly capturedAt: string;
   readonly observationMode?: "focused" | "page";
   readonly query?: string;
+  readonly queryMeta?: BrowserQueryMetadata;
   readonly capturedBytes?: number;
 }
 
@@ -129,6 +217,8 @@ export interface BrowserObserveOptions {
   readonly scope?: "focused" | "page";
   readonly query?: string;
   readonly maxElements?: number;
+  /** Zero-based page within ranked query results; ignored when no query is supplied. */
+  readonly offset?: number;
 }
 
 export interface BrowserInspection {
@@ -163,6 +253,23 @@ export interface BrowserBackend {
   click(target: BrowserTarget, signal?: AbortSignal): Promise<BrowserOperationResult>;
   inputText(target: BrowserTarget, text: string, signal?: AbortSignal): Promise<BrowserOperationResult>;
   press(target: BrowserTarget, key: string, signal?: AbortSignal): Promise<BrowserOperationResult>;
+  /** Optional read-only navigation; existing backends remain source-compatible. */
+  navigate?(request: BrowserNavigationRequest | string, signal?: AbortSignal): Promise<BrowserObservation>;
+  /** Optional richer actions keep existing backend implementations source-compatible. */
+  clickWithOptions?(target: BrowserTarget, options?: BrowserClickOptions, signal?: AbortSignal): Promise<BrowserOperationResult>;
+  inputTextWithOptions?(target: BrowserTarget, text: string, options?: BrowserTextOptions, signal?: AbortSignal): Promise<BrowserOperationResult>;
+  pressWithOptions?(target: BrowserTarget, key: string, options?: BrowserPressOptions, signal?: AbortSignal): Promise<BrowserOperationResult>;
+  hover?(target: BrowserTarget, signal?: AbortSignal): Promise<BrowserOperationResult>;
+  focus?(target: BrowserTarget, signal?: AbortSignal): Promise<BrowserOperationResult>;
+  selectOption?(target: BrowserTarget, option: BrowserSelectOption, signal?: AbortSignal): Promise<BrowserOperationResult>;
+  /** Rich browser action names consumed by the low-level Execution bridge. */
+  clickVariant?(target: BrowserTarget, options?: BrowserClickOptions, signal?: AbortSignal): Promise<BrowserOperationResult>;
+  inputTextMode?(target: BrowserTarget, text: string, mode: BrowserTextMode, signal?: AbortSignal): Promise<BrowserOperationResult>;
+  pressCombo?(target: BrowserTarget, key: string, modifiers: readonly BrowserKeyModifier[], signal?: AbortSignal): Promise<BrowserOperationResult>;
+  scroll?(target: BrowserTarget, deltaX: number, deltaY: number, viewport: boolean, signal?: AbortSignal): Promise<BrowserOperationResult>;
+  scrollIntoView?(target: BrowserTarget, signal?: AbortSignal): Promise<BrowserOperationResult>;
+  select?(target: BrowserTarget, option: BrowserSelectOption, signal?: AbortSignal): Promise<BrowserOperationResult>;
+  drag?(source: BrowserTarget, destination: BrowserTarget, signal?: AbortSignal): Promise<BrowserOperationResult>;
   screenshot(signal?: AbortSignal): Promise<Uint8Array>;
 }
 
