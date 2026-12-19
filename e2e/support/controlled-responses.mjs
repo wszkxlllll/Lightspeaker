@@ -44,6 +44,15 @@ export function summarizeErrorMessage(error) {
     .slice(0, 500);
 }
 
+export async function waitForUnansweredRequest(requests, timeoutMs, delayMs = 50) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (requests.length > 0 && requests[0]?.responseSent === false) return requests[0];
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
+  }
+  throw new Error("first controlled Responses request was not received before the voice gate timeout");
+}
+
 export function summarizeHostReadyOutput(value) {
   const lines = String(value ?? "").split(/\r?\n/u).map((line) => line.trim()).filter(Boolean);
   return lines.flatMap((line) => {

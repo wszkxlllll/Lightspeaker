@@ -7,13 +7,14 @@
  * loopback management API, clicks the production page's mic button, and reads
  * the resulting public transcript/status. It does not print tokens or keys.
  */
-import { access, mkdir, stat } from "node:fs/promises";
+import { access, mkdir, readFile, stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import { createPrivateWorkspace, closeOwnedEdge, spawnOwnedEdge } from "../support/lifecycle.mjs";
 
 const args = parseArgs(process.argv.slice(2));
 const baseUrl = String(args["base-url"] ?? "http://127.0.0.1:4790").replace(/\/$/u, "");
 const audio = resolve(String(args.audio ?? "E:/Lightspeaker-asr-synthetic-20261219.wav"));
+const releaseFile = args["release-file"] === undefined ? undefined : resolve(String(args["release-file"]));
 const timeoutMs = Number(args.timeout ?? 30_000);
 if (!(await isFile(audio))) fail("synthetic WAV is missing; generate a 16 kHz mono PCM16 test file first");
 
@@ -30,6 +31,7 @@ let port;
 let removeDialogListener = () => undefined;
 let disclosureShown = false;
 let cleanupPromise;
+let phase = "startup";
 
 function cleanupOwnedEdge() {
   if (cleanupPromise !== undefined) return cleanupPromise;
@@ -67,6 +69,7 @@ process.once("SIGINT", () => onSignal(130));
 process.once("SIGTERM", () => onSignal(143));
 
 try {
+  phase = "pairing";
   const challenge = await request(`${baseUrl}/api/pairing/challenge`);
   const token = new URL(challenge.pairingUrl).searchParams.get("pair");
   if (!token) fail("Host did not return a pairing token");
@@ -121,6 +124,7 @@ try {
   const requestId = await waitForPairingRequest(baseUrl, 10_000);
   await request(`${baseUrl}/api/pairing/requests/${encodeURIComponent(requestId)}`, { method: "POST", headers: { origin: new URL(baseUrl).origin }, body: { action: "approve" } });
   await waitForDom(cdp, "document.querySelector('#taskCard') && !document.querySelector('#taskCard').classList.contains('hidden')", timeoutMs);
+  phase = "paired";
 
   // The normal path establishes a real Host task first so speech onset can
   // exercise pause. `--skip-task` keeps this run ASR-only: speech_final then
@@ -129,21 +133,38 @@ try {
   if (!args["skip-task"]) {
     await evaluate(cdp, "document.querySelector('#taskInput').value = '合成语音链路测试，请等待我的下一条修改'; document.querySelector('#taskForm').requestSubmit();");
     await waitForDom(cdp, "sessionStorage.getItem('lightspeaker.phone.task.v1') && sessionStorage.getItem('lightspeaker.phone.task.v1') !== 'default'", timeoutMs);
+    phase = "task-submitted";
+  }
+
+  if (releaseFile !== undefined) {
+    phase = "waiting-for-first-model-request";
+    await waitForRelease(releaseFile, timeoutMs);
   }
 
   const before = await evaluate(cdp, "({ voice: document.querySelector('#voiceStatus')?.textContent || '', task: document.querySelector('#taskStatus')?.textContent || '' })");
   const voiceStartedAt = await evaluate(cdp, "performance.now()");
+  phase = "microphone-starting";
   await evaluate(cdp, "document.querySelector('#micButton')?.click()");
   const listening = await waitForDomValue(cdp, "document.querySelector('#voiceStatus')?.textContent || ''", /收音|转写|语音/u, timeoutMs);
+  phase = "transcription-listening";
   const partial = await waitForDomValue(cdp, "document.querySelector('#transcriptText')?.textContent || ''", /查|东|馆|参观|安排/u, timeoutMs);
+  phase = "transcription-partial";
   await delay(2_500);
   await evaluate(cdp, "document.querySelector('#micButton')?.click()");
   const finalVoice = await waitForDomValue(cdp, "document.querySelector('#voiceStatus')?.textContent || ''", /已收到完整转写|已转写/u, timeoutMs);
+  phase = "transcription-final";
   const finalTranscriptAt = await evaluate(cdp, "performance.now()");
   const transcript = await waitForDomValue(cdp, "document.querySelector('#transcriptText')?.textContent || ''", /查|东|馆|参观|安排/u, timeoutMs);
-  if (args["wait-result"]) await waitForDom(cdp, "document.querySelector('#resultCard') && !document.querySelector('#resultCard').classList.contains('hidden')", timeoutMs);
+  if (args["wait-result"]) {
+    phase = "result-waiting";
+    await waitForDom(cdp, "document.querySelector('#resultCard') && !document.querySelector('#resultCard').classList.contains('hidden')", timeoutMs);
+  }
   const status = await evaluate(cdp, `({ voice: document.querySelector('#voiceStatus')?.textContent || '', transcript: document.querySelector('#transcriptText')?.textContent || '', task: document.querySelector('#taskStatus')?.textContent || '', result: document.querySelector('#resultText')?.textContent || '', taskId: sessionStorage.getItem('lightspeaker.phone.task.v1') || '', viewport: { width: innerWidth, height: innerHeight }, metrics: window.__LIGHTSPEAKER_VOICE_METRICS__ || {}, commands: window.__LIGHTSPEAKER_PHONE_COMMANDS__ || [], pageVoiceStartAt: ${Number(voiceStartedAt) || 0}, pageFinalTranscriptAt: ${Number(finalTranscriptAt) || 0}, pageOnsetToFinalMs: ${(Number(finalTranscriptAt) || 0) - (Number(voiceStartedAt) || 0)} })`);
-  console.log(JSON.stringify({ syntheticAudio: true, fakeMediaFlag: true, paired: true, disclosureShown, before, listening, partial, finalVoice, transcript, status }));
+  phase = "success";
+  console.log(JSON.stringify({ ok: true, stage: phase, syntheticAudio: true, fakeMediaFlag: true, paired: true, disclosureShown, before, listening, partial, finalVoice, transcript, status }));
+} catch (error) {
+  console.log(JSON.stringify({ ok: false, stage: phase, errorCode: classifyFakeError(error) }));
+  process.exitCode = 1;
 } finally {
   await cleanupOwnedEdge();
 }
@@ -192,6 +213,17 @@ async function waitForDomValue(client, expression, pattern, timeout) {
   fail(`browser text timed out: ${expression}; last=${value.slice(0, 120)}`);
 }
 
+async function waitForRelease(file, timeout) {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    const marker = await readFile(file, "utf8").catch(() => "");
+    if (marker.trim() === "go") return;
+    if (marker.trim() === "abort") fail("first model request was not received before the voice gate closed");
+    await delay(100);
+  }
+  fail("first model request release timed out");
+}
+
 async function evaluate(client, expression) {
   const result = await client.command("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
   return result?.result?.value;
@@ -213,3 +245,11 @@ async function isFile(path) { try { return (await stat(path)).isFile(); } catch 
 function delay(ms) { return new Promise((resolveDelay) => setTimeout(resolveDelay, ms)); }
 function parseArgs(argv) { const result = {}; for (let i = 0; i < argv.length; i += 1) { const item = argv[i]; if (!item.startsWith("--")) fail(`unexpected argument: ${item}`); const key = item.slice(2); const next = argv[i + 1]; if (next && !next.startsWith("--")) { result[key] = next; i += 1; } else result[key] = true; } return result; }
 function fail(message) { throw new Error(`formal-host-fake-media: ${message}`); }
+function classifyFakeError(error) {
+  const message = String(error instanceof Error ? error.message : error);
+  if (phase === "pairing" || phase === "startup") return message.includes("pairing") ? "PAIRING_FAILED" : "FAKE_MEDIA_START_FAILED";
+  if (phase === "waiting-for-first-model-request") return "FIRST_MODEL_REQUEST_GATE_FAILED";
+  if (phase.startsWith("transcription") || phase === "microphone-starting") return "TRANSCRIPTION_FAILED";
+  if (phase === "result-waiting") return "RESULT_WAIT_TIMEOUT";
+  return "FORMAL_FAKE_MEDIA_FAILED";
+}

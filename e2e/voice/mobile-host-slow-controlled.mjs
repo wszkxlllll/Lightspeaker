@@ -17,7 +17,7 @@ import { createServer } from "node:http";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createPrivateWorkspace, requestOwnedHostShutdown, spawnOwnedHost } from "../support/lifecycle.mjs";
-import { CONTROLLED_RESPONSES_PATH, controlledModelEnvironment, controlledResponsesEndpoint, readSelectedEnvironment, summarizeErrorMessage, summarizeProcessOutput } from "../support/controlled-responses.mjs";
+import { CONTROLLED_RESPONSES_PATH, controlledModelEnvironment, controlledResponsesEndpoint, readSelectedEnvironment, summarizeErrorMessage, summarizeProcessOutput, waitForUnansweredRequest } from "../support/controlled-responses.mjs";
 
 const root = resolve(fileURLToPath(new URL("../..", import.meta.url)));
 const args = parseArgs(process.argv.slice(2));
@@ -41,6 +41,7 @@ const hostData = workspace.path("host-data");
 const hostTrace = workspace.path("host-trace.jsonl");
 const modelUsage = workspace.path("model-usage.jsonl");
 const evidencePath = workspace.path("evidence.json");
+const releaseFile = workspace.path("model-gate.txt");
 const requests = [];
 const unexpectedRequests = [];
 let host;
@@ -52,6 +53,8 @@ let modelPort;
 let pagePort;
 let phase = "startup";
 let fakeOutput = { stdout: "", stderr: "" };
+let testSucceeded = false;
+let fakeExit;
 
 function delay(ms) { return new Promise((resolvePromise) => setTimeout(resolvePromise, ms)); }
 function collect(child, { retainStdout = false, retainStderr = false } = {}) {
@@ -188,19 +191,34 @@ try {
   await waitForHttp("http://127.0.0.1:" + hostPort + "/api/pairing/challenge", 30_000);
 
   phase = "fake-media-starting";
-  fakeMedia = spawn(node, ["e2e/voice/formal-host-fake-media.mjs", "--base-url", "http://127.0.0.1:" + hostPort, "--audio", audio, "--wait-result", "--timeout", "90000"], {
+  fakeMedia = spawn(node, ["e2e/voice/formal-host-fake-media.mjs", "--base-url", "http://127.0.0.1:" + hostPort, "--audio", audio, "--release-file", releaseFile, "--wait-result", "--timeout", "90000"], {
     cwd: root,
     windowsHide: true,
     stdio: ["ignore", "pipe", "pipe"],
   });
   fakeOutput = collect(fakeMedia, { retainStdout: true, retainStderr: true });
   phase = "fake-media-running";
-  const fakeExit = await Promise.race([once(fakeMedia, "exit").then(([code]) => code), delay(120_000).then(() => "timeout")]);
-  if (fakeExit === "timeout") throw new Error("formal fake-media run timed out");
+  const fakeExitPromise = once(fakeMedia, "exit").then(([code]) => code);
+  const gateOutcome = await Promise.race([
+    waitForUnansweredRequest(requests, 30_000).then(() => "first-request"),
+    fakeExitPromise.then((code) => ({ kind: "exit", code })),
+    delay(120_000).then(() => "timeout"),
+  ]);
+  if (gateOutcome === "first-request") {
+    phase = "first-model-request-received";
+    await writeFile(releaseFile, "go\n", "utf8");
+    phase = "voice-gate-released";
+    fakeExit = await fakeExitPromise;
+  } else if (gateOutcome === "timeout") {
+    await writeFile(releaseFile, "abort\n", "utf8").catch(() => undefined);
+    throw new Error("formal fake-media first-model-request gate timed out");
+  } else {
+    fakeExit = gateOutcome.code;
+  }
   phase = "fake-media-finished";
-  if (fakeExit !== 0) throw new Error(`formal fake-media exited with code ${String(fakeExit)}`);
   const outputLine = fakeOutput.stdout.trim().split(/\r?\n/u).filter(Boolean).at(-1) ?? "{}";
-  const fakeResult = JSON.parse(outputLine);
+  const fakeResult = parseFakeResult(outputLine);
+  if (fakeExit !== 0) throw new Error(`formal fake-media failed: ${fakeResult.errorCode ?? "UNKNOWN_STAGE"}`);
   const commandKinds = fakeResult?.status?.commands?.map((command) => command.kind) ?? [];
   const evidence = {
     controlledModel: true,
@@ -232,8 +250,14 @@ try {
   assert.equal(evidence.assertions.realSpeechOnsetReachedPhone, true, "phone did not send a speech onset during working task");
   assert.equal(evidence.assertions.reviseReachedHost, true, "voice revision did not reach Host");
   assert.equal(evidence.assertions.latestResultVisible, true, "latest controlled result was not visible on the phone");
+  testSucceeded = true;
   console.log(JSON.stringify({ ok: true, evidence: evidencePath, assertions: evidence.assertions, modelRequests: requests.map(({ index, model, inputCount, hasTools, aborted, clientClosed }) => ({ index, model, inputCount, hasTools, aborted, clientClosed })), commandKinds }));
 } catch (error) {
+  if (fakeMedia && fakeMedia.exitCode === null) {
+    await writeFile(releaseFile, "abort\n", "utf8").catch(() => undefined);
+    await Promise.race([once(fakeMedia, "exit"), delay(10_000)]).catch(() => undefined);
+  }
+  const fakeDiagnostic = parseFakeResult(fakeOutput.stdout.trim().split(/\r?\n/u).filter(Boolean).at(-1) ?? "{}");
   const failure = {
     ok: false,
     phase,
@@ -244,7 +268,9 @@ try {
     unexpectedModelRequests: unexpectedRequests,
     modelRequestDiagnostics: requests.map(({ index, path, model, inputCount, hasTools, aborted, clientClosed, responseSent }) => ({ index, path, model, inputCount, hasTools, aborted, clientClosed, responseSent })),
     hostExit: host?.exitCode ?? null,
-    fakeExit: fakeMedia?.exitCode ?? null,
+    fakeExit: fakeExit ?? fakeMedia?.exitCode ?? null,
+    fakeStage: fakeDiagnostic.stage ?? null,
+    fakeErrorCode: fakeDiagnostic.errorCode ?? null,
     fakeDiagnostics: summarizeProcessOutput(fakeOutput.stderr),
     evidence: evidencePath,
   };
@@ -252,6 +278,10 @@ try {
   console.error(JSON.stringify(failure));
   process.exitCode = 1;
 } finally {
+  if (fakeMedia && fakeMedia.exitCode === null) {
+    await writeFile(releaseFile, "abort\n", "utf8").catch(() => undefined);
+    await Promise.race([once(fakeMedia, "exit"), delay(10_000)]).catch(() => undefined);
+  }
   if (fakeMedia && fakeMedia.exitCode === null) {
     console.error("mobile-host-slow-controlled: fake-media runner did not exit; no force-kill was attempted");
   }
@@ -266,7 +296,7 @@ try {
   }
   await new Promise((resolvePromise) => pageServer?.close(() => resolvePromise())).catch(() => undefined);
   await new Promise((resolvePromise) => modelServer?.close(() => resolvePromise())).catch(() => undefined);
-  if (hostShutdownError === undefined && (!fakeMedia || fakeMedia.exitCode !== null)) {
+  if (hostShutdownError === undefined && testSucceeded && (!fakeMedia || fakeMedia.exitCode !== null)) {
     await workspace.cleanup();
   } else {
     console.error(`mobile-host-slow-controlled: retaining owned workspace for manual recovery: ${workspace.root}`);
@@ -284,4 +314,8 @@ function parseArgs(argv) {
     else result[key] = true;
   }
   return result;
+}
+
+function parseFakeResult(line) {
+  try { return JSON.parse(line); } catch { return { ok: false, stage: "fake-output-invalid", errorCode: "FAKE_OUTPUT_INVALID" }; }
 }
