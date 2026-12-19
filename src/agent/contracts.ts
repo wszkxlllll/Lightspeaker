@@ -10,6 +10,10 @@ import type {
   ProviderInputItem,
   ProviderResponse,
 } from "../provider/contracts.js";
+import type { ExperienceHint } from "../shared/experience.js";
+
+/** Advisory method description from the explicitly enabled local experience store. */
+export type AgentExperienceHint = ExperienceHint;
 
 export interface AgentFact {
   readonly key: string;
@@ -80,6 +84,8 @@ export interface AgentTaskInput {
   readonly history?: readonly ProviderInputItem[];
   /** Optional compact context for a natural follow-up; never an approval. */
   readonly memory?: AgentTaskMemory;
+  /** Optional cross-task method hint; never evidence, permission, or replay data. */
+  readonly experienceHints?: readonly AgentExperienceHint[];
 }
 
 export interface ProposalExecutionContext {

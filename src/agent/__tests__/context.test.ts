@@ -27,6 +27,27 @@ test("decision instructions route write approval through commit act and Review",
   assert.match(act?.description ?? "", /Review owns the approval card/u);
 });
 
+test("experience guidance is added only when a projected hint is present", () => {
+  const baseInput: AgentTaskInput = {
+    taskId: "task-experience-guidance",
+    revision: 1,
+    controlGeneration: 1,
+    userRequest: "read the official hours",
+    facts: [],
+    observations: [{ id: "obs-experience-guidance", summary: "Public page", complete: true, fields: { "page:text": { value: "Monday regular hours are 09:00 to 18:00." } } }],
+    capabilities,
+  };
+  const withoutHint = buildProviderRequest(baseInput, [], "request-experience-guidance-none");
+  assert.equal(withoutHint.instructions.includes("Experience hints, when present"), false);
+
+  const withHint = buildProviderRequest({
+    ...baseInput,
+    experienceHints: [{ intent: "official hours", method: "open the public hours page", sourceOrigin: "https://example.test/private?session=redacted" }],
+  }, [], "request-experience-guidance-present");
+  assert.match(withHint.instructions, /Experience hints, when present/u);
+  assert.equal(JSON.stringify(withHint).includes("session=redacted"), false);
+});
+
 test("real query continuation uses returned count and survives the compact model envelope", () => {
   const request = buildProviderRequest({
     taskId: "task-query-continuation",

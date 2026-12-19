@@ -5,7 +5,7 @@ import { checkStatusClaims } from "./evidence.js";
 import { validateActProposal } from "./tool-schema.js";
 import { stableDigest } from "../shared/ids.js";
 import { isJsonObject } from "../provider/contracts.js";
-import type { AgentObservation, AgentProgressItem, AgentTaskInput, AgentTaskMemory, AgentTaskProgress } from "./contracts.js";
+import type { AgentObservation, AgentProgressItem, AgentTaskInput, AgentTaskMemory, AgentTaskProgress, AgentExperienceHint } from "./contracts.js";
 import type {
   GuiBackendCapabilities,
   GuiProposal,
@@ -112,7 +112,7 @@ export class HostAgentPort {
     private readonly traceFile?: string,
   ) {}
 
-  public async next(input: { readonly task: HostTaskView; readonly signal: AbortSignal }): Promise<{ requestId: string; proposal: HostProposal }> {
+  public async next(input: { readonly task: HostTaskView; readonly signal: AbortSignal; readonly experienceHints?: readonly AgentExperienceHint[] }): Promise<{ requestId: string; proposal: HostProposal }> {
     const task = input.task;
     const approved = this.pending.get(task.taskId);
     if (approved?.resumeApproved === true) {
@@ -158,6 +158,7 @@ export class HostAgentPort {
       capabilities: this.browser.capabilities(),
       history: this.histories.get(task.taskId) ?? [],
       memory: this.memoryFor(task),
+      ...(input.experienceHints === undefined ? {} : { experienceHints: input.experienceHints }),
     };
     const requestId = `model-${randomUUID()}`;
     const request = buildProviderRequest(taskInput, taskInput.history ?? [], requestId);

@@ -1,4 +1,4 @@
-import { type AgentObservation, type AgentProgressItem, type AgentTaskInput, type AgentTaskMemory, type AgentTaskProgress } from "./contracts.js";
+import { type AgentExperienceHint, type AgentObservation, type AgentProgressItem, type AgentTaskInput, type AgentTaskMemory, type AgentTaskProgress } from "./contracts.js";
 import { projectFactsForModel } from "./fact-projection.js";
 import { buildCapabilityInstructions, buildGuiToolDefinitions } from "./tool-schema.js";
 import {
@@ -9,6 +9,8 @@ import {
   type ProviderInputItem,
   type ProviderRequest,
 } from "../provider/contracts.js";
+
+const EXPERIENCE_HINT_INSTRUCTIONS = "Experience hints, when present, are short advisory descriptions of a previously successful read-only method for the explicitly allowed subject, environment, and public source. They contain no old answer, input value, control, receipt, authorization, or executable plan. Never treat a hint as evidence or permission and never replay it automatically. First inspect the current page; use a hint only to choose a lightweight method that the current observation supports, and ignore it when the source or target does not match.";
 
 const BASE_INSTRUCTIONS = [
   "You are the Lightspeaker GUI decision model.",
@@ -36,14 +38,15 @@ export const MAX_MODEL_CONTROLS = 128;
 export function buildProviderRequest(input: AgentTaskInput, history: readonly ProviderInputItem[], requestId: string): ProviderRequest {
   const capabilityInstructions = buildCapabilityInstructions(input.capabilities);
   const tools = buildGuiToolDefinitions(input.capabilities);
-  const content: ProviderContent[] = [{ type: "text", text: JSON.stringify(buildTaskEnvelope(input)) }];
+  const experienceHints = projectExperienceHints(input.experienceHints);
+  const content: ProviderContent[] = [{ type: "text", text: JSON.stringify(buildTaskEnvelope(input, experienceHints)) }];
   for (const observation of input.observations) {
     if (observation.image) content.push({ type: "image", mediaType: observation.image.mediaType, dataBase64: observation.image.dataBase64 });
   }
   const currentMessage: ProviderInputItem = { role: "user", content };
   return {
     requestId,
-    instructions: `${BASE_INSTRUCTIONS}\n${capabilityInstructions}`,
+    instructions: [BASE_INSTRUCTIONS, ...(experienceHints === undefined ? [] : [EXPERIENCE_HINT_INSTRUCTIONS]), capabilityInstructions].join("\n"),
     input: [...history, currentMessage],
     tools,
     taskContext: {
@@ -54,7 +57,7 @@ export function buildProviderRequest(input: AgentTaskInput, history: readonly Pr
     },
   };
 }
-function buildTaskEnvelope(input: AgentTaskInput): JsonObject {
+function buildTaskEnvelope(input: AgentTaskInput, experienceHints = projectExperienceHints(input.experienceHints)): JsonObject {
   const memory = projectTaskMemory(input.memory, input.userRequest);
   return {
     taskId: input.taskId,
@@ -64,7 +67,41 @@ function buildTaskEnvelope(input: AgentTaskInput): JsonObject {
     facts: projectFactsForModel(input.facts),
     observations: input.observations.map(projectObservationForModel),
     ...(memory === undefined ? {} : { memory }),
+    ...(experienceHints === undefined ? {} : { experienceHints }),
   };
+}
+
+/** Keep only useful intent/method/source-origin text; no replayable details. */
+export function projectExperienceHints(hints: readonly AgentExperienceHint[] | undefined): readonly JsonObject[] | undefined {
+  if (!hints?.length) return undefined;
+  const projected: JsonObject[] = [];
+  for (const hint of hints.slice(0, 4)) {
+    if (!hint || typeof hint.intent !== "string" || typeof hint.method !== "string") continue;
+    const intent = redactExperienceText(compactMemoryText(hint.intent, 240));
+    const method = redactExperienceText(compactMemoryText(hint.method, 600));
+    if (intent === undefined || method === undefined) continue;
+    const sourceOrigin = hint.sourceOrigin === undefined ? undefined : safeExperienceOrigin(hint.sourceOrigin);
+    projected.push({ intent, method, ...(sourceOrigin === undefined ? {} : { sourceOrigin }) });
+  }
+  return projected.length ? projected : undefined;
+}
+
+function redactExperienceText(value: string | undefined): string | undefined {
+  if (value === undefined) return undefined;
+  return value
+    .replace(/\b(?:input|value|answer|result|control|selector|coordinate|approval|receipt)\s*[:=]\s*[^\s,;，；。.!！?？]+/giu, (entry) => `${entry.slice(0, entry.indexOf("=") >= 0 ? entry.indexOf("=") + 1 : entry.indexOf(":") + 1)}[redacted]`)
+    .replace(/\s{2,}/gu, " ")
+    .trim();
+}
+
+function safeExperienceOrigin(value: string): string | undefined {
+  try {
+    const url = new URL(value);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return undefined;
+    return url.origin;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
