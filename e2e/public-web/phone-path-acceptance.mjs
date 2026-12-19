@@ -400,7 +400,7 @@ async function createChallengeThroughManage(page, cdp) {
 async function runInitialAndRevision({ page, cdp, text, revision, timeoutMs: limit, label }) {
   const before = await readUi(cdp);
   const taskIdBefore = await readTaskId(cdp);
-  await enterTextAndSubmit(page, text);
+  await enterTextAndSubmit(page, cdp, text);
   const feedback = await waitFor(async () => {
     const ui = await readUi(cdp);
     if (isTerminalUi(ui)) return ui;
@@ -412,7 +412,7 @@ async function runInitialAndRevision({ page, cdp, text, revision, timeoutMs: lim
   if (!taskIdAfterInitial) throw new AcceptanceError("首次手机委托没有建立 Host 任务编号。");
   await page.screenshot().then((bytes) => writeFile(path.join(outputDir, "phone-first-visible-progress.png"), bytes));
   const revisionAt = new Date().toISOString();
-  await enterTextAndSubmit(page, revision);
+  await enterTextAndSubmit(page, cdp, revision);
   const revised = await waitFor(async () => {
     const ui = await readUi(cdp);
     return /最新要求|改口|旧确认内容作废/iu.test(`${ui.taskStatus} ${ui.timeline.join(" ")}`) ? ui : undefined;
@@ -444,7 +444,7 @@ async function runInitialAndRevision({ page, cdp, text, revision, timeoutMs: lim
 async function submitAndWait({ page, cdp, text, timeoutMs: limit, label, screenshotName }) {
   const before = await readUi(cdp);
   const beforeTaskId = await readTaskId(cdp);
-  await enterTextAndSubmit(page, text);
+  await enterTextAndSubmit(page, cdp, text);
   const progress = await waitFor(async () => {
     const ui = await readUi(cdp);
     if (ui.taskStatus !== before.taskStatus || ui.timeline.length > before.timeline.length || /处理中|处理|收到|查询|正在/iu.test(ui.taskStatus)) return ui;
@@ -501,7 +501,12 @@ async function runExplicitNextTask({ page, cdp, text, timeoutMs: limit }) {
   };
 }
 
-async function enterTextAndSubmit(page, text) {
+async function enterTextAndSubmit(page, cdp, text) {
+  const textEntryOpen = await cdp.evaluate("document.querySelector('#textEntry')?.open === true").catch(() => false);
+  if (!textEntryOpen) {
+    const expand = await page.click({ locator: { kind: "css", selector: "#textEntry > summary" } });
+    if (expand.status !== "performed") throw new AcceptanceError("手机页面文字输入区处于收起状态，点击“文字输入”没有完成。");
+  }
   const inputReveal = await page.scrollIntoView({ locator: { kind: "css", selector: "#taskInput" } });
   if (inputReveal.status !== "performed") throw new AcceptanceError("手机页面任务输入框未能滚入视口。");
   await page.observe();
