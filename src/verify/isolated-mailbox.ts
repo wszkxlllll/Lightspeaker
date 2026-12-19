@@ -110,7 +110,7 @@ export async function captureMailboxBaselineSnapshot(config: IsolatedMailboxConf
   for (const address of normalizeAddresses(addresses)) {
     const account = accounts.get(address);
     if (account === undefined) throw new Error(`MAILBOX_ACCOUNT_NOT_CONFIGURED:${address}`);
-    const username = account.username ?? config.username ?? account.address;
+    const username = mailboxUsername(config, account, accounts.size);
     const session = await ImapSession.connect(config, username, account.password ?? config.password);
     try {
       await session.command(`LOGIN ${imapQuote(username)} ${imapQuote(account.password ?? config.password)}`);
@@ -137,7 +137,7 @@ export async function readIsolatedMailbox(config: IsolatedMailboxConfig, expecta
     if (accountConfig === undefined) throw new Error(`MAILBOX_ACCOUNT_NOT_CONFIGURED:${account}`);
     const baseline = expectation.baselineUids[account];
     if (baseline === undefined) throw new Error(`MAILBOX_BASELINE_REQUIRED:${account}`);
-    const mailbox = await readMailbox(accountConfig, config, new Set(baseline.map(String)));
+    const mailbox = await readMailbox(accountConfig, config, new Set(baseline.map(String)), accounts.size);
     const expectedUidValidity = expectation.baselineUidValidity?.[account];
     const uidValidityMismatch = expectedUidValidity !== undefined && mailbox.uidValidity !== expectedUidValidity;
     const messages = mailbox.messages;
@@ -233,8 +233,8 @@ function accountsFor(config: IsolatedMailboxConfig, expectedRecipients: readonly
   return configured;
 }
 
-async function readMailbox(account: IsolatedMailboxAccount, config: IsolatedMailboxConfig, baseline: ReadonlySet<string>): Promise<{ readonly messages: readonly ListedMessage[]; readonly uidValidity?: string }> {
-  const username = account.username ?? config.username ?? account.address;
+async function readMailbox(account: IsolatedMailboxAccount, config: IsolatedMailboxConfig, baseline: ReadonlySet<string>, accountCount: number): Promise<{ readonly messages: readonly ListedMessage[]; readonly uidValidity?: string }> {
+  const username = mailboxUsername(config, account, accountCount);
   const password = account.password ?? config.password;
   const session = await ImapSession.connect(config, username, password);
   try {
@@ -257,6 +257,19 @@ async function readMailbox(account: IsolatedMailboxAccount, config: IsolatedMail
   } finally {
     await session.close();
   }
+}
+
+/**
+ * A global IMAP username is only an unambiguous identity for a single-account
+ * configuration. Multi-account verification must select each account's own
+ * login (or its explicit per-account username), otherwise a baseline/read for
+ * one recipient can silently inspect another mailbox.
+ */
+function mailboxUsername(config: IsolatedMailboxConfig, account: IsolatedMailboxAccount, accountCount: number): string {
+  const explicit = account.username?.trim();
+  if (explicit) return explicit;
+  if (accountCount === 1 && config.username?.trim()) return config.username.trim();
+  return account.address;
 }
 
 function matchesExpected(message: ListedMessage, expected: ExpectedResult, deliveredTo: string): boolean {

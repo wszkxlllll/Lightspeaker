@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createServer, type Server, type Socket } from "node:net";
 import { test } from "node:test";
-import { captureMailboxBaseline, readIsolatedMailbox, createIsolatedMailboxResultReader, type IsolatedMailboxConfig, type MailboxExpectation } from "../isolated-mailbox.js";
+import { captureMailboxBaseline, readIsolatedMailbox, createIsolatedMailboxResultReader, type IsolatedMailboxAccount, type IsolatedMailboxConfig, type MailboxExpectation } from "../isolated-mailbox.js";
 import type { ExpectedResult } from "../contracts.js";
 
 const newRecipient = "new@example.test";
@@ -26,15 +26,15 @@ function config(port: number, accounts?: readonly string[]): IsolatedMailboxConf
   return { host: "127.0.0.1", port, password: "synthetic-password", accounts: (accounts ?? [newRecipient]).map((address) => ({ address })), channel: "greenmail" };
 }
 
-async function startFakeImap(messages: Readonly<Record<string, readonly { uid: string; raw: string }[]>>): Promise<{ server: Server; port: number }> {
-  const server = createServer((socket) => handleClient(socket, messages));
+async function startFakeImap(messages: Readonly<Record<string, readonly { uid: string; raw: string }[]>>, logins?: string[]): Promise<{ server: Server; port: number }> {
+  const server = createServer((socket) => handleClient(socket, messages, logins));
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
   const address = server.address();
   if (address === null || typeof address === "string") throw new Error("fake IMAP did not bind");
   return { server, port: address.port };
 }
 
-function handleClient(socket: Socket, messages: Readonly<Record<string, readonly { uid: string; raw: string }[]>>): void {
+function handleClient(socket: Socket, messages: Readonly<Record<string, readonly { uid: string; raw: string }[]>>, logins?: string[]): void {
   let buffer = "";
   let account = "";
   socket.write("* OK synthetic GreenMail\r\n");
@@ -50,6 +50,7 @@ function handleClient(socket: Socket, messages: Readonly<Record<string, readonly
       const login = /^LOGIN\s+"([^"]+)"/iu.exec(command);
       if (login) {
         account = login[1]!.toLowerCase();
+        logins?.push(account);
         socket.write(`${tag} OK LOGIN completed\r\n`);
       } else if (/^SELECT\b/iu.test(command)) {
         socket.write(`* ${(messages[account] ?? []).length} EXISTS\r\n${tag} OK SELECT completed\r\n`);
@@ -145,6 +146,48 @@ test("baseline capture reads only UIDs for the next operation", async () => {
   try {
     const baseline = await captureMailboxBaseline(config(fake.port), [newRecipient]);
     assert.deepEqual(baseline, { [newRecipient]: ["7"] });
+  } finally { await close(fake.server); }
+});
+
+test("multi-account reads use each account login instead of one global username", async () => {
+  const sender = "sender@example.test";
+  const loginNew = newRecipient;
+  const loginOld = oldRecipient;
+  const logins: string[] = [];
+  const fake = await startFakeImap({
+    [loginNew]: [{ uid: "21", raw: rawMail(newRecipient, "multi-account-message") }],
+    [loginOld]: [],
+    [sender]: [],
+  }, logins);
+  try {
+    const accounts: readonly IsolatedMailboxAccount[] = [
+      { address: newRecipient },
+      { address: oldRecipient },
+      { address: sender },
+    ];
+    const multiConfig: IsolatedMailboxConfig = { host: "127.0.0.1", port: fake.port, username: sender, password: "synthetic-password", accounts, channel: "greenmail" };
+    const baseline = await captureMailboxBaseline(multiConfig, [newRecipient, oldRecipient, sender]);
+    assert.deepEqual(baseline, { [newRecipient]: ["21"], [oldRecipient]: [], [sender]: [] });
+    const result = await readIsolatedMailbox(multiConfig, expectation({ [newRecipient]: [], [oldRecipient]: [], [sender]: [] }, [oldRecipient, sender]));
+    assert.equal(result.evidence.completeness.complete, true);
+    assert.deepEqual(logins, [loginNew, loginOld, sender, loginNew, loginOld, sender]);
+  } finally { await close(fake.server); }
+});
+
+test("single-account global username remains compatible while a wrong account is rejected", async () => {
+  const login = "single-login@example.test";
+  const fake = await startFakeImap({
+    [login]: [{ uid: "22", raw: rawMail(newRecipient, "single-account-message") }],
+    [newRecipient]: [{ uid: "23", raw: rawMail(oldRecipient, "wrong-account-message") }],
+  });
+  try {
+    const singleConfig: IsolatedMailboxConfig = { host: "127.0.0.1", port: fake.port, username: login, password: "synthetic-password", accounts: [{ address: newRecipient }], channel: "greenmail" };
+    const result = await readIsolatedMailbox(singleConfig, expectation({ [newRecipient]: [] }));
+    assert.equal(result.evidence.completeness.complete, true);
+
+    const wrongConfig: IsolatedMailboxConfig = { ...singleConfig, username: "wrong-account" };
+    const wrong = await readIsolatedMailbox(wrongConfig, expectation({ [newRecipient]: [] }));
+    assert.equal(wrong.evidence.completeness.complete, false);
   } finally { await close(fake.server); }
 });
 
