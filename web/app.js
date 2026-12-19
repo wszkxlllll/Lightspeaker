@@ -90,9 +90,11 @@ const dom = {
   approveButton: document.querySelector("#approveButton"),
   rejectButton: document.querySelector("#rejectButton"),
   resultCard: document.querySelector("#resultCard"),
+  resultTitle: document.querySelector("#resultTitle"),
   resultText: document.querySelector("#resultText"),
   resultSource: document.querySelector("#resultSource"),
   resultSourceLink: document.querySelector("#resultSourceLink"),
+  resultSourceLinkText: document.querySelector("#resultSourceLinkText"),
   resultReplayButton: document.querySelector("#resultReplayButton"),
   resultHandoff: document.querySelector("#resultHandoff"),
   savedMethods: document.querySelector("#savedMethods"),
@@ -107,12 +109,14 @@ const dom = {
 
 const state = {
   session: readSession(),
+  sessionGeneration: 0,
   taskId: sessionStorage.getItem(TASK_KEY) || "default",
   snapshot: undefined,
   lastSequence: 0,
   pollTimer: undefined,
   pairTimer: undefined,
   pairToken: new URLSearchParams(location.search).get("pair"),
+  pairingGeneration: 0,
   reconnectFailures: 0,
   voiceWanted: false,
   voiceDisclosureAccepted: false,
@@ -147,6 +151,8 @@ const state = {
   lastFeedbackKey: undefined,
   lastPlaybackAnnouncedId: undefined,
   approvalExpiryTimer: undefined,
+  approvalFieldsKey: undefined,
+  pairingDeviceName: undefined,
   lastControlReceipt: undefined,
   scopeMode: "read",
   scopeLocked: false,
@@ -217,13 +223,19 @@ function readSession() {
 }
 
 function saveSession(session) {
+  state.sessionGeneration += 1;
   state.session = session;
   sessionStorage.setItem(SESSION_KEY, JSON.stringify(session));
 }
 
 function clearSession() {
+  state.sessionGeneration += 1;
   state.session = undefined;
   sessionStorage.removeItem(SESSION_KEY);
+}
+
+function isCurrentSessionGeneration(generation) {
+  return generation === state.sessionGeneration;
 }
 
 function url(path) { return `${apiBase}${path}`; }
@@ -249,9 +261,11 @@ async function requestJson(path, options = {}) {
 }
 
 function setConnection(mode, text) {
-  dom.connectionPill.dataset.state = mode;
-  dom.connectionText.textContent = text;
-  if (dom.phoneApp) dom.phoneApp.dataset.connection = mode;
+  const nextMode = String(mode || "offline");
+  const nextText = String(text || "");
+  if (dom.connectionPill.dataset.state !== nextMode) dom.connectionPill.dataset.state = nextMode;
+  if (dom.connectionText.textContent !== nextText) dom.connectionText.textContent = nextText;
+  if (dom.phoneApp && dom.phoneApp.dataset.connection !== nextMode) dom.phoneApp.dataset.connection = nextMode;
 }
 
 function applyPhoneView(view) {
@@ -280,8 +294,8 @@ function applyPhoneView(view) {
 
 function showNotice(message, tone = "warning") {
   if (!message) { dom.globalNotice.classList.add("hidden"); return; }
-  dom.globalNotice.textContent = message;
-  dom.globalNotice.dataset.tone = tone;
+  if (dom.globalNotice.textContent !== String(message)) dom.globalNotice.textContent = message;
+  if (dom.globalNotice.dataset.tone !== tone) dom.globalNotice.dataset.tone = tone;
   dom.globalNotice.classList.remove("hidden");
 }
 
@@ -292,8 +306,15 @@ function updatePendingAccessibility() {
 }
 
 function setPairingProgress(message) {
-  dom.pairingProgress.textContent = message;
-  dom.pairingProgress.classList.toggle("hidden", !message);
+  const next = String(message || "");
+  if (dom.pairingProgress.textContent !== next) dom.pairingProgress.textContent = next;
+  dom.pairingProgress.classList.toggle("hidden", !next);
+}
+
+function setTextIfChanged(element, text) {
+  if (!element) return;
+  const next = String(text ?? "");
+  if (element.textContent !== next) element.textContent = next;
 }
 
 function formatClock(timestamp) {
@@ -514,6 +535,42 @@ function focusApprovalCard() {
   dom.approvalTitle.focus({ preventScroll: true });
 }
 
+function focusTaskHeading() {
+  if (!dom.taskTitle || dom.taskCard.classList.contains("hidden")) return false;
+  dom.taskTitle.tabIndex = -1;
+  dom.taskTitle.focus({ preventScroll: true });
+  return document.activeElement === dom.taskTitle;
+}
+
+function focusResultHeading() {
+  if (!dom.resultCard || dom.resultCard.classList.contains("hidden")) return false;
+  dom.resultTitle?.setAttribute("tabindex", "-1");
+  dom.resultTitle?.focus?.({ preventScroll: true });
+  return document.activeElement === dom.resultTitle;
+}
+
+function focusPairingHeading() {
+  const heading = document.querySelector("#pairingTitle");
+  if (!heading || dom.pairingCard.classList.contains("hidden")) return false;
+  heading.tabIndex = -1;
+  heading.focus({ preventScroll: true });
+  return document.activeElement === heading;
+}
+
+function focusAfterDecision() {
+  if (state.snapshot?.approval && !dom.approvalCard.classList.contains("hidden")) {
+    focusApprovalCard();
+    return;
+  }
+  if (focusResultHeading()) return;
+  if (state.snapshot?.status === "paused" && !dom.resumeButton.classList.contains("hidden") && !dom.resumeButton.disabled) {
+    dom.resumeButton.focus();
+    return;
+  }
+  if (focusTaskHeading()) return;
+  focusPairingHeading();
+}
+
 function isTerminalSnapshot(snapshot = state.snapshot) {
   return Boolean(snapshot && ["completed", "cancelled", "error"].includes(snapshot.status));
 }
@@ -591,7 +648,7 @@ function renderTaskScope(snapshot) {
     state.scopeLocked = true;
     dom.taskScope.value = mode;
     dom.taskScope.disabled = true;
-    dom.taskScopeStatus.textContent = taskScopeStatus(mode);
+    setTextIfChanged(dom.taskScopeStatus, taskScopeStatus(mode));
     updateSettingsSummary();
     return;
   }
@@ -601,7 +658,7 @@ function renderTaskScope(snapshot) {
     state.scopeLocked = true;
     dom.taskScope.value = "read";
     dom.taskScope.disabled = true;
-    dom.taskScopeStatus.textContent = "电脑没有回报这项旧任务的权限范围，已安全降级为只查看；不会在手机端自行提权。";
+    setTextIfChanged(dom.taskScopeStatus, "电脑没有回报这项旧任务的权限范围，已安全降级为只查看；不会在手机端自行提权。");
     updateSettingsSummary();
     return;
   }
@@ -609,7 +666,7 @@ function renderTaskScope(snapshot) {
   applyScopeCapability({ maxEffect: state.scopeMaxEffect, allowCommit: state.scopeMaxEffect === "commit" });
   dom.taskScope.disabled = false;
   dom.taskScope.value = state.scopeMode;
-  dom.taskScopeStatus.textContent = taskScopeStatus(state.scopeMode);
+  setTextIfChanged(dom.taskScopeStatus, taskScopeStatus(state.scopeMode));
   updateSettingsSummary();
 }
 
@@ -632,6 +689,15 @@ function eventText(event) {
   return "状态已更新。";
 }
 
+function approvalFieldsKey(approval) {
+  return JSON.stringify({
+    target: approval?.target ? publicApprovalTargetText(approval.target) : "",
+    fields: (approval?.fields || []).map((field) => ({ label: field.label, value: field.value, changed: Boolean(field.changed) })),
+    differences: (approval?.differences || []).map((difference) => ({ kind: difference.kind, label: difference.label, before: difference.before, after: difference.after })),
+    consequences: (approval?.consequences || []).map((consequence) => ({ label: consequence.label, value: consequence.value, requiresSeparateDecision: Boolean(consequence.requiresSeparateDecision) })),
+  });
+}
+
 function addTimeline(event) {
   if (!event || !Number.isSafeInteger(event.sequence)) return;
   if (dom.timeline.querySelector(`[data-sequence="${event.sequence}"]`)) return;
@@ -649,19 +715,20 @@ function renderApproval(approval) {
   if (!approval) {
     if (dom.phoneApp) dom.phoneApp.dataset.revising = "false";
     dom.approvalCard.classList.add("hidden");
-    if (dom.approvalAvailability) dom.approvalAvailability.textContent = "";
+    setTextIfChanged(dom.approvalAvailability, "");
     dom.approvalCard.removeAttribute("data-speech-complete");
     dom.playbackRow.removeAttribute("data-state");
     dom.playbackRow.classList.add("hidden");
     dom.stopPlaybackButton.disabled = true;
+    state.approvalFieldsKey = undefined;
     clearTimeout(state.approvalExpiryTimer);
     state.approvalExpiryTimer = undefined;
     return;
   }
   dom.approvalCard.classList.remove("hidden");
   dom.playbackRow.classList.toggle("hidden", !state.snapshot?.playback);
-  dom.approvalTitle.textContent = approval.title || "确认这一步";
-  dom.approvalConsequence.textContent = approval.consequence || "请核对这次操作的对象和后果。";
+   setTextIfChanged(dom.approvalTitle, approval.title || "确认这一步");
+   setTextIfChanged(dom.approvalConsequence, approval.consequence || "请核对这次操作的对象和后果。");
   const expired = Number.isFinite(approval.expiresAt) && approval.expiresAt <= Date.now();
   const buttonAvailable = approval.buttonAvailable === true && !expired;
   const voiceAvailable = VOICE_APPROVAL_EVIDENCE && approval.voiceAvailable === true && !expired;
@@ -674,59 +741,64 @@ function renderApproval(approval) {
   });
   const decisionPending = decisionButtons.pending;
   if (dom.approvalAvailability) {
-    dom.approvalAvailability.textContent = expired
+    let availability = expired
       ? "这张确认单已过期，不能再批准；请等待电脑生成最新内容。"
       : buttonAvailable
         ? voiceAvailable
           ? "内容已准备好；请读完或重听，然后选择拒绝或批准。"
           : "内容已准备好；请读完或重听，然后选择拒绝或批准。"
         : "内容还不完整，暂时不能批准；请等待电脑补齐后再决定。";
-    if (decisionPending) dom.approvalAvailability.textContent = "正在处理刚才的选择，暂时不能再点确认或拒绝；可以改口或等结果。";
+    if (decisionPending) availability = "正在处理刚才的选择，暂时不能再点确认或拒绝；可以改口或等结果。";
+    setTextIfChanged(dom.approvalAvailability, availability);
   }
-  dom.approvalFields.replaceChildren();
-  if (approval.target) {
-    const target = document.createElement("div");
-    target.className = "approval-field";
-    target.setAttribute("role", "listitem");
-    const label = document.createElement("dt"); label.textContent = "对象";
-    const value = document.createElement("dd"); value.textContent = publicApprovalTargetText(approval.target);
-    target.append(label, value);
-    dom.approvalFields.append(target);
-  }
-  for (const field of approval.fields || []) {
-    const row = document.createElement("div");
-    row.className = "approval-field";
-    row.setAttribute("role", "listitem");
-    row.dataset.changed = String(Boolean(field.changed));
-    const label = document.createElement("dt"); label.textContent = field.label;
-    const value = document.createElement("dd"); value.textContent = field.value;
-    row.append(label, value);
-    dom.approvalFields.append(row);
-  }
-  for (const difference of approval.differences || []) {
-    if (difference.kind === "unchanged") continue;
-    const row = document.createElement("div"); row.className = "approval-field"; row.dataset.changed = "true"; row.setAttribute("role", "listitem");
-    const label = document.createElement("dt"); label.textContent = `变化 · ${difference.label}`;
-    const value = document.createElement("dd"); value.textContent = `${difference.before || "无"} → ${difference.after || "无"}`;
-    row.append(label, value); dom.approvalFields.append(row);
-  }
-  for (const consequence of approval.consequences || []) {
-    const row = document.createElement("div"); row.className = "approval-field"; row.setAttribute("role", "listitem");
-    const label = document.createElement("dt"); label.textContent = `后果 · ${consequence.label}`;
-    const value = document.createElement("dd"); value.textContent = `${consequence.value}${consequence.requiresSeparateDecision ? "（需要另行确认）" : ""}`;
-    row.append(label, value); dom.approvalFields.append(row);
+  const nextFieldsKey = approvalFieldsKey(approval);
+  if (state.approvalFieldsKey !== nextFieldsKey) {
+    state.approvalFieldsKey = nextFieldsKey;
+    dom.approvalFields.replaceChildren();
+    if (approval.target) {
+      const target = document.createElement("div");
+      target.className = "approval-field";
+      const label = document.createElement("dt"); label.textContent = "对象";
+      const value = document.createElement("dd"); value.textContent = publicApprovalTargetText(approval.target);
+      target.append(label, value);
+      dom.approvalFields.append(target);
+    }
+    for (const field of approval.fields || []) {
+      const row = document.createElement("div");
+      row.className = "approval-field";
+      row.dataset.changed = String(Boolean(field.changed));
+      const label = document.createElement("dt"); label.textContent = field.label;
+      const value = document.createElement("dd"); value.textContent = field.value;
+      row.append(label, value);
+      dom.approvalFields.append(row);
+    }
+    for (const difference of approval.differences || []) {
+      if (difference.kind === "unchanged") continue;
+      const row = document.createElement("div"); row.className = "approval-field"; row.dataset.changed = "true";
+      const label = document.createElement("dt"); label.textContent = `变化 · ${difference.label}`;
+      const value = document.createElement("dd"); value.textContent = `${difference.before || "无"} → ${difference.after || "无"}`;
+      row.append(label, value); dom.approvalFields.append(row);
+    }
+    for (const consequence of approval.consequences || []) {
+      const row = document.createElement("div"); row.className = "approval-field";
+      const label = document.createElement("dt"); label.textContent = `后果 · ${consequence.label}`;
+      const value = document.createElement("dd"); value.textContent = `${consequence.value}${consequence.requiresSeparateDecision ? "（需要另行确认）" : ""}`;
+      row.append(label, value); dom.approvalFields.append(row);
+    }
   }
   // Only the structured review target can identify a send operation. Field
   // labels such as "主题" or "正文" also occur in records and calendars.
   const isSendAction = String(approval.target?.kind || "").toLocaleLowerCase() === "mail-compose";
   dom.rejectButton.textContent = isSendAction ? "不发送" : "不执行";
   dom.approveButton.textContent = isSendAction ? "确认发送" : "确认执行";
+  dom.rejectButton.setAttribute("aria-label", `${dom.rejectButton.textContent}当前确认单`);
+  dom.approveButton.setAttribute("aria-label", `${dom.approveButton.textContent}当前确认单`);
   dom.approveButton.disabled = decisionButtons.approve;
   dom.rejectButton.disabled = decisionButtons.reject;
   dom.replayButton.disabled = state.snapshot?.connection !== "connected" || pendingCommandKind("replay");
   dom.stopPlaybackButton.disabled = !feedback.hasAudioOutput()
     || (state.snapshot?.playback?.state !== "started" && state.snapshot?.playback?.state !== "queued");
-  if (!state.snapshot?.playback) dom.playbackText.textContent = "正在准备朗读……";
+  if (!state.snapshot?.playback) setTextIfChanged(dom.playbackText, "正在准备朗读……");
   clearTimeout(state.approvalExpiryTimer);
   if (!expired && Number.isFinite(approval.expiresAt)) {
     state.approvalExpiryTimer = window.setTimeout(() => {
@@ -747,13 +819,18 @@ function updateApprovalPlaybackStatus(approval, playback) {
     dom.playbackRow.removeAttribute("data-state");
     return;
   }
+  if (state.feedbackMode === "screen-reader") {
+    dom.playbackRow.dataset.state = "screen-reader";
+    setTextIfChanged(dom.playbackText, "确认内容已交给读屏；请读完页面内容后使用拒绝或确认按钮。");
+    return;
+  }
   dom.playbackRow.dataset.state = "incomplete";
   if (playback?.state === "ended") {
-    dom.playbackText.textContent = "刚才已经播放过，但确认内容没有读完整。请重听或直接看上面的内容，再决定。";
+    setTextIfChanged(dom.playbackText, "刚才已经播放过，但确认内容没有读完整。请重听或直接看上面的内容，再决定。");
   } else if (playback?.state === "started") {
-    dom.playbackText.textContent = "正在朗读；请听完或重听。";
+    setTextIfChanged(dom.playbackText, "正在朗读；请听完或重听。");
   } else {
-    dom.playbackText.textContent = "确认内容还没完整读出来。请重听或直接看上面的确认单。";
+    setTextIfChanged(dom.playbackText, "确认内容还没完整读出来。请重听或直接看上面的确认单。");
   }
 }
 
@@ -809,25 +886,27 @@ function renderSnapshot(snapshot) {
     dom.resultText.textContent = `${snapshot.result.verified === true ? "已核验结果：" : "任务结果："}${resultBodyText(snapshot.result, source)}`;
     if (source) {
       dom.resultSource.classList.remove("hidden");
-      dom.resultSourceLink.textContent = source;
+      setTextIfChanged(dom.resultSourceLinkText || dom.resultSourceLink, source);
       dom.resultSourceLink.href = source;
-      dom.resultSourceLink.setAttribute("aria-label", `打开来源 ${source}`);
     } else {
       dom.resultSource.classList.add("hidden");
-      dom.resultSourceLink.textContent = "";
+      setTextIfChanged(dom.resultSourceLinkText || dom.resultSourceLink, "");
       dom.resultSourceLink.removeAttribute("href");
-      dom.resultSourceLink.removeAttribute("aria-label");
     }
   } else {
     dom.resultCard.classList.add("hidden");
     dom.resultReplayButton.disabled = true;
     dom.resultSource.classList.add("hidden");
+    setTextIfChanged(dom.resultSourceLinkText || dom.resultSourceLink, "");
     dom.resultSourceLink.removeAttribute("href");
   }
   if (snapshot.playback) {
     dom.playbackRow.classList.remove("hidden");
     state.lastPlaybackId = snapshot.playback.playbackId;
-    dom.playbackText.textContent = snapshot.playback.state === "ended" ? "确认内容已经读完。" : snapshot.playback.state === "started" ? "正在朗读……" : snapshot.playback.state === "invalidated" || snapshot.playback.state === "stopped" ? "朗读已停止。" : "准备朗读……";
+    const incompleteApproval = snapshot.approval && snapshot.approval.speechComplete !== true;
+    if (!incompleteApproval) {
+      setTextIfChanged(dom.playbackText, snapshot.playback.state === "ended" ? "确认内容已经读完。" : snapshot.playback.state === "started" ? "正在朗读……" : snapshot.playback.state === "invalidated" || snapshot.playback.state === "stopped" ? "朗读已停止。" : "准备朗读……");
+    }
     if (snapshot.playback.state === "queued" && state.lastPlaybackAnnouncedId !== snapshot.playback.playbackId) void playPlayback(snapshot.playback);
     if (snapshot.playback.state === "stopped" || snapshot.playback.state === "invalidated") {
       feedback.cancelByPrefix(`playback:${snapshot.playback.playbackId}`, { drain: false });
@@ -857,11 +936,13 @@ function applyPayload(payload) {
 
 async function markPlayback(action, playbackId) {
   if (!state.session || !playbackId) return;
+  const sessionGeneration = state.sessionGeneration;
   try {
     const payload = await requestJson("/api/phone/playback", { method: "POST", mutating: true, body: JSON.stringify({ taskId: state.taskId, action, playbackId }) });
+    if (!isCurrentSessionGeneration(sessionGeneration)) return;
     applyPayload(payload);
   } catch (error) {
-    if (action === "ended") dom.playbackText.textContent = "播放回执未确认，请改用重听或按钮。";
+    if (action === "ended") setTextIfChanged(dom.playbackText, "播放回执未确认，请改用重听或按钮。");
   }
 }
 
@@ -869,34 +950,34 @@ async function playPlayback(playback) {
   if (!playback?.playbackId || state.lastPlaybackAnnouncedId === playback.playbackId) return;
   state.lastPlaybackAnnouncedId = playback.playbackId;
   state.lastPlaybackId = playback.playbackId;
-  dom.playbackText.textContent = "正在准备朗读……";
+  setTextIfChanged(dom.playbackText, "正在准备朗读……");
   feedback.playPlayback({
     playbackId: playback.playbackId,
     text: String(playback.text || ""),
     taskId: state.taskId,
     revision: Number.isSafeInteger(playback.revision) ? playback.revision : state.snapshot?.revision,
     onStarted: () => {
-      dom.playbackText.textContent = "正在朗读……你仍然可以开口。";
+      setTextIfChanged(dom.playbackText, "正在朗读……你仍然可以开口。");
       dom.stopPlaybackButton.disabled = false;
       void markPlayback("started", playback.playbackId);
     },
     onEnded: () => {
-      dom.playbackText.textContent = "确认内容已经读完。";
+      setTextIfChanged(dom.playbackText, "确认内容已经读完。");
       dom.stopPlaybackButton.disabled = true;
       void markPlayback("ended", playback.playbackId);
     },
     onInterrupted: ({ reason }) => {
-      dom.playbackText.textContent = reason === "preempted"
+      setTextIfChanged(dom.playbackText, reason === "preempted"
         ? "播报已让出给更重要的提示。"
         : reason === "speech_error"
           ? "手机朗读失败；请看确认内容、重听或使用按钮。"
-          : "已在手机停止播报；电脑暂停回执另行显示。";
+          : "已在手机停止播报；电脑暂停回执另行显示。");
       dom.stopPlaybackButton.disabled = true;
       void markPlayback("interrupted", playback.playbackId);
     },
     onUnavailable: ({ reason }) => {
       dom.stopPlaybackButton.disabled = true;
-      dom.playbackText.textContent = reason === "silent_mode"
+      setTextIfChanged(dom.playbackText, reason === "silent_mode"
         ? "安静模式未播放；请看确认内容后使用按钮。"
         : reason === "screen_reader_mode"
           ? "已交给读屏；请看确认内容后使用按钮。"
@@ -904,7 +985,7 @@ async function playPlayback(playback) {
             ? "浏览器没有开始朗读；请重听或看确认内容后使用按钮。"
             : reason === "speech_synthesis_error"
               ? "浏览器朗读失败；请重听或看确认内容后使用按钮。"
-          : "浏览器不支持自动朗读，请用读屏看确认内容后使用按钮。";
+              : "浏览器不支持自动朗读，请用读屏看确认内容后使用按钮。");
       if (["speech_start_timeout", "speech_synthesis_error", "speech_synthesis_unavailable"].includes(reason)) {
         void markPlayback("interrupted", playback.playbackId);
       }
@@ -914,7 +995,7 @@ async function playPlayback(playback) {
 
 function stopLocalPlayback() {
   const stopped = feedbackPresenter.invalidateCurrentPlayback("local_stop");
-  if (stopped) dom.playbackText.textContent = "已在手机停止播报；电脑任务是否暂停要看下方回执。";
+  if (stopped) setTextIfChanged(dom.playbackText, "已在手机停止播报；电脑任务是否暂停要看下方回执。");
   state.voiceMetrics.playbackStoppedAt = performance.now();
   if (state.voiceMetrics.onsetAt !== undefined) state.voiceMetrics.onsetToPlaybackStopMs = state.voiceMetrics.playbackStoppedAt - state.voiceMetrics.onsetAt;
   publishVoiceMetrics();
@@ -923,6 +1004,7 @@ function stopLocalPlayback() {
 
 async function sendCommand(kind, extras = {}) {
   if (!state.session) { showNotice("手机还没有完成配对，请先打开电脑生成的配对链接。"); return undefined; }
+  const sessionGeneration = state.sessionGeneration;
   const durable = !["speech_partial"].includes(kind);
   const commandKey = durable ? commandKeyFor(state.taskId, kind, extras) : undefined;
   const prior = commandKey === undefined ? undefined : state.pendingCommands.get(commandKey);
@@ -948,6 +1030,7 @@ async function sendCommand(kind, extras = {}) {
   }
   try {
     const payload = await requestJson("/api/phone/commands", { method: "POST", mutating: true, body: JSON.stringify(command) });
+    if (!isCurrentSessionGeneration(sessionGeneration)) return undefined;
     if (commandKey !== undefined) {
       state.pendingCommands.delete(commandKey);
       updatePendingAccessibility();
@@ -972,6 +1055,7 @@ async function sendCommand(kind, extras = {}) {
     }
     return payload;
   } catch (error) {
+    if (!isCurrentSessionGeneration(sessionGeneration)) return undefined;
     if (commandAt !== undefined) {
       const responseAt = performance.now();
       state.voiceMetrics.pauseResponseAt = responseAt;
@@ -1007,15 +1091,18 @@ function commandKeyFor(taskId, kind, extras) {
   return JSON.stringify({ taskId, kind, ...stable });
 }
 
-async function syncPendingReceipts() {
+async function syncPendingReceipts(sessionGeneration = state.sessionGeneration) {
   if (!state.session || state.pendingCommands.size === 0) return;
   for (const [key, pending] of [...state.pendingCommands]) {
+    if (!isCurrentSessionGeneration(sessionGeneration)) return;
     try {
       const payload = await requestJson(`/api/phone/commands/${encodeURIComponent(pending.commandId)}?taskId=${encodeURIComponent(pending.taskId)}`);
+      if (!isCurrentSessionGeneration(sessionGeneration)) return;
       state.pendingCommands.delete(key);
       updatePendingAccessibility();
       applyPayload(payload);
     } catch (error) {
+      if (!isCurrentSessionGeneration(sessionGeneration)) return;
       if (error.status === 401) { await enterPairing("手机授权已失效，请重新配对。"); return; }
       // 404 means the Host has not retained a receipt for this command. Keep
       // the same id in the outbox; a reconnect never silently creates a new
@@ -1044,9 +1131,12 @@ function applyVoiceSnapshot(payload) {
 
 async function pollState() {
   if (!state.session || state.pendingTask) return;
+  const sessionGeneration = state.sessionGeneration;
   try {
-    await syncPendingReceipts();
+    await syncPendingReceipts(sessionGeneration);
+    if (!isCurrentSessionGeneration(sessionGeneration)) return;
     const payload = await requestJson(`/api/phone/state?taskId=${encodeURIComponent(state.taskId)}&after=${state.lastSequence}`);
+    if (!isCurrentSessionGeneration(sessionGeneration)) return;
     state.reconnectFailures = 0;
     setConnection("connected", "已连接");
     showNotice("");
@@ -1108,10 +1198,10 @@ async function approve() {
   renderApproval(approval);
   try {
     await sendCommand("approve", { approvalId: approval.approvalId, revision: approval.revision });
-    dom.taskInput.focus();
   } finally {
     state.decisionSubmitting = undefined;
     if (state.snapshot?.approval) renderApproval(state.snapshot.approval);
+    focusAfterDecision();
   }
 }
 
@@ -1122,10 +1212,10 @@ async function reject() {
   renderApproval(approval);
   try {
     await sendCommand("reject", { approvalId: approval.approvalId, revision: approval.revision });
-    dom.taskInput.focus();
   } finally {
     state.decisionSubmitting = undefined;
     if (state.snapshot?.approval) renderApproval(state.snapshot.approval);
+    focusAfterDecision();
   }
 }
 
@@ -1207,16 +1297,17 @@ async function cancelTask() {
 }
 
 function setVoiceStatus(text, mode = "idle") {
-  dom.voiceStatus.textContent = text;
-  dom.voiceStrip.dataset.state = mode;
-  if (dom.voiceAction) dom.voiceAction.dataset.state = mode;
+  setTextIfChanged(dom.voiceStatus, text);
+  if (dom.voiceStrip.dataset.state !== mode) dom.voiceStrip.dataset.state = mode;
+  if (dom.voiceAction && dom.voiceAction.dataset.state !== mode) dom.voiceAction.dataset.state = mode;
   if (dom.phoneApp?.dataset.view === "result") dom.voiceStrip.classList.toggle("hidden", mode === "idle");
 }
 
 function setVoiceButtonLabel(text) {
   if (dom.micButtonLabel) dom.micButtonLabel.textContent = text;
-  else dom.micButton.setAttribute("aria-label", text);
+  dom.micButton?.setAttribute("aria-label", text);
   if (dom.followupMicButtonLabel) dom.followupMicButtonLabel.textContent = text === "点按说话" ? "说话" : text;
+  dom.followupMicButton?.setAttribute("aria-label", text === "点按说话" ? "说话：开始语音追问" : `说话：${text}`);
 }
 
 function setVoiceButtonPressed(pressed) {
@@ -1700,11 +1791,13 @@ function queueServerVoiceChunk(samples, force = false) {
   const bytes = pcm16Base64(samples);
   const sequence = state.voiceChunkSequence++;
   const sessionId = state.voiceSessionId;
+  const sessionGeneration = state.sessionGeneration;
   if (!sessionId || (!state.voiceWanted && !force)) return;
   state.voiceMetrics.chunksQueued += 1;
   publishVoiceMetrics();
   state.voiceUploadTail = state.voiceUploadTail.then(async () => {
     const payload = await requestJson(`/api/voice/sessions/${encodeURIComponent(sessionId)}/chunks`, { method: "POST", mutating: true, body: JSON.stringify({ sequence, dataBase64: bytes, afterEventSequence: state.voiceEventCursor }) });
+    if (!isCurrentSessionGeneration(sessionGeneration)) return;
     state.voiceMetrics.chunksSent += 1;
     publishVoiceMetrics();
     applyVoiceSnapshot(payload);
@@ -1716,8 +1809,10 @@ function queueServerVoiceChunk(samples, force = false) {
 
 async function startServerVoice() {
   if (!state.session || state.voiceActive) return false;
+  const sessionGeneration = state.sessionGeneration;
   try {
     const started = await requestJson("/api/voice/sessions", { method: "POST", mutating: true, body: JSON.stringify({ requestId: crypto.randomUUID() }) });
+    if (!isCurrentSessionGeneration(sessionGeneration)) return false;
     state.voiceMode = "server";
     state.voiceSessionId = started.sessionId;
     clearVoiceOnset();
@@ -1740,7 +1835,7 @@ async function startServerVoice() {
     state.voiceMetrics.uploadBacklogAtOnset = 0;
     publishVoiceMetrics();
     const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true }, video: false });
-    if (!state.voiceWanted) {
+    if (!isCurrentSessionGeneration(sessionGeneration) || !state.voiceWanted) {
       stream.getTracks().forEach((track) => track.stop());
       return false;
     }
@@ -1800,6 +1895,7 @@ async function startServerVoice() {
 
 async function finishServerVoice() {
   const sessionId = state.voiceSessionId;
+  const sessionGeneration = state.sessionGeneration;
   if (!sessionId) return;
   const capture = state.voiceCapture;
   state.voiceCapture = undefined;
@@ -1814,6 +1910,7 @@ async function finishServerVoice() {
   await state.voiceUploadTail;
   try {
     const finished = await requestJson(`/api/voice/sessions/${encodeURIComponent(sessionId)}/finish`, { method: "POST", mutating: true, body: JSON.stringify({ afterEventSequence: state.voiceEventCursor }) });
+    if (!isCurrentSessionGeneration(sessionGeneration)) return;
     applyVoiceSnapshot(finished);
     if (finished.transcript) {
       queueSpeechTranscript(finished.transcript);
@@ -1872,8 +1969,38 @@ function toggleVoice() {
 }
 
 async function enterPairing(message) {
+  clearInterval(state.pollTimer);
+  clearInterval(state.pairTimer);
+  state.pollTimer = undefined;
+  state.pairTimer = undefined;
+  state.pairingGeneration += 1;
   clearSession();
+  sessionStorage.removeItem(TASK_KEY);
+  state.taskId = "default";
+  state.snapshot = undefined;
+  state.pendingTask = false;
+  state.lastSequence = 0;
+  state.pendingCommands.clear();
+  updatePendingAccessibility();
+  state.decisionSubmitting = undefined;
+  state.sending = false;
+  state.lastPlaybackId = undefined;
+  state.lastControlReceipt = undefined;
+  state.voiceDisclosureAccepted = false;
+  state.voiceFinalQueue = [];
+  state.voiceFinalSeen.clear();
+  state.voicePendingBytes = [];
+  state.voiceFinalEpoch += 1;
+  state.voiceOnsetQueue = [];
+  state.utteranceId = undefined;
+  state.voiceOnset = undefined;
+  state.voiceOnsetPromise = undefined;
+  state.reconnectFailures = 0;
   if (dom.taskTitle) dom.taskTitle.textContent = taskHeadingText(undefined);
+  dom.taskInput.value = "";
+  dom.transcriptBox.classList.add("hidden");
+  setTextIfChanged(dom.transcriptText, "");
+  dom.timeline.replaceChildren();
   renderRecap(undefined);
   invalidateResultHandoff();
   feedback.clear();
@@ -1884,12 +2011,13 @@ async function enterPairing(message) {
   state.scopeMode = "read";
   state.scopeLocked = false;
   state.scopeMaxEffect = "read";
+  state.pairingDeviceName = undefined;
   if (state.voiceMode === "server") void cancelServerVoice();
   else stopRecognition();
   state.followupComposerOpen = false;
   if (dom.phoneApp) dom.phoneApp.dataset.revising = "false";
   applyPhoneView("pairing");
-  dom.approvalCard.classList.add("hidden");
+  renderApproval(undefined);
   dom.resultCard.classList.add("hidden");
   setConnection("offline", "需要配对");
   if (message) setPairingProgress(message);
@@ -1899,7 +2027,18 @@ async function enterPairing(message) {
 async function disconnectPhone() {
   if (!state.session) return enterPairing("这台手机尚未配对。");
   if (typeof window.confirm === "function" && !window.confirm("退出这台手机并撤销当前会话吗？当前任务会暂停，之后需要电脑重新批准。")) return;
-  await requestJson("/api/phone/disconnect", { method: "POST", mutating: true, body: JSON.stringify({}) }).catch(() => undefined);
+  try {
+    await requestJson("/api/phone/disconnect", { method: "POST", mutating: true, body: JSON.stringify({}) });
+  } catch (error) {
+    if (error?.status === 401) {
+      sessionStorage.removeItem(TASK_KEY);
+      state.taskId = "default";
+      state.snapshot = undefined;
+      return enterPairing("电脑已撤销这台手机的授权；如需继续，请让电脑重新生成配对链接。");
+    }
+    showNotice("没有收到电脑撤销授权的确认；当前会话仍保留，请先保持连接并重试，不能把这次请求当作已退出。", "warning");
+    return;
+  }
   sessionStorage.removeItem(TASK_KEY);
   state.taskId = "default";
   state.snapshot = undefined;
@@ -1910,22 +2049,27 @@ async function disconnectPhone() {
 
 async function beginPairing(token) {
   const deviceName = dom.pairDeviceName.value.trim() || `手机 · ${navigator.platform || "浏览器"}`;
+  state.pairingDeviceName = deviceName;
+  const pairingGeneration = ++state.pairingGeneration;
   try {
     const request = await requestJson("/api/pairing/request", { method: "POST", body: JSON.stringify({ token, deviceName }) });
+    if (pairingGeneration !== state.pairingGeneration || state.pairToken !== token) return;
     const requestId = request.requestId;
-    setPairingProgress("已把配对请求送到电脑。请在电脑上确认这台手机；本页面会自动等待。\n\n等待期间不会上传麦克风声音。", "info");
+    setPairingProgress(`已把“${deviceName}”配对请求送到电脑。请确认电脑上显示的手机名称与此一致后再批准；本页面会自动等待。\n\n等待期间不会上传麦克风声音。`);
     clearInterval(state.pairTimer);
-    state.pairTimer = window.setInterval(() => void pollPairing(requestId, token), 900);
-    await pollPairing(requestId, token);
+    state.pairTimer = window.setInterval(() => void pollPairing(requestId, token, pairingGeneration), 900);
+    await pollPairing(requestId, token, pairingGeneration);
   } catch (error) {
     setPairingProgress(error.message || "配对链接无效，请让电脑生成新的链接。");
     showNotice(error.message || "配对没有完成。", "warning");
   }
 }
 
-async function pollPairing(requestId, token) {
+async function pollPairing(requestId, token, pairingGeneration = state.pairingGeneration) {
+  if (pairingGeneration !== state.pairingGeneration) return;
   try {
     const status = await requestJson(`/api/pairing/requests/${encodeURIComponent(requestId)}?token=${encodeURIComponent(token)}`);
+    if (pairingGeneration !== state.pairingGeneration) return;
     if (status.status === "approved" && status.session) {
       clearInterval(state.pairTimer);
       saveSession(status.session);
@@ -1935,7 +2079,8 @@ async function pollPairing(requestId, token) {
       await enterTaskView();
     } else if (status.status === "rejected" || status.status === "expired") {
       clearInterval(state.pairTimer);
-      setPairingProgress(status.status === "expired" ? "配对链接已过期，请让电脑生成新的链接。" : "电脑拒绝了这次配对，请重新确认设备名称后再试。");
+      const device = state.pairingDeviceName ? `“${state.pairingDeviceName}”` : "这台手机";
+      setPairingProgress(status.status === "expired" ? `配对链接已过期（提交的设备：${device}），请让电脑生成新的链接。` : `电脑拒绝了${device}的配对，请重新确认设备名称后再试。`);
     }
   } catch (error) {
     if (error.status === 410 || error.status === 400) { clearInterval(state.pairTimer); setPairingProgress(error.message); }
@@ -1943,8 +2088,10 @@ async function pollPairing(requestId, token) {
 }
 
 async function enterTaskView() {
+  const sessionGeneration = state.sessionGeneration;
   try {
     const bootstrap = await requestJson("/api/phone/bootstrap");
+    if (!isCurrentSessionGeneration(sessionGeneration)) return;
     if (bootstrap.pairingRequired) return enterPairing("手机授权已失效，请重新配对。");
     applyPhoneView("task");
     state.pendingTask = false;
@@ -1979,7 +2126,7 @@ async function startNextTask({ focus = true } = {}) {
   if (dom.taskScope) {
     dom.taskScope.disabled = false;
     dom.taskScope.value = state.scopeMode;
-    dom.taskScopeStatus.textContent = taskScopeStatus(state.scopeMode);
+    setTextIfChanged(dom.taskScopeStatus, taskScopeStatus(state.scopeMode));
   }
   state.taskStarting = true;
   dom.newTaskButton.disabled = true;
@@ -2014,7 +2161,7 @@ async function startNextTask({ focus = true } = {}) {
 }
 
 dom.taskForm.addEventListener("submit", submitTask);
-dom.taskScope?.addEventListener("change", () => { state.scopeMode = selectedTaskScope().mode; if (dom.taskScopeStatus) dom.taskScopeStatus.textContent = taskScopeStatus(state.scopeMode); updateSettingsSummary(); });
+dom.taskScope?.addEventListener("change", () => { state.scopeMode = selectedTaskScope().mode; setTextIfChanged(dom.taskScopeStatus, taskScopeStatus(state.scopeMode)); updateSettingsSummary(); });
 dom.approveButton.addEventListener("click", () => void approve());
 dom.rejectButton.addEventListener("click", () => void reject());
 dom.replayButton.addEventListener("click", () => void replay());

@@ -203,10 +203,11 @@ export function createSavedMethods({
   let disposed = false;
   let current;
   let currentMethodId;
+  let renderedListKey;
   let ui;
 
   const report = (kind, message) => {
-    if (ui?.status) ui.status.textContent = message;
+    if (ui?.status && ui.status.textContent !== message) ui.status.textContent = message;
     try { onStatus({ kind, message }); } catch { /* presentation is advisory */ }
   };
 
@@ -237,8 +238,11 @@ export function createSavedMethods({
 
   const renderList = () => {
     if (!ui?.list || !ownerDocument?.createElement) return;
-    ui.list.replaceChildren?.();
     const values = sourceMethods();
+    const nextKey = JSON.stringify(values);
+    if (nextKey === renderedListKey) return;
+    renderedListKey = nextKey;
+    ui.list.replaceChildren?.();
     setHidden(ui.list, values.length === 0);
     for (const method of values) {
       const item = ownerDocument.createElement("article");
@@ -475,6 +479,7 @@ export function createSavedMethods({
     methods.clear();
     current = undefined;
     currentMethodId = undefined;
+    renderedListKey = undefined;
     clearEditor();
     setHidden(ui?.section, true);
     if (reason !== "silent") report("cleared", "当前配对页面会话结束，公开做法已清除。");
@@ -491,6 +496,7 @@ export function createSavedMethods({
       if (!normalized.ok) {
         current = undefined;
         currentMethodId = undefined;
+        renderedListKey = undefined;
         clearEditor();
         setHidden(ui?.section, false);
         setHidden(ui?.saveButton, true);

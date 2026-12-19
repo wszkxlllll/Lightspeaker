@@ -43,6 +43,18 @@ function region() {
   };
 }
 
+function observableRegion() {
+  let text = "";
+  const writes = [];
+  return {
+    writes,
+    attributes: {},
+    get textContent() { return text; },
+    set textContent(value) { writes.push(String(value)); text = String(value); },
+    setAttribute(name, value) { this.attributes[name] = value; },
+  };
+}
+
 const synthesis = new FakeSynthesis();
 const liveRegion = region();
 const urgentRegion = region();
@@ -97,6 +109,17 @@ assert.equal(liveRegion.attributes["aria-live"], "polite");
 assert.equal(urgentRegion.attributes["aria-live"], "assertive");
 assert.equal(unavailableReason, "screen_reader_mode");
 assert.equal(events.includes("reader-start"), false, "screen-reader mode must not claim an audio start");
+
+const replayLive = observableRegion();
+const replayUrgent = observableRegion();
+const replayFeedback = new MobileFeedback({ liveRegion: replayLive, urgentRegion: replayUrgent, synthesis: new FakeSynthesis(), mode: "screen-reader" });
+replayFeedback.announce({ id: "same-result-1", text: "同一条结果", taskId: "task-replay", revision: 0, kind: "result", priority: MOBILE_FEEDBACK_PRIORITY.result });
+await Promise.resolve();
+const writesBeforeReplay = replayUrgent.writes.length;
+replayFeedback.announce({ id: "same-result-2", text: "同一条结果", taskId: "task-replay", revision: 0, kind: "result", priority: MOBILE_FEEDBACK_PRIORITY.result, forceAnnouncement: true });
+await Promise.resolve();
+assert.ok(replayUrgent.writes.length >= writesBeforeReplay + 2, "an explicit replay must re-enter a same-text live region");
+assert.equal(replayUrgent.textContent, "同一条结果");
 
 feedback.setMode("silent");
 assert.equal(liveRegion.textContent, "", "silent mode must clear the live message");

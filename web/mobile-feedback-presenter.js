@@ -81,10 +81,10 @@ export class MobileFeedbackPresenter {
     });
   }
 
-  enqueue({ id, text, taskId, revision, kind = "progress", priority, interrupt = false, expiresAt, dedupeKey } = {}) {
+  enqueue({ id, text, taskId, revision, kind = "progress", priority, interrupt = false, expiresAt, dedupeKey, forceAnnouncement = false } = {}) {
     const value = String(text || "").trim();
     if (!value) return;
-    this.#scheduler.announce({ id, dedupeKey: dedupeKey ?? `${taskId ?? ""}:${revision ?? ""}:${value}`, text: value, taskId, revision, kind, priority, interrupt, expiresAt });
+    this.#scheduler.announce({ id, dedupeKey: dedupeKey ?? `${taskId ?? ""}:${revision ?? ""}:${value}`, text: value, taskId, revision, kind, priority, interrupt, expiresAt, forceAnnouncement });
   }
 
   showControlReceipt(kind, status, message) {
@@ -171,6 +171,7 @@ export class MobileFeedbackPresenter {
       id: `replay:${taskId}:${revision}:${nonce}`,
       dedupeKey: `replay:${taskId}:${revision}:${nonce}`,
       interrupt: latest.kind === "result",
+      forceAnnouncement: true,
       expiresAt: Date.now() + 30_000,
     });
     return true;

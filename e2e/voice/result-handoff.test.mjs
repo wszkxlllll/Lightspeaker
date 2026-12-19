@@ -141,7 +141,7 @@ test("accepts the current public result and keeps save manual", async () => {
   assert.ok(section);
   assert.equal(section.hidden, false);
   assert.ok(saveButton);
-  assert.equal(saveButton.getAttribute("aria-label"), "保存公开结果到本地备忘文件");
+  assert.equal(saveButton.getAttribute("aria-label"), "保存备忘：保存公开结果到本地文件");
   assert.equal(shareButton.hidden, true, "ordinary browsers hide the unavailable share action");
   assert.match(section.querySelector("[data-result-handoff-status]")?.textContent ?? "", /可保存到本地/u);
 

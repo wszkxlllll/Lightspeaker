@@ -21,7 +21,7 @@
             <h1>光语者</h1>
           </div>
         </div>
-        <div class="connection-pill" id="connectionPill" data-state="offline" role="status" aria-live="polite">
+        <div class="connection-pill" id="connectionPill" data-state="offline" role="status" aria-live="polite" aria-atomic="true">
           <span class="connection-dot" aria-hidden="true"></span>
           <span id="connectionText">等待连接</span>
         </div>
@@ -36,7 +36,7 @@
           </div>
         </div>
         <p class="body-copy">请在电脑的光语者管理页生成一次性链接，用手机打开，然后让电脑允许这台手机。</p>
-        <div class="pairing-progress hidden" id="pairingProgress" role="status" aria-live="polite"></div>
+        <div class="pairing-progress hidden" id="pairingProgress" role="status" aria-live="polite" aria-atomic="true"></div>
         <div class="pairing-manual">
           <label for="pairDeviceName">手机名称 <span class="optional">可选</span></label>
           <div class="inline-form">
@@ -59,12 +59,12 @@
         <div class="task-status" id="taskStatus" role="status" aria-live="off">已连接，等待你的委托。</div>
         <div class="recap-actions hidden" id="recapActions" role="group" aria-label="任务回顾">
           <p class="help-text hidden" id="recapSummary"></p>
-          <button class="text-button hidden" id="hearProgressButton" type="button">听进度</button>
-          <button class="text-button hidden" id="replayPreviousButton" type="button">重听上次结果</button>
+          <button class="text-button hidden" id="hearProgressButton" type="button" aria-label="听进度：当前任务进度">听进度</button>
+          <button class="text-button hidden" id="replayPreviousButton" type="button" aria-label="重听上次结果：任务结果">重听上次结果</button>
         </div>
 
         <div class="followup-toolbar hidden" id="followupToolbar" role="group" aria-label="继续追问">
-          <button class="followup-mic" id="followupMicButton" type="button" aria-pressed="false">
+          <button class="followup-mic" id="followupMicButton" type="button" aria-pressed="false" aria-label="说话：开始语音追问">
             <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 4a3 3 0 0 0-3 3v5a3 3 0 0 0 6 0V7a3 3 0 0 0-3-3Zm6 8a6 6 0 0 1-12 0M12 18v3m-3 0h6"/></svg>
             <span id="followupMicButtonLabel">说话</span>
           </button>
@@ -75,7 +75,7 @@
           <span class="voice-signature" aria-hidden="true">
             <i></i><i></i><i></i><i></i><i></i><i></i><i></i>
           </span>
-          <button class="voice-button button-speak" id="micButton" type="button" aria-pressed="false">
+          <button class="voice-button button-speak" id="micButton" type="button" aria-pressed="false" aria-label="点按说话">
             <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 4a3 3 0 0 0-3 3v5a3 3 0 0 0 6 0V7a3 3 0 0 0-3-3Zm6 8a6 6 0 0 1-12 0M12 18v3m-3 0h6"/></svg>
             <span id="micButtonLabel">点按说话</span>
           </button>
@@ -143,11 +143,11 @@
           </div>
         </details>
         <div class="task-control-actions" role="group" aria-label="任务控制">
-          <button class="button button-stop" id="stopButton" type="button">
+          <button class="button button-stop" id="stopButton" type="button" aria-label="暂停：立即停止电脑后续操作">
             <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M7 7h10v10H7z"/></svg>
             <span>暂停</span>
           </button>
-          <button class="button button-secondary hidden" id="resumeButton" type="button">继续任务</button>
+          <button class="button button-secondary hidden" id="resumeButton" type="button" aria-label="继续任务：继续已暂停的任务">继续任务</button>
         </div>
       </form>
 
@@ -161,19 +161,19 @@
           </span>
         </div>
         <p id="approvalConsequence" class="consequence"></p>
-        <dl class="approval-fields" id="approvalFields" role="list"></dl>
+        <dl class="approval-fields" id="approvalFields"></dl>
         <p class="help-text approval-availability" id="approvalAvailability" role="status" aria-live="polite"></p>
         <div class="playback-row" id="playbackRow" role="status" aria-live="polite">
           <span class="playback-icon" aria-hidden="true">
             <svg viewBox="0 0 24 24" focusable="false"><path d="M5 4.5v15l13-7.5-13-7.5Z"/></svg>
           </span>
           <span id="playbackText">正在准备朗读……</span>
-          <button class="text-button" id="replayButton" type="button">重听</button>
-          <button class="text-button" id="stopPlaybackButton" type="button">只停播报</button>
+          <button class="text-button" id="replayButton" type="button" aria-label="重听：当前确认内容">重听</button>
+          <button class="text-button" id="stopPlaybackButton" type="button" aria-label="只停播报：不暂停电脑任务">只停播报</button>
         </div>
         <div class="decision-actions">
-          <button class="button button-danger" id="rejectButton" type="button">不发送</button>
-          <button class="button button-primary" id="approveButton" type="button">确认发送</button>
+          <button class="button button-danger" id="rejectButton" type="button" aria-label="不发送当前确认单">不发送</button>
+          <button class="button button-primary" id="approveButton" type="button" aria-label="确认发送当前确认单">确认发送</button>
         </div>
         <button class="text-button approval-revise-button" id="approvalReviseButton" type="button" aria-controls="taskForm">修改内容</button>
       </section>
@@ -188,7 +188,7 @@
           </span>
         </div>
         <div class="result-answer"><p id="resultText" class="result-text"></p></div>
-        <p id="resultSource" class="result-source hidden"><span class="source-label">来源</span><a id="resultSourceLink" target="_blank" rel="noopener noreferrer"></a></p>
+        <p id="resultSource" class="result-source hidden"><span class="source-label">来源</span><a id="resultSourceLink" target="_blank" rel="noopener noreferrer"><span id="resultSourceLinkText"></span><span class="sr-only">（在新标签页打开）</span></a></p>
         <div class="result-actions" role="group" aria-label="结果操作">
           <button class="text-button" id="resultReplayButton" type="button">重听结果</button>
         </div>

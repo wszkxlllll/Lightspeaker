@@ -22,6 +22,7 @@ export class MobileFeedback {
   #queue = [];
   #current;
   #generation = 0;
+  #liveGeneration = 0;
   #nextSequence = 0;
   #known = new Map();
   #liveItem;
@@ -114,6 +115,7 @@ export class MobileFeedback {
       onEnded: typeof input.onEnded === "function" ? input.onEnded : undefined,
       onInterrupted: typeof input.onInterrupted === "function" ? input.onInterrupted : undefined,
       onUnavailable: typeof input.onUnavailable === "function" ? input.onUnavailable : undefined,
+      forceAnnouncement: input.forceAnnouncement === true,
       sequence: this.#nextSequence,
     };
     this.#nextSequence += 1;
@@ -308,25 +310,57 @@ export class MobileFeedback {
     if (this.#urgentRegion) this.#urgentRegion.setAttribute("aria-live", this.#mode === "screen-reader" ? "assertive" : "off");
   }
 
-  #setLiveText(text, item) {
+  #setLiveText(text, item, { force = false } = {}) {
     if (!this.#liveRegion || (this.#mode !== "screen-reader" && text)) return;
     if (this.#liveRegion.textContent === text) {
+      if (force && text) {
+        const token = ++this.#liveGeneration;
+        this.#liveRegion.textContent = "";
+        const restore = () => {
+          if (token !== this.#liveGeneration || this.#mode !== "screen-reader") return;
+          this.#liveRegion.textContent = text;
+          this.#liveItem = item;
+        };
+        if (typeof globalThis.queueMicrotask === "function") globalThis.queueMicrotask(restore);
+        else Promise.resolve().then(restore);
+        return;
+      }
       if (item) this.#liveItem = item;
-      if (!text) this.#liveItem = undefined;
+      if (!text) {
+        this.#liveGeneration += 1;
+        this.#liveItem = undefined;
+      }
       return;
     }
+    this.#liveGeneration += 1;
     this.#liveRegion.textContent = text;
     this.#liveItem = item;
     if (!text) this.#liveItem = undefined;
   }
 
-  #setUrgentText(text, item) {
+  #setUrgentText(text, item, { force = false } = {}) {
     if (!this.#urgentRegion || (this.#mode !== "screen-reader" && text)) return;
     if (this.#urgentRegion.textContent === text) {
+      if (force && text) {
+        const token = ++this.#liveGeneration;
+        this.#urgentRegion.textContent = "";
+        const restore = () => {
+          if (token !== this.#liveGeneration || this.#mode !== "screen-reader") return;
+          this.#urgentRegion.textContent = text;
+          this.#urgentItem = item;
+        };
+        if (typeof globalThis.queueMicrotask === "function") globalThis.queueMicrotask(restore);
+        else Promise.resolve().then(restore);
+        return;
+      }
       if (item) this.#urgentItem = item;
-      if (!text) this.#urgentItem = undefined;
+      if (!text) {
+        this.#liveGeneration += 1;
+        this.#urgentItem = undefined;
+      }
       return;
     }
+    this.#liveGeneration += 1;
     this.#urgentRegion.textContent = text;
     this.#urgentItem = item;
     if (!text) this.#urgentItem = undefined;
@@ -348,10 +382,10 @@ export class MobileFeedback {
     // Progress is deliberately coalesced to the newest fact.  The live
     // region is left populated; no fixed delay guesses how fast a screen
     // reader speaks, and urgent feedback has its own assertive region.
-    if (latestProgress !== undefined) this.#setLiveText(latestProgress.text, latestProgress);
+    if (latestProgress !== undefined) this.#setLiveText(latestProgress.text, latestProgress, { force: latestProgress.forceAnnouncement === true });
     if (urgentItems.length > 0) {
       urgentItems.sort((left, right) => left.sequence - right.sequence);
-      this.#setUrgentText(urgentItems.map((item) => item.text).join("；"), urgentItems.at(-1));
+      this.#setUrgentText(urgentItems.map((item) => item.text).join("；"), urgentItems.at(-1), { force: urgentItems.some((item) => item.forceAnnouncement) });
     }
   }
 }

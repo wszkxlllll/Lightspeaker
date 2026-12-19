@@ -141,7 +141,7 @@ export function createResultHandoff({
   let ui;
 
   const report = (kind, message) => {
-    if (ui?.status) ui.status.textContent = message;
+    if (ui?.status && ui.status.textContent !== message) ui.status.textContent = message;
     try { onStatus({ kind, message }); } catch { /* status consumers are advisory */ }
   };
 
@@ -192,14 +192,14 @@ export function createResultHandoff({
       saveButton.className = "button button-secondary";
       saveButton.textContent = "保存备忘";
       setAttribute(saveButton, "data-result-handoff-save", "true");
-      setAttribute(saveButton, "aria-label", "保存公开结果到本地备忘文件");
+      setAttribute(saveButton, "aria-label", "保存备忘：保存公开结果到本地文件");
 
       const shareButton = ownerDocument.createElement("button");
       shareButton.type = "button";
       shareButton.className = "button button-secondary";
       shareButton.textContent = "分享";
       setAttribute(shareButton, "data-result-handoff-share", "true");
-      setAttribute(shareButton, "aria-label", "打开分享选择器");
+      setAttribute(shareButton, "aria-label", "分享：打开分享选择器");
 
       const status = ownerDocument.createElement("p");
       status.className = "result-handoff-status";

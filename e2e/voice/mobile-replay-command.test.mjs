@@ -24,6 +24,7 @@ const presenter = new MobileFeedbackPresenter({
 presenter.enqueueSnapshot({ taskId: "task-replay", revision: 1, controlGeneration: 0, status: "working", connection: "connected", controlPending: false, progress: { text: "正在查看页面。" } });
 assert.equal(presenter.replayLatestPublic("task-replay", 1), true);
 assert.notEqual(announced[0].dedupeKey, announced[1].dedupeKey);
+assert.equal(announced[1].forceAnnouncement, true, "an explicit replay must force a same-text screen-reader announcement");
 assert.equal(presenter.replayLatestPublic("task-replay", 1), true);
 assert.notEqual(announced[1].dedupeKey, announced[2].dedupeKey, "rapid explicit replays must not share a timestamp dedupe key");
 assert.equal(presenter.replayLatestPublic("other-task", 1), false);
