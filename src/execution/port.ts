@@ -1,4 +1,4 @@
-import { ManagedBrowserHost, type ManagedBrowserSession } from "../browser/managed-browser-host.js";
+import { ManagedBrowserHost, type ManagedBrowserHostOptions, type ManagedBrowserSession } from "../browser/managed-browser-host.js";
 import { decodeBrowserControlReference, isCommitEffect, type BrowserEffect, type BrowserLocator, type BrowserObserveOptions, type BrowserTarget } from "../browser/types.js";
 import { SerialExecutor, type ExecutionAction, type ExecutionApproval, type ExecutionIntent, type ExecutionReceipt } from "./serial-executor.js";
 
@@ -72,6 +72,9 @@ interface FactoryContext {
   readonly executionHooks?: BrowserExecutionHooks;
 }
 
+/** Injectable only so offline execution tests can model startup races without Edge. */
+export type BrowserSessionStarter = (options: ManagedBrowserHostOptions, signal: AbortSignal) => Promise<ManagedBrowserSession>;
+
 export interface BrowserExecutionHooks {
   /** Re-fetch the current form/control evidence immediately before dispatch. */
   readonly captureEvidence?: (input: { readonly task: ExecutionTaskView; readonly step: ExecutionStep; readonly signal: AbortSignal }) => Promise<unknown>;
@@ -94,13 +97,21 @@ export async function createExecutionPort(context: FactoryContext = {}): Promise
 export class BrowserExecutionPort implements ExecutionPort {
   private session: ManagedBrowserSession | undefined;
   private executor: SerialExecutor | undefined;
+  private sessionStart: Promise<ManagedBrowserSession | undefined> | undefined;
+  private sessionStartController: AbortController | undefined;
+  private closePromise: Promise<void> | undefined;
   private started = false;
   private closed = false;
   private readonly taskGenerations = new Map<string, number>();
+  private readonly observationContexts = new Map<string, { readonly taskId: string; readonly revision: number; readonly controlGeneration: number }>();
   private readonly steps = new Map<string, { readonly task: ExecutionTaskView; readonly step: ExecutionStep; readonly permit?: unknown }>();
   private hooks: BrowserExecutionHooks;
 
-  public constructor(private readonly config: BrowserConfig & { readonly browserMode?: "headless" | "visible"; readonly openBrowser?: boolean }, hooks: BrowserExecutionHooks = {}) {
+  public constructor(
+    private readonly config: BrowserConfig & { readonly browserMode?: "headless" | "visible"; readonly openBrowser?: boolean },
+    hooks: BrowserExecutionHooks = {},
+    private readonly startBrowser: BrowserSessionStarter = (options, signal) => ManagedBrowserHost.start(options, signal),
+  ) {
     this.hooks = hooks;
   }
 
@@ -119,6 +130,7 @@ export class BrowserExecutionPort implements ExecutionPort {
       const maxElements = typeof request.maxElements === "number" && Number.isFinite(request.maxElements) ? Math.floor(request.maxElements) : undefined;
       const options: BrowserObserveOptions = { scope, ...(typeof request.query === "string" ? { query: request.query } : {}), ...(maxElements === undefined ? {} : { maxElements }) };
       const observation = await session.page.observeWithOptions(options, input.signal);
+      this.rememberObservation(input.task, observation.observationId);
       const screenshot = request.includeScreenshot === true ? await session.page.screenshot(input.signal) : undefined;
       const modelObservation = screenshot === undefined ? observation : { ...observation, screenshot: { mediaType: "image/png", dataBase64: Buffer.from(screenshot).toString("base64") } };
       return { status: "executed", observation: modelObservation, receipt: { kind: "browser-observation", observationId: observation.observationId, pageId: observation.pageId, scope, ...(typeof request.query === "string" ? { query: request.query } : {}), ...(screenshot === undefined ? {} : { screenshot: true }) } };
@@ -138,6 +150,13 @@ export class BrowserExecutionPort implements ExecutionPort {
   public async execute(context: BrowserExecutionContext): Promise<ExecutionResult> {
     if (this.closed) return { status: "blocked", reason: "execution port is closed" };
     this.taskGenerations.set(context.task.taskId, context.task.controlGeneration);
+    const proposal = context.proposal as unknown as { readonly action?: unknown };
+    const steps = extractSteps(proposal.action);
+    if (steps.length === 0) return { status: "blocked", reason: "no executable GUI steps were proposed" };
+    for (const step of steps) {
+      const ownershipFailure = this.observationOwnershipFailure(step.target, context.task);
+      if (ownershipFailure !== undefined) return { status: "blocked", reason: ownershipFailure };
+    }
     const session = await this.ensureSession(context.signal);
     if (session === undefined || this.executor === undefined) return { status: "blocked", reason: "browser authorization requires an explicit browserUrl and browserOrigins" };
     if (context.task.controlGeneration > this.executor.taskControlGeneration(context.task.taskId)) this.executor.alignTaskControlGeneration(context.task.taskId, context.task.controlGeneration);
@@ -160,9 +179,6 @@ export class BrowserExecutionPort implements ExecutionPort {
     const executionContext = liveGeneration === context.task.controlGeneration
       ? context
       : { ...context, task: executionTask, proposal: { ...context.proposal, generation: liveGeneration } };
-    const proposal = context.proposal as unknown as { readonly action?: unknown };
-    const steps = extractSteps(proposal.action);
-    if (steps.length === 0) return { status: "blocked", reason: "no executable GUI steps were proposed" };
     const actions: ExecutionAction[] = [];
     for (const step of steps) {
       const action = toExecutionAction(step, executionContext, context.permit);
@@ -221,39 +237,99 @@ export class BrowserExecutionPort implements ExecutionPort {
   }
 
   public async close(): Promise<void> {
-    if (this.closed) return;
-    this.closed = true;
-    this.executor?.shutdown();
-    await this.session?.close();
-    this.session = undefined;
-    this.executor = undefined;
+    if (this.closePromise !== undefined) return this.closePromise;
+    this.closePromise = this.closeInternal();
+    return this.closePromise;
   }
 
   private async ensureSession(signal: AbortSignal): Promise<ManagedBrowserSession | undefined> {
-    if (this.session !== undefined) return this.session;
+    signal.throwIfAborted();
+    if (this.session !== undefined) return waitForSignal(Promise.resolve(this.session), signal);
+    if (this.closed) return undefined;
     const url = this.config.browserUrl ?? process.env.LIGHTSPEAKER_BROWSER_URL;
     const envOrigins = process.env.LIGHTSPEAKER_BROWSER_ORIGINS?.split(",").map((item) => item.trim()).filter(Boolean);
     const origins = this.config.browserOrigins ?? envOrigins ?? (url === undefined ? undefined : [new URL(url).origin]);
     if (url === undefined || url === "about:blank" || origins === undefined || origins.length === 0) return undefined;
-    this.session = await ManagedBrowserHost.start({
-      url,
-      approvedOrigins: origins,
-      executablePath: this.config.browserExecutablePath ?? process.env.LIGHTSPEAKER_EDGE_PATH,
-      profileRoot: this.config.browserProfileRoot,
-      allowSensitiveFields: this.config.allowSensitiveFields === true,
-      visible: this.config.browserMode === "visible",
-    }, signal);
-    this.executor = new SerialExecutor(this.session.page, {
-      onFinalGate: (input) => this.finalGate(input.action, input.context, input.inspection, input.signal),
-      onIntent: async (intent) => {
-        if (isCommitEffect(intent.effect) && this.hooks.registerIntent === undefined) throw new Error("protected action has no persistent intent registration hook");
-        const result = await this.hooks.registerIntent?.(intent);
-        if (result !== undefined && !result.accepted) throw new Error(result.reason ?? "persistent write intent was rejected");
-      },
-      onReceipt: async (receipt) => { await this.hooks.recordReceipt?.(receipt); },
+    const starting = this.sessionStart ?? this.beginSession(url, origins);
+    return waitForSignal(starting, signal);
+  }
+
+  private beginSession(url: string, origins: readonly string[]): Promise<ManagedBrowserSession | undefined> {
+    const controller = new AbortController();
+    this.sessionStartController = controller;
+    const starting = this.startSession(url, origins, controller.signal);
+    this.sessionStart = starting;
+    void starting.catch(() => undefined).finally(() => {
+      if (this.sessionStart === starting) {
+        this.sessionStart = undefined;
+        this.sessionStartController = undefined;
+      }
     });
-    this.started = true;
-    return this.session;
+    return starting;
+  }
+
+  private async startSession(url: string, origins: readonly string[], signal: AbortSignal): Promise<ManagedBrowserSession | undefined> {
+    let session: ManagedBrowserSession | undefined;
+    try {
+      session = await this.startBrowser({
+        url,
+        approvedOrigins: origins,
+        executablePath: this.config.browserExecutablePath ?? process.env.LIGHTSPEAKER_EDGE_PATH,
+        profileRoot: this.config.browserProfileRoot,
+        allowSensitiveFields: this.config.allowSensitiveFields === true,
+        visible: this.config.browserMode === "visible",
+      }, signal);
+      // close() can win while the browser launcher is handing the session back.
+      // Do not publish a session after the lease has been closed.
+      if (this.closed) {
+        await session.close();
+        return undefined;
+      }
+      const executor = new SerialExecutor(session.page, {
+        onFinalGate: (input) => this.finalGate(input.action, input.context, input.inspection, input.signal),
+        onIntent: async (intent) => {
+          if (isCommitEffect(intent.effect) && this.hooks.registerIntent === undefined) throw new Error("protected action has no persistent intent registration hook");
+          const result = await this.hooks.registerIntent?.(intent);
+          if (result !== undefined && !result.accepted) throw new Error(result.reason ?? "persistent write intent was rejected");
+        },
+        onReceipt: async (receipt) => { await this.hooks.recordReceipt?.(receipt); },
+      });
+      this.session = session;
+      this.executor = executor;
+      this.started = true;
+      return session;
+    } catch (error) {
+      if (session !== undefined && this.session !== session) await session.close().catch(() => undefined);
+      throw error;
+    }
+  }
+
+  private async closeInternal(): Promise<void> {
+    this.closed = true;
+    this.sessionStartController?.abort(new Error("execution port is closed"));
+    this.executor?.shutdown();
+    const starting = this.sessionStart;
+    if (starting !== undefined) await starting.catch(() => undefined);
+    const session = this.session;
+    this.session = undefined;
+    this.executor = undefined;
+    this.observationContexts.clear();
+    await session?.close();
+  }
+
+  private rememberObservation(task: ExecutionTaskView, observationId: string): void {
+    this.observationContexts.set(observationId, { taskId: task.taskId, revision: task.revision, controlGeneration: task.controlGeneration });
+  }
+
+  private observationOwnershipFailure(target: ExecutionStep["target"], task: ExecutionTaskView): string | undefined {
+    const reference = typeof target.reference === "string" ? decodeBrowserControlReference(target.reference.trim()) : undefined;
+    if (reference === undefined) return undefined;
+    const context = this.observationContexts.get(reference.observationId);
+    if (context === undefined) return "browser target observation is unknown or expired";
+    if (context.taskId !== task.taskId) return "browser target observation belongs to another task";
+    if (context.revision !== task.revision) return "browser target observation belongs to an older task revision";
+    if (context.controlGeneration !== task.controlGeneration) return "browser target observation belongs to an older control generation";
+    return undefined;
   }
 
   private async finalGate(action: ExecutionAction, context: import("./serial-executor.js").ExecutionContext, _inspection: unknown, signal: AbortSignal): Promise<{ readonly allowed: boolean; readonly reason?: string }> {
@@ -354,5 +430,24 @@ function toApproval(value: unknown, context: BrowserExecutionContext): Execution
 
 function safeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function waitForSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(signal.reason ?? new Error("operation aborted"));
+  return new Promise<T>((resolve, reject) => {
+    const cleanup = () => signal.removeEventListener("abort", onAbort);
+    const onAbort = () => {
+      cleanup();
+      reject(signal.reason ?? new Error("operation aborted"));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then((value) => {
+      cleanup();
+      resolve(value);
+    }, (error: unknown) => {
+      cleanup();
+      reject(error);
+    });
+  });
 }
 
