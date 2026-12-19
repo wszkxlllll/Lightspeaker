@@ -38,6 +38,7 @@ const taskFile = args["task-file"] === undefined ? undefined : path.resolve(Stri
 const browserUrl = String(args["browser-url"] ?? "https://www.louvre.fr/en/visit").trim();
 const outputDir = path.resolve(args["output-dir"]);
 const saveResultRequested = args["save-result"] === true || String(args["save-result"] ?? "").toLocaleLowerCase() === "true";
+const assistFile = args["assist-file"] === undefined ? undefined : path.resolve(String(args["assist-file"]));
 // Sanitize the runner itself before any ManagedBrowserHost or Edge child is
 // created.  This prevents auxiliary browser processes from inheriting a
 // caller's unrelated provider keys even when the runner was not launched by
@@ -89,6 +90,7 @@ const evidence = {
   toolTrace: undefined,
   page: undefined,
   result: undefined,
+  assist: assistFile === undefined ? { requested: false } : { requested: true, status: "pending", file: redactPath(assistFile) },
   saveResult: saveResultRequested ? { requested: true, status: "pending" } : { requested: false },
   cleanup: undefined,
   failure: undefined,
@@ -266,26 +268,34 @@ try {
     const state = await readPhoneState(phoneCdp, ui.taskId);
     return state?.status === "completed" || state?.status === "error" || state?.status === "cancelled" ? { ui, state } : undefined;
   }, timeoutMs, "真实模型和浏览器结果");
-  const result = terminal.ui;
   if (terminal.state.status !== "completed" || terminal.state.outcome !== "succeeded") {
-    evidence.result = { taskId: result.taskId, actualTranscript: redactText(transcript), resultText: redactText(result.resultText), terminalStatus: terminal.state.status, terminalOutcome: terminal.state.outcome, evidenceBasis: "formal phone DOM plus authenticated read-only phone state" };
-    recordPhase("result-terminal-failure", { taskId: result.taskId, status: terminal.state.status, outcome: terminal.state.outcome, taskStatus: result.taskStatus });
+    evidence.result = { taskId: terminal.ui.taskId, actualTranscript: redactText(transcript), resultText: redactText(terminal.ui.resultText), resultSource: redactText(terminal.ui.resultSource || terminal.state.sourceUrl || ""), terminalStatus: terminal.state.status, terminalOutcome: terminal.state.outcome, evidenceBasis: "formal phone DOM plus authenticated read-only phone state" };
+    recordPhase("result-terminal-failure", { taskId: terminal.ui.taskId, status: terminal.state.status, outcome: terminal.state.outcome, taskStatus: terminal.ui.taskStatus });
     throw new AcceptanceError(`正式手机任务未成功：status=${terminal.state.status}, outcome=${terminal.state.outcome ?? "missing"}`);
   }
-  const officialPage = await readOfficialHostPage(hostProfile, officialOrigin, stepTimeoutMs);
+  const rendered = await waitFor(async () => {
+    const ui = await readPhoneUi(phoneCdp);
+    if (ui.taskId !== terminal.ui.taskId || !ui.resultVisible || !ui.resultText || !ui.resultSourceVisible || !ui.resultSource) return undefined;
+    return { ui, state: terminal.state };
+  }, Math.min(timeoutMs, 30_000), "手机结果卡与当前官网来源链接渲染");
+  const result = rendered.ui;
+  const officialPage = await readOfficialHostPage(hostProfile, officialOrigin, stepTimeoutMs, path.join(outputDir, "computer-official.png"));
   const independentSource = await readOfficialSource(browserUrl);
-  const sources = extractSources(result.resultText);
+  if (!result.resultVisible || !result.resultSourceVisible || !result.resultSource) throw new AcceptanceError("当前任务已完成，但手机结果卡的可见官网来源链接尚未渲染收敛。");
+  const resultEvidenceText = [result.resultText, result.resultSource].filter(Boolean).join(" ");
+  const sources = extractSources(resultEvidenceText);
   const answerSignals = /Tuesday|mardi|星期二|周二|闭馆/iu.test(result.resultText);
-  const officialSource = sources.some((source) => { try { const hostname = new URL(source).hostname.toLocaleLowerCase(); return hostname === "louvre.fr" || hostname.endsWith(".louvre.fr"); } catch { return false; } });
+  const officialSource = isOfficialSourceUrl(result.resultSource, officialOrigin);
   if (!officialPage.reached) throw new AcceptanceError("Host 的独立 Edge 没有到达已批准的卢浮宫官网来源。");
   if (!answerSignals) throw new AcceptanceError("手机结果没有明确给出常规闭馆日的可核对答案信号。");
   if (!officialSource) throw new AcceptanceError("手机结果没有给出卢浮宫官网来源 URL。");
   await savePhoneScreenshot(phoneCdp, resultScreenshotPath);
-  evidence.page = { officialEdge: officialPage, independentReadback: independentSource, resultSources: sources, answerSignals, officialSource, status: redactText(result.taskStatus), terminalStatus: terminal.state.status, terminalOutcome: terminal.state.outcome, timeline: result.timeline.map((item) => redactText(item)) };
+  evidence.page = { officialEdge: officialPage, independentReadback: independentSource, resultSources: sources, visibleSourceUrl: redactUrl(result.resultSource), apiSourceUrl: terminal.state.sourceUrl ? redactUrl(terminal.state.sourceUrl) : undefined, answerSignals, officialSource, status: redactText(result.taskStatus), terminalStatus: terminal.state.status, terminalOutcome: terminal.state.outcome, timeline: result.timeline.map((item) => redactText(item)) };
   evidence.result = {
     taskId: result.taskId,
     actualTranscript: redactText(transcript),
     resultText: redactText(result.resultText),
+    resultSource: redactText(result.resultSource || terminal.state.sourceUrl || ""),
     sources,
     firstUsefulProgressMs,
     progressAfterTranscriptMs,
@@ -300,6 +310,19 @@ try {
   }
   recordPhase("result-visible", { taskId: result.taskId, resultChars: result.resultText.length, sourceCount: sources.length, firstUsefulProgressMs });
   evidence.status = "passed";
+  if (assistFile !== undefined) {
+    await saveEvidence();
+    const assistModule = await import(pathToFileURL(assistFile).href);
+    if (typeof assistModule.runPhoneMethodReplayAssist !== "function") throw new AcceptanceError("辅助文件没有导出 runPhoneMethodReplayAssist。");
+    evidence.assist = await assistModule.runPhoneMethodReplayAssist({
+      page: managementSession ? phoneSessionPage(phoneCdp) : undefined,
+      cdp: phoneCdp,
+      mainEvidencePath: evidencePath,
+      outputDir,
+      timeoutMs: Math.min(stepTimeoutMs, 30_000),
+    });
+    await saveEvidence();
+  }
 } catch (error) {
   evidence.status = "failed";
   evidence.failure = { stage: evidence.phases.at(-1)?.label ?? "startup", message: redactText(error instanceof Error ? error.message : String(error)), name: error?.constructor?.name ?? "Error" };
@@ -429,6 +452,8 @@ async function readPhoneUi(cdp) {
       transcript: text('#transcriptText'),
       taskStatus: text('#taskStatus'),
       resultText: text('#resultText'),
+      resultSource: document.querySelector('#resultSourceLink')?.href || '',
+      resultSourceVisible: visible('#resultSource') && visible('#resultSourceLink'),
       resultVisible: visible('#resultCard'),
       timeline: Array.from(document.querySelectorAll('#timeline li')).map((item) => item.textContent?.replace(/\\s+/gu, ' ').trim() || ''),
       notice: text('#globalNotice'),
@@ -446,7 +471,7 @@ async function readPhoneState(cdp, taskId) {
       const taskId = ${safeTaskId};
       const response = await fetch('/api/phone/state?taskId=' + encodeURIComponent(taskId), { headers: { Authorization: 'Bearer ' + session.sessionToken }, cache: 'no-store' });
       const payload = await response.json();
-      return { status: payload?.snapshot?.status, outcome: payload?.snapshot?.result?.outcome, verified: payload?.snapshot?.result?.verified === true, sourceUrl: payload?.snapshot?.result?.sourceUrl ? String(payload.snapshot.result.sourceUrl).replace(/[?].*$/u, '') : undefined };
+      return { status: payload?.snapshot?.status, outcome: payload?.snapshot?.result?.outcome, verified: payload?.snapshot?.result?.verified === true, resultText: payload?.snapshot?.result?.text ? String(payload.snapshot.result.text) : undefined, sourceUrl: payload?.snapshot?.result?.sourceUrl ? String(payload.snapshot.result.sourceUrl).replace(/[?].*$/u, '') : undefined };
     } catch { return undefined; }
   })()`);
 }
@@ -483,7 +508,7 @@ async function waitForPageTarget(port, expectedBaseUrl, timeout) {
   fail("手机 Edge 页面没有就绪。");
 }
 
-async function readOfficialHostPage(profile, origin, timeout) {
+async function readOfficialHostPage(profile, origin, timeout, screenshotPath) {
   const { CdpClient, listDevToolsPages, waitForDevToolsActivePort } = await cdpModule();
   try {
     const endpoint = await waitForDevToolsActivePort(profile, undefined, timeout);
@@ -493,7 +518,17 @@ async function readOfficialHostPage(profile, origin, timeout) {
     const cdp = await CdpClient.connect(page.webSocketDebuggerUrl);
     try {
       const state = await evaluate(cdp, `(() => { const text = (document.body?.innerText || '').replace(/\\s+/gu, ' '); return { url: location.href, title: document.title, readyState: document.readyState, visibleTextLength: text.length, mentionsClosure: /closed|Tuesday|fermé|mardi/iu.test(text), mentionsHours: /opening hours|hours|horaires/iu.test(text) }; })()`);
-      return redactValue({ reached: true, ...state });
+      let screenshotError;
+      if (screenshotPath) {
+        try {
+          const screenshot = await cdp.command("Page.captureScreenshot", { format: "png", fromSurface: true, captureBeyondViewport: false });
+          if (typeof screenshot.data === "string") await writeFile(screenshotPath, Buffer.from(screenshot.data, "base64"));
+          else screenshotError = "Page.captureScreenshot returned no image data";
+        } catch (error) {
+          screenshotError = redactText(error instanceof Error ? error.message : String(error));
+        }
+      }
+      return redactValue({ reached: true, screenshot: screenshotPath ? redactPath(screenshotPath) : undefined, screenshotError, ...state });
     } finally { cdp.close(); }
   } catch (error) {
     return { reached: false, reason: redactText(error instanceof Error ? error.message : String(error)) };
@@ -629,6 +664,14 @@ function extractSources(value) {
   return [...new Set(urls.map((url) => url.replace(/[.,;:!?]+$/u, "")).map(redactUrl))];
 }
 
+function isOfficialSourceUrl(value, officialOrigin) {
+  try {
+    const url = new URL(String(value));
+    return url.origin === officialOrigin
+      && (url.hostname === "louvre.fr" || url.hostname.endsWith(".louvre.fr"));
+  } catch { return false; }
+}
+
 async function cdpModule() {
   return import(pathToFileURL(path.join(root, "dist", "src", "browser", "cdp.js")).href);
 }
@@ -732,7 +775,7 @@ function replaceProcessEnvironment(next) {
 function redactUi(value) {
   if (!value || typeof value !== "object") return value;
   const copy = { ...value };
-  for (const key of ["url", "voiceStatus", "transcript", "taskStatus", "resultText", "notice"]) if (typeof copy[key] === "string") copy[key] = redactText(copy[key]);
+  for (const key of ["url", "voiceStatus", "transcript", "taskStatus", "resultText", "resultSource", "notice"]) if (typeof copy[key] === "string") copy[key] = redactText(copy[key]);
   if (Array.isArray(copy.timeline)) copy.timeline = copy.timeline.map((item) => redactText(String(item)));
   if (Array.isArray(copy.commands)) copy.commands = summarizeCommands(copy.commands);
   return copy;
@@ -774,4 +817,22 @@ function boundedTimeout(value, fallback) { const parsed = Number(value ?? fallba
 function parseArgs(argv) { const result = {}; for (let index = 0; index < argv.length; index += 1) { const item = argv[index]; if (!item.startsWith("--")) fail(`未知参数 ${item}`); const key = item.slice(2); const next = argv[index + 1]; if (next && !next.startsWith("--")) { result[key] = next; index += 1; } else result[key] = true; } return result; }
 function delay(ms) { return new Promise((resolvePromise) => setTimeout(resolvePromise, ms)); }
 function closeQuietly(value) { try { value?.close?.(); } catch { /* already closed */ } }
+function phoneSessionPage(cdp) {
+  return {
+    async click({ locator } = {}) {
+      if (locator?.kind !== "css" || typeof locator.selector !== "string") return { status: "error", reason: "css locator required" };
+      const ok = await evaluate(cdp, `(() => { const node = document.querySelector(${JSON.stringify(locator.selector)}); if (!node || node.disabled) return false; node.click(); return true; })()`);
+      return ok ? { status: "performed" } : { status: "error", reason: "element unavailable" };
+    },
+    async inputText({ locator } = {}, text) {
+      if (locator?.kind !== "css" || typeof locator.selector !== "string") return { status: "error", reason: "css locator required" };
+      const ok = await evaluate(cdp, `(() => { const node = document.querySelector(${JSON.stringify(locator.selector)}); if (!node || !('value' in node)) return false; node.focus(); node.value = ${JSON.stringify(String(text ?? ""))}; node.dispatchEvent(new Event('input', { bubbles: true })); node.dispatchEvent(new Event('change', { bubbles: true })); return true; })()`);
+      return ok ? { status: "performed" } : { status: "error", reason: "editable element unavailable" };
+    },
+    async screenshot() {
+      const result = await cdp.command("Page.captureScreenshot", { format: "png", fromSurface: true, captureBeyondViewport: false });
+      return typeof result.data === "string" ? Buffer.from(result.data, "base64") : Buffer.alloc(0);
+    },
+  };
+}
 function fail(message) { throw new AcceptanceError(`live-host-browser-voice: ${message}`); }
