@@ -359,7 +359,6 @@ function targetFoundInObservation(target: any, observation: BrowserObservation):
   const temporary = decodeBrowserControlReference(reference);
   if (temporary !== undefined) return uniqueRememberedTarget(target, observation) !== undefined && uniqueRememberedTarget(target, observation) !== "invalid";
   if (reference.startsWith("role:")) {
-    if ((observation.queryMeta?.ambiguousNameCandidateCount ?? 0) > 0) return false;
     const [role, ...nameParts] = reference.slice(5).split("|");
     return observation.elements.filter((candidate) => candidate.role === role && (!nameParts.length || candidate.name === nameParts.join("|"))).length === 1;
   }

@@ -372,7 +372,14 @@ test("offscreen scroll evidence performs one target-directed observation without
   const observedRequests: { readonly query?: string }[] = [];
   const current = observation();
   const target = { index: 277, tag: "a", role: "link", name: "Web Storage API", type: "a", disabled: false, editable: false, rect: { x: 300, y: 4200, width: 120, height: 20 }, visible: true, inViewport: false, obstructed: false, fingerprint: "web-storage-link", actionSignals: ["href=https://developer.mozilla.org/en-US/docs/Web/API/Web_Storage_API"] };
-  const targeted = { ...current, elements: [...current.elements, target] };
+  const unrelatedOne = { ...target, index: 278, name: "Other duplicate", fingerprint: "other-a" };
+  const unrelatedTwo = { ...target, index: 279, name: "Other duplicate", fingerprint: "other-b" };
+  const targeted = { ...current, elements: [...current.elements, target, unrelatedOne, unrelatedTwo], queryMeta: {
+    query: "Web Storage API", terms: ["web", "storage", "api"], matchedTerms: ["web", "storage", "api"], unmatchedTerms: [], resultOffset: 0, resultLimit: 160,
+    totalCandidateCount: 9, matchingCandidateCount: 9, returnedCandidateCount: 9, omittedCandidateCount: 0, hasMore: false, complete: true, converged: true,
+    textComplete: true, textLength: 100, projectedTextLength: 100, textNeighborhoodCount: 0, textMatchCount: 0, offscreenCandidateCount: 3, returnedOffscreenCount: 3,
+    ambiguousNameGroups: 1, ambiguousNameCandidateCount: 2,
+  } };
   const execution = {
     observe: async (input: { readonly proposal: { readonly request?: { readonly query?: string } } }) => {
       observedRequests.push(input.proposal.request ?? {});
