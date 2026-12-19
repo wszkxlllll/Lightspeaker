@@ -532,7 +532,7 @@ export class ReviewEngine {
     if (effect === "unknown") {
       reasons.push(reason(
         "unknown_effect",
-        "The live interface cannot prove this action's effect; it remains unexecutable. Do not retry the same control. For a draft/editor request, use a currently observed read-navigation to a new editor and fill the fields explicitly, or ask the user.",
+        "The live interface cannot prove this action's effect; it remains unexecutable and will not be dispatched. Request additional observation or choose only an independently proven equivalent operation that preserves the intended object, relationship, and expected consequences; otherwise clearly report what cannot continue.",
       ));
     }
     if (input.evidence.facts.submitBoundary === "possible" || input.evidence.facts.automaticPersistence === "possible") reasons.push(reason("possible_commit", "The page may submit or persist automatically; a stronger observation is required."));

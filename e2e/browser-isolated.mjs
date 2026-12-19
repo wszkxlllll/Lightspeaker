@@ -80,7 +80,11 @@ try {
   console.log(JSON.stringify({ visible, origin, trustedClick: true, trustedEnter: true, obstructionBlocked: true, unauthorizedNavigationBlocked: true, sensitiveObservationRedacted: true, customSensitiveInputBlocked: true, actionSignalsSanitized: true }));
 } finally {
   await session?.close();
-  server.close();
+  server.closeIdleConnections?.();
+  server.closeAllConnections?.();
+  await new Promise((resolve, reject) => {
+    server.close((error) => error && error.code !== "ERR_SERVER_NOT_RUNNING" ? reject(error) : resolve());
+  });
 }
 try { await access(profile); throw new Error("ephemeral browser profile was not removed"); } catch (error) {
   if (error?.code === "ENOENT") process.exit(0);

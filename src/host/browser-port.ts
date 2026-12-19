@@ -73,24 +73,34 @@ export class HostBrowserFacade {
     // confirmation includes the actual fields.  This remains evidence-only:
     // Review/Execution still require the current approval and mailbox gate.
     const form = formForElement(element, observation);
-    const controls = form ? observation.elements.filter((candidate) => form.controls.includes(candidate.index)) : [element];
+    const formControls = form ? observation.elements.filter((candidate) => form.controls.includes(candidate.index)) : [element];
     const editing = step.action === "input_text" || step.action === "type";
     const submit = isSubmit(step, element, form, observation);
     const emailEvidence = submit ? emailEvidenceFor(step, element, form, observation) : undefined;
     if (emailEvidence !== undefined) return emailEvidence;
+    // Read actions must not inherit unrelated business fields merely because
+    // the clicked control happens to sit inside a form. Drafts inspect the
+    // whole editor context but only the edited control is required; commit
+    // keeps the complete form for its hard missing-field checks.
+    const controls = editing || submit ? formControls : [element];
     const safeNavigation = !editing && !submit && isSafeReadNavigation(element, observation);
     // A custom trigger has no defensible effect class from its label, role, or
     // arbitrary script marker. Keep it unknown until an application adapter
     // supplies a stable structural fact; never treat opening an editor as a
     // proven non-writing draft transition.
-    const customButton = !editing && !submit && !safeNavigation && (element.role === "button" || element.tag === "button");
+    const displayInteraction = !editing && !submit && isDisplayInteraction(element);
+    const customButton = !editing && !submit && !safeNavigation && !displayInteraction && (element.role === "button" || element.tag === "button");
     const controlKind = editing ? "draft" : submit ? "submit" : "read";
     const observed = submit ? "commit" : editing ? "draft" : customButton ? "unknown" : "read";
     const automaticPersistence = editing && !isSensitiveField(element) ? automaticPersistenceFor(element, form, observation) : "absent";
     // Password input is an isolated credential handoff, not a business field:
     // the browser backend accepts it only with an explicit synthetic-login
     // opt-in, and its value remains absent from evidence/model history.
-    const requiredCandidates = editing && isBusinessField(element) ? [element] : controls.filter((candidate) => isBusinessField(candidate) && (candidate.visible || !hasVisibleEquivalent(candidate, controls)));
+    const requiredCandidates = editing && isBusinessField(element)
+      ? [element]
+      : submit
+        ? controls.filter((candidate) => isBusinessField(candidate) && (candidate.visible || !hasVisibleEquivalent(candidate, controls)))
+        : [];
     return adaptSurfaceEvidence({
       kind: "generic",
       surface: { sessionId: observation.pageId, generation: pageGenerationOf(observation.observationId), origin: observation.origin, path: safePath(observation.url), revision: businessFingerprint(observation) },
@@ -100,7 +110,8 @@ export class HostBrowserFacade {
       // preview here would look complete and could authorize the wrong text.
       fields: controls.filter(isBusinessField).map((candidate) => {
         const value = evidenceValue(candidate, observation);
-        return { key: `control:${candidate.index}`, label: candidate.name ?? candidate.id ?? candidate.role, value, publicValue: value, visibility: "private" as const, required: true, stable: true };
+        const required = requiredCandidates.some((requiredCandidate) => requiredCandidate.index === candidate.index);
+        return { key: `control:${candidate.index}`, label: candidate.name ?? candidate.id ?? candidate.role, value, publicValue: value, visibility: "private" as const, ...(required ? { required: true } : {}), stable: true };
       }),
       requiredFields: requiredCandidates.map((candidate) => `control:${candidate.index}`),
       control: { kind: controlKind, enabled: !element.disabled && element.visible && !element.obstructed, located: !element.obstructed, activation: step.action === "press" ? "keypress" : "click" },
@@ -188,6 +199,17 @@ function isSubmit(step: any, element: BrowserElementSnapshot, form: BrowserObser
     return form.controls.some((index) => observation.elements[index]?.type === "submit");
   }
   return false;
+}
+
+function isDisplayInteraction(element: BrowserElementSnapshot): boolean {
+  const signals = element.actionSignals ?? [];
+  const controlsRegion = element.displayRelation === true;
+  const stateRelation = signals.some((signal) => /^aria-(?:expanded|selected)=(?:true|false)$/iu.test(signal));
+  const conflictingSignal = signals.some((signal) => /^(?:command|data-command|data-action|data-event|onclick|formaction|href|download|data-content-button)=/iu.test(signal));
+  // These are structural disclosure/tab state markers from the live DOM. A
+  // native type, label, class, arbitrary script marker, or a dangling ID
+  // alone is never enough; custom script-backed buttons remain unknown.
+  return controlsRegion && stateRelation && !conflictingSignal && (element.role === "button" || element.role === "tab" || element.tag === "button");
 }
 
 function formForElement(element: BrowserElementSnapshot, observation: BrowserObservation): BrowserObservation["forms"][number] | undefined {

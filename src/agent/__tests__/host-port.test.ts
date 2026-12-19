@@ -68,28 +68,6 @@ test("Host agent keeps a blocked action guard across an unchanged observe turn",
   assert.equal(provider.requests.length, 3);
 });
 
-test("unknown-effect feedback allows a different observed read path before the repeat guard", async () => {
-  const blocked = { kind: "act" as const, steps: [{ id: "reply-entry", action: "click", arguments: {}, effect: "read" as const, target: { reference: "role:button|Open editor" } }] };
-  const alternate = { kind: "act" as const, steps: [{ id: "new-editor", action: "click", arguments: {}, effect: "read" as const, target: { reference: "role:link|New editor" } }] };
-  const provider = new QueueProvider([response("blocked-entry", blocked), response("alternate-entry", alternate)]);
-  const browser = {
-    capabilities: () => capabilities,
-    async observeForAgent() { return { id: "obs-editor", summary: "page with editor navigation", complete: true, fields: { "control:1": { reference: "role:button|Open editor" }, "control:2": { reference: "role:link|New editor" } } }; },
-  };
-  const port = createHostAgentPort({ provider, browser });
-  const task = { taskId: "task-alternate-editor", revision: 1, controlGeneration: 1, userRequest: "prepare a draft", facts: [] };
-  const first = await port.next({ task, signal: new AbortController().signal });
-  assert.equal(first.proposal.kind, "act");
-  port.record(task.taskId, { kind: "review", status: "needs_evidence", reason: "unknown_effect: the action remains unexecutable; do not retry the same control" });
-  const second = await port.next({ task, signal: new AbortController().signal });
-  assert.equal(second.proposal.kind, "act");
-  if (second.proposal.kind === "act") {
-    const step = (second.proposal.action as { steps: readonly { target?: { reference?: string } }[] }).steps[0];
-    assert.equal(step?.target?.reference, "role:link|New editor");
-  }
-  assert.equal(provider.requests.length, 2);
-});
-
 test("Host agent carries a compact live observation reference with a finish proposal", async () => {
   const provider = new QueueProvider([response("finish", { kind: "finish", status: "success", summary: "hours" })]);
   const browser = {

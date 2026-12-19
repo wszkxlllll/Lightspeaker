@@ -226,7 +226,7 @@ test("an unknown live boundary is an evidence gap, not an out-of-scope approval"
   });
   assert.equal(result.status, "needs_evidence");
   assert.equal(result.status === "needs_evidence" && result.reasons.some((item) => item.code === "unknown_effect"), true);
-  if (result.status === "needs_evidence") assert.match(result.reasons.find((item) => item.code === "unknown_effect")?.detail ?? "", /remains unexecutable|Do not retry the same control/iu);
+  if (result.status === "needs_evidence") assert.match(result.reasons.find((item) => item.code === "unknown_effect")?.detail ?? "", /will not be dispatched|independently proven equivalent operation/iu);
 
   const readOnly = engine.prepare({
     taskId: "task-unknown-boundary-read-only",

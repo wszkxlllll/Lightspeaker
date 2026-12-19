@@ -68,6 +68,8 @@ export interface BrowserElementSnapshot {
   readonly value?: string;
   readonly checked?: boolean;
   readonly selected?: string;
+  /** Host-local, snapshot-bound proof of a local display relation. */
+  readonly displayRelation?: boolean;
   /** Observable page markers that may indicate persistence outside submit. */
   readonly autoSaveSignals?: readonly string[];
   /** Sanitized DOM/application action markers (for example command=form submit). */
