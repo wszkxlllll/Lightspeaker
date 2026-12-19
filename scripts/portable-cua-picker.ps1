@@ -113,6 +113,8 @@ $form.Width = 900; $form.Height = 620; $form.MinimumSize = New-Object System.Dra
 $form.StartPosition = 'CenterScreen'; $form.FormBorderStyle = 'Sizable'
 $form.MaximizeBox = $true; $form.MinimizeBox = $false; $form.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::Dpi
 $form.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 10)
+$form.AccessibleName = '光语者窗口授权'
+$form.AccessibleDescription = '选择一个窗口后，使用 Tab 键移动到授权按钮；未选择窗口不会授权。按 Esc 取消。'
 
 $title = New-Object System.Windows.Forms.Label
 $title.Text = '请选择一个当前可见的应用窗口。授权范围只包含这个窗口，不会自动选择其他窗口。'
@@ -123,6 +125,9 @@ $list = New-Object System.Windows.Forms.ListBox
 $list.Dock = 'Fill'; $list.Margin = New-Object System.Windows.Forms.Padding(14, 4, 14, 4)
 $list.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 11)
 $list.IntegralHeight = $false
+$list.TabIndex = 0; $list.TabStop = $true
+$list.AccessibleName = '可授权窗口列表'
+$list.AccessibleDescription = '使用上、下箭头选择窗口；按 Tab 键移动到取消或授权按钮。未选择窗口时不会授权。'
 $form.Controls.Add($list)
 
 $coordinateHint = New-Object System.Windows.Forms.Label
@@ -132,15 +137,15 @@ $form.Controls.Add($coordinateHint)
 
 $buttons = New-Object System.Windows.Forms.FlowLayoutPanel
 $buttons.Dock = 'Bottom'; $buttons.Height = 58; $buttons.FlowDirection = [System.Windows.Forms.FlowDirection]::RightToLeft
-$buttons.WrapContents = $false; $buttons.Padding = New-Object System.Windows.Forms.Padding(10, 8, 12, 8)
+$buttons.WrapContents = $false; $buttons.Padding = New-Object System.Windows.Forms.Padding(10, 8, 12, 8); $buttons.TabStop = $false
 $form.Controls.Add($buttons)
 
 $cancel = New-Object System.Windows.Forms.Button
-$cancel.Text = '取消'; $cancel.AutoSize = $true; $cancel.MinimumSize = New-Object System.Drawing.Size(90, 32)
+$cancel.Text = '取消'; $cancel.AutoSize = $true; $cancel.MinimumSize = New-Object System.Drawing.Size(90, 32); $cancel.TabIndex = 1; $cancel.AccessibleName = '取消窗口授权'; $cancel.AccessibleDescription = '取消并且不启动 Host。'
 $windowOnly = New-Object System.Windows.Forms.Button
-$windowOnly.Text = '仅授权窗口'; $windowOnly.AutoSize = $true; $windowOnly.MinimumSize = New-Object System.Drawing.Size(130, 32)
+$windowOnly.Text = '仅授权窗口'; $windowOnly.AutoSize = $true; $windowOnly.MinimumSize = New-Object System.Drawing.Size(130, 32); $windowOnly.TabIndex = 2; $windowOnly.AccessibleName = '仅授权所选窗口'; $windowOnly.AccessibleDescription = '只允许控件级窗口操作，不允许画面坐标操作。'
 $authorize = New-Object System.Windows.Forms.Button
-$authorize.Text = '授权此窗口和坐标操作'; $authorize.AutoSize = $true; $authorize.MinimumSize = New-Object System.Drawing.Size(190, 32)
+$authorize.Text = '授权此窗口和坐标操作'; $authorize.AutoSize = $true; $authorize.MinimumSize = New-Object System.Drawing.Size(190, 32); $authorize.TabIndex = 3; $authorize.AccessibleName = '授权所选窗口和坐标操作'; $authorize.AccessibleDescription = '允许所选窗口的控件操作以及画面坐标操作。'
 $buttons.Controls.Add($cancel); $buttons.Controls.Add($windowOnly); $buttons.Controls.Add($authorize)
 
 foreach ($row in $script:rows) { [void]$list.Items.Add($row.DisplayName) }
@@ -178,6 +183,7 @@ function Finish-Authorization([bool]$allowCoordinates) {
 $cancel.Add_Click({ $form.Close() })
 $windowOnly.Add_Click({ Finish-Authorization $false })
 $authorize.Add_Click({ Finish-Authorization $true })
+$form.CancelButton = $cancel
 $form.Add_Shown({ $form.Activate(); $list.Focus() })
 [void]$form.ShowDialog()
 if ($null -eq $result) { [pscustomobject]@{ ok = $false; reason = 'cancelled' } | ConvertTo-Json -Compress; exit 3 }

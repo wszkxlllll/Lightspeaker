@@ -24,10 +24,12 @@ const lifecycleLockPath = path.join(runDirectory, "lifecycle.lock");
 const command = process.argv[2] ?? "start";
 const launchOptions = parseLaunchOptions(process.argv.slice(3));
 
-main().catch((error) => {
-  console.error(`[portable] FAIL: ${error instanceof Error ? error.message : String(error)}`);
-  process.exitCode = 1;
-});
+if (require.main === module) {
+  main().catch((error) => {
+    console.error(`[portable] FAIL: ${error instanceof Error ? error.message : String(error)}`);
+    process.exitCode = 1;
+  });
+}
 
 async function main() {
   switch (command) {
@@ -53,43 +55,75 @@ async function setup() {
   const input = readline.createInterface({ input: process.stdin, output: process.stdout });
   try {
     console.log("Lightspeaker 首次设置（只保存 .env 路径，不复制密钥内容）");
-    const envAnswer = await input.question(`.env 文件（直接 Enter 保留当前；首次设置输入 b 点选，或粘贴路径；当前 ${current.envFile ?? "未设置"}）：`);
-    const envFile = chooseEnvFile(envAnswer, current.envFile);
-    if (envFile && !fs.existsSync(path.resolve(envFile))) throw new Error(`找不到 .env 文件: ${path.resolve(envFile)}`);
-    const backendAnswer = await input.question(`执行后端 edge/cua/e2b（默认 edge，当前 ${current.backend ?? "edge"}）：`);
-    const backend = validateBackend(backendAnswer.trim() || current.backend || "edge");
-    const e2bSettings = backend === "e2b" ? chooseE2bSettings(input, current) : {};
-    const targetAnswer = await input.question(`目标页面 URL（可留空使用 about:blank，当前 ${current.browserUrl ?? "未设置"}）：`);
-    const browserUrl = validateTarget(targetAnswer.trim() || current.browserUrl || "about:blank");
-    const modelAnswer = await input.question(`模型标识（可留空沿用 .env/Host 默认，当前 ${current.model ?? "未选择"}）：`);
-    const model = modelAnswer.trim() ? validateModel(modelAnswer.trim()) : undefined;
-    const portAnswer = await input.question(`本机端口（默认 4780，当前 ${current.port ?? 4780}）：`);
-    const port = parsePort(portAnswer.trim() || String(current.port ?? 4780));
-    const browserModeAnswer = await input.question("浏览器模式 visible/headless（默认 visible；只有明确输入 headless 才无窗口）：");
-    const browserMode = chooseBrowserMode(browserModeAnswer);
-    const approvedOrigins = browserUrl.startsWith("http://") || browserUrl.startsWith("https://") ? [new URL(browserUrl).origin] : [];
-    const optionalBackend = backendRuntimeDefaults(backend);
-    writeConfig({
-      backend,
-      envFile: envFile ? path.resolve(envFile) : undefined,
-      browserUrl,
-      model,
-      approvedOrigins,
-      host: "127.0.0.1",
-      port,
-      browserMode,
-      allowCommit: false,
-      dataDir: "data",
-      phoneOrigin: `http://127.0.0.1:${port}`,
-      ...optionalBackend,
-      ...e2bSettings,
-    });
+    const nextConfig = await collectSetupConfig(input, current);
+    writeConfig(nextConfig);
     console.log(`已保存首次设置: ${configPath}`);
-    console.log(`已选择执行后端：${backend}。CUA 窗口和坐标授权将在每次启动时选择，不会自动沿用上一轮窗口。`);
+    console.log(`已选择执行后端：${nextConfig.backend}。CUA 窗口和坐标授权将在每次启动时选择，不会自动沿用上一轮窗口。`);
     console.log("安全默认值：仅监听本机、不开启 commit；手机可信 HTTPS 入口需单独配置 secure-entry。");
   } finally {
     input.close();
   }
+}
+
+/**
+ * Collect the setup answers before writing anything.  Keeping this phase
+ * separate makes Ctrl+C, EOF, and validation failures write-free and gives us
+ * a deterministic seam for the portable setup regression tests.
+ */
+async function collectSetupConfig(input, current = {}) {
+  const envAnswer = await input.question(`.env 文件（直接 Enter 保留当前；首次设置输入 b 点选，或粘贴路径；当前 ${current.envFile ?? "未设置"}）：`);
+  const envFile = chooseEnvFile(envAnswer, current.envFile);
+  if (envFile && !fs.existsSync(path.resolve(envFile))) throw new Error(`找不到 .env 文件: ${path.resolve(envFile)}`);
+  const backendAnswer = await input.question(`执行后端 edge/cua/e2b（默认 edge，当前 ${current.backend ?? "edge"}）：`);
+  const backend = validateBackend(backendAnswer.trim() || current.backend || "edge");
+  // E2B prompts are part of the same ordered interaction.  Do not let a
+  // pending Promise race the target URL prompt or disappear when spread.
+  const e2bSettings = backend === "e2b" ? await chooseE2bSettings(input, current) : {};
+  const targetAnswer = await input.question(`目标页面 URL（可留空使用 about:blank，当前 ${current.browserUrl ?? "未设置"}）：`);
+  const browserUrl = validateTarget(targetAnswer.trim() || current.browserUrl || "about:blank");
+  const modelAnswer = await input.question(`模型标识（可留空沿用 .env/Host 默认，当前 ${current.model ?? "未选择"}）：`);
+  const model = modelAnswer.trim() ? validateModel(modelAnswer.trim()) : undefined;
+  const portAnswer = await input.question(`本机端口（默认 4780，当前 ${current.port ?? 4780}）：`);
+  const port = parsePort(portAnswer.trim() || String(current.port ?? 4780));
+  const browserModeAnswer = await input.question("浏览器模式 visible/headless（默认 visible；只有明确输入 headless 才无窗口）：");
+  const browserMode = chooseBrowserMode(browserModeAnswer);
+  return buildSetupConfig({
+    current,
+    envFile,
+    backend,
+    browserUrl,
+    model,
+    port,
+    browserMode,
+    optionalBackend: backendRuntimeDefaults(backend),
+    e2bSettings,
+  });
+}
+
+function buildSetupConfig({ current = {}, envFile, backend, browserUrl, model, port, browserMode, optionalBackend = {}, e2bSettings = {} }) {
+  const next = {
+    ...current,
+    backend,
+    browserUrl,
+    approvedOrigins: browserUrl.startsWith("http://") || browserUrl.startsWith("https://") ? [new URL(browserUrl).origin] : [],
+    host: "127.0.0.1",
+    port,
+    browserMode,
+    allowCommit: false,
+    dataDir: current.dataDir ?? "data",
+    phoneOrigin: `http://127.0.0.1:${port}`,
+    ...optionalBackend,
+  };
+  if (envFile) next.envFile = path.resolve(envFile);
+  else delete next.envFile;
+  if (model) next.model = model;
+  else delete next.model;
+  if (backend === "e2b") {
+    if (Object.prototype.hasOwnProperty.call(e2bSettings, "e2bTemplate")) next.e2bTemplate = e2bSettings.e2bTemplate;
+    if (Object.prototype.hasOwnProperty.call(e2bSettings, "e2bInitialApplication")) next.e2bInitialApplication = e2bSettings.e2bInitialApplication;
+    else delete next.e2bInitialApplication;
+  }
+  return next;
 }
 
 async function check() {
@@ -787,3 +821,5 @@ function containsSecretFile(directory) {
 }
 
 function delay(milliseconds) { return new Promise((resolve) => setTimeout(resolve, milliseconds)); }
+
+module.exports = { buildSetupConfig, chooseE2bSettings, collectSetupConfig };
