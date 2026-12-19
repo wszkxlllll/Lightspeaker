@@ -35,6 +35,8 @@ export interface PhoneApiOptions {
   /** Prevent a same-device task switch from hiding an unresolved write. */
   readonly canStartNewTask?: (session: PairingSession) => Promise<{ allowed: boolean; reason?: string }> | { allowed: boolean; reason?: string };
   readonly createTaskFromText?: (session: PairingSession, text: string, scope?: TaskScopeSelection, continuation?: PublicTaskContinuation) => Promise<{ readonly taskId: string }> | { readonly taskId: string };
+  /** Reclaim a Host task created after the phone session lost authority before delivery. */
+  readonly onTaskCreationAborted?: (taskId: string, deviceId: string) => Promise<void> | void;
   /** Short control lease independent from the long-lived pairing session. */
   readonly controlLeaseMs?: number;
   readonly onSessionConnected?: (session: PairingSession) => void;
@@ -43,6 +45,12 @@ export interface PhoneApiOptions {
   readonly onTaskClaimed?: (taskId: string, deviceId: string) => void;
   readonly now?: () => number;
   readonly defaultOrigin?: string;
+}
+
+interface PendingTaskAlias {
+  readonly taskId: string;
+  readonly commandId: string;
+  readonly commandKey: string;
 }
 
 /**
@@ -60,6 +68,7 @@ export class PhoneApi {
   private readonly createTask?: PhoneApiOptions["createTask"];
   private readonly canStartNewTask?: PhoneApiOptions["canStartNewTask"];
   private readonly createTaskFromText?: PhoneApiOptions["createTaskFromText"];
+  private readonly onTaskCreationAborted?: PhoneApiOptions["onTaskCreationAborted"];
   private readonly controlLeaseMs: number;
   private readonly onSessionConnected?: PhoneApiOptions["onSessionConnected"];
   private readonly onSessionExpired?: PhoneApiOptions["onSessionExpired"];
@@ -67,6 +76,8 @@ export class PhoneApi {
   private readonly now: () => number;
   private readonly defaultOrigin: string;
   private readonly taskOwners = new Map<string, string>();
+  /** A consumed pending slot may be retried only by its original command/session. */
+  private readonly pendingTaskAliases = new Map<string, PendingTaskAlias>();
   private readonly leaseUntil = new Map<string, number>();
   private readonly leaseTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly commandTaskIds = new Map<string, string>();
@@ -85,6 +96,7 @@ export class PhoneApi {
     this.createTask = options.createTask;
     this.canStartNewTask = options.canStartNewTask;
     this.createTaskFromText = options.createTaskFromText;
+    this.onTaskCreationAborted = options.onTaskCreationAborted;
     this.controlLeaseMs = positiveLease(options.controlLeaseMs, 30_000);
     this.onSessionConnected = options.onSessionConnected;
     this.onSessionExpired = options.onSessionExpired;
@@ -106,7 +118,10 @@ export class PhoneApi {
     return true;
   }
 
-  public releaseTask(taskId: string): void {
+  /** Remove the current owner; an expected device prevents a late cleanup from touching a reassigned task. */
+  public releaseTask(taskId: string, expectedDeviceId?: string): void {
+    const owner = this.taskOwners.get(taskId);
+    if (expectedDeviceId !== undefined && owner !== undefined && owner !== expectedDeviceId) return;
     this.taskOwners.delete(taskId);
     this.reservedTaskScopes.delete(taskId);
   }
@@ -117,6 +132,7 @@ export class PhoneApi {
     this.leaseUntil.clear();
     this.commandTaskIds.clear();
     this.commandDigests.clear();
+    this.pendingTaskAliases.clear();
     this.terminalFollowups.clear();
     this.unsubscribePairingExpiry();
   }
@@ -224,8 +240,8 @@ export class PhoneApi {
   private state(request: PhoneApiRequest, url: URL): PhoneApiResponse {
     const session = this.authorize(request);
     const taskId = url.searchParams.get("taskId") ?? "default";
-    const owner = this.taskOwners.get(taskId);
-    if (owner !== undefined && owner !== session.deviceId) return errorResponse(403, "TASK_NOT_OWNED", "这项任务属于另一台已配对设备。");
+    const accessError = this.taskAccessError(session, taskId);
+    if (accessError) return accessError;
     const controller = this.controllerFor(session, taskId);
     if (!controller) return errorResponse(404, "TASK_NOT_FOUND", "当前没有可显示的任务。");
     const after = integerQuery(url.searchParams.get("after"), 0);
@@ -238,9 +254,10 @@ export class PhoneApi {
 
   private commandReceipt(request: PhoneApiRequest, url: URL, commandId: string): PhoneApiResponse {
     const session = this.authorize(request);
-    const taskId = url.searchParams.get("taskId") ?? this.commandTaskIds.get(`${session.sessionId}:${commandId}`) ?? "default";
-    const owner = this.taskOwners.get(taskId);
-    if (owner !== undefined && owner !== session.deviceId) return errorResponse(403, "TASK_NOT_OWNED", "这项任务属于另一台已配对设备。");
+    const requestedTaskId = url.searchParams.get("taskId") ?? this.commandTaskIds.get(`${session.sessionId}:${commandId}`) ?? "default";
+    const taskId = this.resolvePendingAlias(session, requestedTaskId, commandId);
+    const accessError = this.taskAccessError(session, taskId);
+    if (accessError) return accessError;
     const controller = this.controllerFor(session, taskId);
     const receipt = controller?.receipt(commandId);
     if (!controller || !receipt) return errorResponse(404, "COMMAND_NOT_FOUND", "电脑尚未保存这项命令的回执，请先同步任务状态。");
@@ -253,7 +270,11 @@ export class PhoneApi {
     const body = asRecord(request.body);
     const requestedScope = parseTaskScope(body.scope);
     if (body.scope !== undefined && requestedScope === undefined) return errorResponse(400, "TASK_SCOPE_INVALID", "权限上限无效，请从手机页面提供的三档范围中选择。" );
+    const requestedTaskId = stringValue(body.taskId) ?? "default";
     const commandId = stringValue(body.commandId);
+    const taskId = this.resolvePendingAlias(session, requestedTaskId, commandId);
+    const accessError = this.taskAccessError(session, taskId);
+    if (accessError) return accessError;
     const commandKey = commandId === undefined ? undefined : `${session.sessionId}:${commandId}`;
     const commandDigest = commandKey === undefined ? undefined : stableDigest(body);
     if (commandKey !== undefined) {
@@ -270,9 +291,6 @@ export class PhoneApi {
         }
       }
     }
-    const taskId = stringValue(body.taskId) ?? "default";
-    const owner = this.taskOwners.get(taskId);
-    if (owner !== undefined && owner !== session.deviceId) return errorResponse(403, "TASK_NOT_OWNED", "这项任务属于另一台已配对设备。");
     // A /tasks/new reservation is only a phone-side slot. Even if a previous
     // reconnect materialized a placeholder controller, the first text must
     // create the durable Host task instead of being treated as a revise.
@@ -280,6 +298,8 @@ export class PhoneApi {
     const initialInput = stringValue(body.kind) === "text" || stringValue(body.kind) === "speech_final";
     const text = stringValue(body.text);
     let createdFollowup = false;
+    let createdTaskId: string | undefined;
+    let createdFollowupKey: string | undefined;
     if (controller && initialInput && text && isTerminalInteractionStatus(controller.snapshot().status)) {
       // A terminal Task is immutable.  A follow-up text command starts a new
       // same-session task rather than revising the completed/cancelled one.
@@ -291,11 +311,29 @@ export class PhoneApi {
       if (this.terminalFollowups.has(followupKey)) return errorResponse(409, "TASK_FOLLOWUP_EXISTS", "当前任务已经有后续任务，请先同步那项任务。" );
       const scope = defaultTaskScope();
       const continuation = await this.getTaskContinuation?.(session, taskId);
+      const continuationAccessError = this.taskAccessError(session, taskId);
+      if (!this.sessionStillAuthorized(session)) return errorResponse(401, "SESSION_INVALID", pairingMessage("SESSION_INVALID"));
+      if (continuationAccessError) return continuationAccessError;
       const created = await this.createTaskFromText(session, text, scope, continuation);
       if (created.taskId) {
+        const sourceAccessError = this.taskAccessError(session, taskId);
+        if (!this.sessionStillAuthorized(session)) {
+          await this.abortCreatedTask(created.taskId, session.deviceId);
+          return errorResponse(401, "SESSION_INVALID", pairingMessage("SESSION_INVALID"));
+        }
+        if (sourceAccessError) {
+          await this.abortCreatedTask(created.taskId, session.deviceId);
+          return sourceAccessError;
+        }
         createdFollowup = true;
+        createdTaskId = created.taskId;
+        createdFollowupKey = followupKey;
         this.terminalFollowups.set(followupKey, created.taskId);
-        this.claimTask(created.taskId, session.deviceId);
+        if (!this.claimTask(created.taskId, session.deviceId)) {
+          this.terminalFollowups.delete(followupKey);
+          await this.abortCreatedTask(created.taskId, session.deviceId);
+          return errorResponse(403, "TASK_NOT_OWNED", "这项任务已经属于另一台已配对设备。");
+        }
         controller = this.controllerFor(session, created.taskId);
         if (controller) body.taskId = created.taskId;
       }
@@ -304,13 +342,33 @@ export class PhoneApi {
       const scope = requestedScope ?? this.reservedTaskScopes.get(taskId) ?? defaultTaskScope();
       const created = await this.createTaskFromText(session, text, scope);
       if (created.taskId) {
-        if (taskId.startsWith("pending-")) this.releaseTask(taskId);
-        this.claimTask(created.taskId, session.deviceId);
+        const sourceAccessError = this.taskAccessError(session, taskId);
+        if (!this.sessionStillAuthorized(session)) {
+          await this.abortCreatedTask(created.taskId, session.deviceId);
+          return errorResponse(401, "SESSION_INVALID", pairingMessage("SESSION_INVALID"));
+        }
+        if (sourceAccessError) {
+          await this.abortCreatedTask(created.taskId, session.deviceId);
+          return sourceAccessError;
+        }
+        createdTaskId = created.taskId;
+        if (taskId.startsWith("pending-")) {
+          this.releaseTask(taskId);
+          this.rememberPendingAlias(session, taskId, created.taskId, commandId);
+        }
+        if (!this.claimTask(created.taskId, session.deviceId)) {
+          await this.abortCreatedTask(created.taskId, session.deviceId);
+          return errorResponse(403, "TASK_NOT_OWNED", "这项任务已经属于另一台已配对设备。");
+        }
         controller = this.controllerFor(session, created.taskId);
         if (controller) body.taskId = created.taskId;
       }
     }
-    if (!controller) return errorResponse(404, "TASK_NOT_FOUND", "当前没有可控制的任务。");
+    if (!controller) {
+      if (createdFollowupKey !== undefined) this.terminalFollowups.delete(createdFollowupKey);
+      if (createdTaskId !== undefined) await this.abortCreatedTask(createdTaskId, session.deviceId);
+      return errorResponse(404, "TASK_NOT_FOUND", "当前没有可控制的任务。");
+    }
     const activeTaskId = controller.taskId;
     this.claimTask(activeTaskId, session.deviceId);
     // Never trust a client-supplied pairing id. The Host bridge uses this
@@ -323,6 +381,7 @@ export class PhoneApi {
       const oldest = this.commandTaskIds.keys().next().value!;
       this.commandTaskIds.delete(oldest);
       this.commandDigests.delete(oldest);
+      this.dropPendingAliases(oldest);
     }
     const receipt = await controller.handle(command);
     return response(receipt.status === "rejected" ? 409 : receipt.status === "outcome_unknown" ? 503 : 200, { receipt, snapshot: controller.snapshot() });
@@ -344,8 +403,8 @@ export class PhoneApi {
     this.requireCsrf(request, session);
     const body = asRecord(request.body);
     const taskId = stringValue(body.taskId) ?? "default";
-    const owner = this.taskOwners.get(taskId);
-    if (owner !== undefined && owner !== session.deviceId) return errorResponse(403, "TASK_NOT_OWNED", "这项任务属于另一台已配对设备。");
+    const accessError = this.taskAccessError(session, taskId);
+    if (accessError) return accessError;
     const controller = this.controllerFor(session, taskId);
     if (!controller) return errorResponse(404, "TASK_NOT_FOUND", "当前没有可更新播报的任务。");
     const playbackId = stringValue(body.playbackId);
@@ -398,6 +457,43 @@ export class PhoneApi {
 
   private controllerFor(session: PairingSession, taskId: string): InteractionController | undefined {
     return this.getInteraction?.(session, taskId) ?? this.interaction;
+  }
+
+  private resolvePendingAlias(session: PairingSession, taskId: string, commandId: string | undefined): string {
+    if (!commandId || !taskId.startsWith("pending-")) return taskId;
+    const alias = this.pendingTaskAliases.get(`${session.sessionId}:${taskId}`);
+    return alias?.commandId === commandId ? alias.taskId : taskId;
+  }
+
+  private rememberPendingAlias(session: PairingSession, pendingTaskId: string, taskId: string, commandId: string | undefined): void {
+    if (!commandId) return;
+    const commandKey = `${session.sessionId}:${commandId}`;
+    this.pendingTaskAliases.set(`${session.sessionId}:${pendingTaskId}`, { taskId, commandId, commandKey });
+  }
+
+  private dropPendingAliases(commandKey: string): void {
+    for (const [key, alias] of this.pendingTaskAliases) if (alias.commandKey === commandKey) this.pendingTaskAliases.delete(key);
+  }
+
+  private sessionStillAuthorized(session: PairingSession): boolean {
+    try {
+      const current = this.pairing.authorize(session.sessionToken);
+      return current.sessionId === session.sessionId && current.deviceId === session.deviceId;
+    } catch {
+      return false;
+    }
+  }
+
+  private async abortCreatedTask(taskId: string, deviceId: string): Promise<void> {
+    this.releaseTask(taskId, deviceId);
+    try { await this.onTaskCreationAborted?.(taskId, deviceId); } catch { /* cleanup is best effort after authority loss */ }
+  }
+
+  private taskAccessError(session: PairingSession, taskId: string): PhoneApiResponse | undefined {
+    const owner = this.taskOwners.get(taskId);
+    if (owner !== undefined && owner !== session.deviceId) return errorResponse(403, "TASK_NOT_OWNED", "这项任务属于另一台已配对设备。");
+    if (owner === undefined && taskId !== "default") return errorResponse(403, "TASK_NOT_OWNED", "这项任务尚未授权给当前手机。");
+    return undefined;
   }
 
   private authorize(request: PhoneApiRequest): PairingSession {

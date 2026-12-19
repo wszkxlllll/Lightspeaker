@@ -6,6 +6,27 @@ import { PhoneApi } from "../api.js";
 import { UnavailableVoiceProvider, VoiceSessionManager } from "../audio.js";
 import { PairingService } from "../pairing.js";
 
+interface TestPhoneSession {
+  readonly sessionId: string;
+  readonly sessionToken: string;
+  readonly csrfToken: string;
+  readonly deviceId: string;
+}
+
+async function pairPhone(api: PhoneApi, deviceName: string): Promise<TestPhoneSession> {
+  const challenge = await api.handle({ method: "GET", path: "/api/pairing/challenge", local: true, origin: "https://localhost:4123" });
+  const token = new URL((challenge.body as { pairingUrl: string }).pairingUrl).searchParams.get("pair")!;
+  const pending = await api.handle({ method: "POST", path: "/api/pairing/request", body: { token, deviceName } });
+  const requestId = (pending.body as { requestId: string }).requestId;
+  await api.handle({ method: "POST", path: `/api/pairing/requests/${requestId}`, local: true, body: { action: "approve" } });
+  const status = await api.handle({ method: "GET", path: `/api/pairing/requests/${requestId}?token=${encodeURIComponent(token)}` });
+  return (status.body as { session: TestPhoneSession }).session;
+}
+
+function phoneAuth(session: TestPhoneSession): Record<string, string> {
+  return { authorization: `Bearer ${session.sessionToken}`, "x-csrf-token": session.csrfToken };
+}
+
 test("phone API exposes a real pairing flow, guarded commands, and an explicit voice fallback", async () => {
   let tokenCounter = 0;
   const pairing = new PairingService({ randomToken: () => `token-${String(++tokenCounter).padStart(2, "0")}-abcdefghijklmnopqrstuvwxyz` });
@@ -90,6 +111,189 @@ test("phone API forwards replay to the current Interaction approval without crea
   assert.equal(snapshot.status, "waiting_user");
   assert.equal(snapshot.approval?.approvalId, "approval-phone-replay");
   assert.notEqual(snapshot.playback?.playbackId, firstPlayback.playbackId);
+  await voice.close();
+});
+
+test("released tasks stay isolated across state, events, commands, receipts, playback, and terminal follow-up", async () => {
+  const pairing = new PairingService({ randomToken: (() => { let n = 0; return () => `released-token-${String(++n)}-abcdefghijklmnopqrstuvwxyz`; })() });
+  const voice = new VoiceSessionManager(new UnavailableVoiceProvider());
+  const oldController = new InteractionController("released-task", { onUserText: () => ({ initial: true }) });
+  const controllers = new Map<string, InteractionController>([[oldController.taskId, oldController]]);
+  let followupCreations = 0;
+  const api = new PhoneApi({
+    pairing,
+    voice,
+    getInteraction: (_session, taskId) => controllers.get(taskId),
+    createTaskFromText: async () => {
+      followupCreations += 1;
+      const next = new InteractionController("unexpected-follow-up", { onUserText: () => ({ initial: true }) });
+      controllers.set(next.taskId, next);
+      return { taskId: next.taskId };
+    },
+  });
+  const first = await pairPhone(api, "first-phone");
+  const second = await pairPhone(api, "second-phone");
+  const firstAuth = phoneAuth(first);
+  const secondAuth = phoneAuth(second);
+  assert.equal(api.claimTask(oldController.taskId, first.deviceId), true);
+
+  const oldCommand = await api.handle({
+    method: "POST",
+    path: "/api/phone/commands",
+    headers: firstAuth,
+    body: { commandId: "released-command", taskId: oldController.taskId, kind: "text", text: "old request" },
+  });
+  assert.equal(oldCommand.status, 200);
+  const approval = { approvalId: "released-approval", operationId: "released-operation", revision: 0, title: "old approval", consequence: "old consequence", fields: [], speakText: "old announcement", expiresAt: Date.now() + 60_000, buttonAvailable: true, voiceAvailable: false };
+  assert.equal(oldController.presentApproval(approval), true);
+  const playback = oldController.queuePlayback("old announcement", approval.approvalId);
+  oldController.setResult({ outcome: "succeeded", text: "old result", checkedAt: Date.now(), verified: true });
+  api.releaseTask(oldController.taskId);
+
+  const releasedOwnerState = await api.handle({ method: "GET", path: `/api/phone/state?taskId=${oldController.taskId}`, headers: firstAuth });
+  const state = await api.handle({ method: "GET", path: `/api/phone/state?taskId=${oldController.taskId}`, headers: secondAuth });
+  const events = await api.handle({ method: "GET", path: `/api/phone/events?taskId=${oldController.taskId}`, headers: secondAuth });
+  const receipt = await api.handle({ method: "GET", path: `/api/phone/commands/${"released-command"}?taskId=${oldController.taskId}`, headers: secondAuth });
+  const playbackResponse = await api.handle({ method: "POST", path: "/api/phone/playback", headers: secondAuth, body: { taskId: oldController.taskId, playbackId: playback.playbackId, action: "started" } });
+  const duplicate = await api.handle({ method: "POST", path: "/api/phone/commands", headers: secondAuth, body: { commandId: "released-command", taskId: oldController.taskId, kind: "text", text: "old request" } });
+  const followup = await api.handle({ method: "POST", path: "/api/phone/commands", headers: secondAuth, body: { commandId: "released-follow-up", taskId: oldController.taskId, kind: "text", text: "ask the old result source" } });
+  for (const response of [releasedOwnerState, state, events, receipt, playbackResponse, duplicate, followup]) {
+    assert.equal(response.status, 403);
+    assert.equal((response.body as { error: { code: string } }).error.code, "TASK_NOT_OWNED");
+  }
+  assert.equal(followupCreations, 0);
+
+  // Host may intentionally assign the retained controller to a new device;
+  // only that explicit claim clears the release tombstone.
+  assert.equal(api.claimTask(oldController.taskId, second.deviceId), true);
+  const reassignedState = await api.handle({ method: "GET", path: `/api/phone/state?taskId=${oldController.taskId}`, headers: secondAuth });
+  assert.equal(reassignedState.status, 200);
+  await voice.close();
+});
+
+test("a pending reservation can retry a lost first response through its session command alias", async () => {
+  const pairing = new PairingService({ randomToken: (() => { let n = 0; return () => `pending-token-${String(++n)}-abcdefghijklmnopqrstuvwxyz`; })() });
+  const voice = new VoiceSessionManager(new UnavailableVoiceProvider());
+  let inputCalls = 0;
+  const realTask = new InteractionController("pending-real-task", { onUserText: () => { inputCalls += 1; return { initial: true }; } });
+  const controllers = new Map<string, InteractionController>([[realTask.taskId, realTask]]);
+  const api = new PhoneApi({
+    pairing,
+    voice,
+    getInteraction: (_session, taskId) => controllers.get(taskId),
+    createTaskFromText: async () => ({ taskId: realTask.taskId }),
+  });
+  const first = await pairPhone(api, "pending-first");
+  const second = await pairPhone(api, "pending-second");
+  const firstAuth = phoneAuth(first);
+  const secondAuth = phoneAuth(second);
+  const pendingTaskId = "pending-response-loss";
+  assert.equal(api.claimTask(pendingTaskId, first.deviceId), true);
+
+  const firstResponse = await api.handle({ method: "POST", path: "/api/phone/commands", headers: firstAuth, body: { commandId: "pending-create", taskId: pendingTaskId, kind: "text", text: "start" } });
+  assert.equal(firstResponse.status, 200);
+  assert.equal((firstResponse.body as { snapshot: { taskId: string } }).snapshot.taskId, realTask.taskId);
+  assert.equal(inputCalls, 1);
+
+  const retry = await api.handle({ method: "POST", path: "/api/phone/commands", headers: firstAuth, body: { commandId: "pending-create", taskId: pendingTaskId, kind: "text", text: "start" } });
+  assert.equal(retry.status, 200);
+  assert.ok(["accepted", "applied"].includes((retry.body as { receipt: { status: string } }).receipt.status));
+  assert.equal(inputCalls, 1);
+  const receiptThroughPending = await api.handle({ method: "GET", path: `/api/phone/commands/pending-create?taskId=${pendingTaskId}`, headers: firstAuth });
+  assert.equal(receiptThroughPending.status, 200);
+  assert.equal((receiptThroughPending.body as { snapshot: { taskId: string } }).snapshot.taskId, realTask.taskId);
+
+  const wrongTaskRetry = await api.handle({ method: "POST", path: "/api/phone/commands", headers: firstAuth, body: { commandId: "pending-create", taskId: "default", kind: "text", text: "start" } });
+  assert.equal(wrongTaskRetry.status, 409);
+  assert.equal((wrongTaskRetry.body as { error: { code: string } }).error.code, "COMMAND_CONFLICT");
+  const wrongTaskReceipt = await api.handle({ method: "GET", path: "/api/phone/commands/pending-create?taskId=default", headers: firstAuth });
+  assert.equal(wrongTaskReceipt.status, 404);
+
+  const otherDeviceRetry = await api.handle({ method: "POST", path: "/api/phone/commands", headers: secondAuth, body: { commandId: "pending-create", taskId: pendingTaskId, kind: "text", text: "start" } });
+  assert.equal(otherDeviceRetry.status, 403);
+
+  api.releaseTask(realTask.taskId);
+  const retryAfterRelease = await api.handle({ method: "POST", path: "/api/phone/commands", headers: firstAuth, body: { commandId: "pending-create", taskId: pendingTaskId, kind: "text", text: "start" } });
+  const receiptAfterRelease = await api.handle({ method: "GET", path: `/api/phone/commands/pending-create?taskId=${pendingTaskId}`, headers: firstAuth });
+  assert.equal(retryAfterRelease.status, 403);
+  assert.equal(receiptAfterRelease.status, 403);
+  await voice.close();
+});
+
+test("a published non-default controller without an owner is private while default remains the start slot", async () => {
+  const pairing = new PairingService({ randomToken: () => "orphan-token-abcdefghijklmnopqrstuvwxyz" });
+  const voice = new VoiceSessionManager(new UnavailableVoiceProvider());
+  const defaultController = new InteractionController("default");
+  const orphanController = new InteractionController("published-without-owner");
+  const controllers = new Map([[defaultController.taskId, defaultController], [orphanController.taskId, orphanController]]);
+  const api = new PhoneApi({ pairing, voice, getInteraction: (_session, taskId) => controllers.get(taskId) });
+  const session = await pairPhone(api, "owner-check");
+  const auth = phoneAuth(session);
+  const defaultState = await api.handle({ method: "GET", path: "/api/phone/state?taskId=default", headers: auth });
+  const orphanState = await api.handle({ method: "GET", path: `/api/phone/state?taskId=${orphanController.taskId}`, headers: auth });
+  const orphanCommand = await api.handle({ method: "POST", path: "/api/phone/commands", headers: auth, body: { commandId: "orphan-command", taskId: orphanController.taskId, kind: "text", text: "private" } });
+  assert.equal(defaultState.status, 200);
+  assert.equal(orphanState.status, 403);
+  assert.equal(orphanCommand.status, 403);
+  assert.equal(api.claimTask(orphanController.taskId, session.deviceId), true);
+  const claimedState = await api.handle({ method: "GET", path: `/api/phone/state?taskId=${orphanController.taskId}`, headers: auth });
+  assert.equal(claimedState.status, 200);
+  await voice.close();
+});
+
+test("terminal continuation rechecks the session after an awaited continuation and stops after revoke", async () => {
+  const pairing = new PairingService({ randomToken: () => "deferred-continuation-token-abcdefghijklmnopqrstuvwxyz" });
+  const voice = new VoiceSessionManager(new UnavailableVoiceProvider());
+  const oldTask = new InteractionController("deferred-old-task");
+  oldTask.setResult({ outcome: "succeeded", text: "old result", checkedAt: 1_000, verified: true });
+  const controllers = new Map<string, InteractionController>([[oldTask.taskId, oldTask]]);
+  let continuationStarted!: () => void;
+  let releaseContinuation!: (value: undefined) => void;
+  const continuationStartedPromise = new Promise<void>((resolve) => { continuationStarted = resolve; });
+  const continuationPromise = new Promise<undefined>((resolve) => { releaseContinuation = resolve; });
+  let created = 0;
+  const api = new PhoneApi({
+    pairing,
+    voice,
+    getInteraction: (_session, taskId) => controllers.get(taskId),
+    getTaskContinuation: async () => {
+      continuationStarted();
+      return continuationPromise;
+    },
+    createTaskFromText: async () => {
+      created += 1;
+      return { taskId: "late-created-task" };
+    },
+  });
+  const session = await pairPhone(api, "deferred-phone");
+  const auth = phoneAuth(session);
+  assert.equal(api.claimTask(oldTask.taskId, session.deviceId), true);
+  const commandPromise = api.handle({ method: "POST", path: "/api/phone/commands", headers: auth, body: { commandId: "deferred-followup", taskId: oldTask.taskId, kind: "text", text: "ask the old source" } });
+  await continuationStartedPromise;
+  const revoked = await api.handle({ method: "POST", path: `/api/pairing/sessions/${session.sessionId}`, local: true, body: { action: "revoke" } });
+  assert.equal(revoked.status, 200);
+  releaseContinuation(undefined);
+  const response = await commandPromise;
+  assert.equal(response.status, 401);
+  assert.equal((response.body as { error: { code: string } }).error.code, "SESSION_INVALID");
+  assert.equal(created, 0);
+  await voice.close();
+});
+
+test("control lease expiry keeps the same device owner so a reconnect can continue the task", async () => {
+  let now = 10_000;
+  const pairing = new PairingService({ now: () => now, randomToken: () => "lease-owner-token-abcdefghijklmnopqrstuvwxyz" });
+  const voice = new VoiceSessionManager(new UnavailableVoiceProvider());
+  const controller = new InteractionController("lease-owned-task", { onUserText: () => ({ initial: true }) });
+  const api = new PhoneApi({ pairing, voice, controlLeaseMs: 1_000, now: () => now, interaction: controller });
+  const session = await pairPhone(api, "same-phone");
+  const auth = phoneAuth(session);
+  assert.equal(api.claimTask(controller.taskId, session.deviceId), true);
+  const initial = await api.handle({ method: "GET", path: `/api/phone/state?taskId=${controller.taskId}`, headers: auth });
+  assert.equal(initial.status, 200);
+  now += 1_001;
+  const afterLease = await api.handle({ method: "GET", path: `/api/phone/state?taskId=${controller.taskId}`, headers: auth });
+  assert.equal(afterLease.status, 200);
   await voice.close();
 });
 

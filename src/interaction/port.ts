@@ -53,6 +53,7 @@ export interface PhonePortContext {
   readonly interactionCallbacks?: (taskId: string) => InteractionCallbacks | undefined;
   readonly createTask?: (session: PairingSession) => Promise<{ readonly taskId: string; readonly snapshot?: unknown }>;
   readonly createTaskFromText?: (session: PairingSession, text: string, scope?: TaskScopeSelection, continuation?: PublicTaskContinuation) => Promise<{ readonly taskId: string }>;
+  readonly onTaskCreationAborted?: (taskId: string, deviceId: string) => Promise<void> | void;
   readonly getTaskContinuation?: (session: PairingSession, taskId: string) => Promise<PublicTaskContinuation | undefined> | PublicTaskContinuation | undefined;
   readonly canStartNewTask?: (session: PairingSession) => Promise<{ allowed: boolean; reason?: string }> | { allowed: boolean; reason?: string };
   readonly voiceProvider?: VoiceProvider;
@@ -109,6 +110,7 @@ export function createInteractionPort(context: PhonePortContext = {}): Interacti
     getPublicBootstrap: context.getPublicBootstrap,
     createTask: context.createTask,
     createTaskFromText: context.createTaskFromText,
+    onTaskCreationAborted: context.onTaskCreationAborted,
     getTaskContinuation: context.getTaskContinuation,
     canStartNewTask: context.canStartNewTask,
     controlLeaseMs: context.controlLeaseMs,

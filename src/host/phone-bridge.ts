@@ -64,13 +64,13 @@ export class PhoneBridge {
       onSessionConnected: (session) => this.handleSessionConnected(session),
       onSessionExpired: (session, reason) => this.handleSessionExpired(session, reason),
       onTaskClaimed: (taskId, deviceId) => this.recordTaskClaim(taskId, deviceId),
+      onTaskCreationAborted: (taskId, deviceId) => this.reclaimAbortedTask(taskId, deviceId),
       now: options.now,
       interactionCallbacks: (taskId) => this.callbacksFor(taskId),
       getTaskContinuation: (session, taskId) => this.getTaskContinuation(session, taskId),
       canStartNewTask: (session) => this.canStartNewTask(session),
       createTaskFromText: async (session, text, scope, continuation) => {
         const view = await this.createTaskFromPhone(session, text, scope, continuation);
-        composed?.phoneApi.claimTask(view.taskId, session.deviceId);
         return { taskId: view.taskId };
       },
       createTask: async (session) => {
@@ -246,6 +246,41 @@ export class PhoneBridge {
     tasks.add(taskId);
   }
 
+  private forgetTaskClaim(taskId: string, deviceId: string): void {
+    const tasks = this.tasksByDevice.get(deviceId);
+    if (!tasks) return;
+    tasks.delete(taskId);
+    if (tasks.size === 0) this.tasksByDevice.delete(deviceId);
+  }
+
+  private async reclaimAbortedTask(taskId: string, deviceId: string): Promise<void> {
+    this.initialTexts.delete(taskId);
+    this.forgetTaskClaim(taskId, deviceId);
+    if (this.taskClaimedByAnotherDevice(taskId, deviceId)) return;
+    try {
+      const view = await this.runtime.view(taskId);
+      if (view && !isTerminalTask(view.status) && !this.taskClaimedByAnotherDevice(taskId, deviceId)) {
+        await this.runtime.command({
+          type: "cancel",
+          taskId,
+          commandId: `phone-create-aborted-${randomUUID()}`,
+          pairingId: deviceId,
+        });
+      }
+    } catch {
+      // The phone authority is already gone. Keep the task unclaimed even if
+      // Host is closing or the durable task disappeared during cleanup.
+    }
+    this.phoneApi.releaseTask(taskId, deviceId);
+  }
+
+  private taskClaimedByAnotherDevice(taskId: string, deviceId: string): boolean {
+    for (const [owner, tasks] of this.tasksByDevice) {
+      if (owner !== deviceId && tasks.has(taskId)) return true;
+    }
+    return false;
+  }
+
   private handleSessionConnected(session: PairingSession): void {
     for (const taskId of this.tasksByDevice.get(session.deviceId) ?? []) {
       // /tasks/new reserves a phone-side id until the first text command
@@ -276,21 +311,24 @@ export class PhoneBridge {
       this.tasksByDevice.delete(session.deviceId);
       void Promise.all(taskIds.map(async (taskId) => {
         if (taskId.startsWith("pending-")) {
-          this.phoneApi.releaseTask(taskId);
+          this.phoneApi.releaseTask(taskId, session.deviceId);
           return;
         }
+        if (this.taskClaimedByAnotherDevice(taskId, session.deviceId)) return;
         try {
-          await this.runtime.command({
-            type: "cancel",
-            taskId,
-            commandId: `phone-session-expired-${randomUUID()}`,
-            pairingId: session.deviceId,
-          });
+          if (!this.taskClaimedByAnotherDevice(taskId, session.deviceId)) {
+            await this.runtime.command({
+              type: "cancel",
+              taskId,
+              commandId: `phone-session-expired-${randomUUID()}`,
+              pairingId: session.deviceId,
+            });
+          }
         } catch {
           // The session is already revoked. Keep the local projection offline
           // even if the Host is closing or the task has disappeared.
         } finally {
-          this.phoneApi.releaseTask(taskId);
+          this.phoneApi.releaseTask(taskId, session.deviceId);
         }
       }));
       return;

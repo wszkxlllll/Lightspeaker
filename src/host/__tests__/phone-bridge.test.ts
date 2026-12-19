@@ -464,3 +464,91 @@ test("same-device new-task switch stays blocked while a write result is unverifi
   assert.equal((result.body as { error: { code: string } }).error.code, "TASK_RESULT_UNVERIFIED");
   await bridge.close();
 });
+
+test("revoking during Host task creation cancels the late task and leaves no device claim", async () => {
+  const oldTask: TaskView = {
+    taskId: "deferred-old-task",
+    status: "succeeded",
+    revision: 1,
+    controlGeneration: 1,
+    userRequest: "old request",
+    facts: [],
+    lastResult: { outcome: "succeeded", text: "old result", checkedAt: 1, verified: true },
+  };
+  const lateTask: TaskView = {
+    taskId: "late-created-task",
+    status: "active",
+    revision: 0,
+    controlGeneration: 0,
+    userRequest: "late follow-up",
+    facts: [],
+  };
+  const views = new Map<string, TaskView>([[oldTask.taskId, oldTask]]);
+  const commands: Array<{ taskId: string; type?: string }> = [];
+  let createStarted!: () => void;
+  let finishCreate!: () => void;
+  const createStartedPromise = new Promise<void>((resolve) => { createStarted = resolve; });
+  const createGate = new Promise<void>((resolve) => { finishCreate = resolve; });
+  const fakeTask = {
+    async create(input: Record<string, unknown>) {
+      assert.equal(input.text, "ask the old source");
+      createStarted();
+      await createGate;
+      views.set(lateTask.taskId, lateTask);
+      return lateTask;
+    },
+    async view(taskId: string) { return views.get(taskId); },
+    async command(command: { taskId: string; type?: string }) {
+      commands.push(command);
+      return { accepted: true, view: views.get(command.taskId) ?? oldTask };
+    },
+    async close() {},
+  };
+  const services = {
+    task: fakeTask,
+    agent: { cancel() {}, async close() {} },
+    review: { async evaluate() { return { kind: "stop" as const, reason: "test" }; }, async decide() { return { accepted: true }; } },
+    execution: { async stop() { return { confirmed: true }; }, resume() {}, async execute() { return { status: "blocked" as const }; }, async health() { return {}; }, async close() {} },
+    verifier: { async verify() { return { status: "unconfirmed" as const }; } },
+  } as unknown as HostServices;
+  const runtime = {
+    async createTask(input: Record<string, unknown>) {
+      const view = await fakeTask.create(input);
+      await services.interaction?.publish(view);
+      return view;
+    },
+    async view(taskId: string) { return fakeTask.view(taskId); },
+    async command(command: Parameters<HostServices["task"]["command"]>[0]) { return fakeTask.command(command); },
+  };
+  const bridge = createPhoneBridge({ runtime, services, config: { phoneOrigin: "https://localhost:4780", port: 4780 } });
+  const challenge = await bridge.phoneApi.handle({ method: "GET", path: "/api/pairing/challenge", local: true, origin: "https://localhost:4780" });
+  const token = new URL((challenge.body as { pairingUrl: string }).pairingUrl).searchParams.get("pair")!;
+  const request = await bridge.phoneApi.handle({ method: "POST", path: "/api/pairing/request", body: { token, deviceName: "deferred-phone" } });
+  const requestId = (request.body as { requestId: string }).requestId;
+  await bridge.phoneApi.handle({ method: "POST", path: `/api/pairing/requests/${requestId}`, local: true, body: { action: "approve" } });
+  const status = await bridge.phoneApi.handle({ method: "GET", path: `/api/pairing/requests/${requestId}?token=${encodeURIComponent(token)}` });
+  const session = (status.body as { session: { sessionId: string; sessionToken: string; csrfToken: string; deviceId: string } }).session;
+  const auth = { authorization: `Bearer ${session.sessionToken}`, "x-csrf-token": session.csrfToken };
+  assert.equal(bridge.claimTask(oldTask.taskId, session.deviceId), true);
+  await bridge.interaction.publish(oldTask);
+
+  const commandPromise = bridge.phoneApi.handle({ method: "POST", path: "/api/phone/commands", headers: auth, body: { commandId: "deferred-create", taskId: oldTask.taskId, kind: "text", text: "ask the old source" } });
+  await createStartedPromise;
+  const revoked = await bridge.phoneApi.handle({ method: "POST", path: `/api/pairing/sessions/${session.sessionId}`, local: true, body: { action: "revoke" } });
+  assert.equal(revoked.status, 200);
+  finishCreate();
+  const response = await commandPromise;
+  assert.equal(response.status, 401);
+  assert.ok(commands.some((command) => command.taskId === lateTask.taskId && command.type === "cancel"));
+
+  const secondChallenge = await bridge.phoneApi.handle({ method: "GET", path: "/api/pairing/challenge", local: true, origin: "https://localhost:4780" });
+  const secondToken = new URL((secondChallenge.body as { pairingUrl: string }).pairingUrl).searchParams.get("pair")!;
+  const secondRequest = await bridge.phoneApi.handle({ method: "POST", path: "/api/pairing/request", body: { token: secondToken, deviceName: "next-phone" } });
+  const secondRequestId = (secondRequest.body as { requestId: string }).requestId;
+  await bridge.phoneApi.handle({ method: "POST", path: `/api/pairing/requests/${secondRequestId}`, local: true, body: { action: "approve" } });
+  const secondStatus = await bridge.phoneApi.handle({ method: "GET", path: `/api/pairing/requests/${secondRequestId}?token=${encodeURIComponent(secondToken)}` });
+  const secondSession = (secondStatus.body as { session: { sessionToken: string } }).session;
+  const lateState = await bridge.phoneApi.handle({ method: "GET", path: `/api/phone/state?taskId=${lateTask.taskId}`, headers: { authorization: `Bearer ${secondSession.sessionToken}` } });
+  assert.equal(lateState.status, 403);
+  await bridge.close();
+});
