@@ -20,6 +20,13 @@ interface PendingBatch {
   readonly nextIndex: number;
 }
 
+interface ObservationFailure {
+  readonly revision: number;
+  readonly controlGeneration: number;
+  readonly signature: string;
+  readonly count: number;
+}
+
 interface StepActResult {
   readonly status: "continue" | "wait";
   readonly protected: boolean;
@@ -48,6 +55,7 @@ export class HostRuntime {
    * prefix or run the old tail automatically.
    */
   private readonly pendingBatches = new Map<string, PendingBatch>();
+  private readonly observationFailures = new Map<string, ObservationFailure>();
   private readonly verificationRechecks = new Map<string, VerificationRecheckHandle>();
   private readonly listeners = new Set<Listener>();
   private sequence = 0;
@@ -237,6 +245,7 @@ export class HostRuntime {
     this.controllers.clear();
     this.pendingRuns.clear();
     this.pendingBatches.clear();
+    this.observationFailures.clear();
     for (const handle of this.verificationRechecks.values()) handle.cancel();
     this.verificationRechecks.clear();
     await this.services.execution.close();
@@ -364,9 +373,69 @@ export class HostRuntime {
       source: "browser",
       payload: readFact(result, taskId),
     });
-    this.services.agent.record?.(taskId, { kind: "observe", status: result.status, observation: result.observation, receipt: result.receipt });
-    if (result.status === "failed" || result.status === "blocked" || result.status === "uncertain") return "wait";
-    return "continue";
+    const reason = safeReadText(result.reason);
+    this.services.agent.record?.(taskId, {
+      kind: "observe",
+      status: result.status,
+      observation: result.observation,
+      receipt: result.receipt,
+      ...(reason === undefined ? {} : { reason }),
+    });
+    if (result.status === "executed") {
+      this.observationFailures.delete(taskId);
+      return "continue";
+    }
+    return this.handleObservationFailure(taskId, task, result.status, reason);
+  }
+
+  private async handleObservationFailure(
+    taskId: string,
+    task: TaskView,
+    status: string,
+    reason: string | undefined,
+  ): Promise<"continue" | "wait"> {
+    const boundedReason = reason ?? `页面读取返回 ${status}`;
+    const signature = stableDigest({ status, reason: boundedReason });
+    const previous = this.observationFailures.get(taskId);
+    const count = previous !== undefined
+      && previous.revision === task.revision
+      && previous.controlGeneration === task.controlGeneration
+      && previous.signature === signature
+      ? previous.count + 1
+      : 1;
+    this.observationFailures.set(taskId, { revision: task.revision, controlGeneration: task.controlGeneration, signature, count });
+    if (count < 2) return "continue";
+
+    const next = "revise_or_pause";
+    this.emit("execution.observation.blocked", taskId, {
+      status,
+      reason: boundedReason,
+      attempts: count,
+      automaticRetry: false,
+      next,
+      revision: task.revision,
+      controlGeneration: task.controlGeneration,
+    });
+    await this.services.task.recordFact?.(taskId, {
+      kind: "read.observation.blocked",
+      source: "execution",
+      payload: { status, reason: boundedReason, attempts: count, automaticRetry: false, next },
+    });
+    const question = `当前页面读取未完成：${boundedReason}。请改用其他查看方式或暂停任务；Host 不会重复同一读取。`;
+    let waiting = await this.services.task.view(taskId);
+    if (this.services.task.requestClarification !== undefined) {
+      try {
+        waiting = await this.services.task.requestClarification(taskId, question);
+      } catch (error) {
+        this.emit("execution.observation.clarification_failed", taskId, { reason: safeError(error) });
+      }
+    } else {
+      await this.services.task.fail?.(taskId, question);
+      waiting = await this.services.task.view(taskId);
+    }
+    if (waiting) await this.publish(waiting);
+    this.observationFailures.delete(taskId);
+    return "wait";
   }
 
   private async act(

@@ -1,7 +1,7 @@
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
 import { BROWSER_NAMED_KEYS } from "../types.js";
-import { browserKeyChordInfo, browserKeyInfo } from "../page.js";
+import { browserKeyChordInfo, browserKeyInfo, isScreenshotSensitiveVisible } from "../page.js";
 
 test("browser key table supports the named navigation keys exposed to the model", () => {
   assert.deepEqual(BROWSER_NAMED_KEYS.slice(-4), ["HOME", "END", "PAGEUP", "PAGEDOWN"]);
@@ -25,4 +25,16 @@ test("browser key table keeps bare key validation and parses safe modifier combi
   assert.throws(() => browserKeyChordInfo("Ctrl+S"), /unsupported browser key chord/u);
   assert.throws(() => browserKeyChordInfo("Alt+ArrowLeft"), /unsupported browser key chord/u);
   assert.throws(() => browserKeyInfo("Page Down"), /unsupported browser key/u);
+});
+
+test("screenshot safety uses viewport intersection instead of CSS visibility alone", () => {
+  const viewport = { width: 800, height: 600 };
+  const base = { sensitive: true, type: "text", visible: true, rect: { x: 10, y: 10, width: 100, height: 20 } } as const;
+  assert.equal(isScreenshotSensitiveVisible({ ...base, inViewport: true }, viewport), true);
+  assert.equal(isScreenshotSensitiveVisible({ ...base, inViewport: false, rect: { x: 10, y: 700, width: 100, height: 20 } }, viewport), false);
+  assert.equal(isScreenshotSensitiveVisible({ ...base, rect: { x: -200, y: 10, width: 100, height: 20 } }, viewport), false);
+  assert.equal(isScreenshotSensitiveVisible({ ...base, type: "password" }, viewport), false);
+  assert.equal(isScreenshotSensitiveVisible({ ...base, visible: false }, viewport), false);
+  // Older observations may omit inViewport; geometry remains the conservative fallback.
+  assert.equal(isScreenshotSensitiveVisible({ ...base }, viewport), true);
 });

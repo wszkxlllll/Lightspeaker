@@ -141,9 +141,37 @@ export class BrowserExecutionPort implements ExecutionPort {
       const options: BrowserObserveOptions = { scope, ...(typeof request.query === "string" ? { query: request.query } : {}), ...(offset === undefined ? {} : { offset }), ...(maxElements === undefined ? {} : { maxElements }) };
       const observation = await session.page.observeWithOptions(options, input.signal);
       this.rememberObservation(input.task, observation.observationId);
-      const screenshot = request.includeScreenshot === true ? await session.page.screenshot(input.signal) : undefined;
+      let screenshot: Uint8Array | undefined;
+      let screenshotUnavailable: { readonly status: "unavailable"; readonly reason: "sensitive-content"; readonly recoverable: true } | undefined;
+      if (request.includeScreenshot === true) {
+        try {
+          screenshot = await session.page.screenshot(input.signal);
+        } catch (error) {
+          // A policy refusal is recoverable because the structured observation
+          // was already captured. Never return that observation for a stale,
+          // cancelled, revoked, or unrelated page/session.
+          if (!isSensitiveScreenshotError(error) || !this.canReturnObservation(input, session, observation)) throw error;
+          screenshotUnavailable = { status: "unavailable", reason: "sensitive-content", recoverable: true };
+        }
+      }
       const modelObservation = screenshot === undefined ? observation : { ...observation, screenshot: { mediaType: "image/png", dataBase64: Buffer.from(screenshot).toString("base64") } };
-      return { status: "executed", observation: modelObservation, receipt: { kind: "browser-observation", observationId: observation.observationId, pageId: observation.pageId, scope, ...(typeof request.query === "string" ? { query: request.query } : {}), ...(offset === undefined ? {} : { offset }), ...(screenshot === undefined ? {} : { screenshot: true }) } };
+      const observationWithScreenshotStatus = screenshotUnavailable === undefined
+        ? modelObservation
+        : { ...modelObservation, screenshotUnavailable };
+      return {
+        status: "executed",
+        observation: observationWithScreenshotStatus,
+        receipt: {
+          kind: "browser-observation",
+          observationId: observation.observationId,
+          pageId: observation.pageId,
+          scope,
+          ...(typeof request.query === "string" ? { query: request.query } : {}),
+          ...(offset === undefined ? {} : { offset }),
+          ...(screenshot === undefined ? {} : { screenshot: true }),
+          ...(screenshotUnavailable === undefined ? {} : { screenshotUnavailable: screenshotUnavailable.reason }),
+        },
+      };
     } catch (error) {
       return { status: "failed", reason: safeError(error) };
     }
@@ -331,6 +359,14 @@ export class BrowserExecutionPort implements ExecutionPort {
 
   private rememberObservation(task: ExecutionTaskView, observationId: string): void {
     this.observationContexts.set(observationId, { taskId: task.taskId, revision: task.revision, controlGeneration: task.controlGeneration });
+  }
+
+  private canReturnObservation(input: { readonly task: ExecutionTaskView; readonly signal: AbortSignal }, session: ManagedBrowserSession, observation: { readonly observationId: string; readonly pageId: string }): boolean {
+    if (this.closed || input.signal.aborted || this.session !== session || session.pageId !== observation.pageId) return false;
+    if (this.taskGenerations.get(input.task.taskId) !== input.task.controlGeneration) return false;
+    const parts = observation.observationId.split(":");
+    const generation = parts.length >= 2 ? Number(parts[1]) : NaN;
+    return Number.isSafeInteger(generation) && session.page.generation === generation;
   }
 
   private observationOwnershipFailure(target: ExecutionStep["target"], task: ExecutionTaskView): string | undefined {
@@ -612,6 +648,11 @@ function toApproval(value: unknown, context: BrowserExecutionContext): Execution
 
 function safeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function isSensitiveScreenshotError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  return (error as { readonly code?: unknown }).code === "SENSITIVE_SCREENSHOT_BLOCKED";
 }
 
 function waitForSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {

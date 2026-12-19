@@ -41,6 +41,45 @@ test("observe forwards a bounded query offset to the browser backend", async () 
   await port.close();
 });
 
+test("screenshot policy refusal preserves the same structured observation with a recoverable status", async () => {
+  const session = fakeSession("screenshot-policy-env");
+  const page = session.page as unknown as { screenshot: () => Promise<Uint8Array> };
+  page.screenshot = async () => { throw Object.assign(new Error("screenshot is blocked"), { code: "SENSITIVE_SCREENSHOT_BLOCKED" }); };
+  const port = new BrowserExecutionPort({ browserUrl: "https://example.test", browserOrigins: ["https://example.test"] }, {}, async () => session);
+  const result = await port.observe({ task, proposal: observeProposal(task, { scope: "page", includeScreenshot: true }), signal: new AbortController().signal });
+  assert.equal(result.status, "executed");
+  const observation = result.observation as { readonly observationId: string; readonly text?: string; readonly screenshotUnavailable?: unknown };
+  assert.equal(observation.observationId, "page-screenshot-policy-env:0:1");
+  assert.equal(observation.text, "Synthetic page");
+  assert.deepEqual(observation.screenshotUnavailable, { status: "unavailable", reason: "sensitive-content", recoverable: true });
+  assert.equal((result.receipt as { readonly screenshotUnavailable?: string }).screenshotUnavailable, "sensitive-content");
+  await port.close();
+});
+
+test("screenshot fallback does not return an observation after cancellation or an unrelated capture error", async () => {
+  const cancelledSession = fakeSession("screenshot-cancelled-env");
+  const cancelledPage = cancelledSession.page as unknown as { screenshot: () => Promise<Uint8Array> };
+  const controller = new AbortController();
+  cancelledPage.screenshot = async () => {
+    controller.abort(new Error("pause"));
+    throw Object.assign(new Error("screenshot is blocked"), { code: "SENSITIVE_SCREENSHOT_BLOCKED" });
+  };
+  const cancelledPort = new BrowserExecutionPort({ browserUrl: "https://example.test", browserOrigins: ["https://example.test"] }, {}, async () => cancelledSession);
+  const cancelled = await cancelledPort.observe({ task, proposal: observeProposal(task, { includeScreenshot: true }), signal: controller.signal });
+  assert.equal(cancelled.status, "failed");
+  assert.equal(cancelled.observation, undefined);
+  await cancelledPort.close();
+
+  const failedSession = fakeSession("screenshot-capture-failed-env");
+  const failedPage = failedSession.page as unknown as { screenshot: () => Promise<Uint8Array> };
+  failedPage.screenshot = async () => { throw new Error("CDP capture failed"); };
+  const failedPort = new BrowserExecutionPort({ browserUrl: "https://example.test", browserOrigins: ["https://example.test"] }, {}, async () => failedSession);
+  const failed = await failedPort.observe({ task, proposal: observeProposal(task, { includeScreenshot: true }), signal: new AbortController().signal });
+  assert.equal(failed.status, "failed");
+  assert.equal(failed.observation, undefined);
+  await failedPort.close();
+});
+
 test("concurrent callers share one browser startup and both use the same session", async () => {
   let starts = 0;
   let release!: () => void;
@@ -222,6 +261,7 @@ function fakeSession(environmentId: string, onClose: () => void = () => undefine
   const page = {
     environmentId,
     pageId: observation.pageId,
+    generation: 0,
     observe: async () => observation,
     observeWithOptions: async (options?: { offset?: number }) => { if (options?.offset !== undefined) calls.push(`observe-offset:${options.offset}`); return observation; },
     inspect: async () => ({ observationId: observation.observationId, pageId: observation.pageId, pageGeneration: 0, domMutationVersion: 0, url: observation.url, fingerprint: "control", element: observation.elements[0]!, focused: false, targetIsTopmost: true, pageComplete: true }),

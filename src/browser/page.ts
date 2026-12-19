@@ -43,10 +43,14 @@ type RawObservation = {
   readonly pageFingerprint: string;
   readonly textLength?: number;
   readonly textComplete?: boolean;
+  /** Computed over every raw control before bounded public projection. */
+  readonly screenshotSensitiveVisible?: boolean;
 };
 
 const MAX_CAPTURE_TEXT_CHARS = 120_000;
 const MAX_PROJECTED_TEXT_CHARS = 16_000;
+const SCREENSHOT_SENSITIVE_VISIBLE = Symbol("screenshotSensitiveVisible");
+type ScreenshotObservation = BrowserObservation & { readonly [SCREENSHOT_SENSITIVE_VISIBLE]?: boolean };
 
 type RawResolution = {
   readonly error?: string;
@@ -131,6 +135,7 @@ function sanitizeElementSnapshot(element: BrowserElementSnapshot, baseUrl: strin
 
 function sanitizeObservation(raw: RawObservation): RawObservation {
   const baseUrl = raw.url;
+  const screenshotSensitiveVisible = raw.elements.some((element) => isScreenshotSensitiveVisible(element, raw.viewport));
   const focused = raw.focused === undefined ? undefined : {
     ...raw.focused,
     ...(SENSITIVE_FIELD_PATTERN.test(`${raw.focused.id ?? ""} ${raw.focused.fieldName ?? ""}`) ? {} : raw.focused.value === undefined ? {} : { value: raw.focused.value }),
@@ -142,6 +147,7 @@ function sanitizeObservation(raw: RawObservation): RawObservation {
     text: redactBrowserText(raw.text, MAX_CAPTURE_TEXT_CHARS),
     ...(raw.textLength === undefined ? {} : { textLength: raw.textLength }),
     ...(raw.textComplete === undefined ? {} : { textComplete: raw.textComplete }),
+    screenshotSensitiveVisible,
     ...(focused === undefined ? {} : { focused }),
     elements: raw.elements.map((element) => sanitizeElementSnapshot(element, baseUrl)),
     forms: raw.forms.map((form) => ({ ...form, action: redactBrowserUrl(form.action) })),
@@ -434,6 +440,24 @@ export interface BrowserKeyInfo {
   readonly text?: string;
 }
 
+/**
+ * Screenshot safety is about the captured viewport, not merely CSS layout
+ * visibility.  Keep the password exception used by the existing policy (the
+ * browser renders it masked), but conservatively block any custom sensitive
+ * element whose rectangle intersects the viewport.
+ */
+export function isScreenshotSensitiveVisible(
+  element: Pick<BrowserElementSnapshot, "sensitive" | "type" | "visible" | "inViewport" | "rect">,
+  viewport: { readonly width: number; readonly height: number },
+): boolean {
+  if (element.sensitive !== true || element.type === "password" || element.visible !== true) return false;
+  const rect = element.rect;
+  const intersectsViewport = rect.width > 0 && rect.height > 0
+    && rect.x + rect.width > 0 && rect.y + rect.height > 0
+    && rect.x < viewport.width && rect.y < viewport.height;
+  return element.inViewport === true || intersectsViewport;
+}
+
 const KEY_INFO: Readonly<Record<BrowserNamedKey, BrowserKeyInfo>> = {
   ENTER: { key: "Enter", code: "Enter", keyCode: 13, text: "\r" },
   RETURN: { key: "Enter", code: "Enter", keyCode: 13, text: "\r" },
@@ -633,7 +657,7 @@ export class BrowserPage implements BrowserBackend {
     const publicRaw = sanitizeObservation(raw);
     const selected = selectObservation(publicRaw, options);
     const observationId = `${this.pageId}:${this.pageGeneration}:${++this.observationSequence}`;
-    return {
+    const observation: BrowserObservation = {
       observationId,
       pageId: this.pageId,
       url: publicRaw.url,
@@ -658,6 +682,11 @@ export class BrowserPage implements BrowserBackend {
       ...(selected.queryMeta === undefined ? {} : { queryMeta: selected.queryMeta }),
       capturedBytes: JSON.stringify(selected).length,
     };
+    // Keep the all-controls screenshot safety fact local to this BrowserPage;
+    // it must not become model-visible page content or be lost to query
+    // projection. screenshot() reads it from the same capture.
+    Object.defineProperty(observation, SCREENSHOT_SENSITIVE_VISIBLE, { value: publicRaw.screenshotSensitiveVisible === true, enumerable: false });
+    return observation;
   }
 
   public async inspect(target: BrowserTarget, signal?: AbortSignal): Promise<BrowserInspection> {
@@ -957,8 +986,8 @@ export class BrowserPage implements BrowserBackend {
   }
 
   public async screenshot(signal?: AbortSignal): Promise<Uint8Array> {
-    const observation = await this.observe(signal);
-    if (observation.elements.some((element) => element.sensitive === true && element.visible && element.type !== "password")) throw fail("SENSITIVE_SCREENSHOT_BLOCKED", "screenshot is blocked while a custom sensitive field is visible");
+    const observation = await this.observe(signal) as ScreenshotObservation;
+    if (observation[SCREENSHOT_SENSITIVE_VISIBLE] === true || observation.elements.some((element) => isScreenshotSensitiveVisible(element, observation.viewport))) throw fail("SENSITIVE_SCREENSHOT_BLOCKED", "screenshot is blocked while a custom sensitive field is visible in the viewport");
     const result = await this.options.cdp.command("Page.captureScreenshot", { format: "png", fromSurface: true, captureBeyondViewport: false }, signal);
     const data = result.data;
     if (typeof data !== "string") throw new Error("browser screenshot did not return base64 data");
