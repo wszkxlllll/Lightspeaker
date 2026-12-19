@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { NativeUiaBackendImpl } from "../uia-backend.js";
-import { NATIVE_UIA_POWERSHELL_SCRIPT } from "../power-shell-uia-worker.js";
+import { NATIVE_UIA_POWERSHELL_BOOTSTRAP, NATIVE_UIA_POWERSHELL_SCRIPT } from "../power-shell-uia-worker.js";
 import { nativeElementFingerprint, type NativeUiaWorker, type NativeUiaWorkerRequest, type NativeUiaWorkerResponse, type NativeWindowTarget } from "../contracts.js";
 
 const target: NativeWindowTarget = { applicationId: "fixture-app", pid: 41, hwnd: "1001", displayName: "Synthetic UIA" };
@@ -31,8 +31,11 @@ test("the backend refuses to start without a live authorization checker", () => 
 
 test("the fixed worker has no arbitrary command or desktop enumeration surface", () => {
   assert.match(NATIVE_UIA_POWERSHELL_SCRIPT, /UIAutomationClient/u);
-  assert.match(NATIVE_UIA_POWERSHELL_SCRIPT, /OpenStandardInput/u);
+  assert.match(NATIVE_UIA_POWERSHELL_BOOTSTRAP, /OpenStandardInput/u);
+  assert.ok(Buffer.byteLength(NATIVE_UIA_POWERSHELL_BOOTSTRAP, "utf16le") < 16_384);
   assert.doesNotMatch(NATIVE_UIA_POWERSHELL_SCRIPT, /Invoke-Expression|Start-Process|Get-Process|EnumWindows|SetForegroundWindow|SendInput/iu);
+  assert.doesNotMatch(NATIVE_UIA_POWERSHELL_SCRIPT, /FindAll\s*\(/u);
+  assert.doesNotMatch(NATIVE_UIA_POWERSHELL_BOOTSTRAP, /ExecutionPolicy|Invoke-Expression|Start-Process/iu);
   assert.doesNotMatch(NATIVE_UIA_POWERSHELL_SCRIPT, /`/u);
 });
 

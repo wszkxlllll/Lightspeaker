@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { join } from "node:path";
 import type {
@@ -11,10 +12,12 @@ const DEFAULT_TIMEOUT_MS = 5_000;
 const DEFAULT_MAX_OUTPUT_BYTES = 1_048_576;
 
 /**
- * The worker is a fixed, ASCII-only PowerShell program. User/model strings are
- * passed as UTF-8 JSON on stdin and are never interpolated into PowerShell
- * source or a command line. The script has one entry point and no shell, file,
- * process, desktop-enumeration, or arbitrary-command operation.
+ * The worker is a fixed, ASCII-only PowerShell program. A short static
+ * bootstrap is passed as an encoded command; the hash-checked product script
+ * and strict JSON request travel once on UTF-8 stdin. User/model strings are
+ * never interpolated into PowerShell source or a command line. The script has
+ * one entry point and no shell, file, process, desktop-enumeration, or
+ * arbitrary-command operation.
  */
 export const NATIVE_UIA_POWERSHELL_SCRIPT = String.raw`
 $ErrorActionPreference = "Stop"
@@ -143,28 +146,26 @@ function Read-Element {
 }
 
 function Read-Request {
-  $reader = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), $utf8)
-  $text = $reader.ReadToEnd()
-  if ([string]::IsNullOrWhiteSpace($text) -or $text.Length -gt 262144) { throw 'request_too_large' }
-  return $text | ConvertFrom-Json
+  if ($null -eq $global:LightspeakerNativeUiaRequest) { throw 'request_missing' }
+  return $global:LightspeakerNativeUiaRequest
 }
 
 function Open-Target {
   param([object]$Request)
   if ($null -eq $Request.target -or $null -eq $Request.target.pid -or $null -eq $Request.target.hwnd) { throw 'target_missing' }
-  $pid = [int]$Request.target.pid
-  if ($pid -lt 1) { throw 'target_pid_invalid' }
+  $targetPid = [int]$Request.target.pid
+  if ($targetPid -lt 1) { throw 'target_pid_invalid' }
   $hwndNumber = [Int64]$Request.target.hwnd
   if ($hwndNumber -le 0) { throw 'target_hwnd_invalid' }
   $hwnd = [IntPtr]::new($hwndNumber)
   $owner = [uint32]0
   if (-not [LightspeakerNativeUiaWin32]::IsWindow($hwnd)) { throw 'window_not_found' }
   [void][LightspeakerNativeUiaWin32]::GetWindowThreadProcessId($hwnd, [ref]$owner)
-  if ([int]$owner -ne $pid) { throw 'window_owner_changed' }
+  if ([int]$owner -ne $targetPid) { throw 'window_owner_changed' }
   $root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
   if ($null -eq $root) { throw 'uia_root_unavailable' }
-  try { if ([int]$root.Current.ProcessId -ne $pid) { throw 'uia_process_changed' } } catch { throw 'uia_root_unavailable' }
-  return @{ hwnd = $hwnd; pid = $pid; root = $root }
+  try { if ([int]$root.Current.ProcessId -ne $targetPid) { throw 'uia_process_changed' } } catch { throw 'uia_root_unavailable' }
+  return @{ hwnd = $hwnd; pid = $targetPid; root = $root }
 }
 
 function Walk-Elements {
@@ -190,6 +191,7 @@ function Walk-Elements {
       $child = $walker.GetFirstChild($item.element)
       $childCount = 0
       while ($null -ne $child -and $childCount -lt 512) {
+        if ($visited + $queue.Count -ge $Limit) { $complete = $false; break }
         $queue.Enqueue(@{ element = $child; depth = $item.depth + 1; parent = $parsed.runtimeId })
         $child = $walker.GetNextSibling($child)
         $childCount++
@@ -290,7 +292,12 @@ function Find-Element {
         try {
           $child = $walker.GetFirstChild($candidate)
           $count = 0
-          while ($null -ne $child -and $count -lt 512) { $queue.Enqueue($child); $child = $walker.GetNextSibling($child); $count++ }
+          while ($null -ne $child -and $count -lt 512) {
+            if ($visited + $queue.Count -ge 256) { break }
+            $queue.Enqueue($child)
+            $child = $walker.GetNextSibling($child)
+            $count++
+          }
         } catch { }
       }
     }
@@ -386,6 +393,33 @@ public static class LightspeakerNativeUiaWin32 {
 }
 `;
 
+const NATIVE_UIA_SCRIPT_SHA256 = createHash("sha256").update(NATIVE_UIA_POWERSHELL_SCRIPT, "utf8").digest("hex");
+
+/** Small static launcher; only the hash-checked product script and JSON data arrive on stdin. */
+export const NATIVE_UIA_POWERSHELL_BOOTSTRAP = String.raw`
+$ErrorActionPreference = 'Stop'
+$utf8 = New-Object System.Text.UTF8Encoding($false)
+$expectedScriptHash = '${NATIVE_UIA_SCRIPT_SHA256}'
+$reader = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), $utf8)
+$inputText = $reader.ReadToEnd()
+if ([string]::IsNullOrWhiteSpace($inputText) -or $inputText.Length -gt 262144) { throw 'native_uia_payload_invalid' }
+$payload = $inputText | ConvertFrom-Json
+$names = @($payload.PSObject.Properties | ForEach-Object { $_.Name })
+if ($names.Count -ne 2 -or $names -notcontains 'script' -or $names -notcontains 'request') { throw 'native_uia_payload_shape_invalid' }
+if ($payload.script -isnot [string] -or [string]::IsNullOrWhiteSpace($payload.script)) { throw 'native_uia_script_invalid' }
+if ($null -eq $payload.request -or $payload.request -is [System.Array] -or $payload.request -isnot [pscustomobject]) { throw 'native_uia_request_invalid' }
+$sha = [System.Security.Cryptography.SHA256]::Create()
+try {
+  $digest = $sha.ComputeHash($utf8.GetBytes([string]$payload.script))
+} finally {
+  $sha.Dispose()
+}
+$actualScriptHash = ([BitConverter]::ToString($digest) -replace '-', '').ToLowerInvariant()
+if ($actualScriptHash -ne $expectedScriptHash) { throw 'native_uia_script_hash_mismatch' }
+$global:LightspeakerNativeUiaRequest = $payload.request
+& ([ScriptBlock]::Create([string]$payload.script))
+`;
+
 export interface PowerShellNativeUiaWorkerOptions {
   readonly powershellPath?: string;
   readonly timeoutMs?: number;
@@ -399,26 +433,29 @@ export class PowerShellNativeUiaWorker implements NativeUiaWorker {
   private readonly maxOutputBytes: number;
   private closed = false;
   private readonly children = new Set<ChildProcessWithoutNullStreams>();
+  private readonly encodedBootstrap: string;
 
   public constructor(options: PowerShellNativeUiaWorkerOptions = {}) {
     const systemRoot = process.env.SystemRoot?.trim() || "C:\\Windows";
     this.powershellPath = options.powershellPath?.trim() || join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
     this.timeoutMs = bounded(options.timeoutMs, 100, 30_000, DEFAULT_TIMEOUT_MS);
     this.maxOutputBytes = bounded(options.maxOutputBytes, 8_192, 8 * 1024 * 1024, DEFAULT_MAX_OUTPUT_BYTES);
+    this.encodedBootstrap = Buffer.from(NATIVE_UIA_POWERSHELL_BOOTSTRAP, "utf16le").toString("base64");
   }
 
   public async request(request: NativeUiaWorkerRequest, options: NativeUiaWorkerRequestOptions = {}): Promise<NativeUiaWorkerResponse> {
     if (this.closed) throw new Error("NATIVE_UIA_WORKER_CLOSED");
     const timeoutMs = bounded(options.timeoutMs, 100, 30_000, this.timeoutMs);
     options.signal?.throwIfAborted();
-    const encodedScript = Buffer.from(NATIVE_UIA_POWERSHELL_SCRIPT, "utf16le").toString("base64");
-    const child = spawn(this.powershellPath, ["-NoLogo", "-NoProfile", "-NonInteractive", "-STA", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encodedScript], {
+    if (this.closed) throw new Error("NATIVE_UIA_WORKER_CLOSED");
+    const input = Buffer.from(JSON.stringify({ script: NATIVE_UIA_POWERSHELL_SCRIPT, request }), "utf8");
+    if (input.length > 262_144) throw new Error("NATIVE_UIA_INPUT_LIMIT");
+    const child = spawn(this.powershellPath, ["-NoLogo", "-NoProfile", "-NonInteractive", "-STA", "-EncodedCommand", this.encodedBootstrap], {
       windowsHide: true,
       shell: false,
       stdio: ["pipe", "pipe", "pipe"],
     });
     this.children.add(child);
-    const input = Buffer.from(JSON.stringify(request), "utf8");
     return new Promise<NativeUiaWorkerResponse>((resolve, reject) => {
       const stdout: Buffer[] = [];
       const stderr: Buffer[] = [];
