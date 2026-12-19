@@ -3,9 +3,11 @@ import { test } from "node:test";
 import {
   buildIsolatedBrowserLaunchArgs,
   closeManagedBrowserResources,
+  removeOwnedBrowserProfile,
   sameDevToolsEndpoint,
   type ManagedBrowserControl,
   type ManagedBrowserChild,
+  type OwnedProfilePresence,
 } from "../managed-browser-host.js";
 import type { DevToolsEndpoint } from "../cdp.js";
 
@@ -89,4 +91,46 @@ test("browser launch defaults to headless and keeps visible mode explicit", () =
 test("endpoint matching includes the profile token, not only the port", () => {
   assert.equal(sameDevToolsEndpoint(endpoint, { ...endpoint }), true);
   assert.equal(sameDevToolsEndpoint(endpoint, { ...endpoint, browserPath: "/devtools/browser/other" }), false);
+});
+
+test("owned profile cleanup reports a locked profile after the final retry", async () => {
+  let removeCalls = 0;
+  const error = await removeOwnedBrowserProfile({
+    profileRoot: "C:/temp/lightspeaker-owned-profile",
+    inspect: async (): Promise<OwnedProfilePresence> => "present",
+    verifyOwnership: async () => true,
+    remove: async () => { removeCalls += 1; },
+    wait: async () => undefined,
+    attempts: 2,
+  }).then(() => undefined, (value: unknown) => value);
+  assert.equal(removeCalls, 2);
+  assert.equal((error as { readonly code?: unknown }).code, "BROWSER_PROFILE_CLEANUP_FAILED");
+});
+
+test("owned profile cleanup refuses to delete when directory ownership is uncertain", async () => {
+  let removeCalls = 0;
+  const error = await removeOwnedBrowserProfile({
+    profileRoot: "C:/temp/replaced-profile",
+    inspect: async (): Promise<OwnedProfilePresence> => "present",
+    verifyOwnership: async () => false,
+    remove: async () => { removeCalls += 1; },
+    wait: async () => undefined,
+    attempts: 3,
+  }).then(() => undefined, (value: unknown) => value);
+  assert.equal(removeCalls, 0);
+  assert.equal((error as { readonly code?: unknown }).code, "BROWSER_PROFILE_CLEANUP_UNCERTAIN");
+});
+
+test("owned profile cleanup succeeds only after the exact directory disappears", async () => {
+  let present = true;
+  let removeCalls = 0;
+  await removeOwnedBrowserProfile({
+    profileRoot: "C:/temp/lightspeaker-owned-profile",
+    inspect: async (): Promise<OwnedProfilePresence> => present ? "present" : "missing",
+    verifyOwnership: async () => true,
+    remove: async () => { removeCalls += 1; present = false; },
+    wait: async () => undefined,
+    attempts: 2,
+  });
+  assert.equal(removeCalls, 1);
 });

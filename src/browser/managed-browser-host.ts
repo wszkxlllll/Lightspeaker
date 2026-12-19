@@ -1,4 +1,4 @@
-import { access, constants, mkdir, mkdtemp, rm } from "node:fs/promises";
+import { access, constants, lstat, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
@@ -67,6 +67,25 @@ export interface ManagedBrowserShutdownPlan {
   readonly connectOwnedEndpoint?: (endpoint: DevToolsEndpoint) => Promise<ManagedBrowserControl>;
   readonly childGraceMs?: number;
   readonly childKillGraceMs?: number;
+}
+
+export type OwnedProfilePresence = "present" | "missing" | "unknown";
+
+interface ProfileIdentity {
+  readonly dev: number;
+  readonly ino: number;
+}
+
+export interface OwnedProfileCleanupPlan {
+  readonly profileRoot: string;
+  /** Must reject symlinks/non-directories and distinguish inspection failure. */
+  readonly inspect: () => Promise<OwnedProfilePresence>;
+  /** Proves that the current directory is still the profile created by Host. */
+  readonly verifyOwnership: () => Promise<boolean>;
+  readonly remove: () => Promise<void>;
+  readonly wait?: (milliseconds: number) => Promise<void>;
+  readonly attempts?: number;
+  readonly retryDelayMs?: number;
 }
 
 function errorWithCode(code: string, message: string): Error & { readonly code: string } {
@@ -218,6 +237,61 @@ export async function closeManagedBrowserResources(plan: ManagedBrowserShutdownP
   }
 }
 
+/**
+ * Remove exactly one profile that this Host created, and report uncertainty.
+ * A failed final retry is not a successful close: callers must see the error
+ * and keep the path for later inspection rather than deleting a broader target.
+ */
+export async function removeOwnedBrowserProfile(plan: OwnedProfileCleanupPlan): Promise<void> {
+  const attempts = Math.max(1, Math.floor(plan.attempts ?? 80));
+  const wait = plan.wait ?? ((milliseconds: number) => delay(milliseconds));
+  let lastError: unknown;
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    let presence: OwnedProfilePresence;
+    try { presence = await plan.inspect(); }
+    catch (error) {
+      lastError = error;
+      presence = "unknown";
+    }
+    if (presence === "missing") return;
+    if (presence !== "present") {
+      throw errorWithCode("BROWSER_PROFILE_CLEANUP_UNCERTAIN", `cannot confirm the owned browser profile before cleanup: ${plan.profileRoot}${lastError === undefined ? "" : ` (${safeError(lastError)})`}`);
+    }
+    const owned = await plan.verifyOwnership().catch((error: unknown) => {
+      lastError = error;
+      return false;
+    });
+    if (!owned) throw errorWithCode("BROWSER_PROFILE_CLEANUP_UNCERTAIN", `browser profile ownership could not be confirmed: ${plan.profileRoot}`);
+    try { await plan.remove(); }
+    catch (error) { lastError = error; }
+
+    let after: OwnedProfilePresence;
+    try { after = await plan.inspect(); }
+    catch (error) {
+      lastError = error;
+      after = "unknown";
+    }
+    if (after === "missing") return;
+    if (after === "unknown") {
+      throw errorWithCode("BROWSER_PROFILE_CLEANUP_UNCERTAIN", `cannot determine whether the owned browser profile remains: ${plan.profileRoot}${lastError === undefined ? "" : ` (${safeError(lastError)})`}`);
+    }
+    if (attempt + 1 < attempts) await wait(plan.retryDelayMs ?? 100);
+  }
+  throw errorWithCode("BROWSER_PROFILE_CLEANUP_FAILED", `owned browser profile remains after ${attempts} cleanup attempts: ${plan.profileRoot}${lastError === undefined ? "" : ` (${safeError(lastError)})`}`);
+}
+
+async function inspectOwnedProfileRoot(profileRoot: string): Promise<OwnedProfilePresence> {
+  try {
+    const stats = await lstat(profileRoot);
+    if (!stats.isDirectory() || stats.isSymbolicLink()) return "unknown";
+    return "present";
+  } catch (error) {
+    const code = typeof error === "object" && error !== null && "code" in error ? (error as { readonly code?: unknown }).code : undefined;
+    if (code === "ENOENT" || code === "ENOTDIR") return "missing";
+    return "unknown";
+  }
+}
+
 export class ManagedBrowserSession {
   private closed = false;
 
@@ -252,6 +326,8 @@ export class ManagedBrowserHost {
   private endpointOwned = false;
   private executablePath: string | undefined;
   private ownedProfile = false;
+  private profileOwnershipMarker: string | undefined;
+  private profileIdentity: ProfileIdentity | undefined;
   private closed = false;
 
   private constructor(options: ManagedBrowserHostOptions, profileRoot: string) {
@@ -285,10 +361,16 @@ export class ManagedBrowserHost {
     const host = new ManagedBrowserHost({ ...options, approvedOrigins: origins, url }, profileRoot);
     host.ownedProfile = ownedProfile;
     try {
+      await host.writeOwnershipMarker();
       await host.launch(signal);
       return await host.openSession(origins, signal);
     } catch (error) {
-      await host.close().catch(() => undefined);
+      try { await host.close(); }
+      catch (cleanupError) {
+        if (error instanceof Error) {
+          error.message = `${error.message}; browser cleanup failed: ${safeError(cleanupError)}`;
+        }
+      }
       throw error;
     }
   }
@@ -391,14 +473,37 @@ export class ManagedBrowserHost {
 
   private async removeOwnedProfile(): Promise<void> {
     // Edge's launcher can return before its browser child releases the profile
-    // lock. Retry the exact directory we created; never broaden this target.
-    for (let attempt = 0; attempt < 80; attempt += 1) {
-      try {
-        await rm(this.profileRoot, { recursive: true, force: true });
-        if (!(await isFile(this.profileRoot))) return;
-      } catch { /* retry while the owned Edge child releases its lock */ }
-      await delay(100);
-    }
+    // lock. Retry only the exact directory whose private marker still proves
+    // ownership; never broaden this target or silently claim success.
+    await removeOwnedBrowserProfile({
+      profileRoot: this.profileRoot,
+      inspect: () => inspectOwnedProfileRoot(this.profileRoot),
+      verifyOwnership: () => this.verifyProfileOwnership(),
+      remove: () => rm(this.profileRoot, { recursive: true, force: true }),
+      wait: (milliseconds) => delay(milliseconds),
+    });
+  }
+
+  private async writeOwnershipMarker(): Promise<void> {
+    if (!this.ownedProfile) return;
+    const before = await lstat(this.profileRoot);
+    if (!before.isDirectory() || before.isSymbolicLink()) throw errorWithCode("BROWSER_PROFILE_CLEANUP_UNCERTAIN", "new browser profile is not a real directory");
+    const marker = randomUUID();
+    await writeFile(join(this.profileRoot, ".lightspeaker-owned-profile"), marker, { encoding: "utf8", flag: "wx" });
+    const after = await lstat(this.profileRoot);
+    if (!after.isDirectory() || after.isSymbolicLink() || !sameProfileIdentity(before, after)) throw errorWithCode("BROWSER_PROFILE_CLEANUP_UNCERTAIN", "browser profile changed while ownership was being established");
+    this.profileOwnershipMarker = marker;
+    this.profileIdentity = { dev: Number(after.dev), ino: Number(after.ino) };
+  }
+
+  private async verifyProfileOwnership(): Promise<boolean> {
+    if (!this.ownedProfile || this.profileOwnershipMarker === undefined || this.profileIdentity === undefined) return false;
+    try {
+      const stats = await lstat(this.profileRoot);
+      if (!stats.isDirectory() || stats.isSymbolicLink() || !sameProfileIdentity(this.profileIdentity, stats)) return false;
+      const marker = await readFile(join(this.profileRoot, ".lightspeaker-owned-profile"), "utf8");
+      return marker === this.profileOwnershipMarker;
+    } catch { return false; }
   }
 
   private async endpointIsStillOwned(): Promise<boolean> {
@@ -409,5 +514,12 @@ export class ManagedBrowserHost {
 
 function safeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function sameProfileIdentity(left: ProfileIdentity | { readonly dev: number; readonly ino: number }, right: ProfileIdentity | { readonly dev: number; readonly ino: number }): boolean {
+  // Some Windows filesystems report inode 0.  The device number plus private
+  // marker still gives a safe fallback there; when an inode is available it is
+  // part of the replacement check.
+  return left.dev === right.dev && (left.ino === 0 || right.ino === 0 || left.ino === right.ino);
 }
 
