@@ -165,6 +165,7 @@ async function usefulProgress(startedAt, timeout) {
     const useful = text.length >= 5 && !last.approval && !last.result
       && !/^已连接/u.test(text) && !/^电脑正在处理/u.test(text);
     if (useful) return { elapsedMs: Date.now() - startedAt, textLength: text.length, timelineItems: last.timelineItems };
+    if (last.result) fail("task reached a result before a confirmation card");
     if (last.question) fail("Host asked a clarification; no answer is invented by this runner");
     await delay(200);
   }
