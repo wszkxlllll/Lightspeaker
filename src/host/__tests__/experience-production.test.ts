@@ -8,6 +8,7 @@ import { createInteractionPort } from "../../interaction/port.js";
 import { loadHostConfig } from "../config.js";
 import { createProductionExperience } from "../experience-production.js";
 import type { HostRuntime } from "../runtime.js";
+import type { ExperienceRecordResult } from "../experience-port.js";
 import { createSecureEntry } from "../secure-entry.js";
 import { startHostServer } from "../server.js";
 
@@ -147,18 +148,29 @@ test("a startup source change never retrieves a method learned for the old sourc
 
 test("queued learning rechecks sessionId after pairing revocation", async () => {
   const directory = mkdtempSync(join(tmpdir(), "lightspeaker-experience-revoke-race-"));
+  let releaseGate: () => void = () => undefined;
+  let writing: Promise<ExperienceRecordResult | void> | undefined;
   try {
     const config = loadHostConfig(["--data-dir", directory, "--browser-url", "https://museum.example/visit"], directory);
     let active = true;
-    let checks = 0;
+    let gateArmed = false;
+    let writeChecks = 0;
+    let gateEntered = false;
     let startGate!: () => void;
-    let releaseGate!: () => void;
     const gateStarted = new Promise<void>((resolve) => { startGate = resolve; });
     const gate = new Promise<void>((resolve) => { releaseGate = resolve; });
     const production = await createProductionExperience(config);
     production.setPairingResolver(async () => {
-      checks += 1;
-      if (checks === 3) {
+      // Setup calls are deliberately outside the barrier. Once the write
+      // phase is armed, the adapter's two pre-write authority checks pass;
+      // the manager's queued learn check is the first gated check. This keeps
+      // the test aligned to the write phase rather than setup call counts.
+      if (gateArmed && writeChecks < 2) {
+        writeChecks += 1;
+        return active;
+      }
+      if (gateArmed && !gateEntered) {
+        gateEntered = true;
         startGate();
         await gate;
       }
@@ -168,8 +180,8 @@ test("queued learning rechecks sessionId after pairing revocation", async () => 
     const scope = await production.port.resolveScope?.({ taskId: "race-task", pairingId: "pair-owner", task: task("race-task") });
     assert.ok(scope);
     await production.port.bindTask?.({ taskId: "race-task", pairingId: "pair-owner", subjectKey: scope!.authorizationSubject, scope });
-    checks = 0;
-    const writing = production.port.recordSuccess?.({
+    gateArmed = true;
+    writing = Promise.resolve(production.port.recordSuccess?.({
       task: { ...task("race-task"), status: "succeeded", lastResult: { outcome: "succeeded", sourceUrl: "https://museum.example/visit" } },
       pairingId: "pair-owner",
       sourceOrigin: "https://museum.example",
@@ -178,8 +190,12 @@ test("queued learning rechecks sessionId after pairing revocation", async () => 
         { action: "find", effect: "read", status: "executed", dispatched: true, verified: true },
         { action: "read", effect: "read", status: "executed", dispatched: true, verified: true },
       ],
-    });
-    await gateStarted;
+    }));
+    const gateReached = await Promise.race([
+      gateStarted.then(() => true),
+      new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 2_000)),
+    ]);
+    assert.equal(gateReached, true, "write-phase pairing check did not reach the revoke barrier");
     active = false;
     releaseGate();
     const result = await writing;
@@ -187,6 +203,8 @@ test("queued learning rechecks sessionId after pairing revocation", async () => 
     assert.equal(result?.reason, "pairing_not_active");
     assert.equal((await production.snapshot()).items.length, 0);
   } finally {
+    releaseGate();
+    await writing?.catch(() => undefined);
     rmSync(directory, { recursive: true, force: true });
   }
 });
