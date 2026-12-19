@@ -3,6 +3,8 @@ import path from "node:path";
 import { createSecureEntry, type SecureEntry } from "./secure-entry.js";
 
 export interface HostConfig {
+  /** Host backend registry key. Defaults to the explicitly built-in Edge path. */
+  backend?: string;
   host: string;
   port: number;
   model: string;
@@ -25,6 +27,8 @@ export interface HostConfig {
   approvedOrigins: readonly string[];
   phoneAllowedOrigins?: readonly string[];
   browserUrl?: string;
+  /** Explicit loopback browser-level CDP websocket for remote-cdp. */
+  browserCdpEndpoint?: string;
   phoneOrigin: string;
   allowCommit: boolean;
   secureEntry?: SecureEntry;
@@ -36,6 +40,7 @@ const allowedEnvKeys = new Set([
   "LIGHTSPEAKER_MODEL_USAGE_FILE",
   "LIGHTSPEAKER_AGENT_TRACE_FILE",
   "LIGHTSPEAKER_MODEL",
+  "LIGHTSPEAKER_BACKEND",
   "LIGHTSPEAKER_PORT",
   "LIGHTSPEAKER_HOST",
   "LIGHTSPEAKER_DATA_DIR",
@@ -43,6 +48,7 @@ const allowedEnvKeys = new Set([
   "LIGHTSPEAKER_PHONE_ALLOWED_ORIGINS",
   "LIGHTSPEAKER_ALLOW_COMMIT",
   "LIGHTSPEAKER_BROWSER_URL",
+  "LIGHTSPEAKER_BROWSER_CDP_ENDPOINT",
   "LIGHTSPEAKER_BROWSER_PROFILE_ROOT",
   "LIGHTSPEAKER_ALLOW_SENSITIVE_FIELDS",
   "LIGHTSPEAKER_PHONE_ORIGIN",
@@ -71,6 +77,9 @@ export function loadHostConfig(args: readonly string[], cwd = process.cwd()): Ho
   const values = parseArgs(args);
   const envValues = values.envFile ? readSelectedEnv(values.envFile) : {};
   const env = (key: string): string | undefined => values[key] ?? envValues[key] ?? process.env[key];
+  const configuredBackend = env("LIGHTSPEAKER_BACKEND");
+  const backend = (configuredBackend ?? "edge").trim().toLowerCase();
+  if (!backend) throw new Error("LIGHTSPEAKER_BACKEND must not be empty");
   const portValue = env("LIGHTSPEAKER_PORT") ?? "4780";
   const port = Number(portValue);
   if (!Number.isInteger(port) || port < 1 || port > 65_535) throw new Error("Invalid --port/LIGHTSPEAKER_PORT");
@@ -104,6 +113,7 @@ export function loadHostConfig(args: readonly string[], cwd = process.cwd()): Ho
     ? { host: env("LIGHTSPEAKER_MAIL_IMAP_HOST") ?? "127.0.0.1", port: mailboxPort, password: mailboxPassword, ...(env("LIGHTSPEAKER_MAIL_USERNAME") ? { username: env("LIGHTSPEAKER_MAIL_USERNAME") } : {}), ...(env("LIGHTSPEAKER_MAIL_MAILBOX") ? { mailbox: env("LIGHTSPEAKER_MAIL_MAILBOX") } : {}), channel: (env("LIGHTSPEAKER_MAIL_CHANNEL") ?? "greenmail") as "greenmail" | "roundcube" | "mailbox", ...(mailboxAccounts.length ? { accounts: mailboxAccounts } : {}) }
     : undefined;
   return {
+    backend,
     host: env("LIGHTSPEAKER_HOST") ?? "127.0.0.1",
     port,
     model: env("LIGHTSPEAKER_MODEL") ?? "gpt-6.1-terra",
@@ -123,6 +133,7 @@ export function loadHostConfig(args: readonly string[], cwd = process.cwd()): Ho
     phoneAllowedOrigins,
     allowCommit: values["allow-commit"] === "true" || env("LIGHTSPEAKER_ALLOW_COMMIT") === "true",
     browserUrl: env("LIGHTSPEAKER_BROWSER_URL") ?? values["browser-url"],
+    ...(env("LIGHTSPEAKER_BROWSER_CDP_ENDPOINT") ? { browserCdpEndpoint: env("LIGHTSPEAKER_BROWSER_CDP_ENDPOINT") } : {}),
     phoneOrigin: secureEntry.origin,
     secureEntry,
     mailbox,
@@ -150,12 +161,14 @@ export function parseArgs(args: readonly string[]): Record<string, string> {
   if (values.port !== undefined) values.LIGHTSPEAKER_PORT = values.port;
   if (values.host !== undefined) values.LIGHTSPEAKER_HOST = values.host;
   if (values.model !== undefined) values.LIGHTSPEAKER_MODEL = values.model;
+  if (values.backend !== undefined) values.LIGHTSPEAKER_BACKEND = values.backend;
   if (values["model-usage-file"] !== undefined) values.LIGHTSPEAKER_MODEL_USAGE_FILE = values["model-usage-file"];
   if (values["agent-trace-file"] !== undefined) values.LIGHTSPEAKER_AGENT_TRACE_FILE = values["agent-trace-file"];
   if (values["data-dir"] !== undefined) values.LIGHTSPEAKER_DATA_DIR = values["data-dir"];
   if (values["approved-origin"] !== undefined) values["approved-origin"] = values["approved-origin"];
   if (values["phone-allowed-origin"] !== undefined) values.LIGHTSPEAKER_PHONE_ALLOWED_ORIGINS = values["phone-allowed-origin"];
   if (values["browser-url"] !== undefined) values["browser-url"] = values["browser-url"];
+  if (values["browser-cdp-endpoint"] !== undefined) values.LIGHTSPEAKER_BROWSER_CDP_ENDPOINT = values["browser-cdp-endpoint"];
   if (values["browser-profile-root"] !== undefined) values["browser-profile-root"] = values["browser-profile-root"];
   if (values["allow-sensitive-fields"] !== undefined) values["allow-sensitive-fields"] = values["allow-sensitive-fields"];
   if (values["phone-origin"] !== undefined) values.LIGHTSPEAKER_PHONE_ORIGIN = values["phone-origin"];

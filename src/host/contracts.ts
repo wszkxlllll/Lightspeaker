@@ -2,6 +2,9 @@ import type { Clock } from "../shared/clock.js";
 import type { PublicConfirmation } from "../review/contracts.js";
 import type { PublicTaskContinuation, TaskApprovalCard, TaskRecoverySnapshot, TaskScope, TaskScopeInput } from "../task/types.js";
 import type { ProgressInput } from "../interaction/protocol.js";
+import type { ExperienceHint } from "../shared/experience.js";
+import type { ExperiencePort } from "./experience-port.js";
+import type { HostBackendBinding } from "./backend-contracts.js";
 
 /**
  * The Host owns composition only.  These ports intentionally describe one
@@ -90,6 +93,8 @@ export type AgentProposal =
 export interface AgentTurnInput {
   task: TaskView;
   signal: AbortSignal;
+  /** Optional advisory method hints from the explicitly enabled experience adapter. */
+  experienceHints?: readonly ExperienceHint[];
 }
 
 export interface AgentTurn {
@@ -147,6 +152,14 @@ export interface ExecutionPort {
     proposal: Extract<AgentProposal, { kind: "observe" }>;
     signal: AbortSignal;
   }): Promise<ExecutionResult>;
+  /** Optional compact read used by a provider's read-only preparation hook. */
+  prepareRead?(input: {
+    taskId: string;
+    revision: number;
+    controlGeneration: number;
+    request?: { scope?: "focused" | "page"; query?: string; offset?: number; maxElements?: number; includeScreenshot?: boolean };
+    signal: AbortSignal;
+  }): Promise<ExecutionResult>;
   execute(context: ExecutionContext): Promise<ExecutionResult>;
   stop(taskId: string, generation: number): Promise<{ confirmed: boolean; reason?: string }>;
   resume?(generation: number): void;
@@ -180,6 +193,10 @@ export interface HostServices {
   execution: ExecutionPort;
   verifier: VerifierPort;
   interaction?: InteractionPort;
+  /** Optional, explicitly enabled cross-task experience adapter. */
+  experience?: ExperiencePort;
+  /** Concrete backend identity/capabilities assembled for this Host session. */
+  backend?: HostBackendBinding;
   clock?: Clock;
 }
 
