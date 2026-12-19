@@ -168,6 +168,10 @@ test("released tasks stay isolated across state, events, commands, receipts, pla
   assert.equal(api.claimTask(oldController.taskId, second.deviceId), true);
   const reassignedState = await api.handle({ method: "GET", path: `/api/phone/state?taskId=${oldController.taskId}`, headers: secondAuth });
   assert.equal(reassignedState.status, 200);
+  api.releaseTask(oldController.taskId, first.deviceId);
+  const protectedReassignment = await api.handle({ method: "GET", path: `/api/phone/state?taskId=${oldController.taskId}`, headers: secondAuth });
+  assert.equal(protectedReassignment.status, 200);
+  api.releaseTask(oldController.taskId, second.deviceId);
   await voice.close();
 });
 
