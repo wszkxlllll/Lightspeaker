@@ -493,7 +493,11 @@ function observationEvidence(observation: AgentObservation, answer: string, task
     objectiveClaims: claims.checks,
     sourceKinds,
     sourceBasis: sourceKinds.includes("authorized-screen") ? "authorized-screen" : sourceKinds.includes("body") ? "authorized-body" : "authorized-controls",
-    sourceLocated: sourceExcerpts.length > 0,
+    // Source location is a property of the bound, current observation, not
+    // of lexical overlap between the model's answer and the page text. A
+    // translation, paraphrase, or answer in another script can have no exact
+    // excerpt while still being grounded in readable authorized material.
+    sourceLocated: sourceKinds.length > 0,
     independentVerification: false,
     // Read-only completion is bound to the current authorized observation,
     // not to a home-grown semantic field parser.  The claim checks remain a

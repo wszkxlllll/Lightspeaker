@@ -380,7 +380,14 @@ export function createTaskPort(context: TaskPortContext = {}) {
     },
 
     async fail(taskId: string, reason: string): Promise<void> {
-      await this.finishTask({ taskId, status: "failed", reason, evidence: { reason, blocked: true } });
+      const text = (reason.trim() || "任务未完成").slice(0, 2_000);
+      await this.finishTask({
+        taskId,
+        status: "failed",
+        reason: text,
+        evidence: { reason: text, blocked: true },
+        result: { outcome: "failed", text, checkedAt: Date.now(), source: "task" },
+      });
     },
 
     recover(): TaskRecoverySnapshot {

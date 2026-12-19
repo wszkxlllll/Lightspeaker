@@ -594,11 +594,17 @@ export class InteractionController {
           ? "cancelled"
           : result.outcome === "partial"
             ? "partial"
+            : result.outcome === "failed"
+              ? "rejected"
             : "unknown";
       // Task's source=task unknown value is a pause/cancel reason, not a
       // terminal user result. Only consume it when the Host explicitly marks
       // independent verification; otherwise keep the paused projection.
-      if (text && !(result.source === "task" && !verified && result.status !== "verified")) {
+      const suppressTaskReason = result.source === "task"
+        && !verified
+        && result.status !== "verified"
+        && result.outcome !== "failed";
+      if (text && !suppressTaskReason) {
         this.setResult({ outcome, text, checkedAt: this.now(), ...(verified ? { verified: true } : {}), ...(sourceUrl === undefined ? {} : { sourceUrl }) });
       }
     }

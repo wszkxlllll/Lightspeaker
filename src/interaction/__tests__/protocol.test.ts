@@ -345,6 +345,18 @@ test("partial Host result is visible without being reported as completed", () =>
   assert.equal(controller.snapshot().status, "error");
 });
 
+test("a durable Task failure is visible on the phone instead of being mistaken for a stale pause reason", () => {
+  const controller = new InteractionController("task-failed-result");
+  controller.syncTaskView({
+    taskId: "task-failed-result",
+    status: "failed",
+    lastResult: { outcome: "failed", text: "当前获准页面没有足够证据结案：verifiable_read_evidence_required", source: "task" },
+  });
+  assert.equal(controller.snapshot().status, "error");
+  assert.equal(controller.snapshot().result?.outcome, "rejected");
+  assert.match(controller.snapshot().result?.text ?? "", /没有足够证据结案/u);
+});
+
 test("a revision before approval invalidates the old voice answer", async () => {
   let now = 1_000;
   const controller = new InteractionController("task-revise-before-approval", { now: () => now, onUserText: () => undefined });

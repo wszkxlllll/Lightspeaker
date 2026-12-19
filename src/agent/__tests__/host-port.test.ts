@@ -89,6 +89,27 @@ test("Host agent carries a compact live observation reference with a finish prop
   assert.equal(evidence?.sourceLocated, true);
 });
 
+test("Host agent keeps a readable source binding for a cross-language paraphrase", async () => {
+  const provider = new QueueProvider([response("finish-translation", { kind: "finish", status: "success", summary: "周一上午九点至下午六点开放。" })]);
+  const browser = {
+    capabilities: () => capabilities,
+    async observeForAgent() {
+      return { id: "obs-translation", summary: "official page · https://example.test", complete: true, fields: { "page:text": { value: "Monday regular hours are nine in the morning to six in the evening." } } };
+    },
+  };
+  const port = createHostAgentPort({ provider, browser });
+  const task = { taskId: "task-finish-translation", revision: 1, controlGeneration: 1, userRequest: "翻译并概括开放时间", facts: [] };
+  const result = await port.next({ task, signal: new AbortController().signal });
+  assert.equal(result.proposal.kind, "finish");
+  if (result.proposal.kind !== "finish") return;
+  const evidence = (result.proposal.result as { evidence?: { sourceKinds?: readonly string[]; sourceExcerpts?: readonly string[]; sourceLocated?: boolean; relevant?: boolean; independentVerification?: boolean } }).evidence;
+  assert.deepEqual(evidence?.sourceKinds, ["body"]);
+  assert.deepEqual(evidence?.sourceExcerpts, []);
+  assert.equal(evidence?.sourceLocated, true);
+  assert.equal(evidence?.relevant, true);
+  assert.equal(evidence?.independentVerification, false);
+});
+
 test("Host agent replays the exact pending proposal after approval without a second model operation", async () => {
   const act = { kind: "act" as const, steps: [{ id: "send", action: "click", arguments: {}, effect: "read" as const, target: { reference: "control:1" } }] };
   const provider = new QueueProvider([response("first", act), response("next", act)]);
