@@ -44,6 +44,7 @@ const dom = {
   pairRetryButton: document.querySelector("#pairRetryButton"),
   taskCard: document.querySelector("#taskCard"),
   taskTitle: document.querySelector("#taskTitle"),
+  settingsSummaryValue: document.querySelector(".settings-summary-value"),
   taskInput: document.querySelector("#taskInput"),
   taskForm: document.querySelector("#taskForm"),
   textEntry: document.querySelector("#textEntry"),
@@ -194,6 +195,7 @@ const feedback = new MobileFeedback({
         ? "当前由应用朗读进度。"
         : mode === "screen-reader" ? "当前只更新读屏提示，不使用应用声音。" : "当前为安静模式，只显示文字。";
     }
+    updateSettingsSummary();
   },
 });
 if (dom.feedbackMode) dom.feedbackMode.value = state.feedbackMode;
@@ -522,6 +524,16 @@ const TASK_SCOPE_COPY = {
   ask_before_commit: "当前范围：提交前问我。每次提交仍要展示确认单并由你决定。",
 };
 
+const TASK_SCOPE_LABELS = { read: "只查看", draft: "可编辑草稿", ask_before_commit: "提交前问我" };
+const FEEDBACK_MODE_LABELS = { app: "应用朗读", "screen-reader": "读屏朗读", silent: "只显示文字" };
+
+function updateSettingsSummary() {
+  if (!dom.settingsSummaryValue) return;
+  const scope = TASK_SCOPE_LABELS[dom.taskScope?.value] || TASK_SCOPE_LABELS.read;
+  const feedbackMode = normalizeFeedbackMode(dom.feedbackMode?.value || state.feedbackMode);
+  dom.settingsSummaryValue.textContent = `${scope} · ${FEEDBACK_MODE_LABELS[feedbackMode]}`;
+}
+
 function taskScopeStatus(mode) {
   const limit = state.scopeMaxEffect === "commit" ? "提交前问我" : state.scopeMaxEffect === "draft" ? "可编辑草稿" : "只查看";
   return `${TASK_SCOPE_COPY[mode]} 本次可用上限：${limit}。`;
@@ -580,6 +592,7 @@ function renderTaskScope(snapshot) {
     dom.taskScope.value = mode;
     dom.taskScope.disabled = true;
     dom.taskScopeStatus.textContent = taskScopeStatus(mode);
+    updateSettingsSummary();
     return;
   }
   const existingTask = snapshot && snapshot.taskId !== "default" && !state.pendingTask;
@@ -589,6 +602,7 @@ function renderTaskScope(snapshot) {
     dom.taskScope.value = "read";
     dom.taskScope.disabled = true;
     dom.taskScopeStatus.textContent = "电脑没有回报这项旧任务的权限范围，已安全降级为只查看；不会在手机端自行提权。";
+    updateSettingsSummary();
     return;
   }
   state.scopeLocked = false;
@@ -596,6 +610,7 @@ function renderTaskScope(snapshot) {
   dom.taskScope.disabled = false;
   dom.taskScope.value = state.scopeMode;
   dom.taskScopeStatus.textContent = taskScopeStatus(state.scopeMode);
+  updateSettingsSummary();
 }
 
 function eventText(event) {
@@ -1999,7 +2014,7 @@ async function startNextTask({ focus = true } = {}) {
 }
 
 dom.taskForm.addEventListener("submit", submitTask);
-dom.taskScope?.addEventListener("change", () => { state.scopeMode = selectedTaskScope().mode; if (dom.taskScopeStatus) dom.taskScopeStatus.textContent = taskScopeStatus(state.scopeMode); });
+dom.taskScope?.addEventListener("change", () => { state.scopeMode = selectedTaskScope().mode; if (dom.taskScopeStatus) dom.taskScopeStatus.textContent = taskScopeStatus(state.scopeMode); updateSettingsSummary(); });
 dom.approveButton.addEventListener("click", () => void approve());
 dom.rejectButton.addEventListener("click", () => void reject());
 dom.replayButton.addEventListener("click", () => void replay());
@@ -2020,7 +2035,7 @@ dom.followupTextButton?.addEventListener("click", () => {
     dom.taskInput.focus();
   }
 });
-dom.feedbackMode?.addEventListener("change", () => feedback.setMode(normalizeFeedbackMode(dom.feedbackMode.value)));
+dom.feedbackMode?.addEventListener("change", () => { feedback.setMode(normalizeFeedbackMode(dom.feedbackMode.value)); updateSettingsSummary(); });
 dom.newTaskButton.addEventListener("click", () => void startNextTask());
 dom.nextTaskButton.addEventListener("click", () => void startNextTask());
 dom.resultReplayButton?.addEventListener("click", () => void replayCurrentPublicContent());
