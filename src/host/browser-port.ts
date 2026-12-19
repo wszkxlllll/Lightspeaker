@@ -79,6 +79,10 @@ export class HostBrowserFacade {
     const emailEvidence = submit ? emailEvidenceFor(step, element, form, observation) : undefined;
     if (emailEvidence !== undefined) return emailEvidence;
     const safeNavigation = !editing && !submit && isSafeReadNavigation(element, observation);
+    // A custom trigger has no defensible effect class from its label, role, or
+    // arbitrary script marker. Keep it unknown until an application adapter
+    // supplies a stable structural fact; never treat opening an editor as a
+    // proven non-writing draft transition.
     const customButton = !editing && !submit && !safeNavigation && (element.role === "button" || element.tag === "button");
     const controlKind = editing ? "draft" : submit ? "submit" : "read";
     const observed = submit ? "commit" : editing ? "draft" : customButton ? "unknown" : "read";

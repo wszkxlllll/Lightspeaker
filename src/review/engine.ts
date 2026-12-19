@@ -498,7 +498,17 @@ export class ReviewEngine {
     const actual = observedEffect(input.evidence);
     const effect = effectiveEffect(proposal.modelEffect, actual);
     const maxEffect = input.scope.maxEffect ?? (input.scope.allowCommit ? "commit" : "draft");
-    if (effectRank[effect] > effectRank[maxEffect]) {
+    // An unknown live effect is an evidence gap, not a user-scope request for
+    // an effect above the durable ceiling.  Do not turn `draft + unknown`
+    // into an out_of_scope rejection merely because the safety rank for
+    // unknown is above every user-selectable maxEffect.  A model-declared
+    // known effect, or a structurally proven live effect, still has to fit the
+    // task ceiling; an unknown boundary remains needs_evidence below.
+    const requestedOutOfScope = proposal.modelEffect !== "unknown"
+      && effectRank[proposal.modelEffect] > effectRank[maxEffect];
+    const observedOutOfScope = actual !== "unknown"
+      && effectRank[actual] > effectRank[maxEffect];
+    if (requestedOutOfScope || observedOutOfScope) {
       return blockedOutcome(input, effect, [reason("out_of_scope", "The current task scope does not permit this operation effect.")]);
     }
     if (input.scope.allowedTargetKinds !== undefined && !input.scope.allowedTargetKinds.includes(input.evidence.target.kind)) {
@@ -519,7 +529,12 @@ export class ReviewEngine {
     }
     if (input.evidence.control.kind !== "none" && (!input.evidence.control.enabled || !input.evidence.control.located)) reasons.push(reason("control_not_ready", "The current operation boundary is not enabled and located."));
     if (input.evidence.facts.consequences.some((item) => item.requiresSeparateDecision === true)) reasons.push(reason("separate_decision", "An additional consequence needs its own confirmation item."));
-    if (effect === "unknown") reasons.push(reason("unknown_effect", "The actual effect cannot be distinguished from a write boundary."));
+    if (effect === "unknown") {
+      reasons.push(reason(
+        "unknown_effect",
+        "The live interface cannot prove this action's effect; it remains unexecutable. Do not retry the same control. For a draft/editor request, use a currently observed read-navigation to a new editor and fill the fields explicitly, or ask the user.",
+      ));
+    }
     if (input.evidence.facts.submitBoundary === "possible" || input.evidence.facts.automaticPersistence === "possible") reasons.push(reason("possible_commit", "The page may submit or persist automatically; a stronger observation is required."));
     if (effect === "commit" && !hasCommitProof(input.evidence)) reasons.push(reason("control_not_ready", "The evidence does not prove the first point at which this operation can take effect."));
 

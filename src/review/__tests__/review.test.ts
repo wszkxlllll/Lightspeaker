@@ -207,6 +207,38 @@ test("a read-only task scope blocks a commit even when the Host system switch is
   if (result.status === "blocked") assert.equal(result.reasons.some((item) => item.code === "out_of_scope"), true);
 });
 
+test("an unknown live boundary is an evidence gap, not an out-of-scope approval", () => {
+  const engine = new ReviewEngine();
+  const unknownEvidence = adaptFormEvidence({
+    surface: { ...surface, path: "/custom-action" },
+    target: { kind: "control", proof: "unknown" },
+    fields: [],
+    facts: { observed: "unknown", submitBoundary: "absent", automaticPersistence: "absent", consequences: [] },
+    control: { kind: "none", enabled: true, located: true },
+    source: { kind: "dom", direct: true, authoritative: true },
+  });
+  const result = engine.prepare({
+    taskId: "task-unknown-boundary",
+    revision: 1,
+    proposal: proposal({ operationId: "unknown-boundary", modelEffect: "draft", requestedOperation: "edit" }),
+    evidence: unknownEvidence,
+    scope: { allowCommit: true, maxEffect: "commit" },
+  });
+  assert.equal(result.status, "needs_evidence");
+  assert.equal(result.status === "needs_evidence" && result.reasons.some((item) => item.code === "unknown_effect"), true);
+  if (result.status === "needs_evidence") assert.match(result.reasons.find((item) => item.code === "unknown_effect")?.detail ?? "", /remains unexecutable|Do not retry the same control/iu);
+
+  const readOnly = engine.prepare({
+    taskId: "task-unknown-boundary-read-only",
+    revision: 1,
+    proposal: proposal({ operationId: "unknown-boundary-read-only", modelEffect: "commit" }),
+    evidence: unknownEvidence,
+    scope: { allowCommit: false, maxEffect: "read" },
+  });
+  assert.equal(readOnly.status, "blocked");
+  if (readOnly.status === "blocked") assert.equal(readOnly.reasons[0]?.code, "out_of_scope");
+});
+
 test("an adapter without explicit live provenance cannot authorize even a draft", () => {
   const evidence = adaptFormEvidence({
     surface: { ...surface, path: "/draft-no-provenance" },

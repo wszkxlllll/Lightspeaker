@@ -220,6 +220,21 @@ test("ordinary read and draft evidence stays usable while an unproven commit ask
   assert.equal(result.kind, "observe");
 });
 
+test("a model draft with an unknown live boundary asks for evidence despite a commit-capable task scope", async () => {
+  const unknown = adaptFormEvidence({
+    surface: { sessionId: "page-1", generation: "capture-unknown", origin: "http://form.test", path: "/custom-action", revision: "r1" },
+    target: { kind: "control", proof: "unknown" },
+    fields: [],
+    facts: { observed: "unknown", submitBoundary: "absent", automaticPersistence: "absent", consequences: [] },
+    control: { kind: "none", enabled: true, located: true },
+    source: { kind: "dom", direct: true, authoritative: true },
+  });
+  const port = new BrowserReviewPort(fakeBrowser(() => unknown), config);
+  const result = await port.evaluate(context(baseTask, action("draft", "unknown-boundary")));
+  assert.equal(result.kind, "observe");
+  if (result.kind === "observe") assert.match(result.reason, /effect|write boundary/iu);
+});
+
 test("legacy or unspecified task scope cannot inherit the Host write switch", async () => {
   const port = new BrowserReviewPort(fakeBrowser(() => commitEvidence()), config);
   const legacyTask: TaskView = { ...baseTask, scope: undefined };

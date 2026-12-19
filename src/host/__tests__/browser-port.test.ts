@@ -51,6 +51,23 @@ test("a locally observed custom send control is a commit boundary even without a
   assert.equal(evidence.control.kind, "submit");
 });
 
+test("a normal editable control is a draft boundary, but an unlabeled custom trigger remains unknown", async () => {
+  const current = observation();
+  const execution = { observe: async () => ({ status: "executed" as const, observation: current }) } as unknown as ExecutionPort;
+  const facade = new HostBrowserFacade(execution);
+  const draft = await facade.evidenceFor({ action: "input_text", effect: "draft", target: { reference: "control:0" }, arguments: { text: "new body" } }, task);
+  assert.equal(draft.facts.observed, "draft");
+  assert.equal(draft.facts.submitBoundary, "absent");
+  assert.equal(draft.control.kind, "draft");
+
+  const customTrigger = { ...current.elements[1]!, tag: "button", type: "button", role: "button", name: "Open editor", actionSignals: ["onclick=custom"] };
+  const customExecution = { observe: async () => ({ status: "executed" as const, observation: { ...current, elements: [current.elements[0]!, customTrigger] } }) } as unknown as ExecutionPort;
+  const unknown = await new HostBrowserFacade(customExecution).evidenceFor({ action: "click", effect: "draft", target: { reference: "control:1" }, arguments: {} }, task);
+  assert.equal(unknown.facts.observed, "unknown");
+  assert.equal(unknown.facts.submitBoundary, "unknown");
+  assert.equal(unknown.control.kind, "read");
+});
+
 test("an observed share command or write-action anchor is reviewed as commit, while a label alone is not", async () => {
   const custom = observation();
   const share = { ...custom.elements[1]!, tag: "a", type: "a", role: "button", actionSignals: ["onclick=return app.share()"] };
