@@ -159,6 +159,10 @@ $env:MAIL_LAB_PASSWORD = '<本轮新合成密码>'
 
 最新同初态对照：`mail-approve-async-final3/run` 真实出现审批卡并由手机批准，IMAP 独立读回 lin 新增恰好一封，parserDiagnostic 已核对 sender、收件人、主题、正文和 messageId；Task 已持久 `waiting_verification`、operation `unknown` 和 `verification.pending`，但本轮 60 秒内独立 reader 尚未完成最终 confirmed/terminal，不能报告产品成功。旧 `mail-reject-final/run` 在同样委托下回答拒绝后没有审批卡，模型转为“当前观察没有与这段回答直接对应的官网原文或可核对字段……”澄清，approval 为空；三箱 IMAP 零新增。批准轮最新 10 次请求/116,645 tokens；拒绝轮 11 次请求/114,222 tokens；两组使用独立 lab/profile/端口，不混用初态。
 
+最新结构化拒绝验收位于 `E:\Lightspeaker-Acceptance-20261219\mail-reject-card-final\run`：不提供任何 `--answer`，Terra 自主完成撰写并生成 Host 审批卡，手机协议发送 reject；Task 事件包含 `approval.issued` 与 `approval.decided: rejected`，终态 paused，sender/lin/chen 三箱均零新增。该轮 11 次请求、123,866 tokens（输入 123,047、输出 819、缓存输入 19,217）。`host-smoke` 现对 `waiting_verification` 只等待独立核验 grace，不会重派浏览器或在 grace 内关闭 Host。
+
+最新批准终态位于 `E:\Lightspeaker-Acceptance-20261219\mail-approve-final4\run`：审批→批准→Task/手机 `completed/succeeded`，operation `verified`，lin 新增 1 封。12 次请求、145,098 tokens（输入 144,213、输出 885、缓存输入 20,964）。独立查账核对 sender、收件人、主题、Message-ID 正确，但实际正文为 `Controlled approval body`，委托期望为 `Controlled approval body.`，因此本轮标为“终态成功但业务正文存在末尾句号差异”，不能当作字段完全匹配成功。
+
 如果模型回答后重复提出相同“批准/拒绝”问题，先检查 loop 的 fact projection 是否保留 `clarification.answer` 的 `text/questionId`，再重跑；不要用脚本继续代答或改写业务字段。Host Task 落库的 read facts 只保留可见语义、脱 query URL、观察引用、状态和失败原因，不保留 raw receipt、DOM、before/after 或隐藏控件。
 
 实时查看状态：
