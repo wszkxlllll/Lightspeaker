@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join, parse, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { CdpClient, assertLoopbackWebSocket, listDevToolsPages, waitForDevToolsActivePort, type DevToolsEndpoint } from "./cdp.js";
+import { CdpClient, assertLoopbackWebSocket, listDevToolsPages, readDevToolsActivePort, waitForDevToolsActivePort, type DevToolsEndpoint } from "./cdp.js";
 import { BrowserPage } from "./page.js";
 import type { BrowserObservation } from "./types.js";
 
@@ -15,6 +15,7 @@ export interface ManagedBrowserHostOptions {
   readonly url?: string;
   /** The origin allow-list is mandatory for every non-blank page. */
   readonly approvedOrigins?: readonly string[];
+  /** Visible windows are an explicit manual-user choice; tests default headless. */
   readonly visible?: boolean;
   readonly browser?: BrowserKind;
   readonly executablePath?: string;
@@ -37,6 +38,35 @@ export interface ManagedBrowserStatus {
   readonly visible: boolean;
   readonly pageId: string;
   readonly pageUrl: string;
+}
+
+/** The small surface needed to close a browser without coupling tests to CDP. */
+export interface ManagedBrowserControl {
+  command(method: string, params?: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>>;
+  close(): void;
+}
+
+/** The process surface needed by the lifecycle cleanup. */
+export interface ManagedBrowserChild {
+  readonly exitCode: number | null;
+  readonly signalCode: NodeJS.Signals | null;
+  once(event: "exit", listener: () => void): unknown;
+  kill(signal?: NodeJS.Signals | number): boolean;
+}
+
+export interface ManagedBrowserShutdownPlan {
+  /** The endpoint discovered after this host launched its browser. */
+  readonly endpoint?: DevToolsEndpoint;
+  /** True only after the profile-local endpoint has been re-read and matched. */
+  readonly endpointOwned: boolean;
+  readonly browserCdp?: ManagedBrowserControl;
+  readonly child?: ManagedBrowserChild;
+  /** Required ownership re-check before sending Browser.close. */
+  readonly endpointStillOwned?: () => Promise<boolean>;
+  /** Connect only to the already-owned endpoint; never discover a new one here. */
+  readonly connectOwnedEndpoint?: (endpoint: DevToolsEndpoint) => Promise<ManagedBrowserControl>;
+  readonly childGraceMs?: number;
+  readonly childKillGraceMs?: number;
 }
 
 function errorWithCode(code: string, message: string): Error & { readonly code: string } {
@@ -116,16 +146,76 @@ function buildLaunchArgs(profileRoot: string, visible: boolean, url: string): re
 }
 
 /** Exposed for startup self-checks; it does not start a process. */
-export function buildIsolatedBrowserLaunchArgs(profileRoot: string, visible: boolean, url = "about:blank"): readonly string[] {
+export function buildIsolatedBrowserLaunchArgs(profileRoot: string, visible = false, url = "about:blank"): readonly string[] {
   return buildLaunchArgs(profileRoot, visible, url);
 }
 
-async function waitForExit(child: ChildProcess, timeoutMs: number): Promise<void> {
+export function sameDevToolsEndpoint(left: DevToolsEndpoint | undefined, right: DevToolsEndpoint | undefined): boolean {
+  return left !== undefined && right !== undefined
+    && left.port === right.port
+    && left.browserPath === right.browserPath
+    && left.browserWebSocketUrl === right.browserWebSocketUrl;
+}
+
+async function waitForExit(child: ManagedBrowserChild, timeoutMs: number): Promise<void> {
   if (child.exitCode !== null || child.signalCode !== null) return;
   await Promise.race([
     new Promise<void>((resolve) => child.once("exit", () => resolve())),
     delay(timeoutMs),
   ]);
+}
+
+/**
+ * Close resources belonging to one managed browser launch.
+ *
+ * The endpoint ownership check is deliberately required before Browser.close:
+ * an old DevToolsActivePort or a changed profile must never become a reason to
+ * close a user's browser.  A launcher can hand off to Edge and exit before the
+ * first CDP connection is assigned, so this also retries a connection to the
+ * already-proven endpoint before falling back to the child handle.
+ */
+export async function closeManagedBrowserResources(plan: ManagedBrowserShutdownPlan): Promise<void> {
+  const endpointIsOwned = plan.endpointOwned && plan.endpoint !== undefined && plan.endpointStillOwned !== undefined
+    ? await plan.endpointStillOwned().catch(() => false)
+    : false;
+  let shutdownRequested = false;
+  let connection = plan.browserCdp;
+  if (connection !== undefined) {
+    const stillOwned = endpointIsOwned && plan.endpointStillOwned !== undefined
+      ? await plan.endpointStillOwned().catch(() => false)
+      : false;
+    if (stillOwned) {
+      try {
+        await connection.command("Browser.close");
+        shutdownRequested = true;
+      } catch { /* retry the owned endpoint below */ }
+    }
+    try { connection.close(); } catch { /* already closed */ }
+    connection = undefined;
+  }
+  if (endpointIsOwned && !shutdownRequested && plan.endpoint !== undefined && plan.connectOwnedEndpoint !== undefined) {
+    for (let attempt = 0; attempt < 3 && !shutdownRequested; attempt += 1) {
+      if (attempt > 0) await delay(100);
+      const stillOwned = await plan.endpointStillOwned?.().catch(() => false) ?? false;
+      if (!stillOwned) break;
+      let retryConnection: ManagedBrowserControl | undefined;
+      try {
+        retryConnection = await plan.connectOwnedEndpoint(plan.endpoint);
+        await retryConnection.command("Browser.close");
+        shutdownRequested = true;
+      } catch { /* the browser may be between launcher handoff and CDP readiness */ }
+      finally {
+        try { retryConnection?.close(); } catch { /* already closed */ }
+      }
+    }
+  }
+  const child = plan.child;
+  if (child === undefined) return;
+  await waitForExit(child, plan.childGraceMs ?? 3_000);
+  if (child.exitCode === null && child.signalCode === null) {
+    try { child.kill(); } catch { /* the process already exited */ }
+    await waitForExit(child, plan.childKillGraceMs ?? 1_000);
+  }
 }
 
 export class ManagedBrowserSession {
@@ -159,6 +249,7 @@ export class ManagedBrowserHost {
   private browserCdp: CdpClient | undefined;
   private page: BrowserPage | undefined;
   private endpoint: DevToolsEndpoint | undefined;
+  private endpointOwned = false;
   private executablePath: string | undefined;
   private ownedProfile = false;
   private closed = false;
@@ -166,7 +257,9 @@ export class ManagedBrowserHost {
   private constructor(options: ManagedBrowserHostOptions, profileRoot: string) {
     this.options = options;
     this.profileRoot = profileRoot;
-    this.visible = options.visible ?? true;
+    // Headless is the safe default for tests and background Host work.  A
+    // visible window remains an explicit operator choice (`--visible`).
+    this.visible = options.visible ?? false;
     this.environmentId = options.environmentId ?? `browser-${randomUUID()}`;
   }
 
@@ -211,20 +304,21 @@ export class ManagedBrowserHost {
     this.closed = true;
     this.page?.close();
     this.page = undefined;
-    if (this.browserCdp !== undefined) {
-      await this.requestBrowserShutdown();
-      this.browserCdp.close();
-      this.browserCdp = undefined;
-    }
     const child = this.child;
     this.child = undefined;
-    if (child !== undefined) {
-      await waitForExit(child, 3_000);
-      if (child.exitCode === null && child.signalCode === null) {
-        try { child.kill(); } catch { /* the process already exited */ }
-        await waitForExit(child, 1_000);
-      }
-    }
+    const browserCdp = this.browserCdp;
+    this.browserCdp = undefined;
+    await closeManagedBrowserResources({
+      endpoint: this.endpoint,
+      endpointOwned: this.endpointOwned,
+      browserCdp,
+      child,
+      endpointStillOwned: () => this.endpointIsStillOwned(),
+      // Cleanup must not inherit a caller's aborted startup signal, and a
+      // failed endpoint should not hold Host shutdown for the full command
+      // timeout on every retry.
+      connectOwnedEndpoint: (endpoint) => CdpClient.connect(endpoint.browserWebSocketUrl, undefined, { timeoutMs: Math.min(this.options.commandTimeoutMs ?? 10_000, 1_000) }),
+    });
     if (this.ownedProfile) await this.removeOwnedProfile();
   }
 
@@ -242,6 +336,11 @@ export class ManagedBrowserHost {
       if (processError !== undefined) throw processError;
       throw error;
     }
+    // The profile-local file is the ownership boundary.  Do not trust a
+    // stale or replaced endpoint merely because its HTTP endpoint responds.
+    const currentEndpoint = await readDevToolsActivePort(this.profileRoot);
+    if (!sameDevToolsEndpoint(currentEndpoint, this.endpoint)) throw errorWithCode("BROWSER_ENDPOINT_CHANGED", "browser DevTools endpoint changed during startup");
+    this.endpointOwned = true;
     if (this.endpoint.browserWebSocketUrl !== `ws://127.0.0.1:${this.endpoint.port}${this.endpoint.browserPath}`) throw errorWithCode("BROWSER_ENDPOINT_UNSAFE", "browser endpoint did not stay on loopback");
     this.browserCdp = await CdpClient.connect(this.endpoint.browserWebSocketUrl, signal, { timeoutMs: this.options.commandTimeoutMs ?? 10_000 });
     await this.browserCdp.command("Browser.getVersion", {}, signal);
@@ -302,14 +401,9 @@ export class ManagedBrowserHost {
     }
   }
 
-  private async requestBrowserShutdown(): Promise<void> {
-    if (this.browserCdp === undefined || this.endpoint === undefined) return;
-    for (let attempt = 0; attempt < 30; attempt += 1) {
-      const alive = await fetch(`http://127.0.0.1:${this.endpoint.port}/json/version`, { signal: AbortSignal.timeout(250) }).then((response) => response.ok).catch(() => false);
-      if (!alive) return;
-      await this.browserCdp.command("Browser.close").catch(() => undefined);
-      await delay(100);
-    }
+  private async endpointIsStillOwned(): Promise<boolean> {
+    if (!this.endpointOwned || this.endpoint === undefined) return false;
+    return sameDevToolsEndpoint(await readDevToolsActivePort(this.profileRoot), this.endpoint);
   }
 }
 

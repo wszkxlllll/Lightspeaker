@@ -9,6 +9,46 @@ import { startHostServer } from "./server.js";
 import { loadHostServices } from "./wiring.js";
 import { createPhoneBridge } from "./phone-bridge.js";
 
+interface IpcShutdownProcess {
+  readonly send?: unknown;
+  on(event: string, listener: (...args: any[]) => void): unknown;
+  once(event: string, listener: (...args: any[]) => void): unknown;
+  off?(event: string, listener: (...args: any[]) => void): unknown;
+}
+
+function isShutdownMessage(value: unknown): boolean {
+  return typeof value === "object" && value !== null && (value as { readonly type?: unknown }).type === "lightspeaker.shutdown";
+}
+
+/**
+ * Install the narrow Node IPC control used by a parent/e2e runner.  It is
+ * intentionally inactive for ordinary Host processes, and it never creates a
+ * network control endpoint.
+ */
+export function installIpcShutdownHandlers(
+  onShutdown: () => Promise<void>,
+  target: IpcShutdownProcess = process as unknown as IpcShutdownProcess,
+  exit: () => void = () => process.exit(0),
+): () => void {
+  if (typeof target.send !== "function") return () => undefined;
+  let requested = false;
+  const requestShutdown = () => {
+    if (requested) return;
+    requested = true;
+    void Promise.resolve().then(onShutdown).catch(() => undefined).finally(exit);
+  };
+  const onMessage = (message: unknown) => {
+    if (isShutdownMessage(message)) requestShutdown();
+  };
+  const onDisconnect = () => requestShutdown();
+  target.on("message", onMessage);
+  target.once("disconnect", onDisconnect);
+  return () => {
+    target.off?.("message", onMessage);
+    target.off?.("disconnect", onDisconnect);
+  };
+}
+
 export async function main(argv = process.argv.slice(2)): Promise<void> {
   const config = loadHostConfig(argv);
   mkdirSync(config.dataDir, { recursive: true });
@@ -39,12 +79,21 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
   process.stdout.write("Stop: Ctrl+C or the phone's immediate pause/stop control.\n");
   if (config.openBrowser) openBrowser(managementUrl);
 
-  const shutdown = async () => {
-    await host.close().catch(() => undefined);
-    await runtime.close().catch(() => undefined);
+  let shutdownPromise: Promise<void> | undefined;
+  const shutdown = (): Promise<void> => {
+    if (shutdownPromise !== undefined) return shutdownPromise;
+    shutdownPromise = (async () => {
+      await host.close().catch(() => undefined);
+      await runtime.close().catch(() => undefined);
+    })();
+    return shutdownPromise;
   };
-  process.once("SIGINT", () => { void shutdown().finally(() => process.exit(0)); });
-  process.once("SIGTERM", () => { void shutdown().finally(() => process.exit(0)); });
+  const stop = () => {
+    void shutdown().finally(() => process.exit(0));
+  };
+  installIpcShutdownHandlers(shutdown, process as unknown as IpcShutdownProcess, () => process.exit(0));
+  process.once("SIGINT", stop);
+  process.once("SIGTERM", stop);
 }
 export async function preflight(config: ReturnType<typeof loadHostConfig>): Promise<Record<string, unknown>> {
   const edgeCandidates = [
