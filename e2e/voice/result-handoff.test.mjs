@@ -255,4 +255,24 @@ test("keeps a screen-reader status and consequence disclosure in the controls", 
   assert.match(detailsText?.textContent ?? "", /可以取消/u);
 });
 
-console.log(JSON.stringify({ ok: true, checks: 8, offline: true, browserStarted: false, externalServices: false }));
+test("binds the handoff landmark to a real unique heading id", () => {
+  const { document, root, handoff } = fixture();
+  const firstBinding = handoff.bind();
+  handoff.render(validResult(), firstBinding);
+  const firstSection = root.querySelector("[data-result-handoff]");
+  const firstTitle = firstSection?.children.find((child) => child.getAttribute("data-result-handoff-title") === "true");
+  assert.ok(firstTitle?.getAttribute("id"));
+  assert.equal(firstSection?.getAttribute("aria-labelledby"), firstTitle?.getAttribute("id"));
+
+  const secondRoot = document.createElement("div");
+  document.body.appendChild(secondRoot);
+  const secondHandoff = createResultHandoff({ root: secondRoot, document, navigator: {}, urlApi: {} });
+  const secondBinding = secondHandoff.bind();
+  secondHandoff.render(validResult({ text: "第二个结果" }), secondBinding);
+  const secondSection = secondRoot.querySelector("[data-result-handoff]");
+  const secondTitle = secondSection?.children.find((child) => child.getAttribute("data-result-handoff-title") === "true");
+  assert.notEqual(firstTitle?.getAttribute("id"), secondTitle?.getAttribute("id"));
+  assert.equal(secondSection?.getAttribute("aria-labelledby"), secondTitle?.getAttribute("id"));
+});
+
+console.log(JSON.stringify({ ok: true, checks: 9, offline: true, browserStarted: false, externalServices: false }));

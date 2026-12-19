@@ -23,6 +23,7 @@
 
 const FILE_NAME = "lightspeaker-result.txt";
 const SHARE_TITLE = "光语者公开结果";
+let handoffInstanceSequence = 0;
 
 const INVALID_MESSAGES = Object.freeze({
   missing: "当前结果尚未准备好，暂不能保存或分享。",
@@ -139,6 +140,7 @@ export function createResultHandoff({
   let currentResult;
   let generation = 0;
   let ui;
+  const titleId = `result-handoff-title-${++handoffInstanceSequence}`;
 
   const report = (kind, message) => {
     if (ui?.status && ui.status.textContent !== message) ui.status.textContent = message;
@@ -160,11 +162,12 @@ export function createResultHandoff({
       const section = ownerDocument.createElement("section");
       section.className = "result-handoff";
       setAttribute(section, "data-result-handoff", "true");
-      setAttribute(section, "aria-labelledby", "result-handoff-title");
+      setAttribute(section, "aria-labelledby", titleId);
 
       const title = ownerDocument.createElement("h3");
       title.className = "result-handoff-title";
       title.textContent = "带走这份公开结果";
+      setAttribute(title, "id", titleId);
       setAttribute(title, "data-result-handoff-title", "true");
 
       const note = ownerDocument.createElement("p");
