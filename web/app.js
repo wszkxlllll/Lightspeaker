@@ -1,7 +1,15 @@
+import { MobileFeedback, normalizeFeedbackMode } from "./mobile-feedback.js";
+import { MobileFeedbackPresenter } from "./mobile-feedback-presenter.js";
+
 const configuration = window.LIGHTSPEAKER_CONFIG || {};
 const apiBase = String(configuration.apiBase || "").replace(/\/$/u, "");
 const SESSION_KEY = "lightspeaker.phone.session.v1";
 const TASK_KEY = "lightspeaker.phone.task.v1";
+const FEEDBACK_MODE_KEY = "lightspeaker.phone.feedback-mode.v1";
+// A positive value must be supplied by a separately verified deployment. The
+// phone never treats a transcript as approval merely because speech playback
+// happened to work in this browser.
+const VOICE_APPROVAL_EVIDENCE = configuration.voiceApprovalEvidence === true;
 
 // Keep the capture processor in the page bundle so the phone page does not
 // need another static asset or a second server route. The worklet only sends
@@ -42,6 +50,10 @@ const dom = {
   taskStatus: document.querySelector("#taskStatus"),
   taskScope: document.querySelector("#taskScope"),
   taskScopeStatus: document.querySelector("#taskScopeStatus"),
+  feedbackMode: document.querySelector("#feedbackMode"),
+  feedbackModeStatus: document.querySelector("#feedbackModeStatus"),
+  feedbackLiveRegion: document.querySelector("#feedbackLiveRegion"),
+  feedbackUrgentRegion: document.querySelector("#feedbackUrgentRegion"),
   voiceStrip: document.querySelector("#voiceStrip"),
   voiceStatus: document.querySelector("#voiceStatus"),
   voiceDisclosure: document.querySelector("#voiceDisclosure"),
@@ -55,10 +67,14 @@ const dom = {
   playbackRow: document.querySelector("#playbackRow"),
   playbackText: document.querySelector("#playbackText"),
   replayButton: document.querySelector("#replayButton"),
+  stopPlaybackButton: document.querySelector("#stopPlaybackButton"),
+  approvalReviseButton: document.querySelector("#approvalReviseButton"),
   approveButton: document.querySelector("#approveButton"),
   rejectButton: document.querySelector("#rejectButton"),
   resultCard: document.querySelector("#resultCard"),
   resultText: document.querySelector("#resultText"),
+  resultSource: document.querySelector("#resultSource"),
+  resultSourceLink: document.querySelector("#resultSourceLink"),
   timeline: document.querySelector("#timeline"),
   syncText: document.querySelector("#syncText"),
   connectionPill: document.querySelector("#connectionPill"),
@@ -94,10 +110,14 @@ const state = {
   utteranceId: undefined,
   voiceOnset: undefined,
   voiceOnsetPromise: undefined,
-  playbackStarted: new Set(),
   lastPlaybackId: undefined,
   sending: false,
   taskStarting: false,
+  feedbackMode: normalizeFeedbackMode(sessionStorage.getItem(FEEDBACK_MODE_KEY) || "app"),
+  lastFeedbackKey: undefined,
+  lastPlaybackAnnouncedId: undefined,
+  approvalExpiryTimer: undefined,
+  lastControlReceipt: undefined,
   scopeMode: "read",
   scopeLocked: false,
   scopeMaxEffect: "read",
@@ -128,6 +148,30 @@ function publishVoiceMetrics() {
 }
 
 publishVoiceMetrics();
+
+const feedback = new MobileFeedback({
+  liveRegion: dom.feedbackLiveRegion,
+  urgentRegion: dom.feedbackUrgentRegion,
+  mode: state.feedbackMode,
+  onModeChange(mode) {
+    state.feedbackMode = mode;
+    state.lastFeedbackKey = undefined;
+    state.lastPlaybackAnnouncedId = undefined;
+    sessionStorage.setItem(FEEDBACK_MODE_KEY, mode);
+    if (dom.feedbackMode) dom.feedbackMode.value = mode;
+    if (dom.feedbackModeStatus) {
+      dom.feedbackModeStatus.textContent = mode === "app"
+        ? "当前由应用朗读进度。"
+        : mode === "screen-reader" ? "当前只更新读屏提示，不使用应用声音。" : "当前为安静模式，只显示文字。";
+    }
+  },
+});
+if (dom.feedbackMode) dom.feedbackMode.value = state.feedbackMode;
+if (dom.feedbackModeStatus) {
+  dom.feedbackModeStatus.textContent = state.feedbackMode === "app"
+    ? "当前由应用朗读进度。"
+    : state.feedbackMode === "screen-reader" ? "当前只更新读屏提示，不使用应用声音。" : "当前为安静模式，只显示文字。";
+}
 
 class PhoneError extends Error {
   constructor(message, code, status) { super(message); this.code = code; this.status = status; }
@@ -204,6 +248,14 @@ function statusText(snapshot) {
   if (!snapshot) return "已连接，等待你的委托。";
   if (snapshot.connection !== "connected") return "连接暂时中断；受保护操作已停下，恢复后会先同步当前状态。";
   if (snapshot.controlPending) return "正在请求电脑暂停，收到确认前不会继续提交。";
+  if (typeof snapshot.progress?.text === "string" && snapshot.progress.text.trim()) {
+    const reason = typeof snapshot.progress.waitingReason === "string" && snapshot.progress.waitingReason.trim()
+      ? ` ${snapshot.progress.waitingReason.trim()}`
+      : "";
+    return `${snapshot.progress.text.trim()}${reason}`;
+  }
+  if (snapshot.result?.text) return resultAnnouncementText(snapshot);
+  if (typeof snapshot.latestNotice === "string" && snapshot.latestNotice.trim()) return snapshot.latestNotice.trim();
   if (snapshot.question?.question) return `电脑需要你补充：${snapshot.question.question}。请在上方输入答案并发送。`;
   if (snapshot.status === "working") return "电脑正在处理，随时可以说“等一下”或修改要求。";
   if (snapshot.status === "paused") return "已暂停后续操作。你可以修改要求，或等待电脑核对在途结果。";
@@ -212,6 +264,49 @@ function statusText(snapshot) {
   if (snapshot.status === "cancelled") return "当前任务已取消，没有继续派发。需要新任务时可以重新开始。";
   if (snapshot.status === "disconnected") return "手机与电脑暂时断开，旧确认不会自动恢复。";
   return "已连接，等待你的委托。";
+}
+
+function publicSourceUrl(value) {
+  if (typeof value !== "string" || !value.trim()) return undefined;
+  try {
+    const parsed = new URL(value);
+    if (!/^https?:$/u.test(parsed.protocol) || parsed.username || parsed.password) return undefined;
+    // Host supplies a public source projection.  Still strip query/hash here
+    // so private search terms or opaque fragments never reach the phone view.
+    return `${parsed.origin}${parsed.pathname === "/" ? "" : parsed.pathname}`;
+  } catch {
+    return undefined;
+  }
+}
+
+function resultAnnouncementText(snapshot) {
+  const prefix = snapshot.result.verified === true ? "已核验结果：" : "任务结果：";
+  const source = publicSourceUrl(snapshot.result.sourceUrl);
+  return `${prefix}${snapshot.result.text}${source ? ` 来源：${source}` : ""}`;
+}
+
+function setTaskStatus(text) {
+  const next = String(text || "");
+  if (dom.taskStatus.textContent !== next) dom.taskStatus.textContent = next;
+}
+
+const feedbackPresenter = new MobileFeedbackPresenter({
+  scheduler: feedback,
+  state,
+  statusText,
+  setTaskStatus,
+  eventText,
+});
+
+function focusApprovalCard() {
+  if (!dom.approvalTitle || dom.approvalCard.classList.contains("hidden")) return;
+  dom.approvalTitle.tabIndex = -1;
+  dom.approvalTitle.scrollIntoView?.({ block: "start" });
+  dom.approvalTitle.focus({ preventScroll: true });
+}
+
+function isTerminalSnapshot(snapshot = state.snapshot) {
+  return Boolean(snapshot && ["completed", "cancelled", "error"].includes(snapshot.status));
 }
 
 const TASK_SCOPE_COPY = {
@@ -334,22 +429,31 @@ function renderApproval(approval) {
     if (dom.approvalAvailability) dom.approvalAvailability.textContent = "";
     dom.approvalCard.removeAttribute("data-speech-complete");
     dom.playbackRow.removeAttribute("data-state");
+    dom.stopPlaybackButton.disabled = true;
+    clearTimeout(state.approvalExpiryTimer);
+    state.approvalExpiryTimer = undefined;
     return;
   }
   dom.approvalCard.classList.remove("hidden");
   dom.approvalTitle.textContent = approval.title || "确认这一步";
   dom.approvalConsequence.textContent = approval.consequence || "请核对这次操作的对象和后果。";
+  const expired = Number.isFinite(approval.expiresAt) && approval.expiresAt <= Date.now();
+  const buttonAvailable = approval.buttonAvailable === true && !expired;
+  const voiceAvailable = VOICE_APPROVAL_EVIDENCE && approval.voiceAvailable === true && !expired;
   if (dom.approvalAvailability) {
-    dom.approvalAvailability.textContent = approval.buttonAvailable
-      ? approval.speechComplete === true
-        ? ""
-        : "确认单文字内容完整；自动朗读证据不足时，仍可阅读后使用下方按钮决定。"
-      : "确认单有内容未完整显示或仍待核实；批准按钮已关闭，请让电脑补齐内容，或先退出/修改。";
+    dom.approvalAvailability.textContent = expired
+      ? "这张确认单已过期，不能再批准；请等待电脑生成最新内容。"
+      : buttonAvailable
+        ? voiceAvailable
+          ? "确认单完整；听完本次播报后可用明确按钮，语音通道仍只在已验证部署中开放。"
+          : "确认单文字内容完整；请阅读或重听后使用下方按钮决定。当前不凭转写批准。"
+        : "确认单有内容未完整显示或仍待核实；批准按钮已关闭，请让电脑补齐内容，或先退出/修改。";
   }
   dom.approvalFields.replaceChildren();
   if (approval.target) {
     const target = document.createElement("div");
     target.className = "approval-field";
+    target.setAttribute("role", "listitem");
     const label = document.createElement("dt"); label.textContent = "对象";
     const value = document.createElement("dd"); value.textContent = `${approval.target.displayName || approval.target.kind}（${approval.target.kind}）`;
     target.append(label, value);
@@ -358,6 +462,7 @@ function renderApproval(approval) {
   for (const field of approval.fields || []) {
     const row = document.createElement("div");
     row.className = "approval-field";
+    row.setAttribute("role", "listitem");
     row.dataset.changed = String(Boolean(field.changed));
     const label = document.createElement("dt"); label.textContent = field.label;
     const value = document.createElement("dd"); value.textContent = field.value;
@@ -366,22 +471,34 @@ function renderApproval(approval) {
   }
   for (const difference of approval.differences || []) {
     if (difference.kind === "unchanged") continue;
-    const row = document.createElement("div"); row.className = "approval-field"; row.dataset.changed = "true";
+    const row = document.createElement("div"); row.className = "approval-field"; row.dataset.changed = "true"; row.setAttribute("role", "listitem");
     const label = document.createElement("dt"); label.textContent = `变化 · ${difference.label}`;
     const value = document.createElement("dd"); value.textContent = `${difference.before || "无"} → ${difference.after || "无"}`;
     row.append(label, value); dom.approvalFields.append(row);
   }
   for (const consequence of approval.consequences || []) {
-    const row = document.createElement("div"); row.className = "approval-field";
+    const row = document.createElement("div"); row.className = "approval-field"; row.setAttribute("role", "listitem");
     const label = document.createElement("dt"); label.textContent = `后果 · ${consequence.label}`;
     const value = document.createElement("dd"); value.textContent = `${consequence.value}${consequence.requiresSeparateDecision ? "（需要另行确认）" : ""}`;
     row.append(label, value); dom.approvalFields.append(row);
   }
   const decisionPending = pendingCommandKind("approve") || pendingCommandKind("reject");
-  dom.approveButton.disabled = !approval.buttonAvailable || state.snapshot?.controlPending || decisionPending;
-  dom.rejectButton.disabled = state.snapshot?.controlPending || decisionPending;
+  dom.approveButton.disabled = !buttonAvailable || state.snapshot?.controlPending || decisionPending;
+  dom.rejectButton.disabled = expired || state.snapshot?.controlPending || decisionPending;
   dom.replayButton.disabled = state.snapshot?.connection !== "connected" || pendingCommandKind("replay");
+  dom.stopPlaybackButton.disabled = !feedback.hasAudioOutput()
+    || (state.snapshot?.playback?.state !== "started" && state.snapshot?.playback?.state !== "queued");
   if (!state.snapshot?.playback) dom.playbackText.textContent = "正在准备朗读……";
+  clearTimeout(state.approvalExpiryTimer);
+  if (!expired && Number.isFinite(approval.expiresAt)) {
+    state.approvalExpiryTimer = window.setTimeout(() => {
+      if (state.snapshot?.approval?.approvalId === approval.approvalId) {
+        feedbackPresenter.invalidateCurrentPlayback("approval_expired");
+        renderApproval(state.snapshot.approval);
+        feedbackPresenter.enqueue({ id: `approval-expired:${approval.approvalId}`, text: "确认单已过期，不能批准。", taskId: state.taskId, revision: state.snapshot.revision, kind: "control", interrupt: true });
+      }
+    }, Math.max(0, approval.expiresAt - Date.now()) + 10);
+  }
 }
 
 function updateApprovalPlaybackStatus(approval, playback) {
@@ -403,12 +520,22 @@ function updateApprovalPlaybackStatus(approval, playback) {
 }
 
 function renderSnapshot(snapshot) {
+  const priorSnapshot = state.snapshot;
   const priorApprovalId = state.snapshot?.approval?.approvalId;
   state.snapshot = snapshot;
+  if (priorSnapshot?.playback?.playbackId && priorSnapshot.playback.playbackId !== snapshot.playback?.playbackId) {
+    feedback.cancelByPrefix(`playback:${priorSnapshot.playback.playbackId}`);
+  }
+  feedback.invalidate({
+    taskId: snapshot.taskId,
+    revision: snapshot.revision,
+    keepIds: snapshot.playback?.playbackId ? [`playback:${snapshot.playback.playbackId}`] : [],
+  });
   if (snapshot.connection === "offline") setConnection("offline", "等待重新连接");
   else if (snapshot.connection === "reconnecting") setConnection("reconnecting", "暂停尚未确认");
   else if (snapshot.connection === "connected") setConnection("connected", "已连接");
-  dom.taskStatus.textContent = statusText(snapshot);
+  setTaskStatus(statusText(snapshot));
+  feedbackPresenter.enqueueSnapshot(snapshot);
   renderTaskScope(snapshot);
   const canResume = snapshot.connection === "connected" && snapshot.status === "paused" && !snapshot.controlPending;
   dom.resumeButton.classList.toggle("hidden", !canResume);
@@ -418,23 +545,38 @@ function renderSnapshot(snapshot) {
   const canStartNext = !state.taskStarting && ["idle", "completed", "cancelled", "error"].includes(snapshot.status);
   dom.newTaskButton.disabled = !canStartNext;
   dom.nextTaskButton.disabled = !canStartNext;
-  if (snapshot.approval && snapshot.approval.approvalId !== priorApprovalId && document.activeElement === document.body) {
-    dom.approvalTitle.tabIndex = -1;
-    dom.approvalTitle.focus({ preventScroll: true });
-  }
   if (snapshot.transcript?.text) {
     dom.transcriptBox.classList.remove("hidden");
     dom.transcriptText.textContent = snapshot.transcript.text;
   }
   renderApproval(snapshot.approval);
+  if (snapshot.approval && snapshot.approval.approvalId !== priorApprovalId
+    && (document.activeElement === document.body || state.sending || !dom.taskInput.value.trim())) focusApprovalCard();
   if (snapshot.result) {
     dom.resultCard.classList.remove("hidden");
     dom.resultText.textContent = `${snapshot.result.verified === true ? "已核验结果：" : "任务结果："}${snapshot.result.text}`;
+    const source = publicSourceUrl(snapshot.result.sourceUrl);
+    if (source) {
+      dom.resultSource.classList.remove("hidden");
+      dom.resultSourceLink.textContent = source;
+      dom.resultSourceLink.href = source;
+      dom.resultSourceLink.setAttribute("aria-label", `打开来源 ${source}`);
+    } else {
+      dom.resultSource.classList.add("hidden");
+      dom.resultSourceLink.textContent = "";
+      dom.resultSourceLink.removeAttribute("href");
+      dom.resultSourceLink.removeAttribute("aria-label");
+    }
+  } else {
+    dom.resultCard.classList.add("hidden");
+    dom.resultSource.classList.add("hidden");
+    dom.resultSourceLink.removeAttribute("href");
   }
   if (snapshot.playback) {
     state.lastPlaybackId = snapshot.playback.playbackId;
     dom.playbackText.textContent = snapshot.playback.state === "ended" ? "已完整播放。" : snapshot.playback.state === "started" ? "正在朗读……" : snapshot.playback.state === "invalidated" || snapshot.playback.state === "stopped" ? "朗读已停止。" : "准备朗读……";
-    if (snapshot.playback.state === "queued" && !state.playbackStarted.has(snapshot.playback.playbackId)) void playPlayback(snapshot.playback);
+    if (snapshot.playback.state === "queued" && state.lastPlaybackAnnouncedId !== snapshot.playback.playbackId) void playPlayback(snapshot.playback);
+    if (snapshot.playback.state === "stopped" || snapshot.playback.state === "invalidated") feedback.cancelByPrefix(`playback:${snapshot.playback.playbackId}`);
   }
   updateApprovalPlaybackStatus(snapshot.approval, snapshot.playback);
   dom.syncText.textContent = `已同步 ${formatClock(Date.now())}`;
@@ -451,8 +593,9 @@ function applyPayload(payload) {
     if (event.sequence <= state.lastSequence) continue;
     state.lastSequence = Math.max(state.lastSequence, event.sequence);
     addTimeline(event);
+    feedbackPresenter.enqueueEvent(event);
     if (event.type === "playback.queued") void playPlayback({ playbackId: event.data?.playbackId, text: event.data?.text, state: "queued" });
-    if (event.type === "notice" && event.data?.text) dom.taskStatus.textContent = String(event.data.text);
+    if (event.type === "notice" && event.data?.text) setTaskStatus(String(event.data.text));
   }
   if (payload?.snapshot?.eventSequence) state.lastSequence = Math.max(state.lastSequence, payload.snapshot.eventSequence);
 }
@@ -468,34 +611,48 @@ async function markPlayback(action, playbackId) {
 }
 
 async function playPlayback(playback) {
-  if (!playback?.playbackId || state.playbackStarted.has(playback.playbackId)) return;
-  state.playbackStarted.add(playback.playbackId);
+  if (!playback?.playbackId || state.lastPlaybackAnnouncedId === playback.playbackId) return;
+  state.lastPlaybackAnnouncedId = playback.playbackId;
   state.lastPlaybackId = playback.playbackId;
   dom.playbackText.textContent = "正在准备朗读……";
-  if ("speechSynthesis" in window && typeof SpeechSynthesisUtterance !== "undefined") {
-    window.speechSynthesis.cancel();
-    const utterance = new SpeechSynthesisUtterance(String(playback.text || ""));
-    utterance.lang = "zh-CN";
-    utterance.rate = 0.95;
-    utterance.onstart = () => { dom.playbackText.textContent = "正在朗读……你仍然可以开口。"; void markPlayback("started", playback.playbackId); };
-    utterance.onend = () => { dom.playbackText.textContent = "已完整播放。"; void markPlayback("ended", playback.playbackId); };
-    utterance.onerror = () => { dom.playbackText.textContent = "没有完成播放，请使用重听或读屏。"; void markPlayback("interrupted", playback.playbackId); };
-    window.speechSynthesis.speak(utterance);
-  } else {
-    // Visible text and aria-live remain usable when a browser lacks speech
-    // synthesis. Do not report playback start/end: an accessible text fallback
-    // is not evidence that the confirmation was heard, so voice approval stays
-    // closed until a real audio adapter reports the bound playback events.
-    dom.playbackText.textContent = "浏览器不支持自动朗读，请用读屏阅读上方内容。";
-  }
+  feedback.playPlayback({
+    playbackId: playback.playbackId,
+    text: String(playback.text || ""),
+    taskId: state.taskId,
+    revision: Number.isSafeInteger(playback.revision) ? playback.revision : state.snapshot?.revision,
+    onStarted: () => {
+      dom.playbackText.textContent = "正在朗读……你仍然可以开口。";
+      dom.stopPlaybackButton.disabled = false;
+      void markPlayback("started", playback.playbackId);
+    },
+    onEnded: () => {
+      dom.playbackText.textContent = "已完整播放。";
+      dom.stopPlaybackButton.disabled = true;
+      void markPlayback("ended", playback.playbackId);
+    },
+    onInterrupted: ({ reason }) => {
+      dom.playbackText.textContent = reason === "preempted" ? "播报已让出给更重要的提示。" : "已在手机停止播报；电脑暂停回执另行显示。";
+      dom.stopPlaybackButton.disabled = true;
+      void markPlayback("interrupted", playback.playbackId);
+    },
+    onUnavailable: ({ reason }) => {
+      dom.stopPlaybackButton.disabled = true;
+      dom.playbackText.textContent = reason === "silent_mode"
+        ? "安静模式未播放；请阅读确认单后使用按钮。"
+        : reason === "screen_reader_mode"
+          ? "已交给读屏提示；请阅读确认单后使用按钮。"
+          : "浏览器不支持自动朗读，请用读屏阅读确认单后使用按钮。";
+    },
+  });
 }
 
 function stopLocalPlayback() {
-  if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+  const stopped = feedbackPresenter.invalidateCurrentPlayback("local_stop");
+  if (stopped) dom.playbackText.textContent = "已在手机停止播报；电脑任务是否暂停要看下方回执。";
   state.voiceMetrics.playbackStoppedAt = performance.now();
   if (state.voiceMetrics.onsetAt !== undefined) state.voiceMetrics.onsetToPlaybackStopMs = state.voiceMetrics.playbackStoppedAt - state.voiceMetrics.onsetAt;
   publishVoiceMetrics();
-  if (state.lastPlaybackId) void markPlayback("interrupted", state.lastPlaybackId);
+  return stopped;
 }
 
 async function sendCommand(kind, extras = {}) {
@@ -532,6 +689,9 @@ async function sendCommand(kind, extras = {}) {
     state.reconnectFailures = 0;
     setConnection("connected", "已连接");
     applyPayload(payload);
+    if (["pause", "urgent_stop", "speech_onset", "cancel", "resume"].includes(kind)) {
+      feedbackPresenter.showControlReceipt(kind, payload?.receipt?.status, payload?.receipt?.message);
+    }
     if (commandAt !== undefined && payload?.receipt?.status) {
       const responseAt = performance.now();
       state.voiceMetrics.pauseResponseAt = responseAt;
@@ -552,6 +712,9 @@ async function sendCommand(kind, extras = {}) {
       state.voiceMetrics.pauseResponseLatencyMs = responseAt - commandAt;
       state.voiceMetrics.pauseReceiptStatus = error.status === 503 ? "outcome_unknown" : `http_${String(error.status || 0)}`;
       publishVoiceMetrics();
+    }
+    if (["pause", "urgent_stop", "speech_onset", "cancel", "resume"].includes(kind)) {
+      feedbackPresenter.showControlReceipt(kind, error.status === 503 ? "outcome_unknown" : `http_${String(error.status || 0)}`, error.message);
     }
     if (commandKey !== undefined && [400, 401, 404, 409].includes(error.status)) {
       state.pendingCommands.delete(commandKey);
@@ -626,7 +789,7 @@ async function pollState() {
     if (error.status === 404 && error.code === "TASK_NOT_FOUND") {
       state.reconnectFailures = 0;
       setConnection("connected", "已连接");
-      dom.taskStatus.textContent = "已连接，等待你的委托。";
+      setTaskStatus("已连接，等待你的委托。");
       showNotice("");
       return;
     }
@@ -649,10 +812,20 @@ async function submitTask(event) {
   if (!text) { dom.taskInput.focus(); return; }
   state.sending = true;
   dom.sendTaskButton.disabled = true;
-  await sendCommand("text", { text, ...currentQuestionCommandExtras(), ...(isInitialTaskInput() ? { scope: selectedTaskScope() } : {}) });
+  const terminalFollowup = isTerminalSnapshot();
+  // A terminal task is continued by PhoneApi itself.  Send the text to the
+  // old task id without its old scope, approval, or question binding; Host
+  // creates a fresh read-only follow-up and returns its new task id.  The
+  // explicit “下一项任务” button remains the separate scoped-task path.
+  await sendCommand("text", {
+    text,
+    ...(terminalFollowup ? {} : currentQuestionCommandExtras()),
+    ...(terminalFollowup || !isInitialTaskInput() ? {} : { scope: selectedTaskScope() }),
+  });
   state.sending = false;
   dom.sendTaskButton.disabled = false;
-  dom.taskInput.focus();
+  if (state.snapshot?.approval) focusApprovalCard();
+  else dom.taskInput.focus();
 }
 
 async function approve() {
@@ -676,13 +849,30 @@ async function replay() {
   await sendCommand("replay", { approvalId: approval.approvalId, revision: approval.revision });
 }
 
+function stopPlaybackOnly() {
+  if (stopLocalPlayback()) {
+    setTaskStatus("手机已停止播报；电脑任务没有因此暂停。需要暂停电脑时，请使用“立即暂停”。");
+    setVoiceStatus("只停止了手机播报；电脑仍按原状态运行。", "idle");
+  }
+}
+
+function reviseFromApproval() {
+  if (state.snapshot?.approval) {
+    setTaskStatus("请输入新的要求；发送后这张确认单会失效，电脑重新核对。");
+    dom.taskInput.focus();
+    dom.taskInput.scrollIntoView?.({ block: "center" });
+  }
+}
+
 async function urgentStop() {
   if (pendingCommandKind("urgent_stop")) return;
   dom.stopButton.disabled = true;
   stopLocalPlayback();
   try {
-    await sendCommand("urgent_stop", { revision: state.snapshot?.revision, controlGeneration: state.snapshot?.controlGeneration });
-    setVoiceStatus("已请求暂停；收到电脑确认前不会继续提交。", "error");
+    const payload = await sendCommand("urgent_stop", { revision: state.snapshot?.revision, controlGeneration: state.snapshot?.controlGeneration });
+    setVoiceStatus(payload?.receipt?.status === "accepted" || payload?.receipt?.status === "applied"
+      ? "电脑已确认暂停；手机播报已停止。"
+      : "手机播报已停止；电脑暂停回执尚未确认。", "error");
   } finally {
     dom.stopButton.disabled = false;
   }
@@ -756,6 +946,12 @@ async function submitSpeechTranscript(text) {
   const onset = state.voiceOnset;
   const pendingOnset = state.voiceOnsetPromise;
   if (pendingOnset) await pendingOnset;
+  if (onset?.revisionOnly && (state.voiceOnset !== onset || !voiceOnsetConfirmed())) {
+    setVoiceStatus("旧确认未能安全作废，未提交这次改口；请使用文字或按钮。", "error");
+    showNotice("电脑没有确认旧确认已作废，本次语音没有提交新的要求。", "warning");
+    clearVoiceOnset();
+    return;
+  }
   if (state.voiceOnset !== onset || !voiceOnsetConfirmed()) {
     if (state.snapshot?.approval) {
       setVoiceStatus("这次语音没有确认有效的开始记录，未提交批准。请重听后再说，或使用按钮。", "error");
@@ -769,13 +965,20 @@ async function submitSpeechTranscript(text) {
   }
   const approval = state.snapshot?.approval;
   const playback = state.snapshot?.playback;
+  const revisionOnly = onset.revisionOnly === true;
+  if (!revisionOnly && approval && !(VOICE_APPROVAL_EVIDENCE && approval.voiceAvailable === true)) {
+    setVoiceStatus("当前确认单不接受语音批准；请用按钮决定，或用改口控件输入新要求。", "error");
+    showNotice("当前部署没有经过语音批准端到端验收，转写不会批准这张确认单。请用批准/拒绝按钮，或点击“改口或补充要求”输入新的要求。", "warning");
+    clearVoiceOnset();
+    return;
+  }
   await sendCommand("speech_final", {
     utteranceId: onset.utteranceId,
     text,
-    ...currentQuestionCommandExtras(),
-    ...(isInitialTaskInput() ? { scope: selectedTaskScope() } : {}),
-    ...(approval ? { approvalId: approval.approvalId, revision: approval.revision } : {}),
-    ...(playback ? { playbackId: playback.playbackId } : {}),
+    ...(revisionOnly ? {} : currentQuestionCommandExtras()),
+    ...(revisionOnly || !isInitialTaskInput() ? {} : { scope: selectedTaskScope() }),
+    ...(!revisionOnly && approval ? { approvalId: approval.approvalId, revision: approval.revision } : {}),
+    ...(!revisionOnly && playback ? { playbackId: playback.playbackId } : {}),
   });
   clearVoiceOnset();
 }
@@ -785,23 +988,50 @@ function onSpeechOnset() {
   const snapshot = state.snapshot;
   const approval = snapshot?.approval;
   const playback = snapshot?.playback;
+  if (state.taskId === "default" || state.pendingTask) {
+    const utteranceId = crypto.randomUUID();
+    state.voiceOnset = { utteranceId, accepted: true };
+    state.utteranceId = utteranceId;
+    state.voiceMetrics.onsetAt = performance.now();
+    state.voiceMetrics.uploadBacklogAtOnset = Math.max(0, state.voiceMetrics.chunksQueued - state.voiceMetrics.chunksSent);
+    publishVoiceMetrics();
+    stopLocalPlayback();
+    setVoiceStatus("正在听取新的语音委托。", "listening");
+    return;
+  }
+  if (isTerminalSnapshot(snapshot)) {
+    const utteranceId = crypto.randomUUID();
+    state.voiceOnset = { utteranceId, accepted: true, terminalFollowup: true };
+    state.utteranceId = utteranceId;
+    state.voiceMetrics.onsetAt = performance.now();
+    state.voiceMetrics.uploadBacklogAtOnset = Math.max(0, state.voiceMetrics.chunksQueued - state.voiceMetrics.chunksSent);
+    publishVoiceMetrics();
+    stopLocalPlayback();
+    setVoiceStatus("上一项已结束；这次语音会作为新的只读追问发送。", "listening");
+    return;
+  }
   const utteranceId = crypto.randomUUID();
-  const onset = { utteranceId, accepted: false };
+  const revisionOnly = snapshot?.status === "waiting_user"
+    && approval
+    && playback?.state === "ended"
+    && !VOICE_APPROVAL_EVIDENCE;
+  const onset = { utteranceId, accepted: false, ...(revisionOnly ? { revisionOnly: true } : {}) };
   state.voiceOnset = onset;
   state.utteranceId = utteranceId;
   state.voiceMetrics.onsetAt = performance.now();
   state.voiceMetrics.uploadBacklogAtOnset = Math.max(0, state.voiceMetrics.chunksQueued - state.voiceMetrics.chunksSent);
   publishVoiceMetrics();
   stopLocalPlayback();
-  const extras = { utteranceId, ...currentQuestionCommandExtras() };
-  // Waiting after a complete playback is the one case where onset remains
-  // bound to the approval; the Host otherwise invalidates old content.
-  if (snapshot?.status === "waiting_user" && approval && playback?.state === "ended") Object.assign(extras, { approvalId: approval.approvalId, playbackId: playback.playbackId });
+  const extras = revisionOnly ? { utteranceId } : { utteranceId, ...currentQuestionCommandExtras() };
+  // Only a verified voice-decision deployment binds a post-playback onset to
+  // the approval.  Button-only deployments deliberately omit that binding so
+  // Host invalidates the old card before the transcript becomes a revision.
+  if (!revisionOnly && snapshot?.status === "waiting_user" && approval && playback?.state === "ended") Object.assign(extras, { approvalId: approval.approvalId, playbackId: playback.playbackId });
   const promise = sendCommand("speech_onset", extras).then((payload) => {
     if (state.voiceOnset !== onset) return false;
     const status = payload?.receipt?.status;
     onset.accepted = status === "accepted" || status === "applied";
-    if (onset.accepted) setVoiceStatus("已记录本次说话开始，播报已让开。", "listening");
+    if (onset.accepted) setVoiceStatus(onset.revisionOnly ? "旧确认已作废，正在听新的改口要求。" : "已记录本次说话开始，播报已让开。", "listening");
     else setVoiceStatus("没有确认本次说话开始；语音不能批准当前确认单。", "error");
     return onset.accepted;
   }).catch(() => false);
@@ -1092,6 +1322,11 @@ function toggleVoice() {
 
 async function enterPairing(message) {
   clearSession();
+  feedback.clear();
+  clearTimeout(state.approvalExpiryTimer);
+  state.approvalExpiryTimer = undefined;
+  state.lastFeedbackKey = undefined;
+  state.lastPlaybackAnnouncedId = undefined;
   state.scopeMode = "read";
   state.scopeLocked = false;
   state.scopeMaxEffect = "read";
@@ -1173,10 +1408,21 @@ async function enterTaskView() {
   }
 }
 
-async function startNextTask() {
+async function startNextTask({ focus = true } = {}) {
   if (state.taskStarting || state.pendingTask || (state.snapshot && !["idle", "completed", "cancelled", "error"].includes(state.snapshot.status))) {
     showNotice("当前任务还没有结束，请先继续、修改、暂停或等待结果。", "warning");
-    return;
+    return false;
+  }
+  // A new task never inherits the previous task's scope or approval.  Start
+  // at the safe read-only ceiling; the user may explicitly choose a broader
+  // task scope before sending its first requirement.
+  state.scopeMode = "read";
+  state.scopeLocked = false;
+  applyScopeCapability({ maxEffect: state.scopeMaxEffect, allowCommit: state.scopeMaxEffect === "commit" });
+  if (dom.taskScope) {
+    dom.taskScope.disabled = false;
+    dom.taskScope.value = "read";
+    dom.taskScopeStatus.textContent = taskScopeStatus("read");
   }
   state.taskStarting = true;
   dom.newTaskButton.disabled = true;
@@ -1188,12 +1434,15 @@ async function startNextTask() {
       state.pendingTask = true;
       sessionStorage.setItem(TASK_KEY, state.taskId);
       state.lastSequence = 0;
+      feedback.clear();
+      state.lastFeedbackKey = undefined;
+      state.lastPlaybackAnnouncedId = undefined;
       dom.timeline.replaceChildren();
       dom.resultCard.classList.add("hidden");
       applyPayload(result);
       dom.taskInput.value = "";
-      dom.taskInput.focus();
-      return;
+      if (focus) dom.taskInput.focus();
+      return true;
     }
   } catch (error) {
     showNotice(error.message || "电脑端尚未准备好下一项任务。", "warning");
@@ -1204,6 +1453,7 @@ async function startNextTask() {
       dom.nextTaskButton.disabled = false;
     }
   }
+  return false;
 }
 
 dom.taskForm.addEventListener("submit", submitTask);
@@ -1211,10 +1461,13 @@ dom.taskScope?.addEventListener("change", () => { state.scopeMode = selectedTask
 dom.approveButton.addEventListener("click", () => void approve());
 dom.rejectButton.addEventListener("click", () => void reject());
 dom.replayButton.addEventListener("click", () => void replay());
+dom.stopPlaybackButton.addEventListener("click", stopPlaybackOnly);
+dom.approvalReviseButton.addEventListener("click", reviseFromApproval);
 dom.stopButton.addEventListener("click", () => void urgentStop());
 dom.resumeButton.addEventListener("click", () => void resumeTask());
 dom.cancelButton.addEventListener("click", () => void cancelTask());
 dom.micButton.addEventListener("click", toggleVoice);
+dom.feedbackMode?.addEventListener("change", () => feedback.setMode(normalizeFeedbackMode(dom.feedbackMode.value)));
 dom.newTaskButton.addEventListener("click", () => void startNextTask());
 dom.nextTaskButton.addEventListener("click", () => void startNextTask());
 dom.pairRetryButton.addEventListener("click", () => state.pairToken ? void beginPairing(state.pairToken) : setPairingProgress("请从电脑生成的配对链接进入此页面。"));

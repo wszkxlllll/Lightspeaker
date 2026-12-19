@@ -1,0 +1,112 @@
+import { MOBILE_FEEDBACK_PRIORITY } from "./mobile-feedback.js";
+
+/**
+ * Adapts public Host snapshots/events to the presentation scheduler.  It is
+ * deliberately separate from app.js so polling, event de-duplication and
+ * local control receipts do not grow into another task controller.
+ */
+export class MobileFeedbackPresenter {
+  #scheduler;
+  #state;
+  #statusText;
+  #setTaskStatus;
+  #eventText;
+
+  constructor({ scheduler, state, statusText, setTaskStatus, eventText }) {
+    this.#scheduler = scheduler;
+    this.#state = state;
+    this.#statusText = statusText;
+    this.#setTaskStatus = setTaskStatus;
+    this.#eventText = eventText;
+  }
+
+  enqueueSnapshot(snapshot) {
+    const notice = this.#statusText(snapshot);
+    const key = [snapshot.taskId, snapshot.revision, snapshot.controlGeneration, snapshot.status, snapshot.connection, snapshot.controlPending, snapshot.approval?.approvalId || "", snapshot.result?.text || "", notice].join("|");
+    if (key === this.#state.lastFeedbackKey) return;
+    this.#state.lastFeedbackKey = key;
+    // Approval text has its own playback binding.  Announcing the snapshot as
+    // a second queue item would make screen readers and app speech repeat it.
+    if (snapshot.approval) return;
+    const kind = snapshot.result ? "result" : snapshot.controlPending ? "control" : "progress";
+    const priority = snapshot.result ? MOBILE_FEEDBACK_PRIORITY.result : snapshot.controlPending ? MOBILE_FEEDBACK_PRIORITY.control : MOBILE_FEEDBACK_PRIORITY.progress;
+    this.enqueue({
+      id: `snapshot:${snapshot.taskId}:${snapshot.revision}:${snapshot.controlGeneration}:${snapshot.status}:${snapshot.connection}:${snapshot.controlPending}:${snapshot.result?.text || ""}`,
+      text: notice,
+      taskId: snapshot.taskId,
+      revision: snapshot.revision,
+      kind,
+      priority,
+      interrupt: priority >= MOBILE_FEEDBACK_PRIORITY.result,
+      expiresAt: Date.now() + (priority >= MOBILE_FEEDBACK_PRIORITY.result ? 30_000 : 12_000),
+    });
+  }
+
+  enqueueEvent(event) {
+    if (!event || event.type.startsWith("playback.") || event.type.startsWith("speech.")) return;
+    if (event.type === "result" && this.#state.snapshot?.result?.text === String(event.data?.text || "")) return;
+    const text = this.#eventText(event);
+    if (!text || text === "状态已更新。") return;
+    const priority = event.type === "notice"
+      ? MOBILE_FEEDBACK_PRIORITY.notice
+      : ["control.requested", "control.applied", "control.uncertain", "connection.changed"].includes(event.type)
+        ? MOBILE_FEEDBACK_PRIORITY.control
+        : ["result", "decision.recorded", "decision.expired", "revision.changed"].includes(event.type)
+          ? MOBILE_FEEDBACK_PRIORITY.result
+          : MOBILE_FEEDBACK_PRIORITY.progress;
+    this.enqueue({
+      id: `event:${event.sequence}`,
+      text,
+      taskId: event.taskId,
+      revision: event.revision,
+      kind: event.type === "notice" ? "notice" : event.type === "result" ? "result" : event.type.startsWith("control.") ? "control" : "progress",
+      priority,
+      interrupt: ["control.requested", "control.applied", "control.uncertain", "result", "decision.recorded", "decision.expired"].includes(event.type),
+      expiresAt: Date.now() + 15_000,
+    });
+  }
+
+  enqueue({ id, text, taskId, revision, kind = "progress", priority, interrupt = false, expiresAt, dedupeKey } = {}) {
+    const value = String(text || "").trim();
+    if (!value) return;
+    this.#scheduler.announce({ id, dedupeKey: dedupeKey ?? `${taskId ?? ""}:${revision ?? ""}:${value}`, text: value, taskId, revision, kind, priority, interrupt, expiresAt });
+  }
+
+  showControlReceipt(kind, status, message) {
+    const normalized = String(status || "");
+    this.#state.lastControlReceipt = { kind, status: normalized, at: Date.now() };
+    const accepted = normalized === "accepted" || normalized === "applied";
+    let text;
+    if (!accepted) {
+      text = kind === "resume"
+        ? "电脑尚未确认继续；手机会保持暂停。"
+        : "手机播报已停止；电脑暂停回执尚未确认，暂不继续提交。";
+    } else if (kind === "resume") {
+      text = "电脑已确认继续接收新的进度。";
+    } else if (kind === "speech_onset" && this.#state.snapshot?.status === "waiting_user") {
+      text = "已绑定这次发言；当前确认单仍由按钮决定。";
+    } else if (kind === "speech_onset") {
+      text = "电脑已确认暂停后续输入，正在听你的改口。";
+    } else if (kind === "cancel") {
+      text = "电脑已确认取消，后续操作不会继续派发。";
+    } else {
+      text = "电脑已确认暂停后续操作；手机播报已停止。";
+    }
+    this.#setTaskStatus(message && !accepted ? `${text} ${message}` : text);
+    this.enqueue({
+      id: `control-receipt:${kind}:${normalized}:${this.#state.snapshot?.controlGeneration ?? ""}`,
+      text,
+      taskId: this.#state.taskId,
+      revision: this.#state.snapshot?.revision,
+      kind: "control",
+      priority: MOBILE_FEEDBACK_PRIORITY.control,
+      interrupt: true,
+      expiresAt: Date.now() + 20_000,
+    });
+  }
+
+  invalidateCurrentPlayback(reason = "stopped") {
+    this.#state.lastPlaybackAnnouncedId = undefined;
+    return this.#scheduler.stop(reason);
+  }
+}

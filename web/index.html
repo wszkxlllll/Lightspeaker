@@ -57,7 +57,7 @@
           </div>
           <button class="icon-button" id="newTaskButton" type="button" aria-label="开始下一项任务" title="开始下一项任务">＋</button>
         </div>
-        <div class="task-status" id="taskStatus" role="status" aria-live="polite">已连接，等待你的委托。</div>
+        <div class="task-status" id="taskStatus" role="status" aria-live="off">已连接，等待你的委托。</div>
         <form id="taskForm" class="task-form">
           <label class="sr-only" for="taskInput">任务或修改要求</label>
           <div class="scope-choice">
@@ -78,6 +78,16 @@
             <button class="button button-secondary hidden" id="resumeButton" type="button">继续任务</button>
           </div>
         </form>
+        <div class="feedback-settings">
+          <label for="feedbackMode">反馈方式</label>
+          <select id="feedbackMode" aria-describedby="feedbackModeHelp feedbackModeStatus">
+            <option value="app">应用朗读进度</option>
+            <option value="screen-reader">交给读屏朗读</option>
+            <option value="silent">安静模式，只显示文字</option>
+          </select>
+          <p class="help-text" id="feedbackModeHelp">应用朗读和读屏二选一；安静模式不会播放声音。关键确认始终保留可访问的按钮。</p>
+          <p class="help-text" id="feedbackModeStatus" role="status" aria-live="polite">当前由应用朗读进度。</p>
+        </div>
         <div class="voice-strip" id="voiceStrip" role="status" aria-live="polite">
           <span class="voice-led" aria-hidden="true"></span>
           <span id="voiceStatus">麦克风未开启。你也可以直接输入文字。</span>
@@ -90,7 +100,7 @@
         </div>
       </section>
 
-      <section class="card approval-card hidden" id="approvalCard" aria-labelledby="approvalTitle">
+      <section class="card approval-card hidden" id="approvalCard" role="region" aria-labelledby="approvalTitle" aria-describedby="approvalConsequence approvalAvailability playbackText">
         <div class="approval-header">
           <div>
             <p class="section-kicker">请你决定</p>
@@ -99,21 +109,23 @@
           <span class="approval-badge">本次有效</span>
         </div>
         <p id="approvalConsequence" class="consequence"></p>
-        <dl class="approval-fields" id="approvalFields"></dl>
+        <div class="approval-fields" id="approvalFields" role="list"></div>
         <p class="help-text" id="approvalAvailability" role="status" aria-live="polite"></p>
         <div class="playback-row" id="playbackRow" role="status" aria-live="polite">
           <span class="playback-icon" aria-hidden="true">◉</span>
           <span id="playbackText">正在准备朗读……</span>
           <button class="text-button" id="replayButton" type="button">重听</button>
+            <button class="text-button" id="stopPlaybackButton" type="button">只停播报</button>
         </div>
         <div class="decision-actions">
           <button class="button button-danger" id="rejectButton" type="button">拒绝，不执行</button>
           <button class="button button-primary" id="approveButton" type="button">批准这一步</button>
         </div>
-        <p class="help-text">你也可以直接说“拒绝”或“改成……”。播报还没完整结束时说出的“同意”不会被当作批准。</p>
+          <button class="text-button approval-revise-button" id="approvalReviseButton" type="button" aria-controls="taskInput">改口或补充要求</button>
+          <p class="help-text">未通过端到端验收时，语音转写不会批准；请用按钮拒绝，或点击“改口或补充要求”输入新要求。播报还没完整结束时说出的“同意”不会被当作批准。</p>
       </section>
 
-      <section class="card result-card hidden" id="resultCard" aria-labelledby="resultTitle">
+      <section class="card result-card hidden" id="resultCard" aria-labelledby="resultTitle" aria-describedby="resultText resultSource">
         <div class="section-heading">
           <div>
             <p class="section-kicker">最新结果</p>
@@ -121,6 +133,7 @@
           </div>
         </div>
         <p id="resultText" class="result-text"></p>
+        <p id="resultSource" class="result-source hidden"><span>来源：</span><a id="resultSourceLink" target="_blank" rel="noopener noreferrer"></a></p>
         <button class="button button-secondary full-width" id="nextTaskButton" type="button">开始下一项任务</button>
       </section>
 
@@ -129,7 +142,7 @@
           <h2 id="timelineTitle">发生了什么</h2>
           <span class="mini-label" id="syncText">尚未同步</span>
         </div>
-        <ol class="timeline" id="timeline" aria-live="polite" aria-relevant="additions"></ol>
+        <ol class="timeline" id="timeline" aria-live="off" aria-relevant="additions"></ol>
       </section>
 
       <footer class="app-footer">
@@ -137,6 +150,8 @@
         <button class="text-button" id="disconnectButton" type="button">退出这台手机</button>
         <span>控制命令与语音上传分开，暂停优先。</span>
       </footer>
+      <div class="sr-only" id="feedbackLiveRegion" role="status" aria-live="off" aria-atomic="true"></div>
+      <div class="sr-only" id="feedbackUrgentRegion" role="alert" aria-live="off" aria-atomic="true"></div>
     </main>
     <script>window.LIGHTSPEAKER_CONFIG = window.LIGHTSPEAKER_CONFIG || {};</script>
     <script type="module" src="./app.js"></script>

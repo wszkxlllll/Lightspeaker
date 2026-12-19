@@ -14,7 +14,7 @@ import { ManagedBrowserHost } from "../../dist/src/browser/index.js";
 
 const projectRoot = resolve(fileURLToPath(new URL("../..", import.meta.url)));
 const outputDir = "E:/Lightspeaker-Acceptance-20261219/ux";
-const staticFiles = new Map([["/", "index.html"], ["/index.html", "index.html"], ["/styles.css", "styles.css"], ["/app.js", "app.js"]]);
+const staticFiles = new Map([["/", "index.html"], ["/index.html", "index.html"], ["/styles.css", "styles.css"], ["/app.js", "app.js"], ["/mobile-feedback.js", "mobile-feedback.js"], ["/mobile-feedback-presenter.js", "mobile-feedback-presenter.js"]]);
 const commands = [];
 
 const snapshot = {
