@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { buildProviderRequest } from "../context.js";
+import { buildProviderRequest, projectTaskMemory } from "../context.js";
 import { projectFactsForModel } from "../fact-projection.js";
 import type { AgentTaskInput } from "../contracts.js";
 
@@ -123,4 +123,51 @@ test("trusted clarification redacts common credential sentences but keeps ordina
     assert.equal((value as { text?: unknown }).text, expected);
     assert.equal((value as { text?: unknown }).text?.toString().includes("SENTINEL"), false);
   }
+});
+
+test("task memory is compact, source-bound, and available for a revised follow-up", () => {
+  const memory = projectTaskMemory({
+    originalRequest: "找官网上的会议列表",
+    previousRequests: ["帮我列出最近三个会议", "刚才第一个，其他不变；token=MEMORY_TOKEN_SENTINEL；password BARE_PASSWORD_SENTINEL"],
+    latestAnswer: {
+      status: "success",
+      summary: "最近三个会议是 A、B、C；来源为当前官网。",
+      revision: 1,
+      observationId: "page:1:2",
+      sourceUrl: "https://example.test/calendar?session=private",
+      sourceKind: "body",
+    },
+    latestProgress: "已完成列表读取。",
+  }, "第二个，其他不变");
+  assert.deepEqual(memory, {
+    originalRequest: "找官网上的会议列表",
+    previousRequests: ["帮我列出最近三个会议", "刚才第一个，其他不变；token=[redacted]；password [redacted]"],
+    latestAnswer: {
+      status: "success",
+      summary: "最近三个会议是 A、B、C；来源为当前官网。",
+      revision: 1,
+      observationId: "page:1:2",
+      sourceUrl: "https://example.test/calendar",
+      sourceKind: "body",
+    },
+    latestProgress: "已完成列表读取。",
+  });
+
+  const request = buildProviderRequest({
+    taskId: "task-memory",
+    revision: 2,
+    controlGeneration: 2,
+    userRequest: "第二个，其他不变",
+    facts: [],
+    observations: [{ id: "obs-memory", summary: "Calendar · https://example.test/calendar", complete: true, fields: { "page:text": { value: "A\nB\nC" } } }],
+    capabilities,
+    memory: {
+      originalRequest: "找官网上的会议列表",
+      latestAnswer: { status: "success", summary: "最近三个会议是 A、B、C。", revision: 1, sourceKind: "body" },
+    },
+  }, [], "request-memory");
+  const content = request.input.at(-1)?.content?.[0];
+  const envelope = JSON.parse(content?.type === "text" ? content.text : "") as { memory?: { originalRequest?: string; latestAnswer?: { summary?: string } } };
+  assert.equal(envelope.memory?.originalRequest, "找官网上的会议列表");
+  assert.equal(envelope.memory?.latestAnswer?.summary, "最近三个会议是 A、B、C。");
 });

@@ -24,6 +24,26 @@ export interface AgentObservation {
   readonly image?: { readonly mediaType: string; readonly dataBase64: string; readonly width?: number; readonly height?: number };
 }
 
+/**
+ * Small, model-safe state carried across ordinary follow-up turns.  This is
+ * deliberately not a second task state machine: Task remains the durable
+ * source of facts and approvals, while Agent only remembers enough of the
+ * latest conversation to resolve a natural follow-up.
+ */
+export interface AgentTaskMemory {
+  readonly originalRequest?: string;
+  readonly previousRequests?: readonly string[];
+  readonly latestAnswer?: {
+    readonly status: "success" | "partial" | "blocked";
+    readonly summary: string;
+    readonly revision: number;
+    readonly observationId?: string;
+    readonly sourceUrl?: string;
+    readonly sourceKind?: "body" | "controls" | "authorized-screen";
+  };
+  readonly latestProgress?: string;
+}
+
 export interface AgentTaskInput {
   readonly taskId: string;
   readonly revision: number;
@@ -33,6 +53,8 @@ export interface AgentTaskInput {
   readonly observations: readonly AgentObservation[];
   readonly capabilities: GuiBackendCapabilities;
   readonly history?: readonly ProviderInputItem[];
+  /** Optional compact context for a natural follow-up; never an approval. */
+  readonly memory?: AgentTaskMemory;
 }
 
 export interface ProposalExecutionContext {

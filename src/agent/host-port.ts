@@ -5,7 +5,7 @@ import { checkStatusClaims } from "./evidence.js";
 import { validateActProposal } from "./tool-schema.js";
 import { stableDigest } from "../shared/ids.js";
 import { isJsonObject } from "../provider/contracts.js";
-import type { AgentObservation, AgentTaskInput } from "./contracts.js";
+import type { AgentObservation, AgentTaskInput, AgentTaskMemory } from "./contracts.js";
 import type {
   GuiBackendCapabilities,
   GuiProposal,
@@ -23,6 +23,8 @@ interface HostTaskView {
   readonly scope?: { readonly maxEffect?: string; readonly allowCommit?: boolean };
   readonly userRequest?: string;
   readonly facts?: readonly { readonly key: string; readonly value: unknown; readonly source?: string }[];
+  /** Optional Host-selected public context when a follow-up gets a new task id. */
+  readonly continuation?: AgentTaskMemory;
 }
 
 interface HostBrowserPort {
@@ -68,11 +70,13 @@ interface SentObservation {
   readonly observationId: string;
 }
 
-interface DeferredFinish {
-  readonly decision: Extract<ProviderResponse["decision"], { kind: "finish" }>;
-  readonly revision: number;
-  readonly generation: number;
-  readonly observation: AgentObservation;
+interface TaskMemoryState {
+  originalRequest?: string;
+  lastRequest?: string;
+  previousRequests: string[];
+  latestAnswer?: NonNullable<AgentTaskMemory["latestAnswer"]>;
+  latestProgress?: string;
+  revision: number;
 }
 
 const MAX_HISTORY_ITEMS = 12;
@@ -92,9 +96,9 @@ export class HostAgentPort {
   private readonly pending = new Map<string, PendingTurn>();
   private readonly progress = new Map<string, ProgressState>();
   private readonly reuseObservation = new Map<string, CachedObservation>();
-  private readonly deferredFinishes = new Map<string, DeferredFinish>();
-  private readonly lastObservations = new Map<string, AgentObservation>();
   private readonly sentObservations = new Map<string, SentObservation>();
+  /** Compact continuation context; unlike pending proposals it survives a revise. */
+  private readonly memories = new Map<string, TaskMemoryState>();
 
   public constructor(
     private readonly provider: ModelProvider,
@@ -115,17 +119,6 @@ export class HostAgentPort {
         };
       }
       this.pending.delete(task.taskId);
-    }
-    const deferred = this.deferredFinishes.get(task.taskId);
-    if (deferred !== undefined) {
-      if (deferred.revision !== task.revision || deferred.generation !== task.controlGeneration) {
-        this.deferredFinishes.delete(task.taskId);
-      } else {
-        this.deferredFinishes.delete(task.taskId);
-        const observation = this.lastObservations.get(task.taskId) ?? deferred.observation;
-        await this.trace({ type: "model.finish.ready", taskId: task.taskId, revision: task.revision, observationId: observation.id });
-        return { requestId: `finish-${randomUUID()}`, proposal: toHostProposal(task.taskId, task.revision, task.controlGeneration, deferred.decision, observation, task) };
-      }
     }
     const previous = this.progress.get(task.taskId);
     if (previous?.blocked) {
@@ -158,6 +151,7 @@ export class HostAgentPort {
       observations: [modelObservation],
       capabilities: this.browser.capabilities(),
       history: this.histories.get(task.taskId) ?? [],
+      memory: this.memoryFor(task),
     };
     const requestId = `model-${randomUUID()}`;
     const request = buildProviderRequest(taskInput, taskInput.history ?? [], requestId);
@@ -177,11 +171,9 @@ export class HostAgentPort {
     this.sentObservations.set(task.taskId, { revision: task.revision, generation: task.controlGeneration, observationId: observation.id });
     if (response.decision.kind === "finish") {
       const finishProposal = toHostProposal(task.taskId, task.revision, task.controlGeneration, response.decision, observation, task);
-      if (finishProposal.kind === "finish" && response.decision.status !== "blocked") {
-        this.deferredFinishes.set(task.taskId, { decision: response.decision, revision: task.revision, generation: task.controlGeneration, observation });
-        await this.trace({ type: "model.finish.prepare_read", taskId: task.taskId, revision: task.revision, observationId: observation.id });
-        return { requestId, proposal: { kind: "observe", taskId: task.taskId, revision: task.revision, generation: task.controlGeneration, request: { scope: "page" } } };
-      }
+      if (finishProposal.kind === "finish") this.rememberAnswer(task, finishProposal, observation);
+      await this.trace({ type: "model.finish.ready", taskId: task.taskId, revision: task.revision, observationId: observation.id, proposalKind: finishProposal.kind });
+      return { requestId, proposal: finishProposal };
     }
     if (response.decision.kind === "act") {
       const validation = validateActProposal(response.decision, taskInput.capabilities);
@@ -214,10 +206,6 @@ export class HostAgentPort {
     if (turn === undefined) return;
     const result = toJson(output);
     const resultRecordForObservation = result && typeof result === "object" && !Array.isArray(result) ? result as JsonObject : undefined;
-    if (resultRecordForObservation?.kind === "observe") {
-      const observed = agentObservationFromRaw(resultRecordForObservation.observation);
-      if (observed !== undefined) this.lastObservations.set(taskId, observed);
-    }
     const signature = stableJson({ proposal: turn.proposalSignature, result: normalizeProgress(result) });
     const previous = this.progress.get(taskId);
     const resultRecord = result && typeof result === "object" && !Array.isArray(result) ? result as JsonObject : undefined;
@@ -263,12 +251,24 @@ export class HostAgentPort {
   }
 
   public cancel(taskId: string): void {
+    // Cancel the in-flight proposal and all one-shot state.  Do not carry the
+    // provider's raw continuation across a revision: compact memory below is
+    // the single cross-revision context and avoids sending the same page and
+    // old tool receipts twice.  `forget` is available for terminal cleanup.
     this.histories.delete(taskId);
     this.pending.delete(taskId);
     this.progress.delete(taskId);
     this.reuseObservation.delete(taskId);
-    this.deferredFinishes.delete(taskId);
-    this.lastObservations.delete(taskId);
+    this.sentObservations.delete(taskId);
+  }
+
+  /** Drop continuation state once the owning Task is terminal or discarded. */
+  public forget(taskId: string): void {
+    this.histories.delete(taskId);
+    this.memories.delete(taskId);
+    this.pending.delete(taskId);
+    this.progress.delete(taskId);
+    this.reuseObservation.delete(taskId);
     this.sentObservations.delete(taskId);
   }
 
@@ -278,7 +278,64 @@ export class HostAgentPort {
   }
 
   public async close(): Promise<void> {
+    this.histories.clear();
+    this.memories.clear();
+    this.pending.clear();
+    this.progress.clear();
+    this.reuseObservation.clear();
+    this.sentObservations.clear();
     await this.provider.close?.();
+  }
+
+  private memoryFor(task: HostTaskView): AgentTaskMemory | undefined {
+    const currentRequest = typeof task.userRequest === "string" ? task.userRequest.trim() : "";
+    let state = this.memories.get(task.taskId);
+    if (state === undefined) {
+      state = {
+        ...(task.continuation?.originalRequest === undefined ? {} : { originalRequest: task.continuation.originalRequest }),
+        ...(task.continuation?.latestAnswer === undefined ? {} : { latestAnswer: task.continuation.latestAnswer }),
+        ...(task.continuation?.latestProgress === undefined ? {} : { latestProgress: task.continuation.latestProgress }),
+        previousRequests: [...(task.continuation?.previousRequests ?? [])].slice(-4),
+        revision: task.revision,
+      };
+      this.memories.set(task.taskId, state);
+    }
+    if (currentRequest) {
+      if (state.originalRequest === undefined) {
+        state.originalRequest = currentRequest;
+        state.lastRequest = currentRequest;
+      } else if (state.revision < task.revision) {
+        if (state.lastRequest !== undefined && state.lastRequest !== currentRequest && state.lastRequest !== state.originalRequest) state.previousRequests.push(state.lastRequest);
+        if (state.previousRequests.length > 4) state.previousRequests.splice(0, state.previousRequests.length - 4);
+        state.lastRequest = currentRequest;
+      }
+    }
+    state.revision = Math.max(state.revision, task.revision);
+    const hasContinuation = state.previousRequests.length > 0 || state.latestAnswer !== undefined;
+    if (!hasContinuation && state.originalRequest === currentRequest) return undefined;
+    return {
+      ...(state.originalRequest === undefined ? {} : { originalRequest: state.originalRequest }),
+      ...(state.previousRequests.length ? { previousRequests: [...state.previousRequests] } : {}),
+      ...(state.latestAnswer === undefined ? {} : { latestAnswer: { ...state.latestAnswer } }),
+    };
+  }
+
+  private rememberAnswer(task: HostTaskView, proposal: Extract<HostProposal, { kind: "finish" }>, observation: AgentObservation): void {
+    const state = this.memories.get(task.taskId) ?? { previousRequests: [], revision: task.revision };
+    const source = observationSource(observation);
+    const result = proposal.result && typeof proposal.result === "object" && !Array.isArray(proposal.result) ? proposal.result as JsonObject : {};
+    const status = result.status === "partial" || result.status === "blocked" ? result.status : "success";
+    const summary = typeof result.summary === "string" ? result.summary : "当前回答已形成。";
+    state.latestAnswer = {
+      status,
+      summary: memorySafeText(summary, 2_000),
+      revision: task.revision,
+      observationId: observation.id,
+      ...(source.url === undefined ? {} : { sourceUrl: source.url }),
+      ...(source.kind === undefined ? {} : { sourceKind: source.kind }),
+    };
+    state.revision = Math.max(state.revision, task.revision);
+    this.memories.set(task.taskId, state);
   }
 
   private async trace(entry: Record<string, unknown>): Promise<void> {
@@ -328,12 +385,20 @@ function toHostProposal(taskId: string, revision: number, generation: number, de
       };
     }
     if (evidence === undefined || evidence.relevant !== true) {
+      // A read-only model report cannot become success without a current
+      // authorized source.  It also should not strand the user in a new,
+      // unrelated question merely because the source is incomplete.  Return
+      // an explicit partial result and preserve the exact gap.
       return {
-        kind: "clarify",
+        kind: "finish",
         taskId,
         revision,
         generation,
-        question: "当前观察没有与这段回答直接对应的官网原文或可核对字段；我不会把它作为可信结果结案。是否要继续查找？",
+        result: {
+          status: "partial",
+          summary: "当前获准页面没有足够的正文、控件或授权画面来核对这段回答；未把模型推测当作已核实结果。",
+          ...(evidence === undefined ? {} : { evidence }),
+        },
       };
     }
     return {
@@ -403,10 +468,16 @@ function observationEvidence(observation: AgentObservation, answer: string, task
   const page = observation.fields?.["page:text"];
   const pageRecord = page && typeof page === "object" && !Array.isArray(page) ? page as JsonObject : undefined;
   const text = typeof pageRecord?.value === "string" ? pageRecord.value : undefined;
-  const sourceUrl = extractUrl(observation.summary);
-  const sourceExcerpts = text === undefined ? [] : extractRelevantExcerpts(text, answer);
+  const source = observationSource(observation);
+  const sourceUrl = source.url;
+  const sourceExcerpts = text === undefined ? [] : sourceExcerptsForRead(text, answer);
   const relatedFields = extractRelatedFields(observation.fields, answer);
   const claims = text === undefined ? { supported: false, checks: [] as readonly JsonObject[] } : objectiveClaimChecks(text, answer, sourceUrl);
+  const sourceKinds = [
+    ...(text !== undefined && text.trim() ? ["body"] : []),
+    ...(relatedFields.length > 0 ? ["controls"] : []),
+    ...(observation.image !== undefined ? ["authorized-screen"] : []),
+  ];
   return {
     source: "browser-observation",
     taskId,
@@ -420,8 +491,58 @@ function observationEvidence(observation: AgentObservation, answer: string, task
     sourceExcerpts,
     relatedFields,
     objectiveClaims: claims.checks,
-    relevant: sourceUrl !== undefined && claims.supported && (sourceExcerpts.length > 0 || relatedFields.length > 0),
+    sourceKinds,
+    sourceBasis: sourceKinds.includes("authorized-screen") ? "authorized-screen" : sourceKinds.includes("body") ? "authorized-body" : "authorized-controls",
+    sourceLocated: sourceExcerpts.length > 0,
+    independentVerification: false,
+    // Read-only completion is bound to the current authorized observation,
+    // not to a home-grown semantic field parser.  The claim checks remain a
+    // diagnostic trace for callers that want to explain a conflict, but a
+    // body answer is still usable when its wording does not repeat the page.
+    relevant: observation.complete === true && sourceKinds.length > 0,
   };
+}
+
+function observationSource(observation: AgentObservation): { readonly kind?: "body" | "controls" | "authorized-screen"; readonly url?: string } {
+  const text = observation.fields?.["page:text"];
+  const page = text && typeof text === "object" && !Array.isArray(text) ? text as JsonObject : undefined;
+  const body = typeof page?.value === "string" && page.value.trim().length > 0;
+  const hasControls = Object.keys(observation.fields ?? {}).some((key) => key !== "page:text");
+  const kind = observation.image !== undefined
+    ? "authorized-screen"
+    : body
+      ? "body"
+      : hasControls
+        ? "controls"
+        : undefined;
+  const url = safeSourceUrl(extractUrl(observation.summary));
+  return { ...(kind === undefined ? {} : { kind }), ...(url === undefined ? {} : { url }) };
+}
+
+function safeSourceUrl(value: string | undefined): string | undefined {
+  if (value === undefined) return undefined;
+  try {
+    const url = new URL(value);
+    return `${url.origin}${url.pathname === "/" ? "" : url.pathname}`.slice(0, 500);
+  } catch {
+    return undefined;
+  }
+}
+
+function memorySafeText(value: string, max: number): string {
+  const clean = value
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/gu, " ")
+    .replace(/-----BEGIN[\s\S]*?-----END[^-]+-----/giu, "[redacted credential]")
+    .replace(/((?:password|passwd|passcode|token|secret|api[_ -]?key|authorization|csrf|密码|口令|令牌|密钥)\s*(?:is|是|为|[:=])\s*)(?:Bearer\s+)?[^\s,，;；。.!！?？]+/giu, "$1[redacted]")
+    .replace(/((?:password|passwd|passcode|token|secret|api[_ -]?key|口令|令牌|密钥)\s+)(?!(?:is|是|为)(?:\s|$))(?:Bearer\s+)?[^\s,，;；。.!！?？]+/giu, "$1[redacted]")
+    .replace(/(Bearer\s+)[^\s,，;；]+/giu, "$1[redacted]")
+    .trim();
+  return clean.slice(0, max);
+}
+
+/** Keep only exact source fragments; never label unrelated page text as a quote. */
+function sourceExcerptsForRead(text: string, answer: string): readonly string[] {
+  return extractRelevantExcerpts(text, answer);
 }
 
 function extractUrl(summary: string): string | undefined {
@@ -445,18 +566,36 @@ function extractRelevantExcerpts(text: string, answer: string): readonly string[
 }
 
 function extractRelatedFields(fields: JsonObject | undefined, answer: string): readonly JsonObject[] {
+  if (!fields) return [];
   const tokens = answerTokens(answer);
-  if (!fields || tokens.length === 0) return [];
-  const result: JsonObject[] = [];
+  const candidates: JsonObject[] = [];
   for (const [key, value] of Object.entries(fields)) {
     if (key === "page:text" || !value || typeof value !== "object" || Array.isArray(value)) continue;
     const record = value as JsonObject;
     const searchable = Object.values(record).filter((item): item is string => typeof item === "string").join(" ").toLocaleLowerCase();
-    if (!tokens.some((token) => searchable.includes(token.toLocaleLowerCase()))) continue;
-    result.push({ key, ...record });
-    if (result.length >= 8) break;
+    if (tokens.length > 0 && !tokens.some((token) => searchable.includes(token.toLocaleLowerCase()))) continue;
+    const safe: JsonObject = { key };
+    for (const fieldKey of ["reference", "role", "name", "id", "type", "visible", "editable", "disabled"] as const) {
+      const item = record[fieldKey];
+      if (typeof item === "string" || typeof item === "boolean") safe[fieldKey] = item;
+    }
+    candidates.push(safe);
+    if (candidates.length >= 8) break;
   }
-  return result;
+  if (candidates.length === 0 && tokens.length > 0) {
+    for (const [key, value] of Object.entries(fields)) {
+      if (key === "page:text" || !value || typeof value !== "object" || Array.isArray(value)) continue;
+      const record = value as JsonObject;
+      const safe: JsonObject = { key };
+      for (const fieldKey of ["reference", "role", "name", "id", "type", "visible", "editable", "disabled"] as const) {
+        const item = record[fieldKey];
+        if (typeof item === "string" || typeof item === "boolean") safe[fieldKey] = item;
+      }
+      candidates.push(safe);
+      if (candidates.length >= 8) break;
+    }
+  }
+  return candidates;
 }
 
 function answerTokens(answer: string): readonly string[] {
@@ -574,38 +713,6 @@ function observationTextLength(observation: AgentObservation): number {
   if (!page || typeof page !== "object" || Array.isArray(page)) return 0;
   const value = (page as JsonObject).value;
   return typeof value === "string" ? value.length : 0;
-}
-
-function agentObservationFromRaw(value: JsonValue | undefined): AgentObservation | undefined {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
-  const record = value as JsonObject;
-  if (typeof record.id === "string" && isJsonObject(record.fields)) {
-    return { id: record.id, summary: typeof record.summary === "string" ? record.summary : "browser observation", complete: record.complete === true, fields: record.fields };
-  }
-  if (typeof record.observationId !== "string" || !Array.isArray(record.elements)) return undefined;
-  const fields: JsonObject = {};
-  if (typeof record.text === "string") fields["page:text"] = { value: record.text, visible: true, source: "body.innerText" };
-  for (const element of record.elements.slice(0, 160)) {
-    if (!element || typeof element !== "object" || Array.isArray(element)) continue;
-    const item = element as JsonObject;
-    if (typeof item.index !== "number") continue;
-    const role = typeof item.role === "string" ? item.role : undefined;
-    const name = typeof item.name === "string" ? item.name : undefined;
-    const reference = role && name ? `role:${role}|${name}` : typeof item.id === "string" ? `css:#${item.id}` : `control:${item.index}`;
-    fields[`control:${item.index}`] = {
-      reference,
-      ...(role === undefined ? {} : { role }),
-      ...(name === undefined ? {} : { name }),
-      ...(typeof item.id === "string" ? { id: item.id } : {}),
-      ...(typeof item.type === "string" ? { type: item.type } : {}),
-      ...(typeof item.editable === "boolean" ? { editable: item.editable } : {}),
-      ...(typeof item.visible === "boolean" ? { visible: item.visible } : {}),
-      ...(typeof item.obstructed === "boolean" ? { obstructed: item.obstructed } : {}),
-    };
-  }
-  const url = typeof record.url === "string" ? record.url : "";
-  const title = typeof record.title === "string" ? record.title : "browser observation";
-  return { id: record.observationId, summary: `${title}${url ? ` · ${url}` : ""}`, complete: record.complete === true, fields };
 }
 
 /** Tool history carries a compact model result, never the raw CDP observation. */

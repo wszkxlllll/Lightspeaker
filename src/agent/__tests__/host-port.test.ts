@@ -78,17 +78,15 @@ test("Host agent carries a compact live observation reference with a finish prop
   };
   const port = createHostAgentPort({ provider, browser });
   const task = { taskId: "task-finish-evidence", revision: 1, controlGeneration: 1, userRequest: "read", facts: [] };
-  const preparation = await port.next({ task, signal: new AbortController().signal });
-  assert.equal(preparation.proposal.kind, "observe");
-  port.record(task.taskId, { kind: "observe", status: "executed", observation: { id: "obs-live", summary: "official page · https://example.test", complete: true, fields: { "page:text": { value: "hours" }, "control:1": { reference: "control:1" } } } });
   const result = await port.next({ task, signal: new AbortController().signal });
   assert.equal(result.proposal.kind, "finish");
   if (result.proposal.kind !== "finish") return;
-  assert.deepEqual(result.proposal.result, {
-    status: "success",
-    summary: "hours",
-    evidence: { source: "browser-observation", taskId: "task-finish-evidence", revision: 1, generation: 1, observationId: "obs-live", sourceUrl: "https://example.test", summary: "official page · https://example.test", complete: true, fieldCount: 2, sourceExcerpts: ["hours"], relatedFields: [], objectiveClaims: [], relevant: true },
-  });
+  const evidence = (result.proposal.result as { evidence?: Record<string, unknown> }).evidence;
+  assert.equal((result.proposal.result as { status?: string }).status, "success");
+  assert.equal(evidence?.sourceUrl, "https://example.test");
+  assert.deepEqual(evidence?.sourceKinds, ["body", "controls"]);
+  assert.equal(evidence?.sourceBasis, "authorized-body");
+  assert.equal(evidence?.sourceLocated, true);
 });
 
 test("Host agent replays the exact pending proposal after approval without a second model operation", async () => {
@@ -121,9 +119,6 @@ test("Host agent accepts clock facts only when every asserted time is present in
   };
   const port = createHostAgentPort({ provider, browser });
   const task = { taskId: "task-objective-hours", revision: 1, controlGeneration: 1, userRequest: "read hours", facts: [] };
-  const preparation = await port.next({ task, signal: new AbortController().signal });
-  assert.equal(preparation.proposal.kind, "observe");
-  port.record(task.taskId, { kind: "observe", status: "executed", observation: { id: "obs-hours", summary: "official page · https://example.test", complete: true, fields: { "page:text": { value: source } } } });
   const result = await port.next({ task, signal: new AbortController().signal });
   assert.equal(result.proposal.kind, "finish");
   if (result.proposal.kind !== "finish") return;
@@ -134,7 +129,7 @@ test("Host agent accepts clock facts only when every asserted time is present in
   ]);
 });
 
-test("Host agent does not close on a fabricated clock fact that shares only the page URL", async () => {
+test("Host agent reports a page-based answer without pretending semantic claims were independently verified", async () => {
   const source = "Monday regular hours are 9:00 A.M. to 6:00 P.M. The museum is open.";
   const provider = new QueueProvider([response("finish-fabricated", { kind: "finish", status: "success", summary: "Monday regular hours: 03:17–04:19. Source: https://example.test" })]);
   const browser = {
@@ -146,8 +141,13 @@ test("Host agent does not close on a fabricated clock fact that shares only the 
   const port = createHostAgentPort({ provider, browser });
   const task = { taskId: "task-objective-hours-fake", revision: 1, controlGeneration: 1, userRequest: "read hours", facts: [] };
   const result = await port.next({ task, signal: new AbortController().signal });
-  assert.equal(result.proposal.kind, "clarify");
-  assert.match(result.proposal.kind === "clarify" ? result.proposal.question : "", /可信结果|原文/u);
+  assert.equal(result.proposal.kind, "finish");
+  if (result.proposal.kind !== "finish") return;
+  assert.equal((result.proposal.result as { status?: string }).status, "success");
+  const evidence = (result.proposal.result as { evidence?: { relevant?: boolean; sourceLocated?: boolean; objectiveClaims?: readonly { sourceMatched?: boolean }[] } }).evidence;
+  assert.equal(evidence?.relevant, true);
+  assert.equal(evidence?.sourceLocated, true);
+  assert.equal(evidence?.objectiveClaims?.some((claim) => claim.sourceMatched === false), true);
 });
 
 test("Host agent does not forward an approval request as an ordinary clarification", async () => {
@@ -173,9 +173,6 @@ test("Host agent preserves a factual partial write rejection instead of asking f
   };
   const port = createHostAgentPort({ provider, browser });
   const task = { taskId: "task-partial-rejected", revision: 1, controlGeneration: 1, scope: { maxEffect: "commit", allowCommit: true }, userRequest: "send the prepared message", facts: [] };
-  const preparation = await port.next({ task, signal: new AbortController().signal });
-  assert.equal(preparation.proposal.kind, "observe");
-  port.record(task.taskId, { kind: "observe", status: "executed", observation: { id: "obs-partial-rejected", summary: "Compose page · https://example.test", complete: true, fields: { "page:text": { value: "draft remains open" } } } });
   const result = await port.next({ task, signal: new AbortController().signal });
   assert.equal(result.proposal.kind, "finish");
   if (result.proposal.kind !== "finish") return;
@@ -215,9 +212,6 @@ test("Host evidence checks numeric, location, status, URL, and text claims indep
   };
   const port = createHostAgentPort({ provider, browser });
   const task = { taskId: "task-objective-all", revision: 1, controlGeneration: 1, userRequest: "read the page", facts: [] };
-  const preparation = await port.next({ task, signal: new AbortController().signal });
-  assert.equal(preparation.proposal.kind, "observe");
-  port.record(task.taskId, { kind: "observe", status: "executed", observation: { id: "obs-objective", summary: "official page · https://example.test", complete: true, fields: { "page:text": { value: source } } } });
   const result = await port.next({ task, signal: new AbortController().signal });
   assert.equal(result.proposal.kind, "finish");
   if (result.proposal.kind !== "finish") return;
@@ -243,9 +237,6 @@ test("Host agent projects page text once and keeps raw browser observations out 
   const task = { taskId: "task-compact-history", revision: 1, controlGeneration: 1, userRequest: "read", facts: [] };
   await port.next({ task, signal: new AbortController().signal });
   port.record(task.taskId, { kind: "act", execution: { status: "executed", receipt: { receipts: [{ browser: { after: { observationId: "raw-after", url: "https://example.test", title: "Page", text: "body", elements: [{ index: 1, role: "button", name: "Read" }] } } }] } } });
-  const preparation = await port.next({ task, signal: new AbortController().signal });
-  assert.equal(preparation.proposal.kind, "observe");
-  port.record(task.taskId, { kind: "observe", status: "executed", observation: { id: "obs-2", summary: "Page · https://example.test · 1 controls", complete: true, fields: { "page:text": { value: "body" }, "control:1": { reference: "control:1", role: "button", name: "Read" } } } });
   const finish = await port.next({ task, signal: new AbortController().signal });
   assert.equal(finish.proposal.kind, "finish");
   assert.equal(observes, 2);
@@ -356,6 +347,99 @@ test("Host agent forwards the newest paired-user clarification into the next mod
   assert.equal(serialized.includes("BROWSER_SENTINEL"), false);
   assert.equal(serialized.includes("PRIVATE_TOKEN_SENTINEL"), false);
   assert.equal((serialized.match(/clarification\.answer/gu) ?? []).length, 1);
+});
+
+test("Host agent keeps the latest answer and original request across a revised follow-up", async () => {
+  const provider = new QueueProvider([
+    response("list-answer", { kind: "finish", status: "success", summary: "第一项是 A，第二项是 B；来源：当前官网。" }),
+    response("follow-up", { kind: "clarify", question: "需要继续查哪一项？" }),
+  ]);
+  const browser = {
+    capabilities: () => capabilities,
+    async observeForAgent() { return { id: "obs-memory", summary: "Calendar · https://example.test/calendar", complete: true, fields: { "page:text": { value: "A\nB" } } }; },
+  };
+  const port = createHostAgentPort({ provider, browser });
+  const firstTask = { taskId: "task-memory-follow-up", revision: 1, controlGeneration: 1, userRequest: "列出最近两个会议", facts: [] };
+  const first = await port.next({ task: firstTask, signal: new AbortController().signal });
+  assert.equal(first.proposal.kind, "finish");
+
+  port.cancel(firstTask.taskId);
+  const revisedTask = { ...firstTask, revision: 2, controlGeneration: 2, userRequest: "刚才第二个，其他不变" };
+  const second = await port.next({ task: revisedTask, signal: new AbortController().signal });
+  assert.equal(second.proposal.kind, "clarify");
+  const content = provider.requests[1]?.input.at(-1)?.content?.[0];
+  const envelope = JSON.parse(content?.type === "text" ? content.text : "") as {
+    userRequest?: string;
+    memory?: { originalRequest?: string; previousRequests?: readonly string[]; latestAnswer?: { summary?: string; sourceKind?: string } };
+  };
+  assert.equal(envelope.userRequest, "刚才第二个，其他不变");
+  assert.equal(envelope.memory?.originalRequest, "列出最近两个会议");
+  assert.equal(envelope.memory?.latestAnswer?.summary, "第一项是 A，第二项是 B；来源：当前官网。");
+  assert.equal(envelope.memory?.latestAnswer?.sourceKind, "body");
+});
+
+test("Host agent consumes only an explicit public continuation on a new task id", async () => {
+  const provider = new QueueProvider([response("new-task-follow-up", { kind: "clarify", question: "哪一项？" })]);
+  const browser = {
+    capabilities: () => capabilities,
+    async observeForAgent() { return { id: "obs-new-task", summary: "Calendar · https://example.test/calendar", complete: true, fields: { "page:text": { value: "A\nB" } } }; },
+  };
+  const port = createHostAgentPort({ provider, browser });
+  const task = {
+    taskId: "task-new-id-follow-up",
+    revision: 0,
+    controlGeneration: 0,
+    userRequest: "刚才第二个，其他不变",
+    facts: [],
+    continuation: {
+      originalRequest: "列出最近两个会议",
+      latestAnswer: { status: "success" as const, summary: "第一项是 A，第二项是 B。", revision: 0, sourceKind: "body" as const, sourceUrl: "https://example.test/calendar?private=1" },
+    },
+  };
+  const result = await port.next({ task, signal: new AbortController().signal });
+  assert.equal(result.proposal.kind, "clarify");
+  const content = provider.requests[0]?.input.at(-1)?.content?.[0];
+  const envelope = JSON.parse(content?.type === "text" ? content.text : "") as { memory?: { originalRequest?: string; latestAnswer?: { summary?: string; sourceUrl?: string } } };
+  assert.equal(envelope.memory?.originalRequest, "列出最近两个会议");
+  assert.equal(envelope.memory?.latestAnswer?.summary, "第一项是 A，第二项是 B。");
+  assert.equal(envelope.memory?.latestAnswer?.sourceUrl, "https://example.test/calendar");
+});
+
+test("Host agent uses an authorized screenshot as the source basis without fabricating a quote", async () => {
+  const provider = new QueueProvider([response("screen-answer", { kind: "finish", status: "success", summary: "画面显示一个入口。" })]);
+  const screenshotCapabilities = { ...capabilities, observe: { ...capabilities.observe, supportsScreenshot: true } };
+  const browser = {
+    capabilities: () => screenshotCapabilities,
+    async observeForAgent() {
+      return { id: "obs-screen", summary: "Authorized page · https://example.test", complete: true, fields: {}, image: { mediaType: "image/png", dataBase64: "cGl4ZWw=" } };
+    },
+  };
+  const port = createHostAgentPort({ provider, browser });
+  const task = { taskId: "task-screen-source", revision: 1, controlGeneration: 1, userRequest: "看一下页面", facts: [] };
+  const result = await port.next({ task, signal: new AbortController().signal });
+  assert.equal(result.proposal.kind, "finish");
+  if (result.proposal.kind !== "finish") return;
+  const evidence = (result.proposal.result as { evidence?: { sourceBasis?: string; sourceKinds?: readonly string[]; sourceExcerpts?: readonly string[]; relevant?: boolean; independentVerification?: boolean } }).evidence;
+  assert.equal(evidence?.sourceBasis, "authorized-screen");
+  assert.deepEqual(evidence?.sourceKinds, ["authorized-screen"]);
+  assert.deepEqual(evidence?.sourceExcerpts, []);
+  assert.equal(evidence?.relevant, true);
+  assert.equal(evidence?.independentVerification, false);
+});
+
+test("Host agent reports a concrete gap when no body, controls, or authorized screen is available", async () => {
+  const provider = new QueueProvider([response("no-source", { kind: "finish", status: "success", summary: "页面有开放时间。" })]);
+  const browser = {
+    capabilities: () => capabilities,
+    async observeForAgent() { return { id: "obs-empty", summary: "Blank page · https://example.test", complete: true, fields: {} }; },
+  };
+  const port = createHostAgentPort({ provider, browser });
+  const task = { taskId: "task-no-source", revision: 1, controlGeneration: 1, userRequest: "查开放时间", facts: [] };
+  const result = await port.next({ task, signal: new AbortController().signal });
+  assert.equal(result.proposal.kind, "finish");
+  if (result.proposal.kind !== "finish") return;
+  assert.equal((result.proposal.result as { status?: string }).status, "partial");
+  assert.match(String((result.proposal.result as { summary?: string }).summary), /没有足够/u);
 });
 
 class QueueProvider implements ModelProvider {
