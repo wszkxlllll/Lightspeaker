@@ -1,4 +1,4 @@
-import { decodeBrowserControlReference, encodeBrowserControlReference, type BrowserControlReference, type BrowserObservation, type BrowserElementSnapshot } from "../browser/types.js";
+import { BROWSER_NAMED_KEYS, decodeBrowserControlReference, encodeBrowserControlReference, type BrowserControlReference, type BrowserObservation, type BrowserElementSnapshot } from "../browser/types.js";
 import { adaptEmailEvidence, adaptSurfaceEvidence } from "../review/adapters.js";
 import type { SurfaceEvidence } from "../review/contracts.js";
 import type { AgentObservation } from "../agent/contracts.js";
@@ -20,7 +20,7 @@ export class HostBrowserFacade {
       actions: [
         { name: "click", description: "Click one currently observed control using its reference; temporary anonymous-control references expire after a page rebuild and must be re-observed.", effects: ["read", "draft", "commit", "unknown"], target: "either", inputSchema: { type: "object" } },
         { name: "type", description: "Replace text in one currently observed editable field using its reference; never use a bare control index across observations.", effects: ["draft", "unknown"], target: "either", inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] } },
-        { name: "press", description: "Press one key on one currently observed target using its current reference; re-observe if the target was rebuilt or obscured.", effects: ["read", "draft", "commit", "unknown"], target: "either", inputSchema: { type: "object", properties: { key: { type: "string" } }, required: ["key"] } },
+        { name: "press", description: `Press one single key on one currently observed target using its current reference; supported named keys: ${BROWSER_NAMED_KEYS.join(", ")}; a single letter or digit is also allowed. Modifier combinations are unavailable. Re-observe if the target was rebuilt or obscured.`, effects: ["read", "draft", "commit", "unknown"], target: "either", inputSchema: { type: "object", properties: { key: { type: "string", description: `One named key (${BROWSER_NAMED_KEYS.join(", ")}), one letter, or one digit; no Ctrl/Alt/Shift combinations.` } }, required: ["key"] } },
       ],
     };
   }

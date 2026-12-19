@@ -1,10 +1,17 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { BrowserObservation } from "../../browser/types.js";
+import { BROWSER_NAMED_KEYS, type BrowserObservation } from "../../browser/types.js";
 import { HostBrowserFacade } from "../browser-port.js";
 import type { ExecutionPort, TaskView } from "../contracts.js";
 
 const task: TaskView = { taskId: "task-browser-card", status: "active", revision: 1, controlGeneration: 0 };
+
+test("Host press capability exposes the same named key table as Browser", () => {
+  const press = new HostBrowserFacade({} as unknown as ExecutionPort).capabilities().actions.find((action) => action.name === "press");
+  assert.ok(press);
+  for (const key of BROWSER_NAMED_KEYS) assert.match(press.description, new RegExp(`\\b${key}\\b`, "u"));
+  assert.match(press.description, /Modifier combinations are unavailable/u);
+});
 
 function observation(): BrowserObservation {
   const body = "中文正文".repeat(160);

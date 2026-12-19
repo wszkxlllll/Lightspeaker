@@ -11,6 +11,7 @@ import type {
   BrowserObserveOptions,
   BrowserRect,
   BrowserTarget,
+  BrowserNamedKey,
 } from "./types.js";
 
 type RawObservation = {
@@ -339,7 +340,14 @@ function readElementValueExpression(locator: BrowserLocator): string {
   return `(() => { const result = ${locatorExpression(locator)}; return result.element?.value; })()`;
 }
 
-const KEY_INFO: Readonly<Record<string, { readonly key: string; readonly code: string; readonly keyCode: number; readonly text?: string }>> = {
+export interface BrowserKeyInfo {
+  readonly key: string;
+  readonly code: string;
+  readonly keyCode: number;
+  readonly text?: string;
+}
+
+const KEY_INFO: Readonly<Record<BrowserNamedKey, BrowserKeyInfo>> = {
   ENTER: { key: "Enter", code: "Enter", keyCode: 13, text: "\r" },
   RETURN: { key: "Enter", code: "Enter", keyCode: 13, text: "\r" },
   TAB: { key: "Tab", code: "Tab", keyCode: 9 },
@@ -352,11 +360,15 @@ const KEY_INFO: Readonly<Record<string, { readonly key: string; readonly code: s
   ARROWRIGHT: { key: "ArrowRight", code: "ArrowRight", keyCode: 39 },
   ARROWUP: { key: "ArrowUp", code: "ArrowUp", keyCode: 38 },
   ARROWDOWN: { key: "ArrowDown", code: "ArrowDown", keyCode: 40 },
+  HOME: { key: "Home", code: "Home", keyCode: 36 },
+  END: { key: "End", code: "End", keyCode: 35 },
+  PAGEUP: { key: "PageUp", code: "PageUp", keyCode: 33 },
+  PAGEDOWN: { key: "PageDown", code: "PageDown", keyCode: 34 },
 };
 
-function keyInfo(input: string): { readonly key: string; readonly code: string; readonly keyCode: number; readonly text?: string } {
+export function browserKeyInfo(input: string): BrowserKeyInfo {
   const normalized = input.trim().toUpperCase();
-  const named = KEY_INFO[normalized];
+  const named = KEY_INFO[normalized as BrowserNamedKey];
   if (named) return named;
   if (/^[A-Z]$/u.test(normalized)) return { key: normalized.toLowerCase(), code: `Key${normalized}`, keyCode: normalized.charCodeAt(0) };
   if (/^\d$/u.test(normalized)) return { key: normalized, code: `Digit${normalized}`, keyCode: normalized.charCodeAt(0) };
@@ -573,7 +585,7 @@ export class BrowserPage implements BrowserBackend {
     const inspection = await this.inspect(target, signal);
     this.assertDispatchable(inspection, target);
     if (isSensitiveSnapshot(inspection.element) && !(inspection.element.type === "password" && this.options.allowSensitiveFields === true)) throw fail("SENSITIVE_FIELD", "sensitive fields require an explicit isolated-login opt-in");
-    const info = keyInfo(key);
+    const info = browserKeyInfo(key);
     await this.options.cdp.evaluate(focusExpression(target.locator), signal);
     if (this.pageGeneration !== inspection.pageGeneration) throw fail("TARGET_STALE", "page changed before key press");
     let dispatched = false;

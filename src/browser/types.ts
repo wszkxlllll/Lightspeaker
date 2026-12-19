@@ -1,5 +1,13 @@
 export type BrowserEffect = "read" | "draft" | "commit" | "unknown";
 
+/** Named single-key values shared by the Browser executor and Host model contract. */
+export const BROWSER_NAMED_KEYS = [
+  "ENTER", "RETURN", "TAB", "ESC", "ESCAPE", "BACKSPACE", "DELETE", "SPACE",
+  "ARROWLEFT", "ARROWRIGHT", "ARROWUP", "ARROWDOWN", "HOME", "END", "PAGEUP", "PAGEDOWN",
+] as const;
+
+export type BrowserNamedKey = (typeof BROWSER_NAMED_KEYS)[number];
+
 export type BrowserLocator =
   | { readonly kind: "css"; readonly selector: string }
   | { readonly kind: "role"; readonly role: string; readonly name?: string; readonly exactName?: boolean }
