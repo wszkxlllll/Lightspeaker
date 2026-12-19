@@ -27,13 +27,22 @@ export class MobileFeedback {
   #liveItem;
   #urgentItem;
   #onModeChange;
+  #startTimeoutMs;
 
-  constructor({ liveRegion, urgentRegion, synthesis = globalThis.speechSynthesis, mode = "app", onModeChange = () => undefined } = {}) {
+  constructor({
+    liveRegion,
+    urgentRegion,
+    synthesis = globalThis.speechSynthesis,
+    mode = "app",
+    onModeChange = () => undefined,
+    startTimeoutMs = 3_000,
+  } = {}) {
     this.#liveRegion = liveRegion;
     this.#urgentRegion = urgentRegion;
     this.#synthesis = synthesis;
     this.#mode = normalizeFeedbackMode(mode);
     this.#onModeChange = onModeChange;
+    this.#startTimeoutMs = Number.isFinite(startTimeoutMs) && startTimeoutMs > 0 ? startTimeoutMs : 3_000;
     this.#applyLiveRegionMode();
   }
 
@@ -42,8 +51,32 @@ export class MobileFeedback {
   hasAudioOutput() {
     return this.#mode === "app"
       && this.#synthesis !== undefined
+      && typeof this.#synthesis.speak === "function"
       && typeof this.#synthesis.cancel === "function"
       && typeof globalThis.SpeechSynthesisUtterance !== "undefined";
+  }
+
+  /**
+   * Give browsers that gate speech synthesis behind a user gesture one
+   * explicit unlock point.  The probe is silent and immediately cancelled;
+   * it does not claim that a real utterance was heard.  Callers invoke this
+   * from a button/submit handler, before any asynchronous task work starts.
+   */
+  unlockAudio() {
+    if (!this.hasAudioOutput()) return false;
+    try {
+      // Do not cancel a real utterance while it is playing.  It already came
+      // through the browser's current audio path, and the next user gesture
+      // can unlock future playback without stealing the current item.
+      if (this.#current) return true;
+      const probe = new globalThis.SpeechSynthesisUtterance("");
+      probe.volume = 0;
+      this.#synthesis.speak(probe);
+      this.#synthesis.cancel();
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   setMode(mode) {
@@ -107,11 +140,15 @@ export class MobileFeedback {
     });
   }
 
-  stop(reason = "user", { drain = true } = {}) {
+  stop(reason = "user", { drain = true, discardQueued = false } = {}) {
     const current = this.#current;
-    if (!current) return false;
+    const hadQueued = this.#queue.length > 0;
+    if (discardQueued) this.#discardQueued();
+    if (!current) return discardQueued && hadQueued;
     this.#generation += 1;
+    if (discardQueued) this.#known.delete(current.item.dedupeKey);
     this.#current = undefined;
+    this.#clearStartTimer(current);
     try { this.#synthesis?.cancel?.(); } catch { /* local playback is already stopping */ }
     current.item.onInterrupted?.({ reason, id: current.item.id });
     if (drain) this.#drain();
@@ -140,10 +177,23 @@ export class MobileFeedback {
     if (this.#current && !valid(this.#current.item)) this.stop("stale_feedback");
   }
 
-  cancelByPrefix(prefix) {
+  cancelByPrefix(prefix, { drain = true } = {}) {
     const wanted = String(prefix);
-    this.#queue = this.#queue.filter((item) => !item.id.startsWith(wanted));
-    if (this.#current?.item.id.startsWith(wanted)) this.stop("cancelled");
+    const kept = [];
+    let removed = false;
+    for (const item of this.#queue) {
+      if (item.id.startsWith(wanted)) {
+        this.#known.delete(item.dedupeKey);
+        removed = true;
+      } else kept.push(item);
+    }
+    this.#queue = kept;
+    if (this.#current?.item.id.startsWith(wanted)) {
+      removed = this.stop("cancelled", { drain, discardQueued: false }) || removed;
+    } else if (drain && removed) {
+      this.#drain();
+    }
+    return removed;
   }
 
   #drain() {
@@ -164,38 +214,54 @@ export class MobileFeedback {
       }
       if (!this.hasAudioOutput()) {
         const reason = "speech_synthesis_unavailable";
+        this.#known.delete(item.dedupeKey);
+        this.#discardQueued();
         item.onUnavailable?.({ reason, id: item.id });
-        if (this.#queue.length > 0) globalThis.setTimeout(() => this.#drain(), 0);
         return;
       }
       const token = ++this.#generation;
       const utterance = new globalThis.SpeechSynthesisUtterance(item.text);
       utterance.lang = "zh-CN";
       utterance.rate = 0.95;
-      this.#current = { item, token, utterance };
+      const current = { item, token, utterance, startTimer: undefined };
+      this.#current = current;
+      current.startTimer = globalThis.setTimeout(() => {
+        if (!this.#isCurrent(item.id, token)) return;
+        this.#current = undefined;
+        this.#known.delete(item.dedupeKey);
+        try { this.#synthesis?.cancel?.(); } catch { /* browser may already be idle */ }
+        this.#discardQueued();
+        item.onUnavailable?.({ reason: "speech_start_timeout", id: item.id });
+      }, this.#startTimeoutMs);
       utterance.onstart = () => {
         if (!this.#isCurrent(item.id, token)) return;
+        this.#clearStartTimer(current);
         item.onStarted?.({ id: item.id });
       };
       utterance.onend = () => {
         if (!this.#isCurrent(item.id, token)) return;
+        this.#clearStartTimer(current);
         this.#current = undefined;
         item.onEnded?.({ id: item.id });
         this.#drain();
       };
-      utterance.onerror = () => {
+      utterance.onerror = (event) => {
         if (!this.#isCurrent(item.id, token)) return;
+        this.#clearStartTimer(current);
         this.#current = undefined;
-        item.onInterrupted?.({ reason: "speech_error", id: item.id });
-        this.#drain();
+        this.#known.delete(item.dedupeKey);
+        this.#discardQueued();
+        item.onInterrupted?.({ reason: "speech_error", error: event?.error, id: item.id });
       };
       try {
         this.#synthesis.speak(utterance);
       } catch {
         if (this.#isCurrent(item.id, token)) {
+          this.#clearStartTimer(current);
           this.#current = undefined;
+          this.#known.delete(item.dedupeKey);
+          this.#discardQueued();
           item.onUnavailable?.({ reason: "speech_synthesis_error", id: item.id });
-          this.#drain();
         }
       }
       return;
@@ -204,6 +270,17 @@ export class MobileFeedback {
 
   #isCurrent(id, token) {
     return this.#current?.item.id === id && this.#current.token === token;
+  }
+
+  #clearStartTimer(current) {
+    if (current?.startTimer === undefined) return;
+    globalThis.clearTimeout(current.startTimer);
+    current.startTimer = undefined;
+  }
+
+  #discardQueued() {
+    for (const item of this.#queue) this.#known.delete(item.dedupeKey);
+    this.#queue = [];
   }
 
   #applyLiveRegionMode() {

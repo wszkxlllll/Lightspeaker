@@ -12,6 +12,7 @@ export class MobileFeedbackPresenter {
   #setTaskStatus;
   #eventText;
   #latestPublic;
+  #replayNonce = 0;
 
   constructor({ scheduler, state, statusText, setTaskStatus, eventText }) {
     this.#scheduler = scheduler;
@@ -144,7 +145,12 @@ export class MobileFeedbackPresenter {
   replayLatestPublic(taskId, revision) {
     const latest = this.#latestPublic;
     if (!latest || latest.taskId !== taskId || latest.revision !== revision) return false;
-    const nonce = Date.now();
+    // Date.now() can repeat when a speech recognizer emits two final callbacks
+    // in the same millisecond.  Replays are deliberately separate utterances,
+    // so keep a monotonic nonce and never let the scheduler's dedupe swallow
+    // the second explicit request.
+    const nonce = Math.max(Date.now(), this.#replayNonce + 1);
+    this.#replayNonce = nonce;
     this.enqueue({
       ...latest,
       id: `replay:${taskId}:${revision}:${nonce}`,
@@ -157,7 +163,7 @@ export class MobileFeedbackPresenter {
 
   invalidateCurrentPlayback(reason = "stopped") {
     this.#state.lastPlaybackAnnouncedId = undefined;
-    return this.#scheduler.stop(reason);
+    return this.#scheduler.stop(reason, { drain: false, discardQueued: true });
   }
 }
 
@@ -186,6 +192,21 @@ export function replayPauseNotice(snapshot, receipt) {
   if (!accepted) return "已重听当前内容；电脑暂停回执尚未确认。";
   if (snapshot.status === "paused") return "任务已暂停。已重听当前内容；点“继续任务”后接着办。";
   return "已重听当前内容；电脑暂停状态尚未同步。";
+}
+
+/**
+ * Pure button-state projection for the one-shot approval controls.  Both
+ * directions share one pending gate so a fast second tap cannot race the
+ * first decision; the revise/stop controls remain outside this projection.
+ */
+export function decisionButtonsDisabled({ approval, controlPending = false, decisionSubmitting = false, pendingApprove = false, pendingReject = false, now = Date.now() } = {}) {
+  const expired = Number.isFinite(approval?.expiresAt) && approval.expiresAt <= now;
+  const pending = Boolean(decisionSubmitting || pendingApprove || pendingReject);
+  return {
+    pending,
+    approve: approval?.buttonAvailable !== true || expired || controlPending || pending,
+    reject: expired || controlPending || pending,
+  };
 }
 
 function publicSourceLabel(value) {

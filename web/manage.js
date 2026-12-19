@@ -191,7 +191,7 @@ async function refreshRequests() {
     if (matching !== undefined) currentChallengeRequestId = matching.requestId;
     else if (currentChallengeRequestId !== undefined) consumeChallenge("这次配对请求已处理；一次性链接已失效。请重新生成后再配对。", "info");
     const phoneHttps = health?.capabilities?.phoneHttps === true;
-    setConnection(true, phoneHttps ? "Host 已连接 · 手机 HTTPS" : "Host 已连接 · 仅电脑");
+    setConnection(true, phoneHttps ? "已连接 · 手机 HTTPS" : "已连接 · 仅电脑");
   } catch (error) {
     setConnection(false, "配对接口不可用");
     dom.requestsMessage.textContent = `无法读取请求：${error.message}`;
@@ -202,17 +202,20 @@ async function refreshRequests() {
 
 function renderDevices(devices) {
   dom.deviceList.replaceChildren();
-  dom.devicesMessage.textContent = devices.length ? `已有 ${devices.length} 台手机获得控制权。锁屏超时只会暂停任务；要彻底退出，请在这里撤权。` : "还没有已授权手机。";
+  dom.devicesMessage.textContent = devices.length
+    ? `已有 ${devices.length} 台手机可以控制当前任务；需要结束连接时，请在这里操作。`
+    : "还没有已授权手机。手机获准后会显示在这里。";
   for (const item of devices) {
     const row = document.createElement("article");
-    row.className = "request-row";
+    row.className = "request-row device-row";
     row.dataset.sessionId = item.sessionId;
-    const detail = document.createElement("div");
-    const title = document.createElement("strong"); title.textContent = item.deviceName || "未命名手机";
-    const meta = document.createElement("p"); meta.className = "help-text"; meta.textContent = `最近连接 ${new Date(item.lastSeenAt).toLocaleTimeString("zh-CN")} · 会话到期 ${new Date(item.expiresAt).toLocaleString("zh-CN")}`;
-    detail.append(title, meta);
-    const revoke = document.createElement("button"); revoke.className = "button button-danger"; revoke.type = "button"; revoke.textContent = "撤销设备";
-    revoke.setAttribute("aria-label", `撤销${item.deviceName || "这台手机"}的控制权`);
+    const detail = document.createElement("div"); detail.className = "request-detail";
+    const title = document.createElement("strong"); title.className = "device-title"; title.textContent = item.deviceName || "未命名手机";
+    const state = document.createElement("span"); state.className = "device-state"; state.textContent = "已连接";
+    const meta = document.createElement("p"); meta.className = "help-text request-meta"; meta.textContent = `最近连接 ${new Date(item.lastSeenAt).toLocaleTimeString("zh-CN")} · 会话到期 ${new Date(item.expiresAt).toLocaleString("zh-CN")}`;
+    detail.append(title, state, meta);
+    const revoke = document.createElement("button"); revoke.className = "button button-danger"; revoke.type = "button"; revoke.textContent = "结束连接";
+    revoke.setAttribute("aria-label", `结束${item.deviceName || "这台手机"}的控制权`);
     revoke.addEventListener("click", () => void revokeDevice(item, revoke));
     row.append(detail, revoke);
     dom.deviceList.append(row);
@@ -234,13 +237,14 @@ async function revokeDevice(item, button) {
 
 function renderRequest(item) {
   const row = document.createElement("article");
-  row.className = "request-row";
+  row.className = "request-row pending-row";
   row.dataset.requestId = item.requestId;
   if (currentChallenge?.challengeId === item.challengeId) currentChallengeRequestId = item.requestId;
-  const detail = document.createElement("div");
-  const title = document.createElement("strong"); title.textContent = item.deviceName || "未命名手机";
-  const meta = document.createElement("p"); meta.className = "help-text"; meta.textContent = `请求于 ${new Date(item.createdAt).toLocaleTimeString("zh-CN")} · 过期 ${new Date(item.expiresAt).toLocaleTimeString("zh-CN")}`;
-  detail.append(title, meta);
+  const detail = document.createElement("div"); detail.className = "request-detail";
+  const title = document.createElement("strong"); title.className = "device-title"; title.textContent = item.deviceName || "未命名手机";
+  const state = document.createElement("span"); state.className = "device-state pending-state"; state.textContent = "等待允许";
+  const meta = document.createElement("p"); meta.className = "help-text request-meta"; meta.textContent = `请求于 ${new Date(item.createdAt).toLocaleTimeString("zh-CN")} · 过期 ${new Date(item.expiresAt).toLocaleTimeString("zh-CN")}`;
+  detail.append(title, state, meta);
   const actions = document.createElement("div"); actions.className = "request-actions";
   const reject = document.createElement("button"); reject.className = "button button-danger"; reject.type = "button"; reject.textContent = "拒绝";
   const approve = document.createElement("button"); approve.className = "button button-primary"; approve.type = "button"; approve.textContent = "允许这台手机";

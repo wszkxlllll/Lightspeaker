@@ -3,72 +3,104 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta name="theme-color" content="#102a43">
+    <meta name="theme-color" content="#f7f4ef">
     <title>光语者 · 电脑配对管理</title>
     <link rel="stylesheet" href="./styles.css">
   </head>
   <body>
     <main class="app-shell manage-shell">
-      <header class="app-header">
-        <div>
-          <p class="eyebrow">LIGHTSPEAKER HOST</p>
-          <h1>配对管理</h1>
-          <p class="tagline">只在这台电脑上批准手机控制权。</p>
-        </div>
-        <div class="connection-pill" id="manageConnection" data-state="reconnecting" role="status" aria-live="polite"><span class="connection-dot" aria-hidden="true"></span><span id="manageConnectionText">检查 Host</span></div>
-      </header>
-
-      <section class="card" aria-labelledby="challengeTitle">
-        <div class="section-heading">
-          <div><p class="section-kicker">第一步</p><h2 id="challengeTitle">生成一次性手机链接</h2></div>
-          <span class="step-chip">仅本机</span>
-        </div>
-        <p class="body-copy">在电脑上生成一条短时链接。电脑端可以直接打开本机体验；手机必须使用 Host 配置的 HTTPS 地址。打开后，手机只会提出请求，必须在此页点“允许这台手机”才会建立会话。</p>
-        <button class="button button-primary" id="newChallengeButton" type="button">生成新链接</button>
-        <p class="pairing-progress challenge-status hidden" id="challengeStatus" role="status" aria-live="polite"></p>
-        <div class="challenge-result hidden" id="challengeResult" role="status" aria-live="polite">
-          <p class="mini-label">一次性配对链接</p>
-          <div class="code-display" id="challengeCode" aria-label="本次配对核对码">——</div>
-          <p class="help-text pairing-code-help">8 位核对码只用于确认两端是同一次配对，不能在手机上单独登录。</p>
-          <div class="copy-row"><input id="challengeUrl" type="text" readonly aria-label="手机配对链接"><button class="button button-secondary" id="copyChallengeButton" type="button">复制</button></div>
-          <div class="challenge-qr hidden" id="challengeQr" aria-label="局域网手机配对二维码"></div>
-          <p class="help-text challenge-qr-help hidden" id="challengeQrHelp">二维码只含这次短时 HTTPS 配对地址；链接失效、批准或拒绝后会消失。</p>
-          <button class="button button-secondary full-width" id="openPhoneButton" type="button" disabled>在此电脑打开手机体验</button>
-          <p class="help-text" id="challengeExpiry"></p>
-          <div class="entry-summary" id="phoneEntrySummary" aria-live="polite">
-            <p class="mini-label">手机入口</p>
-            <strong id="phoneEntryMode">等待生成链接</strong>
-            <p class="help-text" id="phoneEntryHint">没有局域网 HTTPS 时，只能在这台电脑上体验；不要把 127.0.0.1 发给手机。</p>
+      <header class="app-header manage-header">
+        <div class="brand-lockup">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 44 44" focusable="false">
+              <path d="M9 21.5a13 13 0 0 1 26 0v9.25a4.25 4.25 0 0 1-4.25 4.25H28v-8h4v-5.5a10 10 0 0 0-20 0V27h4v8h-2.75A4.25 4.25 0 0 1 9 30.75V21.5Z" fill="currentColor"/>
+              <path d="M22 14.5a7 7 0 0 1 7 7v2h-2v-2a5 5 0 0 0-10 0v2h-2v-2a7 7 0 0 1 7-7Z" fill="#f7f4ef"/>
+            </svg>
+          </span>
+          <div>
+            <h1>光语者</h1>
           </div>
         </div>
-      </section>
+        <div class="connection-pill" id="manageConnection" data-state="reconnecting" role="status" aria-live="polite">
+          <span class="connection-dot" aria-hidden="true"></span>
+          <span id="manageConnectionText">检查连接</span>
+        </div>
+      </header>
 
-      <section class="card" aria-labelledby="requestsTitle">
-        <div class="section-heading compact"><div><p class="section-kicker">第二步</p><h2 id="requestsTitle">等待中的手机</h2></div><button class="text-button" id="refreshRequestsButton" type="button">刷新</button></div>
-        <p class="help-text" id="requestsMessage" role="status" aria-live="polite">还没有新的配对请求。</p>
-        <div class="request-list" id="requestList"></div>
-      </section>
+      <nav class="manage-nav" aria-label="手机管理">
+        <strong>手机管理</strong>
+        <span>手机只提出请求；允许和结束连接都在这里决定。</span>
+      </nav>
 
-      <section class="card" aria-labelledby="devicesTitle">
-        <div class="section-heading compact"><div><p class="section-kicker">已授权设备</p><h2 id="devicesTitle">手机控制权</h2></div><button class="text-button" id="refreshDevicesButton" type="button">刷新</button></div>
-        <p class="help-text" id="devicesMessage" role="status" aria-live="polite">还没有已授权手机。</p>
-        <div class="request-list" id="deviceList"></div>
-      </section>
+      <div class="manage-grid">
+        <section class="card manage-pairing" aria-labelledby="challengeTitle">
+          <div class="section-heading">
+            <div>
+              <h2 id="challengeTitle">连接手机</h2>
+            </div>
+          </div>
+          <p class="body-copy">生成一次性入口，扫描二维码或复制地址到手机。手机提出请求后，在右侧点“允许”。</p>
+          <button class="button button-primary" id="newChallengeButton" type="button">生成新链接</button>
+          <p class="pairing-progress challenge-status hidden" id="challengeStatus" role="status" aria-live="polite"></p>
+          <div class="challenge-result hidden" id="challengeResult" role="region" aria-labelledby="challengeResultTitle">
+            <div class="challenge-content">
+              <div class="challenge-copy">
+                <h3 class="sr-only" id="challengeResultTitle">当前一次性配对入口</h3>
+                <p class="mini-label">一次性核对码</p>
+                <div class="code-display" id="challengeCode" aria-label="本次配对核对码">——</div>
+                <p class="help-text pairing-code-help">只用于确认两端是同一次配对，不能单独登录。</p>
+                <label class="sr-only" for="challengeUrl">手机配对链接</label>
+                <div class="copy-row"><input id="challengeUrl" type="text" readonly aria-label="手机配对链接"><button class="button button-secondary" id="copyChallengeButton" type="button">复制地址</button></div>
+                <button class="button button-secondary full-width" id="openPhoneButton" type="button" disabled>在此电脑打开手机体验</button>
+                <p class="help-text" id="challengeExpiry"></p>
+              </div>
+              <div class="challenge-qr-wrap">
+                <div class="challenge-qr hidden" id="challengeQr" aria-label="局域网手机配对二维码"></div>
+                <p class="help-text challenge-qr-help hidden" id="challengeQrHelp">扫描后打开这次短时 HTTPS 地址。</p>
+              </div>
+            </div>
+            <div class="entry-summary" id="phoneEntrySummary" aria-live="polite">
+              <p class="mini-label">手机入口</p>
+              <strong id="phoneEntryMode">等待生成链接</strong>
+              <p class="help-text" id="phoneEntryHint">没有局域网 HTTPS 时，只能在这台电脑上体验。</p>
+            </div>
+          </div>
+        </section>
 
-      <section class="card manage-safety" aria-labelledby="manageSafetyTitle">
-        <p class="section-kicker">安全提示</p>
-        <h2 id="manageSafetyTitle">配对只在当前 Host 生效</h2>
+        <section class="card manage-requests" aria-labelledby="requestsTitle">
+          <div class="section-heading compact">
+            <div>
+              <h2 id="requestsTitle">等待中的手机</h2>
+            </div>
+            <button class="text-button" id="refreshRequestsButton" type="button">刷新</button>
+          </div>
+          <p class="help-text" id="requestsMessage" role="status" aria-live="polite">还没有新的配对请求。</p>
+          <div class="request-list" id="requestList"></div>
+        </section>
+
+        <section class="card manage-devices" aria-labelledby="devicesTitle">
+          <div class="section-heading compact">
+            <div>
+              <h2 id="devicesTitle">已连接的手机</h2>
+            </div>
+            <button class="text-button" id="refreshDevicesButton" type="button">刷新</button>
+          </div>
+          <p class="help-text" id="devicesMessage" role="status" aria-live="polite">还没有已授权手机。</p>
+          <div class="request-list" id="deviceList"></div>
+        </section>
+      </div>
+
+      <details class="card manage-safety">
+        <summary>
+          <span>安全边界：配对只在当前电脑生效</span>
+        </summary>
         <p class="body-copy">不要把链接或会话令牌发给别人。没有 HTTPS 时，手机麦克风会被浏览器拒绝；本页面不会自动安装证书，也不会打开公网入口。</p>
-        <details class="network-help">
-          <summary>需要让手机接入同一局域网？</summary>
-          <ol>
-            <li>启动 Host 时选择“局域网 HTTPS”，绑定电脑的私有网卡地址。</li>
-            <li>证书必须覆盖这个地址，手机与电脑接入同一受控网络。</li>
-            <li>手机打开上方完整 HTTPS 地址；电脑管理页仍只在本机使用。</li>
-          </ol>
-          <p class="help-text">如果页面显示“仅电脑本机”，请不要让手机尝试 127.0.0.1 或 localhost；先按启动说明配置证书和手机入口。</p>
-        </details>
-      </section>
+        <ol class="network-help-list">
+          <li>手机和电脑接入同一受控网络。</li>
+          <li>证书必须覆盖手机打开的 HTTPS 地址。</li>
+          <li>如果显示“仅电脑本机”，不要让手机尝试 127.0.0.1 或 localhost。</li>
+        </ol>
+      </details>
     </main>
     <script type="module" src="./manage.js"></script>
   </body>

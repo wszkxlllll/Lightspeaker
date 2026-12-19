@@ -3,18 +3,24 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-    <meta name="theme-color" content="#102a43">
+    <meta name="theme-color" content="#f7f4ef">
     <meta name="description" content="光语者手机控制端：听取进度、改变要求，并在确认后决定是否执行">
     <title>光语者 · 手机控制端</title>
     <link rel="stylesheet" href="./styles.css">
   </head>
   <body>
-    <main class="app-shell">
+    <main class="app-shell phone-shell">
       <header class="app-header">
-        <div>
-          <p class="eyebrow">LIGHTSPEAKER V2</p>
-          <h1>光语者</h1>
-          <p class="tagline">听清每一步，再决定下一步。</p>
+        <div class="brand-lockup">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 44 44" focusable="false">
+              <path d="M9 21.5a13 13 0 0 1 26 0v9.25a4.25 4.25 0 0 1-4.25 4.25H28v-8h4v-5.5a10 10 0 0 0-20 0V27h4v8h-2.75A4.25 4.25 0 0 1 9 30.75V21.5Z" fill="currentColor"/>
+              <path d="M22 14.5a7 7 0 0 1 7 7v2h-2v-2a5 5 0 0 0-10 0v2h-2v-2a7 7 0 0 1 7-7Z" fill="#f7f4ef"/>
+            </svg>
+          </span>
+          <div>
+            <h1>光语者</h1>
+          </div>
         </div>
         <div class="connection-pill" id="connectionPill" data-state="offline" role="status" aria-live="polite">
           <span class="connection-dot" aria-hidden="true"></span>
@@ -27,134 +33,168 @@
       <section class="card pairing-card" id="pairingCard" aria-labelledby="pairingTitle">
         <div class="section-heading">
           <div>
-            <p class="section-kicker">第一次使用</p>
-            <h2 id="pairingTitle">先把这台手机交给电脑</h2>
+            <h2 id="pairingTitle">先连接到这台电脑</h2>
           </div>
-          <span class="step-chip">1 / 2</span>
         </div>
-        <p class="body-copy">请在电脑上的光语者 Host 配对管理页（<code>/manage</code>）生成配对链接，把完整 HTTPS 地址复制到手机打开。电脑端确认后，这台手机才有权发送暂停、改口和决定；本机 127.0.0.1 地址不能在手机使用。</p>
+        <p class="body-copy">在电脑的光语者管理页生成一次性链接，用手机打开。电脑允许后，这台手机才可以发送暂停、改口和决定。</p>
         <ol class="instruction-list">
-          <li>电脑生成一次性配对链接。</li>
-          <li>手机打开链接并输入一个容易辨认的设备名称。</li>
-          <li>电脑确认“允许这台手机”，手机自动进入任务页。</li>
+          <li>电脑生成配对链接。</li>
+          <li>手机打开链接并命名。</li>
+          <li>电脑点“允许这台手机”。</li>
         </ol>
         <div class="pairing-progress hidden" id="pairingProgress" role="status" aria-live="polite"></div>
         <div class="pairing-manual">
-          <label for="pairDeviceName">手机名称（可选）</label>
+          <label for="pairDeviceName">手机名称 <span class="optional">可选</span></label>
           <div class="inline-form">
             <input id="pairDeviceName" type="text" maxlength="40" placeholder="例如：小林的手机" autocomplete="off">
             <button class="button button-secondary" id="pairRetryButton" type="button">重新检查</button>
           </div>
-          <p class="help-text">如果页面不是从电脑提供的 HTTPS 链接打开，麦克风可能无法使用。不要安装根证书，也不要把服务暴露到公网。</p>
+          <p class="help-text">请使用完整 HTTPS 地址；不要把 127.0.0.1 发给手机。</p>
         </div>
       </section>
 
       <section class="card task-card hidden" id="taskCard" aria-labelledby="taskTitle">
-        <div class="section-heading">
+        <div class="section-heading task-heading">
           <div>
-            <p class="section-kicker">当前委托</p>
-            <h2 id="taskTitle">告诉我你想完成什么</h2>
+            <h2 id="taskTitle" data-followup-title="继续追问">你想查什么？</h2>
           </div>
-          <button class="icon-button" id="newTaskButton" type="button" aria-label="开始下一项任务" title="开始下一项任务">＋</button>
+          <button class="icon-button" id="newTaskButton" type="button" aria-label="开始下一项任务" title="开始下一项任务">
+            <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 5v14M5 12h14"/></svg>
+          </button>
         </div>
+
         <div class="task-status" id="taskStatus" role="status" aria-live="off">已连接，等待你的委托。</div>
         <div class="recap-actions hidden" id="recapActions" role="group" aria-label="任务回顾">
           <p class="help-text hidden" id="recapSummary"></p>
           <button class="text-button hidden" id="hearProgressButton" type="button">听进度</button>
           <button class="text-button hidden" id="replayPreviousButton" type="button">重听上次结果</button>
         </div>
+
+        <div class="voice-action">
+          <button class="voice-button button-speak" id="micButton" type="button" aria-pressed="false">
+            <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 4a3 3 0 0 0-3 3v5a3 3 0 0 0 6 0V7a3 3 0 0 0-3-3Zm6 8a6 6 0 0 1-12 0M12 18v3m-3 0h6"/></svg>
+            <span>点按说话</span>
+          </button>
+          <p class="voice-guidance">说出要求，播报时也可以改口。</p>
+        </div>
+
         <form id="taskForm" class="task-form">
           <label class="sr-only" for="taskInput">任务或修改要求</label>
-          <div class="scope-choice">
-            <label for="taskScope">这项委托的权限上限</label>
-            <select id="taskScope" aria-describedby="taskScopeHelp taskScopeStatus">
-              <option value="read">只查看：只读取和整理信息</option>
-              <option value="draft">可编辑草稿：可以改临时内容，但不提交</option>
-              <option value="ask_before_commit">提交前问我：每次提交前都要展示确认单</option>
-            </select>
-            <p class="help-text" id="taskScopeHelp">这是整项任务的上限，不等于某个动作的批准；“提交前问我”也不会跳过确认单。</p>
-            <p class="help-text" id="taskScopeStatus" role="status" aria-live="polite">默认只查看。开始任务后由电脑保存并回报当前范围。</p>
-          </div>
-          <textarea id="taskInput" rows="4" maxlength="2000" placeholder="例如：查一下东馆今天的参观安排；或者：等一下，改查下午场。"></textarea>
+          <textarea id="taskInput" rows="2" maxlength="2000" placeholder="也可以在这里输入要求"></textarea>
           <div class="composer-actions">
-            <button class="button button-primary" id="sendTaskButton" type="submit">发送委托</button>
-            <button class="button button-secondary" id="micButton" type="button" aria-pressed="false">开启边播边听</button>
-            <button class="button button-stop" id="stopButton" type="button">立即暂停</button>
+            <button class="button button-primary" id="sendTaskButton" type="submit">发送文字</button>
+            <button class="button button-stop" id="stopButton" type="button">
+              <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M7 7h10v10H7z"/></svg>
+              <span>暂停</span>
+            </button>
             <button class="button button-secondary hidden" id="resumeButton" type="button">继续任务</button>
           </div>
         </form>
-        <div class="feedback-settings">
-          <label for="feedbackMode">反馈方式</label>
-          <select id="feedbackMode" aria-describedby="feedbackModeHelp feedbackModeStatus">
-            <option value="app">应用朗读进度</option>
-            <option value="screen-reader">交给读屏朗读</option>
-            <option value="silent">安静模式，只显示文字</option>
-          </select>
-          <p class="help-text" id="feedbackModeHelp">应用朗读和读屏二选一；安静模式不会播放声音。关键确认始终保留可访问的按钮。</p>
-          <p class="help-text" id="feedbackModeStatus" role="status" aria-live="polite">当前由应用朗读进度。</p>
-        </div>
+        <div class="common-practice-mount hidden" id="commonPracticeMount" aria-live="polite"></div>
+
         <div class="voice-strip" id="voiceStrip" role="status" aria-live="polite">
           <span class="voice-led" aria-hidden="true"></span>
           <span id="voiceStatus">麦克风未开启。你也可以直接输入文字。</span>
         </div>
-        <p class="help-text" id="voiceDisclosure">语音入口默认关闭。开启前会说明识别服务和音频去向；不想发送音频时，可以直接输入文字。</p>
-        <button class="text-button hidden" id="cancelButton" type="button">取消当前任务</button>
+        <p class="help-text voice-disclosure" id="voiceDisclosure">开启语音前会说明识别服务和音频去向；不想发送音频时，可以直接输入文字。</p>
+
+        <details class="task-settings">
+          <summary class="settings-summary"><span>设置</span><span class="settings-summary-value">只查看 · 应用朗读</span></summary>
+          <div class="settings-content">
+            <div class="setting-row">
+              <div>
+                <label for="taskScope">权限上限</label>
+                <p class="help-text" id="taskScopeStatus" role="status" aria-live="polite">默认只查看。开始任务后由电脑保存并回报当前范围。</p>
+              </div>
+              <select id="taskScope" aria-describedby="taskScopeHelp taskScopeStatus">
+                <option value="read">只查看</option>
+                <option value="draft">可编辑草稿</option>
+                <option value="ask_before_commit">提交前问我</option>
+              </select>
+            </div>
+            <p class="help-text setting-help" id="taskScopeHelp">提交前仍会展示确认单。</p>
+            <div class="setting-row feedback-setting-row">
+              <div>
+                <label for="feedbackMode">反馈方式</label>
+                <p class="help-text" id="feedbackModeStatus" role="status" aria-live="polite">当前由应用朗读进度。</p>
+              </div>
+              <select id="feedbackMode" aria-describedby="feedbackModeHelp feedbackModeStatus">
+                <option value="app">应用朗读</option>
+                <option value="screen-reader">读屏朗读</option>
+                <option value="silent">只显示文字</option>
+              </select>
+            </div>
+            <p class="help-text setting-help" id="feedbackModeHelp">关键确认始终保留按钮。</p>
+          </div>
+        </details>
+
         <div class="transcript-box hidden" id="transcriptBox">
           <p class="mini-label">实时转写</p>
           <p id="transcriptText"></p>
         </div>
+        <button class="text-button cancel-button hidden" id="cancelButton" type="button">结束当前任务</button>
       </section>
 
       <section class="card approval-card hidden" id="approvalCard" role="region" aria-labelledby="approvalTitle" aria-describedby="approvalConsequence approvalAvailability playbackText">
         <div class="approval-header">
           <div>
-            <p class="section-kicker">请你决定</p>
             <h2 id="approvalTitle">确认这一步</h2>
           </div>
-          <span class="approval-badge">本次有效</span>
+          <span class="approval-mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" focusable="false"><path d="M12 3 4.5 6v5.5c0 4.5 3.2 7.8 7.5 9.5 4.3-1.7 7.5-5 7.5-9.5V6L12 3Z"/><path d="m8.5 12 2.2 2.2 4.8-5"/></svg>
+          </span>
         </div>
         <p id="approvalConsequence" class="consequence"></p>
-        <div class="approval-fields" id="approvalFields" role="list"></div>
-        <p class="help-text" id="approvalAvailability" role="status" aria-live="polite"></p>
+        <dl class="approval-fields" id="approvalFields" role="list"></dl>
+        <p class="help-text approval-availability" id="approvalAvailability" role="status" aria-live="polite"></p>
         <div class="playback-row" id="playbackRow" role="status" aria-live="polite">
-          <span class="playback-icon" aria-hidden="true">◉</span>
+          <span class="playback-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" focusable="false"><path d="M5 4.5v15l13-7.5-13-7.5Z"/></svg>
+          </span>
           <span id="playbackText">正在准备朗读……</span>
           <button class="text-button" id="replayButton" type="button">重听</button>
-            <button class="text-button" id="stopPlaybackButton" type="button">只停播报</button>
+          <button class="text-button" id="stopPlaybackButton" type="button">只停播报</button>
         </div>
         <div class="decision-actions">
           <button class="button button-danger" id="rejectButton" type="button">拒绝，不执行</button>
           <button class="button button-primary" id="approveButton" type="button">批准这一步</button>
         </div>
-          <button class="text-button approval-revise-button" id="approvalReviseButton" type="button" aria-controls="taskInput">改口或补充要求</button>
-          <p class="help-text">未通过端到端验收时，语音转写不会批准；请用按钮拒绝，或点击“改口或补充要求”输入新要求。播报还没完整结束时说出的“同意”不会被当作批准。</p>
+        <button class="text-button approval-revise-button" id="approvalReviseButton" type="button" aria-controls="taskInput">改口或补充要求</button>
+        <p class="approval-note">改口会使这张确认单失效并重新核对；当前语音批准未开放时，请用上方按钮决定。</p>
       </section>
 
       <section class="card result-card hidden" id="resultCard" aria-labelledby="resultTitle" aria-describedby="resultText resultSource">
-        <div class="section-heading">
+        <div class="result-heading">
           <div>
-            <p class="section-kicker">最新结果</p>
-            <h2 id="resultTitle">任务状态</h2>
+            <h2 id="resultTitle">已完成</h2>
           </div>
+          <span class="result-mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" focusable="false"><path d="m5 12.5 4.2 4.2L19 7"/></svg>
+          </span>
         </div>
-        <p id="resultText" class="result-text"></p>
-        <p id="resultSource" class="result-source hidden"><span>来源：</span><a id="resultSourceLink" target="_blank" rel="noopener noreferrer"></a></p>
+        <div class="result-answer"><p id="resultText" class="result-text"></p></div>
+        <p id="resultSource" class="result-source hidden"><span class="source-label">来源</span><a id="resultSourceLink" target="_blank" rel="noopener noreferrer"></a></p>
         <div id="resultHandoff"></div>
+        <details id="savedMethods" class="saved-methods-slot hidden">
+          <summary>常用做法</summary>
+        </details>
         <button class="button button-secondary full-width" id="nextTaskButton" type="button">开始下一项任务</button>
       </section>
 
-      <section class="card timeline-card" aria-labelledby="timelineTitle">
-        <div class="section-heading compact">
-          <h2 id="timelineTitle">发生了什么</h2>
+      <details class="card timeline-card">
+        <summary class="timeline-summary">
+          <span>
+            <span class="timeline-title" id="timelineTitle">发生了什么</span>
+          </span>
           <span class="mini-label" id="syncText">尚未同步</span>
-        </div>
+        </summary>
         <ol class="timeline" id="timeline" aria-live="off" aria-relevant="additions"></ol>
-      </section>
+      </details>
 
       <footer class="app-footer">
         <button class="text-button" id="connectionHelpButton" type="button">连接遇到问题？</button>
         <button class="text-button" id="disconnectButton" type="button">退出这台手机</button>
-        <span>控制命令与语音上传分开，暂停优先。</span>
+        <span>暂停优先，决定由你确认。</span>
       </footer>
       <div class="sr-only" id="feedbackLiveRegion" role="status" aria-live="off" aria-atomic="true"></div>
       <div class="sr-only" id="feedbackUrgentRegion" role="alert" aria-live="off" aria-atomic="true"></div>

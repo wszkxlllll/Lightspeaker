@@ -28,6 +28,13 @@ class FakeSynthesis {
   }
 }
 
+class SilentStartSynthesis extends FakeSynthesis {
+  speak(utterance) {
+    this.utterances.push(utterance);
+    this.current = utterance;
+  }
+}
+
 function region() {
   return {
     textContent: "",
@@ -41,6 +48,11 @@ const liveRegion = region();
 const urgentRegion = region();
 const events = [];
 const feedback = new MobileFeedback({ liveRegion, urgentRegion, synthesis });
+
+const unlockSynthesis = new FakeSynthesis();
+const unlockFeedback = new MobileFeedback({ liveRegion: region(), urgentRegion: region(), synthesis: unlockSynthesis });
+assert.equal(unlockFeedback.unlockAudio(), true, "a real user gesture can unlock the shared speech path");
+assert.equal(unlockSynthesis.utterances.length, 1, "gesture unlock uses one silent probe on the shared speech path");
 
 feedback.announce({ id: "progress-1", dedupeKey: "progress-1", text: "正在查询", taskId: "task-1", revision: 0, kind: "progress", onStarted: () => events.push("progress-start"), onEnded: () => events.push("progress-end"), onInterrupted: () => events.push("progress-interrupted") });
 feedback.announce({ id: "progress-1-duplicate", dedupeKey: "progress-1", text: "正在查询", taskId: "task-1", revision: 0, kind: "progress" });
@@ -76,4 +88,34 @@ assert.equal(urgentRegion.textContent, "", "silent mode must clear urgent live f
 assert.equal(liveRegion.attributes["aria-live"], "off");
 assert.equal(urgentRegion.attributes["aria-live"], "off");
 
-console.log(JSON.stringify({ ok: true, checks: ["priority-preemption", "dedupe", "late-callback-ignored", "stale-cancellation", "screen-reader-mode", "silent-mode"] }));
+const queueSynthesis = new FakeSynthesis();
+const queueFeedback = new MobileFeedback({ liveRegion: region(), urgentRegion: region(), synthesis: queueSynthesis });
+queueFeedback.announce({ id: "queue-current", text: "当前播报", taskId: "task-queue", revision: 0 });
+queueFeedback.announce({ id: "queue-stale", text: "不应在打断后继续播报", taskId: "task-queue", revision: 0 });
+assert.equal(queueSynthesis.utterances.length, 1, "a second item waits behind the active utterance");
+assert.equal(queueFeedback.stop("local_stop", { drain: false, discardQueued: true }), true);
+assert.equal(queueSynthesis.utterances.length, 1, "local interruption must discard queued speech instead of draining it");
+queueFeedback.announce({ id: "queue-replay", text: "重播当前结果", taskId: "task-queue", revision: 0 });
+assert.equal(queueSynthesis.utterances.at(-1).text, "重播当前结果", "an explicit replay must not be swallowed by stale queue audio");
+
+queueFeedback.stop("local_stop", { drain: false, discardQueued: true });
+queueFeedback.announce({ id: "queue-replay", text: "重播当前结果", taskId: "task-queue", revision: 0 });
+assert.equal(queueSynthesis.utterances.length, 3, "a stopped playback id remains replayable after local cancellation");
+
+const errorSynthesis = new FakeSynthesis();
+const errorEvents = [];
+const errorFeedback = new MobileFeedback({ liveRegion: region(), urgentRegion: region(), synthesis: errorSynthesis });
+errorFeedback.announce({ id: "error-item", text: "会失败的播报", onInterrupted: ({ reason, error }) => errorEvents.push({ reason, error }) });
+errorFeedback.announce({ id: "error-queued", text: "错误后不应继续的播报" });
+errorSynthesis.current?.onerror?.({ error: "not-allowed" });
+assert.deepEqual(errorEvents, [{ reason: "speech_error", error: "not-allowed" }], "async synthesis errors must be surfaced as playback failures");
+assert.equal(errorSynthesis.utterances.length, 1, "a synthesis failure must discard stale queued speech");
+
+const timeoutSynthesis = new SilentStartSynthesis();
+const timeoutEvents = [];
+const timeoutFeedback = new MobileFeedback({ liveRegion: region(), urgentRegion: region(), synthesis: timeoutSynthesis, startTimeoutMs: 5 });
+timeoutFeedback.announce({ id: "timeout-item", text: "没有起声的播报", onUnavailable: ({ reason }) => timeoutEvents.push(reason) });
+await new Promise((resolve) => setTimeout(resolve, 20));
+assert.deepEqual(timeoutEvents, ["speech_start_timeout"], "a silent browser start must not remain queued forever");
+
+console.log(JSON.stringify({ ok: true, checks: ["priority-preemption", "dedupe", "late-callback-ignored", "stale-cancellation", "screen-reader-mode", "silent-mode", "gesture-unlock", "discard-stale-queue", "async-synthesis-error", "speech-start-timeout"] }));

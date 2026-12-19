@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 import assert from "node:assert/strict";
-import { MobileFeedbackPresenter, isLocalReplayCommand, replayPauseNotice } from "../../web/mobile-feedback-presenter.js";
+import { MobileFeedbackPresenter, decisionButtonsDisabled, isLocalReplayCommand, replayPauseNotice } from "../../web/mobile-feedback-presenter.js";
 
 for (const text of ["重听", "重听。", "再听一遍", "再 听 一 遍！", "重新念一次"]) assert.equal(isLocalReplayCommand(text), true, text);
 for (const text of ["把重听两个字发给他", "重听，改到明天", "重听重听", "再听"]) assert.equal(isLocalReplayCommand(text), false, text);
@@ -17,6 +17,8 @@ const presenter = new MobileFeedbackPresenter({
 presenter.enqueueSnapshot({ taskId: "task-replay", revision: 1, controlGeneration: 0, status: "working", connection: "connected", controlPending: false, progress: { text: "正在查看页面。" } });
 assert.equal(presenter.replayLatestPublic("task-replay", 1), true);
 assert.notEqual(announced[0].dedupeKey, announced[1].dedupeKey);
+assert.equal(presenter.replayLatestPublic("task-replay", 1), true);
+assert.notEqual(announced[1].dedupeKey, announced[2].dedupeKey, "rapid explicit replays must not share a timestamp dedupe key");
 assert.equal(presenter.replayLatestPublic("other-task", 1), false);
 presenter.announcePreviousAnswer({ taskId: "task-replay", revision: 1, controlPending: false, recap: { previousAnswer: "上一轮答案", sourceUrl: "https://example.test/public" } });
 assert.equal(presenter.replayLatestPublic("task-replay", 1), true);
@@ -25,4 +27,9 @@ assert.match(replayPauseNotice({ status: "paused" }, { kind: "speech_onset", sta
 assert.match(replayPauseNotice({ status: "working" }, { kind: "speech_onset", status: "accepted" }), /尚未同步/u);
 assert.match(replayPauseNotice({ status: "working" }, { kind: "speech_onset", status: "outcome_unknown" }), /尚未确认/u);
 assert.equal(replayPauseNotice({ status: "waiting_user", approval: { approvalId: "approval-1" } }, { kind: "speech_onset", status: "applied" }), "");
-console.log(JSON.stringify({ ok: true, checks: ["exact-local-command", "mixed-task-rejection", "replay-bypasses-dedupe", "approval-precedence"] }));
+const completeApproval = { buttonAvailable: true, expiresAt: 10_000 };
+assert.deepEqual(decisionButtonsDisabled({ approval: completeApproval, now: 1_000, pendingApprove: true }), { pending: true, approve: true, reject: true }, "approve pending must lock both decision buttons");
+assert.deepEqual(decisionButtonsDisabled({ approval: completeApproval, now: 1_000 }), { pending: false, approve: false, reject: false }, "both decision buttons restore after the receipt clears");
+assert.equal(decisionButtonsDisabled({ approval: completeApproval, now: 11_000 }).approve, true, "expired approval cannot be approved");
+assert.equal(decisionButtonsDisabled({ approval: completeApproval, now: 11_000 }).reject, true, "expired approval cannot be rejected");
+console.log(JSON.stringify({ ok: true, checks: ["exact-local-command", "mixed-task-rejection", "replay-bypasses-dedupe", "approval-precedence", "paired-decision-button-lock"] }));
