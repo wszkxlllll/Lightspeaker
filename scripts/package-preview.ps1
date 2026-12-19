@@ -3,6 +3,7 @@ param(
   [string]$VersionLabel = '',
   [Parameter(Mandatory = $true)][string]$NodeRuntime,
   [string]$SourceCommit = '',
+  [string]$DistRoot = '',
   [switch]$SkipBuild
 )
 
@@ -16,12 +17,15 @@ $target = Join-Path (Resolve-Path -LiteralPath $OutputRoot).Path $version
 if (Test-Path -LiteralPath $target) { throw "Refusing to overwrite existing preview directory: $target" }
 $nodeVersion = (& $nodePath --version).Trim()
 if ($nodeVersion -notmatch '^v24\.') { throw "Portable package requires Node 24, found $nodeVersion" }
+$distSource = if ($DistRoot) { [IO.Path]::GetFullPath($DistRoot) } else { Join-Path $repoRoot 'dist' }
 
 $oldProxy = $env:NODE_USE_ENV_PROXY
 try {
   $env:NODE_USE_ENV_PROXY = if ($oldProxy) { $oldProxy } else { '1' }
   if (-not $SkipBuild) {
-    & $nodePath (Join-Path $repoRoot 'node_modules/typescript/bin/tsc') '-p' (Join-Path $repoRoot 'tsconfig.json')
+    $buildArguments = @('-p', (Join-Path $repoRoot 'tsconfig.json'))
+    if ($DistRoot) { $buildArguments += @('--outDir', $distSource) }
+    & $nodePath (Join-Path $repoRoot 'node_modules/typescript/bin/tsc') @buildArguments
     if ($LASTEXITCODE -ne 0) { throw "TypeScript build failed; use -SkipBuild only for a clearly marked design preview" }
   }
 } finally {
@@ -31,9 +35,12 @@ try {
 New-Item -ItemType Directory -Force -Path $target, (Join-Path $target 'runtime/node'), (Join-Path $target 'scripts'), (Join-Path $target 'config'), (Join-Path $target 'data'), (Join-Path $target 'run') | Out-Null
 Copy-Item -LiteralPath $nodePath -Destination (Join-Path $target 'runtime/node/node.exe')
 
-$distSource = Join-Path $repoRoot 'dist'
 if (-not (Test-Path -LiteralPath $distSource)) { throw 'dist directory is missing' }
-Get-ChildItem -LiteralPath $distSource -Recurse -File -Filter '*.js' | ForEach-Object {
+$runtimeDistSource = Join-Path $distSource 'src'
+if (-not (Test-Path -LiteralPath $runtimeDistSource)) { throw 'dist/src production output is missing' }
+Get-ChildItem -LiteralPath $runtimeDistSource -Recurse -File -Filter '*.js' |
+  Where-Object { $_.FullName -notmatch '[\\/]__tests__[\\/]' -and $_.Name -notlike '*.test.js' } |
+  ForEach-Object {
   $relative = $_.FullName.Substring($distSource.Length).TrimStart('\','/')
   $destination = Join-Path $target (Join-Path 'dist' $relative)
   New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destination) | Out-Null
@@ -42,6 +49,8 @@ Get-ChildItem -LiteralPath $distSource -Recurse -File -Filter '*.js' | ForEach-O
 Copy-Item -LiteralPath (Join-Path $repoRoot 'web') -Destination (Join-Path $target 'web') -Recurse
 Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts/portable-launch.cjs') -Destination (Join-Path $target 'scripts/portable-launch.cjs')
 Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts/run-host.cjs') -Destination (Join-Path $target 'scripts/run-host.cjs')
+Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts/portable-stop-policy.cjs') -Destination (Join-Path $target 'scripts/portable-stop-policy.cjs')
+Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts/portable-lifecycle-lock.cjs') -Destination (Join-Path $target 'scripts/portable-lifecycle-lock.cjs')
 $phoneAccessSource = Join-Path $repoRoot 'scripts/phone-access'
 if (Test-Path -LiteralPath $phoneAccessSource) {
   $phoneAccessTarget = Join-Path $target 'scripts/phone-access'
@@ -75,6 +84,7 @@ $mailPortableFiles = @(
   'scripts/mail-lab/smart-reset.cmd',
   'scripts/mail-lab/smart-stop.cmd',
   'scripts/mail-lab/smart-health.cmd',
+  'scripts/mail-lab/portable-entry.ps1',
   'scripts/mail-lab/README.md'
 )
 foreach ($relative in $mailPortableFiles) {
@@ -84,10 +94,22 @@ foreach ($relative in $mailPortableFiles) {
   New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destination) | Out-Null
   Copy-Item -LiteralPath $source -Destination $destination
 }
+$activeMailLabRoot = 'E:\Lightspeaker-Acceptance-20261219\mail-lab'
+$portableMailLabRoot = 'E:\Lightspeaker-Portable-MailLab'
+$activeMailLabRootJs = $activeMailLabRoot.Replace('\', '\\')
+$portableMailLabRootJs = $portableMailLabRoot.Replace('\', '\\')
+foreach ($relative in @('scripts/mail-lab/mail-lab.ps1', 'scripts/mail-lab/drill.ps1', 'e2e/mail-lab/portable-drill.mjs')) {
+  $destination = Join-Path $target ($relative -replace '/', '\')
+  if (-not (Test-Path -LiteralPath $destination -PathType Leaf)) { throw "Missing copied mail-lab entry: $relative" }
+  $text = [IO.File]::ReadAllText($destination, [Text.Encoding]::UTF8)
+  $rewritten = $text.Replace($activeMailLabRoot, $portableMailLabRoot).Replace($activeMailLabRootJs, $portableMailLabRootJs)
+  if ($rewritten -ne $text) { [IO.File]::WriteAllText($destination, $rewritten, [Text.UTF8Encoding]::new($false)) }
+}
 
 $cmdTemplate = @"
 @echo off
 setlocal
+chcp 65001 >nul
 set "ROOT=%~dp0"
 set "NODE=%ROOT%runtime\node\node.exe"
 if not exist "%NODE%" (
@@ -100,6 +122,119 @@ exit /b %ERRORLEVEL%
 foreach ($commandName in @('setup','check','start','core','stop','restart')) {
   [IO.File]::WriteAllText((Join-Path $target "$commandName.cmd"), ($cmdTemplate -f $commandName), [Text.UTF8Encoding]::new($false))
 }
+
+$chineseCommandTemplate = @"
+@echo off
+setlocal
+chcp 65001 >nul
+set "ROOT=%~dp0"
+call "%ROOT%{0}.cmd" %*
+set "CODE=%ERRORLEVEL%"
+if not "%CODE%"=="0" pause
+exit /b %CODE%
+"@
+$chineseCommands = [ordered]@{
+  '首次设置光语者.cmd' = 'setup'
+  '启动光语者.cmd' = 'start'
+  '检查光语者.cmd' = 'check'
+  '核心自检光语者.cmd' = 'core'
+  '停止光语者.cmd' = 'stop'
+  '重开光语者.cmd' = 'restart'
+}
+foreach ($entry in $chineseCommands.GetEnumerator()) {
+  [IO.File]::WriteAllText((Join-Path $target $entry.Key), ($chineseCommandTemplate -f $entry.Value), [Text.UTF8Encoding]::new($false))
+}
+
+$mailCommandTemplate = @"
+@echo off
+setlocal
+chcp 65001 >nul
+set "PS=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
+if not exist "%PS%" set "PS=powershell.exe"
+"%PS%" -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\mail-lab\portable-entry.ps1" -MailCommand {0} %*
+set "CODE=%ERRORLEVEL%"
+if not "%CODE%"=="0" pause
+exit /b %CODE%
+"@
+$mailCommands = [ordered]@{
+  '启动隔离邮箱.cmd' = 'start'
+  '启动智能隔离邮箱.cmd' = 'smart-start'
+  '检查隔离邮箱.cmd' = 'health'
+  '停止隔离邮箱.cmd' = 'stop'
+}
+foreach ($entry in $mailCommands.GetEnumerator()) {
+  [IO.File]::WriteAllText((Join-Path $target $entry.Key), ($mailCommandTemplate -f $entry.Value), [Text.UTF8Encoding]::new($false))
+}
+
+$requiredFiles = @(
+  'runtime/node/node.exe',
+  'dist/src/host/main.js',
+  'dist/src/task/standalone.js',
+  'scripts/run-host.cjs',
+  'scripts/portable-launch.cjs',
+  'scripts/portable-stop-policy.cjs',
+  'scripts/portable-lifecycle-lock.cjs',
+  'web/index.html',
+  'web/app.js',
+  'web/manage.html',
+  'web/manage.js',
+  'web/styles.css',
+  'web/mobile-feedback.js',
+  'web/mobile-feedback-presenter.js',
+  'setup.cmd',
+  'start.cmd',
+  'check.cmd',
+  'core.cmd',
+  'stop.cmd',
+  'restart.cmd',
+  '启动光语者.cmd',
+  '首次设置光语者.cmd',
+  '检查光语者.cmd',
+  '停止光语者.cmd',
+  '重开光语者.cmd',
+  'scripts/mail-lab/portable-entry.ps1',
+  '启动隔离邮箱.cmd',
+  '启动智能隔离邮箱.cmd',
+  '检查隔离邮箱.cmd',
+  '停止隔离邮箱.cmd'
+)
+foreach ($relative in $requiredFiles) {
+  if (-not (Test-Path -LiteralPath (Join-Path $target ($relative -replace '/', '\')) -PathType Leaf)) {
+    throw "Portable package is incomplete; missing $relative"
+  }
+}
+if (Get-ChildItem -LiteralPath (Join-Path $target 'dist') -Recurse -File -ErrorAction SilentlyContinue |
+    Where-Object { $_.FullName -match '[\\/]__tests__[\\/]' -or $_.Name -like '*.test.js' }) {
+  throw 'Portable package contains test JavaScript; refusing to include test fixtures or placeholder credentials'
+}
+
+$guide = @"
+光语者 V2 电脑端便携包
+
+直接使用：双击“启动光语者.cmd”。首次运行会进入设置：用文件选择框选择已有的 .env（输入 b），填写允许打开的起始网页和可选模型。设置只保存 .env 的路径，不复制、打印或写出 .env 内容和密钥。
+
+常用入口：
+1. “启动光语者.cmd”：用包内 Node 24 启动本机 Host；健康检查通过后用独立 Edge 用户资料打开电脑管理页。
+2. “首次设置光语者.cmd”：重新选择配置文件、起始网页、模型和本机端口。不要把真实账号或私钥放入包目录。
+3. “检查光语者.cmd”：检查 Node 24、Edge、Host 文件、配置和健康状态。没有 Edge 只会给出提示；这不等于网页执行已通过。
+4. “重开光语者.cmd”：只关闭并重新启动本包登记的 Host。
+5. “停止光语者.cmd”：只关闭本包登记的 Host 和隔离管理页；已经发生的业务变化不会回滚。
+6. “核心自检光语者.cmd”：运行不启动浏览器的任务/SQLite 核心自检。
+
+电脑端默认只监听 127.0.0.1。打印出的 http://127.0.0.1:<端口>/phone 只能在这台电脑使用；真实 iPhone/Android 需另行用 scripts/phone-access/phone-wizard.cmd 配置用户自有 LAN HTTPS 证书。向导不会复制或打印私钥、安装证书、关闭 TLS 校验、改防火墙/路由器或打开公网入口。没有实体手机时只记录电脑端和协议证据，不把本机页面当成真机通过。
+
+包内只包含 Node 24、编译后的 Host、web 页面和必要启动脚本，不需要 npm、源码仓库或全局 Node。页面的 app.js、manage.js、styles.css 以及 mobile-feedback.js、mobile-feedback-presenter.js 都随包提供；包内 Host 会按正式路由加载它们。
+
+隔离邮箱不是电脑端默认依赖。包内只提供可选的 loopback mail-lab 控制脚本，不包含 Java、PHP、Roundcube、GreenMail、密码、邮箱状态或测试日志。请另行准备隔离目录；不要使用真实收件人。
+
+隔离邮箱电脑入口（可选）：先把可信来源的 runtime/assets 复制到独立的 E:\Lightspeaker-Portable-MailLab\runtime\assets；不要使用正在运行的 E:\Lightspeaker-Acceptance-20261219\mail-lab，也不要复制它的 state、logs、evidence、密码或 .env。然后双击“启动隔离邮箱.cmd”，选择独立目录并输入本轮临时密码；它使用 Host 16890、SMTP 16725、IMAP 16743、Roundcube 16780，端口必须空闲且不会自动停止别的服务。浏览器手动打开输出的 Roundcube 地址，使用本轮合成账号；该入口默认不读模型、不提交任务、不填写表单、不发送邮件、不批准。
+
+需要模型时才双击“启动智能隔离邮箱.cmd”，按提示选择获准的外部 .env。它只读取模型/可选语音字段，邮箱密码仍只在当前进程内；Review、Execution、Verifier 和用户按键确认仍是必要条件。任何时候可用“检查隔离邮箱.cmd”或“停止隔离邮箱.cmd”；没有本包 ownership 记录或路径/端口不匹配时，脚本会拒绝接管。
+
+如启动失败，先双击“检查光语者.cmd”并保留窗口中的诊断，再检查 Edge 是否可用、端口是否被其他程序占用以及已保存的 .env 路径是否仍存在。不要把 .env 内容、配对码、会话令牌或证书私钥粘贴到聊天或日志中。
+"@
+[IO.File]::WriteAllText((Join-Path $target 'FIRST-USE.txt'), $guide, [Text.UTF8Encoding]::new($false))
+[IO.File]::WriteAllText((Join-Path $target '本机体验说明.txt'), $guide, [Text.UTF8Encoding]::new($false))
 
 $gitRoot = Join-Path $repoRoot '.git'
 $hasGitMetadata = Test-Path -LiteralPath $gitRoot
@@ -127,30 +262,14 @@ $manifest = [ordered]@{
   stop = 'stop.cmd'
   restart = 'restart.cmd'
   check = 'check.cmd'
+  chineseEntrypoints = @('启动光语者.cmd', '首次设置光语者.cmd', '检查光语者.cmd', '核心自检光语者.cmd', '停止光语者.cmd', '重开光语者.cmd')
+  webAssets = @('index.html', 'app.js', 'manage.html', 'manage.js', 'styles.css', 'mobile-feedback.js', 'mobile-feedback-presenter.js')
+  compiledEntries = @('dist/src/host/main.js', 'dist/src/task/standalone.js')
+  mailEntrypoints = @('启动隔离邮箱.cmd', '启动智能隔离邮箱.cmd', '检查隔离邮箱.cmd', '停止隔离邮箱.cmd')
+  mailLabRequiresExternalAssets = $true
   generatedAt = (Get-Date).ToUniversalTime().ToString('o')
 }
 [IO.File]::WriteAllText((Join-Path $target 'PACKAGE-MANIFEST.json'), ($manifest | ConvertTo-Json -Depth 4), [Text.UTF8Encoding]::new($false))
-$guide = @"
-Lightspeaker V2 portable preview
-
-First use: double-click setup.cmd, choose an existing .env file, and enter the target page URL and optional model name. Enter b to open the Windows file picker, or press Enter to keep the saved path. Only the .env path is saved; secret contents are never copied.
-Normal computer use: double-click start.cmd. After a successful start it opens /manage with an isolated Edge profile. Use check.cmd for diagnostics, stop.cmd to close, restart.cmd to reopen, and core.cmd for the driver-free smoke check.
-
-1. Double-click setup.cmd once. Choose an existing .env file with the Windows file picker by entering b, or press Enter to keep the saved path. It saves only the path, the target page URL and an optional model name; it never copies .env contents or prints a secret.
-2. Double-click start.cmd for the normal computer-local Host. The /manage page is opened with an isolated Edge profile under run/manage-profile; it does not use your default browser profile.
-3. Double-click check.cmd for portable Node24, Edge, runtime/config and health diagnostics. A missing Edge is reported as a warning because browser execution and automatic /manage opening then cannot work; core.cmd can still run its driver-free smoke check.
-4. Double-click stop.cmd to close only the Host process registered by this package. restart.cmd closes and starts it again. Existing business changes are not rolled back by closing.
-5. core.cmd runs the driver-free task/storage smoke entry.
-
-The package uses only runtime/node/node.exe. npm, the source repository, and DeskLatch are not runtime prerequisites.
-The selected .env path is private local configuration: it may contain the model/provider settings and, when voice is enabled, the ASR endpoint/model and its credential. The package stores only that path and never copies or prints the .env contents. Keep ASR credentials in the user-owned .env; an absent ASR configuration is reported as an actionable setup warning.
-The default listener is local-only HTTP. On the same computer, open the printed http://127.0.0.1:<port>/phone (or let /manage generate a pairing link); no certificate is needed for this loopback path. A real phone must use the separately configured LAN HTTPS entry, with a user-owned certificate whose SAN covers the exact private address. Never ignore a phone TLS warning, copy the private key to the phone, install a certificate automatically, or expose the service publicly.
-In LAN HTTPS mode the phone listener and the computer management page are deliberately separate: the phone uses https://<private-host>:<port>/phone, while the computer page uses http://127.0.0.1:<port+1>/manage. The actual addresses are printed by start.cmd and check.cmd.
-The package includes scripts/phone-access/check.mjs for checking a public certificate fingerprint, validity and SAN with the bundled Node runtime, plus phone-wizard.cmd for an interactive LAN HTTPS certificate check and start. The wizard never copies or prints private-key contents, installs certificates, changes firewall/router settings, or generates certificates. Use open-loopback.cmd for a computer-only fallback.
-For the optional isolated local mailbox, the package includes scripts/mail-lab/README.md and the listed mail-lab controls. It does not include Java, PHP, Roundcube, GreenMail, passwords or mail state; point MAIL_LAB_ROOT at a separately prepared E: directory, then use start.cmd, health.cmd, reset.cmd and stop.cmd. The mail lab is loopback-only and never represents external mail delivery.
-The package does not contain an external mailbox, mail account, credentials or test logs. Mail verification is available only when the user separately starts the isolated local mail lab and points the selected .env settings at it; do not use a real account for the preview.
-"@
-[IO.File]::WriteAllText((Join-Path $target 'FIRST-USE.txt'), $guide, [Text.UTF8Encoding]::new($false))
 Write-Output "PREVIEW_PACKAGE=$target"
 Write-Output "PREVIEW_NODE=$nodeVersion"
 Write-Output "PREVIEW_BUILD_VERIFIED=$(-not $SkipBuild)"

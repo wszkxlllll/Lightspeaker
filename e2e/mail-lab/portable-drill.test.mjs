@@ -1,0 +1,88 @@
+import { strict as assert } from "node:assert";
+import { EventEmitter } from "node:events";
+import { readFile } from "node:fs/promises";
+import { test } from "node:test";
+import { createHostControl, requestGracefulHostShutdown, sendHostShutdown } from "./portable-drill.mjs";
+
+const hostInfo = {
+  ExecutablePath: "E:\\portable\\runtime\\node\\node.exe",
+  CommandLine: '"E:\\portable\\runtime\\node\\node.exe" E:\\portable\\scripts\\run-host.cjs E:\\portable\\dist\\src\\host\\main.js --host 127.0.0.1',
+};
+const metadata = {
+  hostPid: 42,
+  root: "E:\\portable",
+  entry: "E:\\portable\\dist\\src\\host\\main.js",
+  processIdentity: { executablePath: hostInfo.ExecutablePath, commandLine: hostInfo.CommandLine },
+  control: { protocol: "lightspeaker-host-control-v1", pipe: "mock-host-pipe", controlId: "mock-control-id" },
+};
+
+class MockSocket extends EventEmitter {
+  request;
+  setEncoding() {}
+  setTimeout(_milliseconds, _callback) {}
+  destroy() {}
+  write(value) {
+    this.request = JSON.parse(String(value));
+    queueMicrotask(() => this.emit("data", "ok\n"));
+  }
+}
+
+test("portable drill requests Host shutdown through the authenticated local control", async () => {
+  const socket = new MockSocket();
+  let connectedPipe;
+  const stopped = await requestGracefulHostShutdown(metadata, {
+    processInfo: async () => hostInfo,
+    connect: (pipe) => {
+      connectedPipe = pipe;
+      queueMicrotask(() => socket.emit("connect"));
+      return socket;
+    },
+    waitForExit: async () => true,
+  });
+  assert.equal(stopped, true);
+  assert.equal(connectedPipe, "mock-host-pipe");
+  assert.deepEqual(socket.request, { protocol: "lightspeaker-host-control-v1", controlId: "mock-control-id", command: "shutdown" });
+});
+
+test("portable drill refuses a reused Host PID before opening the control pipe", async () => {
+  let connected = false;
+  const stopped = await requestGracefulHostShutdown(metadata, {
+    processInfo: async () => ({ ...hostInfo, CommandLine: hostInfo.CommandLine.replace("127.0.0.1", "127.0.0.2") }),
+    connect: () => {
+      connected = true;
+      throw new Error("must not connect");
+    },
+  });
+  assert.equal(stopped, false);
+  assert.equal(connected, false);
+});
+
+test("a denied local control request is not treated as a graceful stop", async () => {
+  const socket = new MockSocket();
+  socket.write = function write(value) {
+    this.request = JSON.parse(String(value));
+    queueMicrotask(() => this.emit("data", "denied\n"));
+  };
+  const accepted = await sendHostShutdown(metadata.control, (pipe) => {
+    assert.equal(pipe, "mock-host-pipe");
+    queueMicrotask(() => socket.emit("connect"));
+    return socket;
+  });
+  assert.equal(accepted, false);
+});
+
+test("Host control descriptors are per-round and use the run-host protocol", () => {
+  const first = createHostControl("C:/portable/run/mail-drill");
+  const second = createHostControl("C:/portable/run/mail-drill");
+  assert.equal(first.protocol, "lightspeaker-host-control-v1");
+  assert.equal(first.pipe.includes("lightspeaker-mail-drill"), true);
+  assert.notEqual(first.controlId, second.controlId);
+  assert.notEqual(first.pipe, second.pipe);
+});
+
+test("portable drill no longer contains the process-tree taskkill path", async () => {
+  const source = await readFile(new URL("./portable-drill.mjs", import.meta.url), "utf8");
+  assert.equal(source.includes("taskkill.exe"), false);
+  assert.equal(source.includes("terminateProcess("), false);
+  assert.equal(source.includes("child.kill("), false);
+});

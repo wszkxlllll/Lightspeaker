@@ -22,6 +22,7 @@ scripts/mail-lab/smart-start.cmd
 scripts/mail-lab/smart-reset.cmd
 scripts/mail-lab/smart-health.cmd
 scripts/mail-lab/smart-stop.cmd
+scripts/mail-lab/portable-entry.ps1
 scripts/mail-lab/README.md
 
 Do not copy GreenMail, Roundcube, PHP, .env files, private keys, passwords,

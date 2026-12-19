@@ -3,9 +3,12 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
+const { randomUUID } = require("node:crypto");
 const readline = require("node:readline/promises");
 const { spawn, spawnSync } = require("node:child_process");
-const { createServer } = require("node:net");
+const { createConnection, createServer } = require("node:net");
+const { browserEndpointMatches, browserIdentityMatches, hostIdentityMatches } = require("./portable-stop-policy.cjs");
+const { acquireLifecycleLock } = require("./portable-lifecycle-lock.cjs");
 
 const root = path.resolve(__dirname, "..");
 const runtimePath = path.join(root, "runtime", "node", "node.exe");
@@ -16,6 +19,7 @@ const dataDirectory = path.join(root, "data");
 const pidPath = path.join(runDirectory, "host.json");
 const browserPidPath = path.join(runDirectory, "manage-browser.json");
 const logPath = path.join(runDirectory, "host.log");
+const lifecycleLockPath = path.join(runDirectory, "lifecycle.lock");
 const command = process.argv[2] ?? "start";
 
 main().catch((error) => {
@@ -25,14 +29,20 @@ main().catch((error) => {
 
 async function main() {
   switch (command) {
-    case "setup": await setup(); return;
+    case "setup": await withLifecycleLock("setup", () => setup()); return;
     case "check": await check(); return;
-    case "start": await start(false); return;
-    case "core": await start(true); return;
-    case "stop": await stop(); return;
-    case "restart": await stop(); await delay(300); await start(false); return;
+    case "start": await withLifecycleLock("start", () => start(false)); return;
+    case "core": await withLifecycleLock("core", () => start(true)); return;
+    case "stop": await withLifecycleLock("stop", () => stop()); return;
+    case "restart": await withLifecycleLock("restart", async () => { if (!await stop()) throw new Error("本包 Host 未安全停止，未重启。"); await delay(300); await start(false); }); return;
     default: throw new Error(`未知命令: ${command}。可用命令：setup、check、start、core、stop、restart`);
   }
+}
+
+async function withLifecycleLock(operation, action) {
+  const release = acquireLifecycleLock(lifecycleLockPath, { root, operation }, (pid) => processInfo(pid));
+  try { return await action(); }
+  finally { release(); }
 }
 
 async function setup() {
@@ -77,7 +87,20 @@ async function check() {
   const warnings = [];
   if (!fs.existsSync(runtimePath)) problems.push("包内 runtime/node/node.exe 不存在");
   else if (Number(process.versions.node.split(".")[0]) < 24) problems.push(`当前 Node 不是 24+: ${process.versions.node}`);
-  for (const relative of ["dist", "scripts/run-host.cjs", "scripts/portable-launch.cjs", "web/index.html"]) {
+  const requiredFiles = [
+    "dist/src/host/main.js",
+    "dist/src/task/standalone.js",
+    "scripts/run-host.cjs",
+    "scripts/portable-launch.cjs",
+    "web/index.html",
+    "web/app.js",
+    "web/manage.html",
+    "web/manage.js",
+    "web/styles.css",
+    "web/mobile-feedback.js",
+    "web/mobile-feedback-presenter.js",
+  ];
+  for (const relative of requiredFiles) {
     if (!fs.existsSync(path.join(root, relative))) problems.push(`缺少包文件: ${relative}`);
   }
   const storedConfig = readConfig();
@@ -117,10 +140,15 @@ async function check() {
 
 async function start(coreOnly) {
   ensureRuntime();
-  if (readPidInfo()) {
+  const existing = readPidState();
+  if (existing.state === "query-failed") throw new Error("无法确认已有 Host 的进程状态；未启动第二个 Host。");
+  if (existing.state === "foreign") throw new Error("Host 记录对应的进程身份不匹配；未启动第二个 Host，也未清理记录。");
+  if (existing.state === "invalid") throw new Error("本包 Host 记录损坏；未启动新的 Host。");
+  if (existing.state === "owned") {
     console.log("Lightspeaker 已在运行；请使用 check.cmd 查看健康状态，或 restart.cmd 重开。");
     return;
   }
+  if (existing.metadata) fs.rmSync(pidPath, { force: true });
   if (!readConfig() && !coreOnly) await setup();
   const storedConfig = readConfig() ?? { dataDir: "data" };
   const config = resolveRuntimeConfig(storedConfig);
@@ -142,6 +170,10 @@ async function start(coreOnly) {
   if (!entry) throw new Error("缺少正式 Host 入口；请先完成产品构建");
   fs.mkdirSync(runDirectory, { recursive: true });
   fs.mkdirSync(dataDirectory, { recursive: true });
+  const controlId = randomUUID();
+  const controlPipe = process.platform === "win32"
+    ? `\\\\.\\pipe\\lightspeaker-host-${randomUUID()}`
+    : path.join(runDirectory, `host-control-${randomUUID()}.sock`);
   const args = [path.join(root, "scripts", "run-host.cjs"), entry, "--host", config.host ?? "127.0.0.1", "--port", String(config.port ?? 4780), "--data-dir", dataDirectory];
   if (config.envFile) args.push("--env-file", config.envFile);
   if (config.model) args.push("--model", config.model);
@@ -154,35 +186,79 @@ async function start(coreOnly) {
   if (config.browserMode === "visible") args.push("--visible");
   if (config.allowCommit === true) args.push("--allow-commit");
   const logFd = fs.openSync(logPath, "a");
-  const child = spawn(runtimePath, args, { cwd: root, env: { ...process.env, NODE_USE_ENV_PROXY: process.env.NODE_USE_ENV_PROXY ?? "1" }, detached: true, windowsHide: true, stdio: ["ignore", logFd, logFd] });
+  const childEnv = { ...process.env, NODE_USE_ENV_PROXY: process.env.NODE_USE_ENV_PROXY ?? "1", LIGHTSPEAKER_HOST_CONTROL_PIPE: controlPipe, LIGHTSPEAKER_HOST_CONTROL_ID: controlId };
+  const child = spawn(runtimePath, args, { cwd: root, env: childEnv, detached: true, windowsHide: true, stdio: ["ignore", logFd, logFd] });
   fs.closeSync(logFd);
   child.unref();
-  fs.writeFileSync(pidPath, JSON.stringify({ pid: child.pid, root, entry, startedAt: new Date().toISOString(), logPath }, null, 2), "utf8");
+  const metadata = {
+    pid: child.pid,
+    root,
+    entry,
+    startedAt: new Date().toISOString(),
+    logPath,
+    control: { protocol: "lightspeaker-host-control-v1", pipe: controlPipe, controlId },
+  };
+  fs.writeFileSync(pidPath, JSON.stringify(metadata, null, 2), "utf8");
   console.log(`Lightspeaker 已启动，PID ${child.pid}。日志: ${logPath}`);
   const phoneUrl = `${(config.phoneOrigin ?? `http://${config.host ?? "127.0.0.1"}:${config.port ?? 4780}`).replace(/\/$/u, "")}/phone`;
   const manageUrl = `${managementUrl(config)}/manage`;
   console.log(`电脑管理入口: ${manageUrl}`);
   console.log(`手机入口（同机可用；LAN HTTPS 需手机与电脑同一受控网络）: ${phoneUrl}`);
   console.log("关闭：stop.cmd；重开：restart.cmd；健康检查：check.cmd");
-  const healthy = await waitForHealth(config, 8_000, child.pid);
-  if (!healthy && !processInfo(child.pid)) fs.rmSync(pidPath, { force: true });
-  if (healthy) openIsolatedManage(manageUrl);
+  const healthResult = await waitForHealth(config, 8_000, child.pid, runtimePath, entry);
+  if (healthResult.identity) {
+    const current = readPidMetadata();
+    if (current?.pid === child.pid) writeJsonAtomic(pidPath, { ...current, processIdentity: { executablePath: healthResult.identity.ExecutablePath, commandLine: healthResult.identity.CommandLine } });
+  } else {
+    throw new Error("Host 健康等待期间未能确认精确可执行文件和启动参数；保留运行记录供恢复，未报告启动成功。" );
+  }
+  const healthy = healthResult.healthy;
+  const finalProcessQuery = child.pid === undefined ? { state: "query-failed" } : processInfo(child.pid);
+  if (!healthy && finalProcessQuery.state === "absent") fs.rmSync(pidPath, { force: true });
+  if (healthy) {
+    const management = await openIsolatedManage(manageUrl);
+    if (!management.opened && management.reason === "identity-timeout") throw new Error("管理页 Edge 已启动但本轮 PID/DevTools endpoint 未能确认；Host 保持运行，未猜测关闭任何窗口。");
+  }
 }
 
 async function stop() {
+  const stored = readPidMetadata();
   const metadata = readPidInfo();
   if (!metadata) {
-    await closeManagedBrowser();
-    console.log("Lightspeaker 当前没有由本包登记的运行实例。");
-    return;
+    const processQuery = stored?.pid ? processInfo(stored.pid) : { state: "absent" };
+    if (processQuery.state === "query-failed") {
+      console.log("无法确认本包 Host 是否存在（CIM 查询失败）；未关闭、未删除任何记录。" );
+      return false;
+    }
+    const info = processQuery.state === "present" ? processQuery.info : undefined;
+    const closedBrowser = await closeManagedBrowser();
+    if (stored && info !== undefined) {
+      console.log("本包 Host 身份无法复核；未停止未知进程，也未删除 Host 记录。" );
+      return false;
+    }
+    if (stored) fs.rmSync(pidPath, { force: true });
+    console.log(closedBrowser ? "Host 已退出；已关闭本包仍可验证归属的管理页。" : "Lightspeaker 当前没有由本包登记的运行实例。" );
+    return true;
   }
-  // readPidInfo() already performed the exact executable/command-line
-  // ownership check; avoid a second slow CIM query on the ordinary stop path.
-  const result = spawnSync("taskkill.exe", ["/PID", String(metadata.pid), "/T", "/F"], { encoding: "utf8", windowsHide: true });
-  if (result.status !== 0 && processInfo(metadata.pid)) throw new Error(result.stderr || `无法停止 PID ${metadata.pid}`);
+  if (!metadata.control || !metadata.processIdentity) {
+    await closeManagedBrowser();
+    console.log("缺少本轮 Host 身份或优雅控制通道；未强杀、未停止 Host。" );
+    return false;
+  }
+  const graceful = await requestGracefulHostShutdown(metadata);
+  if (!graceful) {
+    console.log("Host 优雅关闭未获可信回执；未强杀进程，也未删除运行记录。" );
+    return false;
+  }
+  const browserClosed = await closeManagedBrowser();
+  if (!browserClosed && fs.existsSync(browserPidPath)) {
+    console.log("Host 已优雅退出，但管理页身份无法复核；未关闭未知浏览器，保留浏览器记录。" );
+    fs.rmSync(pidPath, { force: true });
+    return true;
+  }
   fs.rmSync(pidPath, { force: true });
-  await closeManagedBrowser();
-  console.log(`已关闭本包登记的 Host PID ${metadata.pid}；外部业务变化不会因关闭而回滚。`);
+  console.log(`已通过本轮本机控制通道优雅关闭 Host PID ${metadata.pid}；未强杀进程。`);
+  return true;
 }
 
 function runForeground(args) {
@@ -296,19 +372,73 @@ function managementUrl(config) {
   return parsed.origin;
 }
 
-function openIsolatedManage(url) {
+async function openIsolatedManage(url) {
   const edge = findEdge();
   if (!edge) {
     console.log("未自动打开管理页：未找到 Microsoft Edge。请复制上方电脑管理入口，或设置 LIGHTSPEAKER_EDGE_PATH 后重开。");
-    return false;
+    return { opened: false, reason: "edge-missing" };
   }
   const profile = path.join(runDirectory, "manage-profile");
   fs.mkdirSync(profile, { recursive: true });
   const child = spawn(edge, ["--new-window", "--no-first-run", "--no-default-browser-check", "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0", `--user-data-dir=${profile}`, url], { detached: true, stdio: "ignore", windowsHide: true });
   child.unref();
-  if (Number.isInteger(child.pid)) fs.writeFileSync(browserPidPath, JSON.stringify({ pid: child.pid, profile: path.resolve(profile), startedAt: new Date().toISOString() }, null, 2), "utf8");
-  console.log(`已用隔离 Edge 配置打开电脑管理页（不使用默认浏览器用户资料）：${url}`);
-  return true;
+  const identity = Number.isInteger(child.pid) ? await waitForBrowserIdentity(child.pid, profile, 5_000) : await waitForBrowserIdentity(undefined, profile, 5_000);
+  if (identity?.endpoint && identity.processIdentity) {
+    fs.writeFileSync(browserPidPath, JSON.stringify({
+      pid: identity.pid,
+      profile: path.resolve(profile),
+      startedAt: new Date().toISOString(),
+      identity: identity.processIdentity,
+      endpoint: identity.endpoint,
+    }, null, 2), "utf8");
+    console.log(`已用隔离 Edge 配置打开电脑管理页（不使用默认浏览器用户资料）：${url}`);
+    return { opened: true };
+  } else {
+    fs.writeFileSync(browserPidPath, JSON.stringify({
+      status: "unverified",
+      launcherPid: child.pid,
+      profile: path.resolve(profile),
+      startedAt: new Date().toISOString(),
+    }, null, 2), "utf8");
+    console.log("管理页启动后 5 秒内未能确认本轮 Edge PID 与 DevTools endpoint；未登记、未猜测关闭任何窗口。" );
+  }
+  return { opened: false, reason: "identity-timeout" };
+}
+
+async function readBrowserEndpoint(profile) {
+  const cdpModule = path.join(root, "dist", "src", "browser", "cdp.js");
+  if (!fs.existsSync(cdpModule)) return undefined;
+  try {
+    const { readDevToolsActivePort } = await import(pathToFileURL(cdpModule).href);
+    return await readDevToolsActivePort(profile);
+  } catch { return undefined; }
+}
+
+async function waitForBrowserIdentity(pid, profile, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const directQuery = pid === undefined ? { state: "absent" } : processInfo(pid);
+    const directInfo = directQuery.state === "present" ? directQuery.info : undefined;
+    const handedOff = findOwnedBrowserProcess(profile);
+    const candidate = handedOff ?? (directInfo && isOwnedBrowserProcess(directInfo, profile) ? { pid, info: directInfo } : undefined);
+    const endpoint = await readBrowserEndpoint(profile);
+    if (candidate && endpoint) return { pid: candidate.pid, processIdentity: { executablePath: candidate.info.ExecutablePath, commandLine: candidate.info.CommandLine }, endpoint };
+    await delay(100);
+  }
+  return undefined;
+}
+
+function findOwnedBrowserProcess(profile) {
+  const script = `$OutputEncoding=[Console]::OutputEncoding=[Text.UTF8Encoding]::new(); Get-CimInstance Win32_Process -Filter "Name='msedge.exe'" | Select-Object ProcessId,ExecutablePath,CommandLine | ConvertTo-Json -Compress -Depth 2`;
+  const result = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], { encoding: "utf8", windowsHide: true });
+  if (result.error || result.status !== 0 || !result.stdout.trim()) return undefined;
+  let parsed;
+  try { parsed = JSON.parse(result.stdout); } catch { return undefined; }
+  const processes = Array.isArray(parsed) ? parsed : [parsed];
+  const expected = `--user-data-dir=${path.resolve(profile).toLowerCase()}`;
+  const matches = processes.filter((info) => isOwnedBrowserProcess(info, profile) && String(info.CommandLine ?? "").toLowerCase().includes(expected));
+  const main = matches.find((info) => !String(info.CommandLine ?? "").toLowerCase().includes("--type=")) ?? matches[0];
+  return main && Number.isInteger(main.ProcessId) ? { pid: main.ProcessId, info: main } : undefined;
 }
 
 async function closeManagedBrowser() {
@@ -318,37 +448,40 @@ async function closeManagedBrowser() {
   }
   const expectedProfile = path.resolve(path.join(runDirectory, "manage-profile"));
   const profile = metadata && typeof metadata.profile === "string" ? path.resolve(metadata.profile) : undefined;
-  let closed = profile === expectedProfile && await closeManagedBrowserViaCdp(expectedProfile);
-  if (!closed && profile === expectedProfile) closed = stopManagedProfile(expectedProfile);
+  const closed = profile === expectedProfile && await closeManagedBrowserViaCdp(expectedProfile, metadata);
+  if (!closed) {
+    if (profile === expectedProfile) console.log("管理页身份或 endpoint 无法复核；未关闭该 Edge。" );
+    return false;
+  }
   fs.rmSync(browserPidPath, { force: true });
   if (closed) console.log("已关闭本包登记的隔离 Edge 管理页；未触碰默认浏览器用户资料。");
   return closed;
 }
 
-async function closeManagedBrowserViaCdp(profile) {
+async function closeManagedBrowserViaCdp(profile, metadata) {
   const cdpModule = path.join(root, "dist", "src", "browser", "cdp.js");
   if (!fs.existsSync(cdpModule)) return false;
+  if (!metadata?.pid || !metadata.identity || !metadata.endpoint) return false;
+  const processQuery = processInfo(metadata.pid);
+  if (processQuery.state !== "present" || !browserIdentityMatches(metadata, processQuery.info, profile)) return false;
+  const currentEndpoint = await readBrowserEndpoint(profile);
+  if (!browserEndpointMatches(metadata, currentEndpoint, profile)) return false;
   let client;
-  let requested = false;
   try {
-    const { CdpClient, readDevToolsActivePort } = await import(pathToFileURL(cdpModule).href);
-    const endpoint = await readDevToolsActivePort(profile);
-    if (endpoint === undefined) return false;
-    client = await CdpClient.connect(endpoint.browserWebSocketUrl, undefined, { timeoutMs: 2_000 });
-    requested = true;
+    const { CdpClient } = await import(pathToFileURL(cdpModule).href);
+    client = await CdpClient.connect(metadata.endpoint.browserWebSocketUrl, undefined, { timeoutMs: 2_000 });
     await client.command("Browser.close", {}, AbortSignal.timeout(2_000)).catch(() => undefined);
-    return true;
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline) {
+      if (processInfo(metadata.pid).state === "absent") return true;
+      await delay(100);
+    }
+    return processInfo(metadata.pid).state === "absent";
   } catch {
-    return requested;
+    return false;
   } finally {
     client?.close();
   }
-}
-
-function stopManagedProfile(profile) {
-  const script = "$OutputEncoding=[Console]::OutputEncoding=[Text.UTF8Encoding]::new(); $profile=$env:LIGHTSPEAKER_MANAGED_PROFILE; $items=@(Get-CimInstance Win32_Process -Filter \"Name='msedge.exe'\" | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($profile) -and $_.ExecutablePath -and $_.ExecutablePath.ToLower().EndsWith('\\msedge.exe') }); $ids=@($items | ForEach-Object { [int]$_.ProcessId }); foreach($id in $ids){ Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }; Start-Sleep -Milliseconds 150; $alive=@($ids | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue }); if($alive.Count -eq 0){ 'closed' } else { 'remaining' }";
-  const result = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], { encoding: "utf8", windowsHide: true, env: { ...process.env, LIGHTSPEAKER_MANAGED_PROFILE: profile } });
-  return result.status === 0 && result.stdout.trim().endsWith("closed");
 }
 
 function isOwnedBrowserProcess(info, profile) {
@@ -381,6 +514,12 @@ function writeConfig(config) {
   fs.writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`, "utf8");
 }
 
+function writeJsonAtomic(file, value) {
+  const temporary = `${file}.${randomUUID()}.tmp`;
+  fs.writeFileSync(temporary, `${JSON.stringify(value, null, 2)}\n`, "utf8");
+  fs.renameSync(temporary, file);
+}
+
 function validateTarget(value) {
   if (value === "about:blank") return value;
   let parsed;
@@ -396,26 +535,94 @@ function parsePort(value) {
 }
 
 function readPidInfo() {
+  const metadata = readPidMetadata();
+  if (!metadata) return undefined;
+  try {
+    if (!metadata || !Number.isInteger(metadata.pid)) return undefined;
+    const processQuery = processInfo(metadata.pid);
+    if (processQuery.state !== "present" || !isOwnedProcess(processQuery.info, metadata)) return undefined;
+    return metadata;
+  } catch { return undefined; }
+}
+
+function readPidState() {
+  const metadata = readPidMetadata();
+  if (!metadata) return { state: "absent" };
+  if (!Number.isInteger(metadata.pid)) return { state: "invalid", metadata };
+  const processQuery = processInfo(metadata.pid);
+  if (processQuery.state === "query-failed") return { state: "query-failed", metadata };
+  if (processQuery.state === "absent") return { state: "absent", metadata };
+  return isOwnedProcess(processQuery.info, metadata)
+    ? { state: "owned", metadata, info: processQuery.info }
+    : { state: "foreign", metadata, info: processQuery.info };
+}
+
+function readPidMetadata() {
   if (!fs.existsSync(pidPath)) return undefined;
   try {
     const metadata = JSON.parse(fs.readFileSync(pidPath, "utf8"));
-    if (!metadata || !Number.isInteger(metadata.pid)) return undefined;
-    const info = processInfo(metadata.pid);
-    if (!info || !isOwnedProcess(info)) return undefined;
-    return metadata;
+    return metadata && typeof metadata === "object" ? metadata : undefined;
   } catch { return undefined; }
 }
 
 function processInfo(pid) {
   const script = `$OutputEncoding=[Console]::OutputEncoding=[Text.UTF8Encoding]::new(); Get-CimInstance Win32_Process -Filter \"ProcessId=${Number(pid)}\" | Select-Object ProcessId,ExecutablePath,CommandLine | ConvertTo-Json -Compress`;
   const result = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], { encoding: "utf8", windowsHide: true });
-  if (result.status !== 0 || !result.stdout.trim()) return undefined;
-  try { return JSON.parse(result.stdout); } catch { return undefined; }
+  if (result.error || result.status !== 0) return { state: "query-failed", error: result.error?.message ?? result.stderr?.trim() ?? `CIM exit ${result.status}` };
+  if (!result.stdout.trim()) return { state: "absent" };
+  try {
+    const info = JSON.parse(result.stdout);
+    return info ? { state: "present", info } : { state: "absent" };
+  } catch (error) {
+    return { state: "query-failed", error: error instanceof Error ? error.message : String(error) };
+  }
 }
 
-function isOwnedProcess(info) {
+function isOwnedProcess(info, metadata = undefined) {
   const commandLine = String(info.CommandLine ?? "").toLowerCase();
-  return commandLine.includes(root.toLowerCase()) && (commandLine.includes("run-host.cjs") || commandLine.includes("\\dist\\src\\host\\"));
+  if (!commandLine.includes(root.toLowerCase()) || (!commandLine.includes("run-host.cjs") && !commandLine.includes("\\dist\\src\\host\\"))) return false;
+  return metadata === undefined || hostIdentityMatches(metadata, info);
+}
+
+function hostLaunchIdentityMatches(info, executablePath, entry) {
+  const commandLine = String(info?.CommandLine ?? "").toLowerCase();
+  return Boolean(info && samePath(info.ExecutablePath, executablePath)
+    && commandLine.includes(root.toLowerCase())
+    && commandLine.includes(path.resolve(entry).toLowerCase())
+    && commandLine.includes("run-host.cjs"));
+}
+
+async function requestGracefulHostShutdown(metadata) {
+  if (!metadata?.control?.pipe || !metadata.control.controlId) return false;
+  const processQuery = processInfo(metadata.pid);
+  if (processQuery.state !== "present" || !isOwnedProcess(processQuery.info, metadata)) return false;
+  const acknowledged = await new Promise((resolve) => {
+    let settled = false;
+    const socket = createConnection(metadata.control.pipe);
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolve(value);
+    };
+    socket.setEncoding("utf8");
+    socket.setTimeout(2_000, () => finish(false));
+    socket.on("error", () => finish(false));
+    let body = "";
+    socket.on("data", (chunk) => {
+      body += chunk;
+      if (body.includes("\nok\n") || body.trim() === "ok") finish(true);
+      else if (body.includes("denied")) finish(false);
+    });
+    socket.on("connect", () => socket.write(`${JSON.stringify({ protocol: "lightspeaker-host-control-v1", controlId: metadata.control.controlId, command: "shutdown" })}\n`));
+  });
+  if (!acknowledged) return false;
+  const deadline = Date.now() + 8_000;
+  while (Date.now() < deadline) {
+    if (processInfo(metadata.pid).state === "absent") return true;
+    await delay(100);
+  }
+  return processInfo(metadata.pid).state === "absent";
 }
 
 async function fetchHealth(config) {
@@ -427,22 +634,32 @@ async function fetchHealth(config) {
   } catch (error) { return { health: "starting-or-unavailable", detail: error instanceof Error ? error.message : String(error) }; }
 }
 
-async function waitForHealth(config, timeoutMs, expectedPid) {
+async function waitForHealth(config, timeoutMs, expectedPid, expectedExecutable, expectedEntry) {
   const deadline = Date.now() + timeoutMs;
+  let identity;
   while (Date.now() < deadline) {
     if (expectedPid !== undefined) {
-      const info = processInfo(expectedPid);
-      if (!info || !isOwnedProcess(info)) {
+      const processQuery = processInfo(expectedPid);
+      if (processQuery.state === "absent") {
         console.log("Host 进程未保持运行；可能是端口已被其他程序占用。未打开管理页，请运行 check.cmd 查看。");
         return false;
       }
+      if (processQuery.state === "query-failed") {
+        await delay(250);
+        continue;
+      }
+      if (!isOwnedProcess(processQuery.info) || (expectedExecutable !== undefined && expectedEntry !== undefined && !hostLaunchIdentityMatches(processQuery.info, expectedExecutable, expectedEntry))) {
+        console.log("Host 进程身份无法复核；未打开管理页，请运行 check.cmd 查看。");
+        return false;
+      }
+      identity = processQuery.info;
     }
     const result = await fetchHealth(config);
-    if (result.health === "ok") { console.log("Host 健康检查通过。"); return true; }
+    if (result.health === "ok") { console.log("Host 健康检查通过。"); return { healthy: true, identity }; }
     await delay(250);
   }
   console.log("Host 已启动但健康接口尚未就绪；请运行 check.cmd 查看，或查看 run/host.log。");
-  return false;
+  return { healthy: false, identity };
 }
 
 function containsSecretFile(directory) {

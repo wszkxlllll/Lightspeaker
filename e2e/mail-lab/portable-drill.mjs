@@ -7,20 +7,26 @@ import { randomUUID } from "node:crypto";
 import { createWriteStream, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { promises as fs } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
+import { createRequire } from "node:module";
 import http from "node:http";
 import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+
+const require = createRequire(import.meta.url);
+const { hostIdentityMatches } = require("../../scripts/portable-stop-policy.cjs");
 
 const scriptPath = fileURLToPath(import.meta.url);
 const mailScript = path.join(path.dirname(scriptPath), "mail-lab.mjs");
 const args = parseArgs(process.argv.slice(2));
 const command = args._[0] ?? "health";
 
-main().catch((error) => {
-  console.error(`portable-mail-drill: ${error instanceof Error ? error.message : String(error)}`);
-  process.exitCode = 1;
-});
+if (process.argv[1] !== undefined && path.resolve(process.argv[1]) === path.resolve(scriptPath)) {
+  main().catch((error) => {
+    console.error(`portable-mail-drill: ${error instanceof Error ? error.message : String(error)}`);
+    process.exitCode = 1;
+  });
+}
 
 async function main() {
   const config = loadConfig();
@@ -55,7 +61,7 @@ function loadConfig() {
   const java = String(args.java ?? process.env.MAIL_LAB_JAVA ?? "java");
   const intelligent = args.mode === "smart" || args.mode === "intelligent" || command === "smart-start" || command === "smart-reset";
   const envProfile = intelligent ? inspectModelEnv(args["env-file"] ?? process.env.LIGHTSPEAKER_ENV_FILE, args["require-voice"] === true) : { model: undefined, voiceConfigured: false, envFile: undefined };
-  const openManage = args["no-open"] !== true;
+  const openManage = args.open === true;
   const hostPort = numberArg(args["host-port"], process.env.LIGHTSPEAKER_DRILL_HOST_PORT, 14890);
   const smtpPort = numberArg(args["smtp-port"], process.env.MAIL_LAB_SMTP_PORT, 15125);
   const imapPort = numberArg(args["imap-port"], process.env.MAIL_LAB_IMAP_PORT, 15143);
@@ -132,16 +138,39 @@ async function startRound(config) {
   const roundData = path.join(config.hostData, roundId);
   mkdirSync(roundData, { recursive: true });
   const env = safeChildEnv(config, password);
+  const hostControl = createHostControl(config.runRoot);
   const mailChild = spawn(env.NODE ?? config.node, mailArgs(config), { cwd: config.labRoot, env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
   pipeToLog(mailChild, config.mailLog);
   let hostChild;
+  let hostInfo;
   try {
     await waitForMail(config, mailChild);
-    hostChild = spawn(config.node, hostArgs(config, roundData), { cwd: config.hostRoot, env, windowsHide: true, stdio: ["ignore", config.intelligent ? "pipe" : "ignore", "pipe"] });
+    const hostEnv = { ...env, LIGHTSPEAKER_HOST_CONTROL_PIPE: hostControl.pipe, LIGHTSPEAKER_HOST_CONTROL_ID: hostControl.controlId };
+    hostChild = spawn(config.node, hostArgs(config, roundData), { cwd: config.hostRoot, env: hostEnv, windowsHide: true, stdio: ["ignore", config.intelligent ? "pipe" : "ignore", "pipe"] });
+    hostInfo = hostChild.pid === undefined ? undefined : processInfo(hostChild.pid);
     pipeToLog(hostChild, config.hostLog, true);
     const hostOutput = [];
     if (config.intelligent) hostChild.stdout.on("data", (chunk) => { hostOutput.push(chunk.toString("utf8")); if (hostOutput.join("").length > 20_000) hostOutput.splice(0, hostOutput.length - 1); });
-    const metadata = { schemaVersion: 1, roundId, mode: config.intelligent ? "smart" : "offline", model: config.model, voiceConfigured: config.voiceConfigured, hostPid: hostChild.pid, mailPid: mailChild.pid, hostPort: config.hostPort, mailPorts: { smtp: config.smtpPort, imap: config.imapPort, http: config.httpPort }, hostRoot: config.hostRoot, labRoot: config.labRoot, dataDir: roundData, startedAt: new Date().toISOString() };
+    const metadata = {
+      schemaVersion: 1,
+      roundId,
+      mode: config.intelligent ? "smart" : "offline",
+      model: config.model,
+      voiceConfigured: config.voiceConfigured,
+      hostPid: hostChild.pid,
+      mailPid: mailChild.pid,
+      hostPort: config.hostPort,
+      mailPorts: { smtp: config.smtpPort, imap: config.imapPort, http: config.httpPort },
+      hostRoot: config.hostRoot,
+      hostEntry: config.hostEntry,
+      root: config.hostRoot,
+      entry: config.hostEntry,
+      control: hostControl,
+      ...(hostInfo ? { processIdentity: { executablePath: hostInfo.ExecutablePath, commandLine: hostInfo.CommandLine } } : {}),
+      labRoot: config.labRoot,
+      dataDir: roundData,
+      startedAt: new Date().toISOString(),
+    };
     writeFileSync(config.metadata, JSON.stringify(metadata, null, 2) + "\n", "utf8");
     writeFileSync(config.history, JSON.stringify({ ...metadata, hostPid: undefined, mailPid: undefined }) + "\n", { encoding: "utf8", flag: "a" });
     await waitForHost(config, hostChild);
@@ -149,8 +178,32 @@ async function startRound(config) {
     watchChild(hostChild, config, "host", roundId);
     watchChild(mailChild, config, "mail", roundId);
   } catch (error) {
-    await terminateProcess(hostChild);
-    await terminateProcess(mailChild);
+    const failures = [];
+    if (hostChild !== undefined && processAlive(hostChild.pid)) {
+      try {
+        const hostStopped = await requestGracefulHostShutdown({
+          hostPid: hostChild.pid,
+          root: config.hostRoot,
+          entry: config.hostEntry,
+          control: hostControl,
+          ...(hostInfo ? { processIdentity: { executablePath: hostInfo.ExecutablePath, commandLine: hostInfo.CommandLine } } : {}),
+        });
+        if (!hostStopped) failures.push("Host graceful shutdown was not confirmed");
+      } catch (stopError) {
+        failures.push(`Host shutdown request failed: ${stopError instanceof Error ? stopError.message : String(stopError)}`);
+      }
+    }
+    try {
+      if (processAlive(mailChild.pid) || (await mailHealth(config)).running) await requestMailStop(config);
+      await waitForProcessExit(mailChild.pid, 10_000);
+      if (processAlive(mailChild.pid)) failures.push("mail-lab supervisor shutdown was not confirmed");
+      if (!(await waitForMailStopped(config, 10_000))) failures.push("mail-lab runtime shutdown was not confirmed");
+    } catch (stopError) {
+      failures.push(`mail-lab shutdown failed: ${stopError instanceof Error ? stopError.message : String(stopError)}`);
+    }
+    if (failures.length) {
+      throw new Error(`${error instanceof Error ? error.message : String(error)}; cleanup not confirmed: ${failures.join("; ")}`);
+    }
     await fs.rm(config.metadata, { force: true });
     throw error;
   }
@@ -162,9 +215,52 @@ function mailArgs(config) {
 
 function hostArgs(config, dataDir) {
   const values = [config.hostRunner, config.hostEntry, "--host", "127.0.0.1", "--port", String(config.hostPort), "--data-dir", dataDir, "--max-turns", config.intelligent ? "40" : "8"];
-  if (config.intelligent) values.push("--env-file", config.envFile, "--model", config.model, "--model-usage-file", path.join(config.runRoot, "model-usage.jsonl"), "--agent-trace-file", path.join(config.runRoot, "agent-trace.jsonl"), "--browser-url", `http://127.0.0.1:${config.httpPort}/`, "--approved-origin", `http://127.0.0.1:${config.httpPort}`, "--visible", config.openManage ? "--open" : "--no-open", "--allow-commit", "--allow-sensitive-fields");
+  if (config.intelligent) values.push("--env-file", config.envFile, "--model", config.model, "--model-usage-file", path.join(config.runRoot, "model-usage.jsonl"), "--agent-trace-file", path.join(config.runRoot, "agent-trace.jsonl"), "--browser-url", `http://127.0.0.1:${config.httpPort}/`, "--approved-origin", `http://127.0.0.1:${config.httpPort}`, ...(config.openManage ? ["--visible", "--open"] : ["--no-open"]), "--allow-commit", "--allow-sensitive-fields");
   else values.push("--browser-url", "about:blank", "--no-open");
   return values;
+}
+
+function createHostControl(runRoot) {
+  return {
+    protocol: "lightspeaker-host-control-v1",
+    pipe: process.platform === "win32" ? `\\\\.\\pipe\\lightspeaker-mail-drill-${randomUUID()}` : path.join(runRoot, `host-control-${randomUUID()}.sock`),
+    controlId: randomUUID(),
+  };
+}
+
+/** Request the Host's own graceful shutdown after verifying its process identity. */
+async function requestGracefulHostShutdown(metadata, options = {}) {
+  if (!metadata?.control?.pipe || !metadata.control.controlId || !Number.isSafeInteger(metadata.hostPid)) return false;
+  const inspect = options.processInfo ?? processInfo;
+  const info = await inspect(metadata.hostPid);
+  if (!info || !hostIdentityMatches({ root: metadata.root ?? metadata.hostRoot, entry: metadata.entry ?? metadata.hostEntry, processIdentity: metadata.processIdentity }, info)) return false;
+  const connect = options.connect ?? ((pipe) => net.connect(pipe));
+  const acknowledged = await sendHostShutdown(metadata.control, connect);
+  if (!acknowledged) return false;
+  const wait = options.waitForExit ?? ((pid, timeout) => waitForProcessExit(pid, timeout, options.processAlive ?? processAlive));
+  return wait(metadata.hostPid, options.timeoutMs ?? 8_000);
+}
+
+async function sendHostShutdown(control, connect) {
+  return await new Promise((resolve) => {
+    let settled = false;
+    const socket = connect(control.pipe);
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      try { socket.destroy(); } catch {}
+      resolve(value);
+    };
+    socket.setEncoding?.("utf8");
+    socket.setTimeout?.(2_000, () => finish(false));
+    socket.once?.("error", () => finish(false));
+    socket.on?.("data", (chunk) => {
+      const body = String(chunk);
+      if (body.includes("\nok\n") || body.trim() === "ok") finish(true);
+      else if (body.includes("denied")) finish(false);
+    });
+    socket.once?.("connect", () => socket.write(`${JSON.stringify({ protocol: control.protocol, controlId: control.controlId, command: "shutdown" })}\n`));
+  });
 }
 
 function safeChildEnv(config, password) {
@@ -240,18 +336,26 @@ async function stopRound(config) {
     return;
   }
   if (metadata.hostRoot !== config.hostRoot || metadata.labRoot !== config.labRoot) throw new Error("Ownership metadata does not match this drill");
+  const failures = [];
   if (processAlive(metadata.hostPid)) {
-    const info = processInfo(metadata.hostPid);
-    if (!info || !String(info.CommandLine ?? "").toLowerCase().includes(config.hostRoot.toLowerCase())) throw new Error("Host PID ownership could not be verified; refusing to stop it");
-    const killed = spawnSync("taskkill.exe", ["/PID", String(metadata.hostPid), "/T", "/F"], { windowsHide: true, encoding: "utf8" });
-    if (killed.status !== 0 && processAlive(metadata.hostPid)) throw new Error("Could not stop the drill Host");
+    try {
+      const stopped = await requestGracefulHostShutdown({ ...metadata, root: metadata.root ?? config.hostRoot, entry: metadata.entry ?? config.hostEntry });
+      if (!stopped) failures.push("Host graceful shutdown was not confirmed; no process-tree kill was attempted");
+    } catch (error) {
+      failures.push(`Host shutdown request failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
   if (processAlive(metadata.mailPid)) {
-    await requestMailStop(config);
+    try { await requestMailStop(config); }
+    catch (error) { failures.push(`mail-lab stop request failed: ${error instanceof Error ? error.message : String(error)}`); }
     await waitForProcessExit(metadata.mailPid, 10_000);
+    if (await mailHealth(config).then((status) => status.running)) failures.push("mail-lab runtime shutdown was not confirmed");
   } else if ((await mailHealth(config)).running) {
-    await requestMailStop(config);
+    try { await requestMailStop(config); }
+    catch (error) { failures.push(`mail-lab stop request failed: ${error instanceof Error ? error.message : String(error)}`); }
+    if (await mailHealth(config).then((status) => status.running)) failures.push("mail-lab runtime shutdown was not confirmed");
   }
+  if (processAlive(metadata.hostPid) || processAlive(metadata.mailPid) || failures.length) throw new Error(failures.join("; ") || "round shutdown was not confirmed");
   await fs.rm(config.metadata, { force: true });
 }
 
@@ -268,12 +372,30 @@ async function resetMailState(config) {
 }
 
 async function waitForStopSignal(config) {
-  const stop = async () => { await stopRound(config).catch(() => undefined); process.exit(0); };
+  const stop = async () => {
+    try {
+      await stopRound(config);
+      process.exit(0);
+    } catch (error) {
+      console.error(`portable-mail-drill: graceful stop failed: ${error instanceof Error ? error.message : String(error)}`);
+      // Keep the orchestrator alive with its control handles intact. A failed
+      // graceful stop must remain retryable; exiting here could strand Java,
+      // PHP, or an isolated Host child without a control owner.
+      process.exitCode = 1;
+    }
+  };
   process.once("SIGINT", () => { void stop(); });
   process.once("SIGTERM", () => { void stop(); });
   while (true) {
     const status = await health(config);
-    if (!status.ok) return;
+    if (!status.ok) {
+      const metadata = readMetadata(config);
+      if (!metadata || !(processAlive(metadata.hostPid) || processAlive(metadata.mailPid) || status.mail.running)) return;
+      // Keep the orchestrator alive while a failed health probe still has
+      // owned children; a later stop command can retry their control paths.
+      await sleep(1000);
+      continue;
+    }
     await sleep(1000);
   }
 }
@@ -281,7 +403,7 @@ async function waitForStopSignal(config) {
 function watchChild(child, config, label, roundId) {
   child.once("exit", () => {
     const current = readMetadata(config);
-    if (label === "host" && current?.roundId === roundId) void stopRound(config).catch(() => undefined);
+    if (label === "host" && current?.roundId === roundId) void stopRound(config).catch((error) => console.error(`portable-mail-drill: child exit cleanup failed: ${error instanceof Error ? error.message : String(error)}`));
   });
 }
 
@@ -297,12 +419,21 @@ function safeJson(file) { try { return JSON.parse(readFileSync(file, "utf8")); }
 function parsePairingUrl(text) { return text.match(/Phone pairing:\s*(\S+)/u)?.[1] ?? null; }
 function processAlive(pid) { if (!Number.isSafeInteger(pid) || pid <= 0) return false; try { process.kill(pid, 0); return true; } catch { return false; } }
 function processInfo(pid) {
-  const result = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `Get-CimInstance Win32_Process -Filter \"ProcessId=${Number(pid)}\" | Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress`], { encoding: "utf8", windowsHide: true });
+  const result = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `Get-CimInstance Win32_Process -Filter \"ProcessId=${Number(pid)}\" | Select-Object ProcessId,ExecutablePath,CommandLine | ConvertTo-Json -Compress`], { encoding: "utf8", windowsHide: true });
   try { return JSON.parse(result.stdout); } catch { return undefined; }
 }
-async function terminateProcess(child) { if (child && child.exitCode === null) child.kill(); await waitForProcessExit(child?.pid, 5000); }
-async function waitForProcessExit(pid, timeout) { const end = Date.now() + timeout; while (pid && processAlive(pid) && Date.now() < end) await sleep(100); }
+async function waitForProcessExit(pid, timeout, isAlive = processAlive) { const end = Date.now() + timeout; while (pid && isAlive(pid) && Date.now() < end) await sleep(100); return !(pid && isAlive(pid)); }
+async function waitForMailStopped(config, timeout) {
+  const end = Date.now() + timeout;
+  while (Date.now() < end) {
+    if (!(await mailHealth(config)).running) return true;
+    await sleep(100);
+  }
+  return !(await mailHealth(config)).running;
+}
 async function isFree(port) { return await new Promise((resolve) => { const server = net.createServer(); server.once("error", () => resolve(false)); server.listen({ host: "127.0.0.1", port, exclusive: true }, () => server.close(() => resolve(true))); }); }
 function sleep(ms) { return new Promise((resolve) => setTimeout(resolve, ms)); }
 function numberArg(value, envValue, fallback) { return Number(value ?? envValue ?? fallback); }
 function parseArgs(argv) { const result = { _: [] }; for (let i = 0; i < argv.length; i += 1) { const item = argv[i]; if (!item.startsWith("--")) { result._.push(item); continue; } const eq = item.indexOf("="); if (eq > 2) result[item.slice(2, eq)] = item.slice(eq + 1); else if (argv[i + 1] && !argv[i + 1].startsWith("--")) result[item.slice(2)] = argv[++i]; else result[item.slice(2)] = true; } return result; }
+
+export { createHostControl, requestGracefulHostShutdown, sendHostShutdown };

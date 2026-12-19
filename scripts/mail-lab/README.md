@@ -42,6 +42,12 @@ http://127.0.0.1:15180/
 & .\scripts\mail-lab\reset.cmd
 ```
 
+### 便携包的中文隔离入口
+
+便携包另外生成四个中文入口：`启动隔离邮箱.cmd`、`启动智能隔离邮箱.cmd`、`检查隔离邮箱.cmd`、`停止隔离邮箱.cmd`。它们调用 `portable-entry.ps1`，默认要求独立的 `E:\Lightspeaker-Portable-MailLab`，并拒绝当前 acceptance 目录及其子目录；默认 Host/SMTP/IMAP/Roundcube 端口为 `16890/16725/16743/16780`，和 acceptance 的端口不同。若端口被占用，入口只失败，不停止占用者。
+
+先把可信来源的 `runtime\assets` 放进独立 LabRoot，再双击 `启动隔离邮箱.cmd`。该入口只启动本机合成邮箱和不含模型的 Host，不填写任务、不发送、不批准；密码由 `drill.ps1` 在当前进程中隐藏询问，不写入文件、参数或日志。需要模型时才使用 `启动智能隔离邮箱.cmd`，并手动选择获准的外部 `.env`；它仍不能替用户作出确认。不要直接双击带有 acceptance 默认参数的高级 `smart-start.cmd`，除非显式传入独立 `-LabRoot` 和一组空闲端口。
+
 若用户只需要协议和复位回归，不需要登录密码，可以运行：
 
 ```powershell
