@@ -15,7 +15,7 @@ export interface JsonObject {
 export type JsonSchema = JsonObject;
 
 export type ActionEffect = "read" | "draft" | "commit" | "unknown";
-export type TargetMode = "reference" | "coordinates" | "either" | "none";
+export type TargetMode = "reference" | "coordinates" | "either" | "dual" | "none";
 
 /** A backend capability, not a site-specific skill or workflow rule. */
 export interface GuiActionCapability {
@@ -52,6 +52,8 @@ export interface ObserveRequest {
   /** A narrow, user-relevant query. Empty means the focused context. */
   readonly query?: string;
   readonly scope?: "focused" | "page" | "workspace";
+  /** Zero-based offset into the backend's ranked query result window. */
+  readonly offset?: number;
   /** Screenshots are opt-in and should be requested only when useful. */
   readonly includeScreenshot?: boolean;
   readonly screenshotReason?: string;
@@ -61,6 +63,9 @@ export interface TargetReference {
   readonly description?: string;
   readonly reference?: string;
   readonly coordinates?: readonly [number, number];
+  /** Dual endpoint target used by the generic drag action. */
+  readonly from?: TargetReference;
+  readonly to?: TargetReference;
 }
 
 export interface ExpectedState {

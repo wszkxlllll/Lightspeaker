@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { BrowserBackend, BrowserEffect, BrowserInspection, BrowserOperationResult, BrowserTarget } from "../browser/types.js";
+import type { BrowserBackend, BrowserClickCount, BrowserEffect, BrowserInspection, BrowserKeyModifier, BrowserMouseButton, BrowserNavigationRequest, BrowserObservation, BrowserOperationResult, BrowserSelectOption, BrowserTarget, BrowserTextMode } from "../browser/types.js";
 import { isCommitEffect } from "../browser/types.js";
 
 export interface ExecutionApproval {
@@ -12,6 +12,15 @@ export interface ExecutionApproval {
   readonly observationId?: string;
 }
 
+export type ClickButton = BrowserMouseButton;
+export type ClickCount = BrowserClickCount;
+export type InputTextMode = BrowserTextMode;
+export type SelectOption = BrowserSelectOption;
+
+/** The serial lane consumes the single BrowserBackend contract directly. */
+export type ExecutionBackend = BrowserBackend;
+
+
 export interface ExecutionContext {
   readonly taskId: string;
   readonly revision: number;
@@ -21,9 +30,15 @@ export interface ExecutionContext {
 }
 
 export type ExecutionAction =
-  | { readonly kind: "click"; readonly target: BrowserTarget; readonly effect: BrowserEffect; readonly operationId: string; readonly operationKey?: string; readonly approval?: ExecutionApproval }
-  | { readonly kind: "inputText"; readonly target: BrowserTarget; readonly text: string; readonly effect: BrowserEffect; readonly operationId: string; readonly operationKey?: string; readonly approval?: ExecutionApproval }
-  | { readonly kind: "press"; readonly target: BrowserTarget; readonly key: string; readonly effect: BrowserEffect; readonly operationId: string; readonly operationKey?: string; readonly approval?: ExecutionApproval };
+  | { readonly kind: "click"; readonly target: BrowserTarget; readonly effect: BrowserEffect; readonly operationId: string; readonly operationKey?: string; readonly button?: ClickButton; readonly clickCount?: ClickCount; readonly approval?: ExecutionApproval }
+  | { readonly kind: "inputText"; readonly target: BrowserTarget; readonly text: string; readonly effect: BrowserEffect; readonly operationId: string; readonly operationKey?: string; readonly mode?: InputTextMode; readonly approval?: ExecutionApproval }
+  | { readonly kind: "press"; readonly target: BrowserTarget; readonly key: string; readonly modifiers?: readonly BrowserKeyModifier[]; readonly effect: BrowserEffect; readonly operationId: string; readonly operationKey?: string; readonly approval?: ExecutionApproval }
+  | { readonly kind: "scroll"; readonly target: BrowserTarget; readonly deltaX: number; readonly deltaY: number; readonly viewport?: boolean; readonly intoView?: boolean; readonly effect: BrowserEffect; readonly operationId: string; readonly operationKey?: string; readonly approval?: ExecutionApproval }
+  | { readonly kind: "hover"; readonly target: BrowserTarget; readonly effect: BrowserEffect; readonly operationId: string; readonly operationKey?: string; readonly approval?: ExecutionApproval }
+  | { readonly kind: "focus"; readonly target: BrowserTarget; readonly effect: BrowserEffect; readonly operationId: string; readonly operationKey?: string; readonly approval?: ExecutionApproval }
+  | { readonly kind: "select"; readonly target: BrowserTarget; readonly option: SelectOption; readonly effect: BrowserEffect; readonly operationId: string; readonly operationKey?: string; readonly approval?: ExecutionApproval }
+  | { readonly kind: "drag"; readonly from: BrowserTarget; readonly to: BrowserTarget; readonly effect: BrowserEffect; readonly operationId: string; readonly operationKey?: string; readonly approval?: ExecutionApproval }
+  | { readonly kind: "navigate"; readonly target: BrowserTarget; readonly request: BrowserNavigationRequest; readonly effect: BrowserEffect; readonly operationId: string; readonly operationKey?: string; readonly approval?: ExecutionApproval };
 
 export interface ExecutionIntent {
   readonly intentId: string;
@@ -153,9 +168,15 @@ function actionFingerprint(action: ExecutionAction): string {
   return JSON.stringify({
     kind: action.kind,
     effect: action.effect,
-    target: action.target,
+    ...(action.kind === "drag" ? { from: action.from, to: action.to } : { target: action.target }),
+    ...(action.kind === "navigate" ? { request: action.request } : {}),
     ...(action.kind === "inputText" ? { text: action.text } : {}),
     ...(action.kind === "press" ? { key: action.key } : {}),
+    ...(action.kind === "click" ? { button: action.button, clickCount: action.clickCount } : {}),
+    ...(action.kind === "inputText" ? { mode: action.mode } : {}),
+    ...(action.kind === "press" ? { modifiers: action.modifiers } : {}),
+    ...(action.kind === "scroll" ? { deltaX: action.deltaX, deltaY: action.deltaY, viewport: action.viewport, intoView: action.intoView } : {}),
+    ...(action.kind === "select" ? { option: action.option } : {}),
     approval: action.approval === undefined ? undefined : { approvalId: action.approval.approvalId, operationId: action.approval.operationId, revision: action.approval.revision, controlGeneration: action.approval.controlGeneration },
   });
 }
@@ -177,7 +198,7 @@ export class SerialExecutor {
   private readonly lane: LaneState;
   private readonly hooks: SerialExecutorHooks;
 
-  public constructor(private readonly backend: BrowserBackend, hooks: SerialExecutorHooks = {}) {
+  public constructor(private readonly backend: ExecutionBackend, hooks: SerialExecutorHooks = {}) {
     this.environmentId = backend.environmentId;
     this.lane = laneFor(this.environmentId);
     this.hooks = hooks;
@@ -343,17 +364,35 @@ export class SerialExecutor {
     const signal = task.abortController.signal;
     task.current = { operationId: action.operationId, status: "checking" };
     let intentRegistered = false;
+    let driverCallStarted = false;
+    let navigationBefore: BrowserObservation | undefined;
+    let finalInspectionForReceipt: BrowserInspection | undefined;
     try {
       const blocked = this.gate(action, context, task);
       if (blocked !== undefined) return blockedReceipt(this.environmentId, context, action, blocked);
       if (action.approval !== undefined && this.lane.consumedApprovals.has(scopedKey(context.taskId, action.approval.approvalId))) return blockedReceipt(this.environmentId, context, action, "approval has already been consumed");
-      const inspection = await this.backend.inspect(action.target, signal);
-      const secondGate = this.gate(action, context, task);
-      if (secondGate !== undefined) return blockedReceipt(this.environmentId, context, action, secondGate);
-      if (action.approval?.targetFingerprint !== undefined && action.approval.targetFingerprint !== inspection.fingerprint) return blockedReceipt(this.environmentId, context, action, "approval target no longer matches the current page");
-      if (action.approval?.observationId !== undefined && !sameObservationGeneration(action.approval.observationId, inspection.observationId)) return blockedReceipt(this.environmentId, context, action, "approval observation is stale");
-      const finalGate = await this.hooks.onFinalGate?.({ action, context, inspection, signal });
-      if (finalGate !== undefined && !finalGate.allowed) return blockedReceipt(this.environmentId, context, action, finalGate.reason ?? "final dispatch gate rejected the action");
+      const inspectedTarget = action.kind === "drag" ? action.from : action.target;
+      const inspection = action.kind === "navigate"
+        ? (() => undefined)()
+        : needsInspection(action) ? await this.inspectForAction(action, inspectedTarget, signal) : undefined;
+      if (action.kind === "navigate") {
+        navigationBefore = await this.backend.observe(signal);
+        assertNavigationTarget(action.target, navigationBefore);
+      }
+      if (action.kind === "drag") await this.backend.inspect(action.to, signal);
+      const finalInspection = action.kind === "navigate" ? navigationInspection(navigationBefore!) : inspection;
+      finalInspectionForReceipt = finalInspection;
+      if (finalInspection !== undefined) {
+        const secondGate = this.gate(action, context, task);
+        if (secondGate !== undefined) return blockedReceipt(this.environmentId, context, action, secondGate);
+        if (action.approval?.targetFingerprint !== undefined && action.approval.targetFingerprint !== finalInspection.fingerprint) return blockedReceipt(this.environmentId, context, action, "approval target no longer matches the current page");
+        if (action.approval?.observationId !== undefined && !sameObservationGeneration(action.approval.observationId, finalInspection.observationId)) return blockedReceipt(this.environmentId, context, action, "approval observation is stale");
+        const finalGate = await this.hooks.onFinalGate?.({ action, context, inspection: finalInspection, signal });
+        if (finalGate !== undefined && !finalGate.allowed) return blockedReceipt(this.environmentId, context, action, finalGate.reason ?? "final dispatch gate rejected the action");
+      } else {
+        const secondGate = this.gate(action, context, task);
+        if (secondGate !== undefined) return blockedReceipt(this.environmentId, context, action, secondGate);
+      }
 
       const intent: ExecutionIntent = {
         intentId: randomUUID(),
@@ -376,16 +415,77 @@ export class SerialExecutor {
       if (thirdGate !== undefined) return blockedReceipt(this.environmentId, context, action, thirdGate);
       task.current = { operationId: action.operationId, status: "dispatching" };
       let browser: BrowserOperationResult;
-      if (action.kind === "click") browser = await this.backend.click(action.target, signal);
-      else if (action.kind === "inputText") browser = await this.backend.inputText(action.target, action.text, signal);
-      else browser = await this.backend.press(action.target, action.key, signal);
+      if (action.kind === "click") {
+        const hasVariant = action.button !== undefined || action.clickCount !== undefined;
+        if (hasVariant && this.backend.clickWithOptions === undefined) return blockedReceipt(this.environmentId, context, action, "click variant requires backend clickWithOptions support");
+        driverCallStarted = true;
+        browser = hasVariant
+          ? await this.backend.clickWithOptions!(action.target, { ...(action.button === undefined ? {} : { button: action.button }), ...(action.clickCount === undefined ? {} : { clickCount: action.clickCount }) }, signal)
+          : await this.backend.click(action.target, signal);
+      } else if (action.kind === "inputText") {
+        if (action.mode !== undefined && this.backend.inputTextWithOptions === undefined) return blockedReceipt(this.environmentId, context, action, "text mode requires backend inputTextWithOptions support");
+        driverCallStarted = true;
+        browser = action.mode === undefined
+          ? await this.backend.inputText(action.target, action.text, signal)
+          : await this.backend.inputTextWithOptions!(action.target, action.text, { mode: action.mode }, signal);
+      } else if (action.kind === "press") {
+        if (action.modifiers !== undefined && action.modifiers.length > 0 && this.backend.pressWithOptions === undefined) return blockedReceipt(this.environmentId, context, action, "press modifiers require backend pressWithOptions support");
+        driverCallStarted = true;
+        browser = action.modifiers !== undefined && action.modifiers.length > 0
+          ? await this.backend.pressWithOptions!(action.target, action.key, { modifiers: action.modifiers }, signal)
+          : await this.backend.press(action.target, action.key, signal);
+      } else if (action.kind === "scroll") {
+        if (this.backend.scroll === undefined) return blockedReceipt(this.environmentId, context, action, "scroll requires backend scroll support");
+        let scrolledIntoView: BrowserOperationResult | undefined;
+        if (action.intoView === true) {
+          if (this.backend.scrollIntoView === undefined) return blockedReceipt(this.environmentId, context, action, "scroll intoView requires backend scrollIntoView support");
+          driverCallStarted = true;
+          scrolledIntoView = await this.backend.scrollIntoView(action.target, signal);
+          if (scrolledIntoView.status !== "performed") {
+            if (scrolledIntoView.status === "possibly-dispatched" && action.operationKey !== undefined) this.lane.uncertainKeys.add(scopedKey(context.taskId, action.operationKey));
+            return blockedReceipt(this.environmentId, context, action, scrolledIntoView.reason ?? "scroll target could not be brought into view", scrolledIntoView.status === "possibly-dispatched" ? "possibly-dispatched" : "blocked");
+          }
+        }
+        if (action.deltaX === 0 && action.deltaY === 0 && scrolledIntoView !== undefined) {
+          browser = scrolledIntoView;
+        } else {
+          driverCallStarted = true;
+          browser = await this.backend.scroll(action.target, action.deltaX, action.deltaY, action.viewport === true, signal);
+        }
+      } else if (action.kind === "hover") {
+        if (this.backend.hover === undefined) return blockedReceipt(this.environmentId, context, action, "hover requires backend hover support");
+        driverCallStarted = true;
+        browser = await this.backend.hover(action.target, signal);
+      } else if (action.kind === "focus") {
+        if (this.backend.focus === undefined) return blockedReceipt(this.environmentId, context, action, "focus requires backend focus support");
+        driverCallStarted = true;
+        browser = await this.backend.focus(action.target, signal);
+      } else if (action.kind === "select") {
+        if (this.backend.selectOption === undefined) return blockedReceipt(this.environmentId, context, action, "select requires backend selectOption support");
+        driverCallStarted = true;
+        browser = await this.backend.selectOption(action.target, action.option, signal);
+      } else if (action.kind === "drag") {
+        if (this.backend.drag === undefined) return blockedReceipt(this.environmentId, context, action, "drag requires backend drag support");
+        driverCallStarted = true;
+        browser = await this.backend.drag(action.from, action.to, signal);
+      } else {
+        if (this.backend.navigate === undefined) return blockedReceipt(this.environmentId, context, action, "navigate requires backend navigate support");
+        driverCallStarted = true;
+        const after = await this.backend.navigate(action.request, signal);
+        const before = navigationBefore ?? after;
+        browser = { status: "performed", pageId: after.pageId, observationId: before.observationId, pageGeneration: observationGeneration(before.observationId) ?? 0, before, after };
+      }
       const status: ExecutionReceiptStatus = browser.status === "performed" ? "performed" : browser.status;
       if (status === "possibly-dispatched" && action.operationKey !== undefined) this.lane.uncertainKeys.add(scopedKey(context.taskId, action.operationKey));
-      return { intentId: intent.intentId, environmentId: this.environmentId, taskId: context.taskId, operationId: action.operationId, actionKind: action.kind, status, dispatched: status !== "not-dispatched", browser, inspection, ...(browser.reason === undefined ? {} : { reason: browser.reason }), createdAt: new Date().toISOString() };
+      return { intentId: intent.intentId, environmentId: this.environmentId, taskId: context.taskId, operationId: action.operationId, actionKind: action.kind, status, dispatched: status !== "not-dispatched", browser, ...(finalInspectionForReceipt === undefined ? {} : { inspection: finalInspectionForReceipt }), ...(browser.reason === undefined ? {} : { reason: browser.reason }), createdAt: new Date().toISOString() };
     } catch (error) {
       const message = errorText(error);
-      if (signal.aborted && task.paused && (task.current?.status === "dispatching" || intentRegistered)) return blockedReceipt(this.environmentId, context, action, "pause arrived after the intent boundary; result requires verification", "possibly-dispatched");
+      if (signal.aborted && task.paused && (task.current?.status === "dispatching" || intentRegistered || driverCallStarted)) return blockedReceipt(this.environmentId, context, action, "pause arrived after the intent boundary; result requires verification", "possibly-dispatched");
       if (signal.aborted && task.paused) return blockedReceipt(this.environmentId, context, action, "execution paused before dispatch", "not-dispatched");
+      if (driverCallStarted) {
+        if (action.operationKey !== undefined) this.lane.uncertainKeys.add(scopedKey(context.taskId, action.operationKey));
+        return blockedReceipt(this.environmentId, context, action, `browser backend failed after the action boundary: ${message}`, "possibly-dispatched");
+      }
       return blockedReceipt(this.environmentId, context, action, message, "not-dispatched");
     } finally {
       task.current = undefined;
@@ -408,6 +508,45 @@ export class SerialExecutor {
     }
     return undefined;
   }
+
+  private async inspectForAction(action: ExecutionAction, target: BrowserTarget, signal: AbortSignal): Promise<BrowserInspection> {
+    try {
+      return await this.backend.inspect(target, signal);
+    } catch (error) {
+      // A scroll-into-view proposal may intentionally name one off-screen
+      // control from the current observation. Some backends reject ordinary
+      // inspection until that control is visible; use only the observation-
+      // bound control locator as a read-only pre-dispatch proof in that case.
+      if (action.kind !== "scroll" || action.intoView !== true || target.locator.kind !== "control") throw error;
+      const fallback = await this.inspectUniqueControlReference(target, signal);
+      if (fallback === undefined) throw error;
+      return fallback;
+    }
+  }
+
+  private async inspectUniqueControlReference(target: BrowserTarget, signal: AbortSignal): Promise<BrowserInspection | undefined> {
+    if (target.locator.kind !== "control") return undefined;
+    const observation = await this.backend.observe(signal);
+    if (target.expectedPageId !== undefined && target.expectedPageId !== observation.pageId) return undefined;
+    if (target.expectedObservationId !== undefined && !sameObservationGeneration(target.expectedObservationId, observation.observationId)) return undefined;
+    if (target.expectedDomMutationVersion !== undefined && target.expectedDomMutationVersion !== observation.domMutationVersion) return undefined;
+    if (target.expectedFocused === true || target.expectedValue !== undefined && target.expectedValue !== observation.elements[target.locator.index]?.value) return undefined;
+    if (!sameObservationGeneration(target.locator.observationId, observation.observationId)) return undefined;
+    const element = observation.elements[target.locator.index];
+    if (element === undefined || element.fingerprint !== target.locator.fingerprint || target.fingerprint !== undefined && target.fingerprint !== element.fingerprint || !element.visible) return undefined;
+    return {
+      observationId: observation.observationId,
+      pageId: observation.pageId,
+      pageGeneration: observationGeneration(observation.observationId) ?? 0,
+      domMutationVersion: observation.domMutationVersion,
+      url: observation.url,
+      fingerprint: element.fingerprint,
+      element,
+      focused: false,
+      targetIsTopmost: !element.obstructed,
+      pageComplete: observation.complete,
+    };
+  }
 }
 
 function inputMutationOnly(action: ExecutionAction, receipt: ExecutionReceipt): boolean {
@@ -424,6 +563,42 @@ function inputMutationOnly(action: ExecutionAction, receipt: ExecutionReceipt): 
     if (beforeElement.value !== afterElement.value || beforeElement.checked !== afterElement.checked || beforeElement.selected !== afterElement.selected || beforeElement.visible !== afterElement.visible || beforeElement.obstructed !== afterElement.obstructed || JSON.stringify(beforeElement.rect) !== JSON.stringify(afterElement.rect)) return false;
   }
   return true;
+}
+
+function needsInspection(action: ExecutionAction): boolean {
+  return !(action.kind === "scroll" && action.viewport === true) && action.kind !== "navigate";
+}
+
+function assertNavigationTarget(target: BrowserTarget, observation: BrowserObservation): void {
+  if (target.locator.kind !== "page") throw new Error("NAVIGATION_TARGET_INVALID");
+  if (target.expectedPageId !== undefined && target.expectedPageId !== observation.pageId) throw new Error("TARGET_STALE");
+  if (target.expectedObservationId !== undefined && !sameObservationGeneration(target.expectedObservationId, observation.observationId)) throw new Error("TARGET_STALE");
+  if (target.expectedDomMutationVersion !== undefined && target.expectedDomMutationVersion !== observation.domMutationVersion) throw new Error("TARGET_STALE");
+}
+
+function navigationInspection(observation: BrowserObservation): BrowserInspection {
+  const element = observation.elements[0] ?? {
+    index: -1,
+    tag: "document",
+    disabled: false,
+    editable: false,
+    rect: { x: 0, y: 0, width: observation.viewport.width, height: observation.viewport.height },
+    visible: true,
+    obstructed: false,
+    fingerprint: observation.fingerprint,
+  };
+  return {
+    observationId: observation.observationId,
+    pageId: observation.pageId,
+    pageGeneration: observationGeneration(observation.observationId) ?? 0,
+    domMutationVersion: observation.domMutationVersion,
+    url: observation.url,
+    fingerprint: observation.fingerprint,
+    element,
+    focused: false,
+    targetIsTopmost: true,
+    pageComplete: observation.complete,
+  };
 }
 
 function observationGeneration(observationId: string): number | undefined {

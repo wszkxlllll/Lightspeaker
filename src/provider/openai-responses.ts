@@ -674,12 +674,14 @@ function parseResponsesDecision(value: unknown, offeredTools: readonly ProviderT
 function parseObserve(args: JsonObject): ObserveProposal {
   const query = optionalString(args.query, "observe.query");
   const scope = args.scope === undefined ? undefined : readScope(args.scope);
+  const offset = args.offset === undefined ? undefined : nonNegativeIntegerOrThrow(args.offset, "observe.offset");
   const includeScreenshot = args.includeScreenshot === undefined ? undefined : requireBoolean(args.includeScreenshot, "observe.includeScreenshot");
   const screenshotReason = optionalString(args.screenshotReason, "observe.screenshotReason");
   if (includeScreenshot === true && !screenshotReason?.trim()) throw invalidResponse("A screenshot request needs a reason.");
   const request: ObserveRequest = {
     ...(query === undefined ? {} : { query }),
     ...(scope === undefined ? {} : { scope }),
+    ...(offset === undefined ? {} : { offset }),
     ...(includeScreenshot === undefined ? {} : { includeScreenshot }),
     ...(screenshotReason === undefined ? {} : { screenshotReason }),
   };
@@ -818,6 +820,11 @@ function readScope(value: unknown): "focused" | "page" | "workspace" {
 
 function nonNegativeInteger(value: JsonValue | undefined): number | undefined {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+function nonNegativeIntegerOrThrow(value: unknown, label: string): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) throw invalidResponse(`${label} must be a non-negative integer.`);
+  return value;
 }
 
 function invalidResponse(message: string): ProviderError {

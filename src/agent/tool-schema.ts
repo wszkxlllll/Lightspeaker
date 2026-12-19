@@ -115,6 +115,7 @@ function observeSchema(capabilities: GuiBackendCapabilities): JsonSchema {
     properties: {
       query: { type: "string", description: "Narrow question or field to inspect; omit for the focused context." },
       scope: { type: "string", enum: scopes, description: "Smallest authorized observation scope." },
+      offset: { type: "integer", minimum: 0, description: "Zero-based offset for the current narrow query; use only to continue a real result window." },
       includeScreenshot: { type: "boolean", description: "Request a screenshot only when text/structure cannot answer the question." },
       screenshotReason: { type: "string", description: "Why a screenshot is needed; required when includeScreenshot is true." },
     },
@@ -161,6 +162,16 @@ function targetSchema(mode: GuiActionCapability["target"]): JsonSchema {
     reference: { type: "string" },
     coordinates: { type: "array", minItems: 2, maxItems: 2, items: { type: "number" } },
   };
+  if (mode === "dual") {
+    const endpoint = { type: "object", additionalProperties: false, properties, required: [] };
+    return {
+      type: "object",
+      description: "Two current targets from the latest observation; both endpoints are checked before dispatch.",
+      additionalProperties: false,
+      properties: { from: endpoint, to: endpoint },
+      required: ["from", "to"],
+    };
+  }
   const required = mode === "reference" ? ["reference"] : mode === "coordinates" ? ["coordinates"] : [];
   return { type: "object", description: "Current target from the latest observation; do not copy stale coordinates.", additionalProperties: false, properties, required };
 }
@@ -192,6 +203,13 @@ function validateTarget(target: ActProposal["steps"][number]["target"], capabili
   if (capability.target === "reference" && hasCoordinates) return `step ${index + 1} must not include coordinates for ${capability.name}`;
   if (capability.target === "coordinates" && !hasCoordinates) return `step ${index + 1} needs finite coordinate target`;
   if (capability.target === "coordinates" && hasReference) return `step ${index + 1} must not include a reference for ${capability.name}`;
+  if (capability.target === "dual") {
+    const from = target.from;
+    const to = target.to;
+    const validEndpoint = (value: unknown): boolean => isJsonObject(value) && (typeof value.reference === "string" && Boolean(value.reference.trim()) || Array.isArray(value.coordinates) && value.coordinates.length === 2 && value.coordinates.every((entry) => typeof entry === "number" && Number.isFinite(entry)));
+    if (!validEndpoint(from) || !validEndpoint(to) || hasReference || hasCoordinates) return `step ${index + 1} needs two reference or coordinate endpoints for ${capability.name}`;
+    return undefined;
+  }
   if (capability.target === "either" && !hasReference && !hasCoordinates) return `step ${index + 1} needs a reference or coordinate target`;
   return undefined;
 }

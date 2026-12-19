@@ -30,6 +30,12 @@ test("GUI act schema and validator enforce each capability's argument contract",
   if (!extra.ok) assert.match(extra.reason, /not declared/u);
 });
 
+test("observe schema exposes the real query offset contract", () => {
+  const observeTool = buildGuiToolDefinitions(capabilities).find((tool) => tool.name === "observe");
+  const schema = observeTool?.parameters as { readonly properties: { readonly offset?: { readonly type?: string; readonly minimum?: number } } };
+  assert.deepEqual(schema.properties.offset, { type: "integer", minimum: 0, description: "Zero-based offset for the current narrow query; use only to continue a real result window." });
+});
+
 test("GUI act validation rejects targets that exceed the capability target mode", () => {
   const noTargetCapabilities: GuiBackendCapabilities = {
     observe: capabilities.observe,
@@ -38,4 +44,18 @@ test("GUI act validation rejects targets that exceed the capability target mode"
   const invalid = validateActProposal({ kind: "act", steps: [{ id: "wait-1", action: "wait", arguments: {}, effect: "read", target: { reference: "stale-control" } }] }, noTargetCapabilities);
   assert.equal(invalid.ok, false);
   if (!invalid.ok) assert.match(invalid.reason, /must not include a target/u);
+});
+
+test("GUI act schema carries dual drag endpoints and validates them independently", () => {
+  const dualCapabilities: GuiBackendCapabilities = {
+    observe: capabilities.observe,
+    actions: [{ name: "drag", description: "drag", inputSchema: { type: "object" }, effects: ["draft"], target: "dual" }],
+  };
+  const dragTool = buildGuiToolDefinitions(dualCapabilities).find((tool) => tool.name === "act");
+  const schema = dragTool?.parameters as { properties: { steps: { items: { anyOf: Array<{ properties: { target: { required?: readonly string[] } } }> } } } };
+  assert.deepEqual(schema.properties.steps.items.anyOf[0]?.properties.target.required, ["from", "to"]);
+  const valid = validateActProposal({ kind: "act", steps: [{ id: "drag", action: "drag", arguments: {}, effect: "draft", target: { from: { reference: "control:1" }, to: { coordinates: [20, 30] } } }] }, dualCapabilities);
+  assert.deepEqual(valid, { ok: true });
+  const missing = validateActProposal({ kind: "act", steps: [{ id: "drag", action: "drag", arguments: {}, effect: "draft", target: { from: { reference: "control:1" } } }] }, dualCapabilities);
+  assert.equal(missing.ok, false);
 });

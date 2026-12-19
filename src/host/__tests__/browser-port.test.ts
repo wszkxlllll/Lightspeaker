@@ -10,7 +10,53 @@ test("Host press capability exposes the same named key table as Browser", () => 
   const press = new HostBrowserFacade({} as unknown as ExecutionPort).capabilities().actions.find((action) => action.name === "press");
   assert.ok(press);
   for (const key of BROWSER_NAMED_KEYS) assert.match(press.description, new RegExp(`\\b${key}\\b`, "u"));
-  assert.match(press.description, /Modifier combinations are unavailable/u);
+  assert.match(press.description, /controlled modifier combination/u);
+  assert.match(press.description, /CTRL\+A/u);
+  assert.match(press.description, /Ctrl\+Enter\/Ctrl\+S/u);
+});
+
+test("Host navigation capability is explicit and bound to the page viewport", async () => {
+  const facade = new HostBrowserFacade({ observe: async () => ({ status: "executed" as const, observation: observation() }) } as unknown as ExecutionPort);
+  const navigate = facade.capabilities().actions.find((action) => action.name === "navigate");
+  assert.ok(navigate);
+  assert.equal(navigate.target, "reference");
+  const navigationSchema = navigate.inputSchema as { readonly oneOf?: readonly { readonly required?: readonly string[] }[] };
+  assert.deepEqual(navigationSchema.oneOf?.map((variant) => variant.required), [["mode", "url"], ["mode"]]);
+  const evidence = await facade.evidenceFor({ action: "navigate", effect: "read", target: { reference: "page:viewport" }, arguments: { mode: "reload" } }, task);
+  assert.equal(evidence.facts.observed, "read");
+  assert.equal(evidence.control?.kind, "read");
+  assert.equal(evidence.target.kind, "page");
+});
+
+test("Host exposes only the implemented generic browser action catalog with dual drag targets", () => {
+  const actions = new HostBrowserFacade({} as unknown as ExecutionPort).capabilities().actions;
+  assert.deepEqual(actions.map((action) => action.name), ["click", "type", "press", "scroll", "hover", "focus", "select", "drag", "navigate"]);
+  assert.equal(actions.find((action) => action.name === "drag")?.target, "dual");
+  assert.equal(actions.find((action) => action.name === "scroll")?.effects.includes("commit"), false);
+  assert.equal(actions.find((action) => action.name === "hover")?.effects.includes("read"), true);
+  const scrollProperties = (actions.find((action) => action.name === "scroll")?.inputSchema as { readonly properties?: Record<string, unknown> }).properties;
+  assert.equal(scrollProperties?.intoView !== undefined, true);
+  for (const name of ["click", "type", "press", "hover", "focus", "select", "drag", "navigate"]) {
+    const properties = (actions.find((action) => action.name === name)?.inputSchema as { readonly properties?: Record<string, unknown> }).properties;
+    assert.equal(properties?.intoView, undefined, `${name} must not advertise an unconsumed intoView argument`);
+  }
+  assert.match(actions.find((action) => action.name === "click")?.description ?? "", /does not control browser-native menus or switch tabs/u);
+});
+
+test("drag evidence binds both endpoints and never trusts a read label for persistent movement", async () => {
+  const current = observation();
+  const source = { ...current.elements[0]!, index: 2, tag: "input", type: "range", role: "slider", name: "Volume", editable: true, fingerprint: "drag-source" };
+  const localDrop = { ...current.elements[1]!, index: 3, tag: "input", type: "range", role: "slider", name: "Volume target", editable: true, fingerprint: "drag-local-drop" };
+  const localPage = { ...current, elements: [source, localDrop] };
+  const localEvidence = await new HostBrowserFacade({ observe: async () => ({ status: "executed" as const, observation: localPage }) } as unknown as ExecutionPort).evidenceFor({ action: "drag", effect: "read", target: { from: { reference: "control:0" }, to: { reference: "control:1" } }, arguments: {} }, task);
+  assert.equal(localEvidence.facts.observed, "draft");
+  assert.equal(localEvidence.target.proof, "stable-record");
+
+  const persistentDrop = { ...localDrop, actionSignals: ["data-action=move-card"], fingerprint: "drag-persistent-drop" };
+  const persistentPage = { ...current, elements: [source, persistentDrop] };
+  const persistentEvidence = await new HostBrowserFacade({ observe: async () => ({ status: "executed" as const, observation: persistentPage }) } as unknown as ExecutionPort).evidenceFor({ action: "drag", effect: "read", target: { from: { reference: "control:0" }, to: { reference: "control:1" } }, arguments: {} }, task);
+  assert.equal(persistentEvidence.facts.observed, "unknown");
+  assert.equal(persistentEvidence.facts.submitBoundary, "unknown");
 });
 
 function observation(): BrowserObservation {
@@ -175,6 +221,125 @@ test("model projection removes hidden tokens/options and avoids repeating visibl
   assert.equal(projected.summary.includes(richBody), false);
   const projectedText = fieldValue("page:text");
   assert.equal(typeof projectedText === "string" && projectedText.includes(richBody), true);
+});
+
+test("query projection prioritizes an off-screen match and reports viewport/truncation continuation", () => {
+  const current = observation();
+  const offscreen = {
+    index: 9,
+    tag: "button",
+    role: "button",
+    name: "Results next page",
+    type: "button",
+    disabled: false,
+    editable: false,
+    rect: { x: 10, y: 900, width: 120, height: 30 },
+    // CSS-visible is not enough: this element is outside the current viewport.
+    visible: true,
+    inViewport: false,
+    obstructed: false,
+    fingerprint: "results-next",
+  };
+  const projected = new HostBrowserFacade({} as unknown as ExecutionPort).projectObservation({
+    ...current,
+    text: "x".repeat(16_000),
+    query: "Results next",
+    textLength: 32_000,
+    textComplete: false,
+    queryMeta: {
+      query: "Results next",
+      terms: ["results", "next"],
+      matchedTerms: ["results", "next"],
+      unmatchedTerms: [],
+      resultOffset: 160,
+      resultLimit: 160,
+      totalCandidateCount: 500,
+      matchingCandidateCount: 341,
+      returnedCandidateCount: 160,
+      omittedCandidateCount: 341,
+      hasMore: true,
+      complete: false,
+      converged: false,
+      textComplete: false,
+      textLength: 32_000,
+      projectedTextLength: 16_000,
+      textNeighborhoodCount: 3,
+      textMatchCount: 8,
+      offscreenCandidateCount: 200,
+      returnedOffscreenCount: 1,
+      ambiguousNameGroups: 0,
+      ambiguousNameCandidateCount: 0,
+    },
+    scroll: { x: 0, y: 600 },
+    elements: [...current.elements, offscreen],
+  });
+  const hit = projected.fields?.["control:9"];
+  assert.ok(hit && typeof hit === "object" && !Array.isArray(hit));
+  assert.equal((hit as { queryMatch?: boolean }).queryMatch, true);
+  assert.equal((hit as { visible?: boolean }).visible, true);
+  assert.equal((hit as { inViewport?: boolean }).inViewport, false);
+  assert.equal((hit as { offscreen?: boolean }).offscreen, true);
+  assert.equal((hit as { requiresScroll?: boolean }).requiresScroll, true);
+  const viewport = projected.fields?.["page:viewport"];
+  assert.ok(viewport && typeof viewport === "object" && !Array.isArray(viewport));
+  assert.equal((viewport as { scrollY?: number }).scrollY, 600);
+  assert.equal((viewport as { textTruncated?: boolean }).textTruncated, true);
+  assert.equal((viewport as { matchedControlCount?: number }).matchedControlCount, 341);
+  assert.equal((viewport as { omittedCandidateCount?: number }).omittedCandidateCount, 341);
+  assert.equal((viewport as { resultOffset?: number }).resultOffset, 160);
+  assert.equal((viewport as { hasMore?: boolean }).hasMore, true);
+  assert.equal((viewport as { canContinue?: boolean }).canContinue, true);
+  assert.match(projected.summary, /viewport 800x600 at 0,600/u);
+  assert.match(projected.summary, /text truncated/u);
+  assert.match(projected.summary, /query Results next/u);
+});
+
+test("only explicit target scroll into view may start from a CSS-visible offscreen control", async () => {
+  const current = observation();
+  const offscreen = { ...current.elements[0]!, visible: true, inViewport: false, fingerprint: "offscreen-scroll-target" };
+  const page = { ...current, elements: [offscreen, current.elements[1]!] };
+  const execution = { observe: async () => ({ status: "executed" as const, observation: page }) } as unknown as ExecutionPort;
+  const facade = new HostBrowserFacade(execution);
+  const scrollEvidence = await facade.evidenceFor({ action: "scroll", effect: "read", target: { reference: "control:0" }, arguments: { intoView: true } }, task);
+  assert.equal(scrollEvidence.facts.observed, "read");
+  assert.equal(scrollEvidence.control.enabled, true);
+  assert.equal(scrollEvidence.control.located, true);
+
+  const clickEvidence = await facade.evidenceFor({ action: "click", effect: "read", target: { reference: "control:0" }, arguments: {} }, task);
+  assert.equal(clickEvidence.control.enabled, false);
+});
+
+test("select evidence keeps the observed value separate from the proposed option", async () => {
+  const current = observation();
+  const select = { ...current.elements[0]!, tag: "select", type: "select", name: "Priority", value: "old", selected: "old", fingerprint: "priority-control" };
+  const page = { ...current, elements: [select, current.elements[1]!] };
+  const execution = { observe: async () => ({ status: "executed" as const, observation: page }) } as unknown as ExecutionPort;
+  const evidence = await new HostBrowserFacade(execution).evidenceFor({ action: "select", effect: "draft", target: { reference: "control:0" }, arguments: { label: "New" } }, task);
+  assert.equal(evidence.facts.observed, "draft");
+  assert.equal(evidence.facts.automaticPersistence, "absent");
+  assert.deepEqual(evidence.fields.map((field) => field.key), ["control:0", "control:0:proposed"]);
+  assert.equal(evidence.fields.find((field) => field.key === "control:0")?.value, "old");
+  assert.equal(evidence.fields.find((field) => field.key === "control:0:proposed")?.value, "New");
+  assert.match(evidence.fields.find((field) => field.key === "control:0")?.label ?? "", /当前值/u);
+  assert.match(evidence.fields.find((field) => field.key === "control:0:proposed")?.label ?? "", /拟选择/u);
+
+  const autoSavePage = { ...page, elements: [{ ...select, autoSaveSignals: ["onchange"] }, current.elements[1]!] };
+  const autoSaveEvidence = await new HostBrowserFacade({ observe: async () => ({ status: "executed" as const, observation: autoSavePage }) } as unknown as ExecutionPort).evidenceFor({ action: "select", effect: "draft", target: { reference: "control:0" }, arguments: { value: "new-value" } }, task);
+  assert.equal(autoSaveEvidence.facts.automaticPersistence, "possible");
+  assert.equal(autoSaveEvidence.fields.find((field) => field.key === "control:0")?.value, "old");
+  assert.equal(autoSaveEvidence.fields.find((field) => field.key === "control:0:proposed")?.value, "new-value");
+});
+
+test("unrecognized modifier chords remain unknown and cannot be mistaken for bare Enter submit", async () => {
+  const current = observation();
+  const execution = { observe: async () => ({ status: "executed" as const, observation: current }) } as unknown as ExecutionPort;
+  const evidence = await new HostBrowserFacade(execution).evidenceFor({ action: "press", effect: "read", target: { reference: "control:0" }, arguments: { key: "Enter", modifiers: ["CTRL"] } }, task);
+  assert.equal(evidence.facts.observed, "unknown");
+  assert.equal(evidence.facts.submitBoundary, "unknown");
+
+  const composite = await new HostBrowserFacade(execution).evidenceFor({ action: "press", effect: "read", target: { reference: "control:0" }, arguments: { key: "CTRL+S" } }, task);
+  assert.equal(composite.facts.observed, "unknown");
+  assert.equal(composite.facts.submitBoundary, "unknown");
 });
 
 function composeObservation(ambiguous = false): BrowserObservation {

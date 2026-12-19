@@ -1,6 +1,6 @@
 import { ManagedBrowserHost, type ManagedBrowserHostOptions, type ManagedBrowserSession } from "../browser/managed-browser-host.js";
-import { decodeBrowserControlReference, isCommitEffect, type BrowserEffect, type BrowserLocator, type BrowserObserveOptions, type BrowserTarget } from "../browser/types.js";
-import { SerialExecutor, type ExecutionAction, type ExecutionApproval, type ExecutionIntent, type ExecutionReceipt } from "./serial-executor.js";
+import { decodeBrowserControlReference, isCommitEffect, type BrowserEffect, type BrowserKeyModifier, type BrowserLocator, type BrowserNavigationMode, type BrowserObserveOptions, type BrowserTarget } from "../browser/types.js";
+import { SerialExecutor, type ClickButton, type ClickCount, type ExecutionAction, type ExecutionApproval, type ExecutionIntent, type ExecutionReceipt, type InputTextMode, type SelectOption } from "./serial-executor.js";
 
 export interface ExecutionTaskView {
   readonly taskId: string;
@@ -16,7 +16,14 @@ export interface ExecutionStep {
   readonly action: string;
   readonly arguments: Record<string, unknown>;
   readonly effect: BrowserEffect;
-  readonly target: { readonly reference?: string; readonly coordinates?: readonly number[] };
+  readonly target: ExecutionTarget;
+}
+
+export interface ExecutionTarget {
+  readonly reference?: string;
+  readonly coordinates?: readonly number[];
+  readonly from?: ExecutionTarget;
+  readonly to?: ExecutionTarget;
 }
 
 export interface ExecutionProposal {
@@ -45,6 +52,7 @@ export interface ExecutionResult {
 export interface BrowserReadRequest {
   readonly query?: string;
   readonly scope?: "focused" | "page";
+  readonly offset?: number;
   readonly maxElements?: number;
   readonly includeScreenshot?: boolean;
 }
@@ -125,15 +133,17 @@ export class BrowserExecutionPort implements ExecutionPort {
     const session = await this.ensureSession(input.signal);
     if (session === undefined) return { status: "blocked", reason: "browser authorization requires an explicit browserUrl and browserOrigins" };
     try {
-      const request = input.proposal.request && typeof input.proposal.request === "object" ? input.proposal.request as { readonly includeScreenshot?: unknown; readonly query?: unknown; readonly scope?: unknown; readonly maxElements?: unknown } : {};
+      const request = input.proposal.request && typeof input.proposal.request === "object" ? input.proposal.request as { readonly includeScreenshot?: unknown; readonly query?: unknown; readonly scope?: unknown; readonly offset?: unknown; readonly maxElements?: unknown } : {};
       const scope: BrowserObserveOptions["scope"] = request.scope === "focused" ? "focused" : "page";
+      if (request.offset !== undefined && !(typeof request.offset === "number" && Number.isSafeInteger(request.offset) && request.offset >= 0)) return { status: "blocked", reason: "observe offset must be a non-negative integer" };
+      const offset = typeof request.offset === "number" && Number.isSafeInteger(request.offset) && request.offset >= 0 ? request.offset : undefined;
       const maxElements = typeof request.maxElements === "number" && Number.isFinite(request.maxElements) ? Math.floor(request.maxElements) : undefined;
-      const options: BrowserObserveOptions = { scope, ...(typeof request.query === "string" ? { query: request.query } : {}), ...(maxElements === undefined ? {} : { maxElements }) };
+      const options: BrowserObserveOptions = { scope, ...(typeof request.query === "string" ? { query: request.query } : {}), ...(offset === undefined ? {} : { offset }), ...(maxElements === undefined ? {} : { maxElements }) };
       const observation = await session.page.observeWithOptions(options, input.signal);
       this.rememberObservation(input.task, observation.observationId);
       const screenshot = request.includeScreenshot === true ? await session.page.screenshot(input.signal) : undefined;
       const modelObservation = screenshot === undefined ? observation : { ...observation, screenshot: { mediaType: "image/png", dataBase64: Buffer.from(screenshot).toString("base64") } };
-      return { status: "executed", observation: modelObservation, receipt: { kind: "browser-observation", observationId: observation.observationId, pageId: observation.pageId, scope, ...(typeof request.query === "string" ? { query: request.query } : {}), ...(screenshot === undefined ? {} : { screenshot: true }) } };
+      return { status: "executed", observation: modelObservation, receipt: { kind: "browser-observation", observationId: observation.observationId, pageId: observation.pageId, scope, ...(typeof request.query === "string" ? { query: request.query } : {}), ...(offset === undefined ? {} : { offset }), ...(screenshot === undefined ? {} : { screenshot: true }) } };
     } catch (error) {
       return { status: "failed", reason: safeError(error) };
     }
@@ -154,8 +164,10 @@ export class BrowserExecutionPort implements ExecutionPort {
     const steps = extractSteps(proposal.action);
     if (steps.length === 0) return { status: "blocked", reason: "no executable GUI steps were proposed" };
     for (const step of steps) {
-      const ownershipFailure = this.observationOwnershipFailure(step.target, context.task);
-      if (ownershipFailure !== undefined) return { status: "blocked", reason: ownershipFailure };
+      for (const target of stepTargets(step)) {
+        const ownershipFailure = this.observationOwnershipFailure(target, context.task);
+        if (ownershipFailure !== undefined) return { status: "blocked", reason: ownershipFailure };
+      }
     }
     const session = await this.ensureSession(context.signal);
     if (session === undefined || this.executor === undefined) return { status: "blocked", reason: "browser authorization requires an explicit browserUrl and browserOrigins" };
@@ -358,24 +370,100 @@ function isStep(value: unknown): value is ExecutionStep {
   return typeof step.id === "string" && typeof step.action === "string" && !!step.arguments && typeof step.arguments === "object" && typeof step.effect === "string" && !!step.target && typeof step.target === "object";
 }
 
+function stepTargets(step: ExecutionStep): readonly ExecutionTarget[] {
+  if (step.action !== "drag") return [step.target];
+  const from = step.target.from ?? targetArgument(step.arguments.from);
+  const to = step.target.to ?? targetArgument(step.arguments.to);
+  return from !== undefined && to !== undefined ? [from, to] : [step.target];
+}
+
 function toExecutionAction(step: ExecutionStep, context: BrowserExecutionContext, permit: unknown): ExecutionAction | undefined {
-  const target = toBrowserTarget(step.target);
-  if (target === undefined) return undefined;
   const operationId = step.operationId?.trim() || `${context.task.taskId}:${step.id}`;
   const approval = toApproval(permit, context);
   // An explicit operation id is the durable business-operation key. A model
   // step id is only a compatibility fallback and must not make a re-planned
   // action look like a new write when the Host already assigned an id.
   const operationKey = step.operationId?.trim() || `${context.task.taskId}:${step.id}`;
-  const common = { target, effect: step.effect as BrowserEffect, operationId, operationKey, ...(approval === undefined ? {} : { approval }) };
-  if (step.action === "click") return { kind: "click", ...common };
+  const args = step.arguments;
+  const base = { effect: step.effect as BrowserEffect, operationId, operationKey, ...(approval === undefined ? {} : { approval }) };
+  if (step.action === "click") {
+    if (!onlyKeys(args, ["button", "clickCount"])) return undefined;
+    const target = toBrowserTarget(step.target);
+    if (target === undefined) return undefined;
+    const button = args.button === undefined ? undefined : clickButton(args.button);
+    const clickCount = args.clickCount === undefined ? undefined : positiveInteger(args.clickCount);
+    if (args.button !== undefined && button === undefined || args.clickCount !== undefined && clickCount === undefined) return undefined;
+    return { kind: "click", ...base, target, ...(button === undefined ? {} : { button }), ...(clickCount === undefined ? {} : { clickCount }) };
+  }
   if (step.action === "type" || step.action === "inputText" || step.action === "input_text") {
     const text = stringArgument(step.arguments, "text");
-    return text === undefined ? undefined : { kind: "inputText", ...common, text };
+    const target = toBrowserTarget(step.target);
+    if (!onlyKeys(args, ["text", "mode"]) || target === undefined || text === undefined) return undefined;
+    const mode = args.mode === undefined ? undefined : inputTextMode(args.mode);
+    if (args.mode !== undefined && mode === undefined) return undefined;
+    return { kind: "inputText", ...base, target, text, ...(mode === undefined ? {} : { mode }) };
   }
   if (step.action === "press" || step.action === "key") {
     const key = stringArgument(step.arguments, "key");
-    return key === undefined ? undefined : { kind: "press", ...common, key };
+    const target = toBrowserTarget(step.target);
+    if (!onlyKeys(args, ["key", "modifiers"]) || target === undefined || key === undefined) return undefined;
+    const modifiers = modifiersArgument(args.modifiers);
+    if (args.modifiers !== undefined && modifiers === undefined) return undefined;
+    const parsed = modifiers === undefined ? splitCompositeKey(key) : { key, modifiers };
+    const knownModifiers = normalizeModifiers(parsed.modifiers);
+    if (knownModifiers === undefined) return undefined;
+    return { kind: "press", ...base, target, key: parsed.key, ...(knownModifiers.length ? { modifiers: knownModifiers } : {}) };
+  }
+  if (step.action === "scroll") {
+    const intoView = booleanArgument(args, "intoView");
+    if (!onlyKeys(args, ["deltaX", "deltaY", "intoView"]) || args.intoView !== undefined && intoView === undefined) return undefined;
+    const deltaX = numberArgument(args, "deltaX") ?? 0;
+    const deltaY = numberArgument(args, "deltaY") ?? 0;
+    if ((args.deltaX !== undefined && !Number.isFinite(deltaX)) || (args.deltaY !== undefined && !Number.isFinite(deltaY))) return undefined;
+    const viewport = step.target.reference?.trim() === "page:viewport";
+    if (intoView !== undefined && (viewport || step.target.coordinates !== undefined)) return undefined;
+    if (viewport && step.target.coordinates !== undefined) return undefined;
+    if (!viewport && toBrowserTarget(step.target) === undefined) return undefined;
+    if (deltaX === 0 && deltaY === 0 && intoView !== true) return undefined;
+    return { kind: "scroll", ...base, target: viewport ? viewportTarget() : toBrowserTarget(step.target)!, deltaX, deltaY, ...(viewport ? { viewport: true } : {}), ...(intoView === undefined ? {} : { intoView }) };
+  }
+  if (step.action === "hover" || step.action === "focus") {
+    if (!onlyKeys(args, [])) return undefined;
+    const target = toBrowserTarget(step.target);
+    if (target === undefined) return undefined;
+    return { kind: step.action, ...base, target };
+  }
+  if (step.action === "select") {
+    if (!onlyKeys(args, ["option", "label", "value"])) return undefined;
+    const target = toBrowserTarget(step.target);
+    const option = selectOption(args);
+    if (target === undefined || option === undefined) return undefined;
+    return { kind: "select", ...base, target, option };
+  }
+  if (step.action === "drag") {
+    if (!onlyKeys(args, ["from", "to"])) return undefined;
+    if (step.target.from !== undefined && args.from !== undefined || step.target.to !== undefined && args.to !== undefined) return undefined;
+    const fromTarget = step.target.from ?? targetArgument(args.from);
+    const toTarget = step.target.to ?? targetArgument(args.to);
+    if (fromTarget === undefined || toTarget === undefined) return undefined;
+    const from = toBrowserTarget(fromTarget);
+    const to = toBrowserTarget(toTarget);
+    if (from === undefined || to === undefined) return undefined;
+    return { kind: "drag", ...base, from, to };
+  }
+  if (step.action === "navigate") {
+    if (!onlyKeys(args, ["mode", "url"])) return undefined;
+    const mode = navigationMode(args.mode);
+    const url = typeof args.url === "string" && args.url.trim() ? args.url.trim() : undefined;
+    if (mode === undefined || mode === "open" && url === undefined || mode !== "open" && url !== undefined) return undefined;
+    const target = toBrowserTarget(step.target);
+    if (target === undefined) return undefined;
+    if (mode === "open") {
+      const explicit = explicitUserNavigationUrl(context.task.userRequest, url!);
+      if (explicit === undefined) return undefined;
+      return { kind: "navigate", ...base, target, request: { mode, url: explicit, source: "explicit" } };
+    }
+    return { kind: "navigate", ...base, target, request: { mode } };
   }
   return undefined;
 }
@@ -384,6 +472,7 @@ function toLocator(target: ExecutionStep["target"]): BrowserLocator | undefined 
   if (target.coordinates !== undefined && target.coordinates.length === 2 && target.coordinates.every((value) => typeof value === "number" && Number.isFinite(value))) return { kind: "point", x: target.coordinates[0], y: target.coordinates[1] };
   const reference = target.reference?.trim();
   if (!reference) return undefined;
+  if (reference === "page:viewport") return { kind: "page" };
   const controlReference = decodeBrowserControlReference(reference);
   if (controlReference !== undefined) return { kind: "control", observationId: controlReference.observationId, index: controlReference.index, fingerprint: controlReference.fingerprint };
   if (reference.startsWith("css:")) return { kind: "css", selector: reference.slice(4) };
@@ -410,6 +499,99 @@ function toBrowserTarget(target: ExecutionStep["target"]): BrowserTarget | undef
       ...(controlReference.focused ? { expectedFocused: true } : {}),
     }),
   };
+}
+
+function viewportTarget(): BrowserTarget {
+  return { locator: { kind: "page" } };
+}
+
+function targetArgument(value: unknown): ExecutionTarget | undefined {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as ExecutionTarget : undefined;
+}
+
+function onlyKeys(args: Record<string, unknown>, keys: readonly string[]): boolean {
+  const allowed = new Set(keys);
+  return Object.keys(args).every((key) => allowed.has(key));
+}
+
+function numberArgument(args: Record<string, unknown>, key: string): number | undefined {
+  return typeof args[key] === "number" && Number.isFinite(args[key]) ? args[key] as number : undefined;
+}
+
+function positiveInteger(value: unknown): ClickCount | undefined {
+  return value === 1 || value === 2 ? value : undefined;
+}
+
+function booleanArgument(args: Record<string, unknown>, key: string): boolean | undefined {
+  return args[key] === undefined ? undefined : typeof args[key] === "boolean" ? args[key] : undefined;
+}
+
+function clickButton(value: unknown): ClickButton | undefined {
+  return value === "left" || value === "middle" || value === "right" ? value : undefined;
+}
+
+function inputTextMode(value: unknown): InputTextMode | undefined {
+  return value === "replace" || value === "append" || value === "insert" ? value : undefined;
+}
+
+function navigationMode(value: unknown): BrowserNavigationMode | undefined {
+  return value === "open" || value === "back" || value === "forward" || value === "reload" ? value : undefined;
+}
+
+/** Only a URL explicitly present in the durable user request may become open navigation. */
+function explicitUserNavigationUrl(userRequest: string | undefined, proposed: string): string | undefined {
+  if (typeof userRequest !== "string") return undefined;
+  const matches = userRequest.match(/https?:\/\/[^\s<>"'`]+/giu) ?? [];
+  if (matches.length !== 1) return undefined;
+  const candidate = matches[0]!.replace(/[),.;!?\]}]+$/u, "");
+  try {
+    const requested = new URL(candidate);
+    const proposedUrl = new URL(proposed);
+    return requested.href === proposedUrl.href ? proposedUrl.href : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function modifiersArgument(value: unknown): readonly BrowserKeyModifier[] | undefined {
+  if (!Array.isArray(value) || value.some((item) => typeof item !== "string" || !item.trim())) return undefined;
+  const modifiers = value.map((item) => item.trim());
+  return modifiers.every(isKeyModifier) ? modifiers : undefined;
+}
+
+function isKeyModifier(value: string): value is BrowserKeyModifier {
+  return value === "CTRL" || value === "ALT" || value === "SHIFT" || value === "META";
+}
+
+function normalizeModifiers(values: readonly string[]): readonly BrowserKeyModifier[] | undefined {
+  const normalized: BrowserKeyModifier[] = [];
+  for (const value of values) {
+    if (!isKeyModifier(value)) return undefined;
+    normalized.push(value);
+  }
+  return normalized;
+}
+
+function splitCompositeKey(value: string): { readonly key: string; readonly modifiers: readonly string[] } {
+  const parts = value.split("+").map((item) => item.trim()).filter(Boolean);
+  if (parts.length <= 1) return { key: value, modifiers: [] };
+  return { key: parts.at(-1)!, modifiers: parts.slice(0, -1) };
+}
+
+function selectOption(args: Record<string, unknown>): SelectOption | undefined {
+  if (args.option !== undefined) {
+    if (Object.keys(args).some((key) => key !== "option") || !args.option || typeof args.option !== "object" || Array.isArray(args.option)) return undefined;
+    const nested = args.option as Record<string, unknown>;
+    if (!onlyKeys(nested, ["label", "value"])) return undefined;
+    return selectOptionValue(nested);
+  }
+  return selectOptionValue(args);
+}
+
+function selectOptionValue(nested: Record<string, unknown>): SelectOption | undefined {
+  const label = typeof nested.label === "string" && nested.label.length > 0 ? nested.label : undefined;
+  const value = typeof nested.value === "string" && nested.value.length > 0 ? nested.value : undefined;
+  return label === undefined && value === undefined || label !== undefined && value !== undefined ? undefined : { ...(label === undefined ? {} : { label }), ...(value === undefined ? {} : { value }) };
 }
 
 function stringArgument(args: Record<string, unknown>, key: string): string | undefined {

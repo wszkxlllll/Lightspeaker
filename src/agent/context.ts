@@ -15,6 +15,7 @@ const BASE_INSTRUCTIONS = [
   "You may use only the offered observe and act GUI tools. Never invent another tool, browser API, site rule, selector, or approval path.",
   "Use observe to obtain only the evidence needed for the current user request. Request a screenshot only when text or structured evidence cannot answer the question.",
   "An observation field named text is the current page's readable body text. Use readable body text, observed controls, or an explicitly attached authorized screenshot as evidence for a read-only answer. If it is enough to answer, return finish with a concise answer and the source; do not act or observe again merely to reread the same page.",
+  "An observation may include page:viewport metadata and queryMatch/offscreen controls. Use its viewport, scroll, truncation, result, and canContinue values to decide whether a narrow follow-up observe is needed. An offscreen control is not dispatchable until a current observation makes it visible; do not invent a scroll action when the capability catalog does not offer one.",
   "For a read-only request, do not click cookie-consent, privacy, notification, preference, or dismissal controls; they are unrelated side effects, not evidence. Do not put such a control before a useful read-navigation step. Prefer the smallest currently observed link or other action whose effect is read, and finish from the resulting body text.",
   "Never repeat an identical observe request after an unchanged tool result. If another observation would add no new evidence, finish with the verified/uncertain facts or ask one focused clarification.",
   "Use one act call for an ordered set of related steps when the current live observation supports them. Each step must state its target and effect (read, draft, commit, or unknown). Execution may stop after any step and will re-check the live target.",
@@ -202,7 +203,7 @@ function compactObservationSummary(summary: string): string {
 
 function compactObservationField(value: JsonValue): JsonValue {
   if (!isJsonObject(value)) return value;
-  const keep = ["reference", "role", "name", "id", "type", "editable", "visible", "obstructed", "disabled", "value"];
+  const keep = ["reference", "role", "name", "id", "type", "editable", "visible", "obstructed", "disabled", "value", "width", "height", "deviceScaleFactor", "zoom", "scrollX", "scrollY", "observationMode", "query", "complete", "textLength", "textTruncated", "elementCount", "projectedElementCount", "matchedControlCount", "omittedControlCount", "hasText", "canContinue", "resultOffset", "resultLimit", "totalCandidateCount", "matchingCandidateCount", "returnedCandidateCount", "omittedCandidateCount", "hasMore", "converged", "textComplete", "projectedTextLength", "textNeighborhoodCount", "textMatchCount", "offscreenCandidateCount", "returnedOffscreenCount", "ambiguousNameGroups", "ambiguousNameCandidateCount", "queryMatch", "offscreen", "requiresScroll"];
   const result: JsonObject = {};
   for (const key of keep) {
     const entry = value[key];

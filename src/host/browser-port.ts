@@ -1,4 +1,6 @@
-import { BROWSER_NAMED_KEYS, decodeBrowserControlReference, encodeBrowserControlReference, type BrowserControlReference, type BrowserObservation, type BrowserElementSnapshot } from "../browser/types.js";
+import { BROWSER_NAMED_KEYS, decodeBrowserControlReference, encodeBrowserControlReference, type BrowserControlReference, type BrowserObservation, type BrowserElementSnapshot, type BrowserKeyModifier } from "../browser/types.js";
+import { BROWSER_ALLOWED_KEY_CHORDS, isAllowedBrowserKeyChord } from "../browser/actions.js";
+import { queryTerms } from "../browser/query-ranking.js";
 import { adaptEmailEvidence, adaptSurfaceEvidence } from "../review/adapters.js";
 import type { SurfaceEvidence } from "../review/contracts.js";
 import type { AgentObservation } from "../agent/contracts.js";
@@ -18,9 +20,21 @@ export class HostBrowserFacade {
       version: "v2",
       observe: { scopes: ["focused", "page"], supportsText: true, supportsStructured: true, supportsScreenshot: true, screenshotDescription: "The current isolated Edge page only." },
       actions: [
-        { name: "click", description: "Click one currently observed control using its reference; temporary anonymous-control references expire after a page rebuild and must be re-observed.", effects: ["read", "draft", "commit", "unknown"], target: "either", inputSchema: { type: "object" } },
-        { name: "type", description: "Replace text in one currently observed editable field using its reference; never use a bare control index across observations.", effects: ["draft", "unknown"], target: "either", inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] } },
-        { name: "press", description: `Press one single key on one currently observed target using its current reference; supported named keys: ${BROWSER_NAMED_KEYS.join(", ")}; a single letter or digit is also allowed. Modifier combinations are unavailable. Re-observe if the target was rebuilt or obscured.`, effects: ["read", "draft", "commit", "unknown"], target: "either", inputSchema: { type: "object", properties: { key: { type: "string", description: `One named key (${BROWSER_NAMED_KEYS.join(", ")}), one letter, or one digit; no Ctrl/Alt/Shift combinations.` } }, required: ["key"] } },
+        { name: "click", description: "Click one currently observed control using its reference or coordinates. button=middle/right is sent only as page input; it does not control browser-native menus or switch tabs. Temporary references expire after a page rebuild.", effects: ["read", "draft", "commit", "unknown"], target: "either", inputSchema: { type: "object", additionalProperties: false, properties: { button: { enum: ["left", "middle", "right"] }, clickCount: { type: "integer", minimum: 1, maximum: 2 } } } },
+        { name: "type", description: "Edit one currently observed editable field. mode=replace uses the existing safe replacement behavior; append/insert are passed only when the backend supports them.", effects: ["draft", "unknown"], target: "either", inputSchema: { type: "object", additionalProperties: false, properties: { text: { type: "string" }, mode: { enum: ["replace", "append", "insert"] } }, required: ["text"] } },
+        { name: "press", description: `Press a key or controlled modifier combination on one current target; named keys include ${BROWSER_NAMED_KEYS.join(", ")}. Page-local modifier combinations are limited to ${BROWSER_ALLOWED_KEY_CHORDS.join(", ")}; other combinations (including Ctrl+Enter/Ctrl+S) remain unknown and are not treated as submit/save. Re-observe if the target was rebuilt or obscured.`, effects: ["read", "draft", "commit", "unknown"], target: "either", inputSchema: { type: "object", additionalProperties: false, properties: { key: { type: "string", description: "One named key, printable key, or a controlled key combination." }, modifiers: { type: "array", items: { enum: ["CTRL", "ALT", "SHIFT", "META"] }, maxItems: 4 } }, required: ["key"] } },
+        { name: "scroll", description: "Scroll the current page viewport or an observed target into view. Use target.reference=page:viewport for viewport deltas; never invent a page script or DOM selector.", effects: ["read"], target: "either", inputSchema: { type: "object", additionalProperties: false, properties: { deltaX: { type: "number" }, deltaY: { type: "number" }, intoView: { type: "boolean" } } } },
+        { name: "hover", description: "Move the pointer over one current observed target. This is a read-only observation aid; re-observe after scrolling.", effects: ["read"], target: "either", inputSchema: { type: "object", additionalProperties: false, properties: {} } },
+        { name: "focus", description: "Focus one current observed target. This is a read-only interaction aid and does not grant write permission; re-observe after scrolling.", effects: ["read"], target: "either", inputSchema: { type: "object", additionalProperties: false, properties: {} } },
+        { name: "select", description: "Choose one native select option by label or value on the current observed control. Selection remains a draft/possible side effect and is not a submission.", effects: ["draft", "unknown"], target: "either", inputSchema: { oneOf: [
+          { type: "object", additionalProperties: false, properties: { label: { type: "string", minLength: 1 } }, required: ["label"] },
+          { type: "object", additionalProperties: false, properties: { value: { type: "string", minLength: 1 } }, required: ["value"] },
+        ] } },
+        { name: "drag", description: "Drag from one current target to another using two observed endpoints. Drag is never assumed read-only; Review/Execution retain its actual effect.", effects: ["draft", "unknown"], target: "dual", inputSchema: { type: "object", additionalProperties: false, properties: {} } },
+        { name: "navigate", description: "Navigate the current authorized page viewport. Use mode=open with an explicit user-provided URL, or mode=back/forward/reload without a URL; this never grants a new origin or write permission.", effects: ["read"], target: "reference", inputSchema: { oneOf: [
+          { type: "object", additionalProperties: false, properties: { mode: { const: "open" }, url: { type: "string", minLength: 1 } }, required: ["mode", "url"] },
+          { type: "object", additionalProperties: false, properties: { mode: { enum: ["back", "forward", "reload"] } }, required: ["mode"] },
+        ] } },
       ],
     };
   }
@@ -33,9 +47,56 @@ export class HostBrowserFacade {
 
   public projectObservation(observation: BrowserObservation): AgentObservation {
     const pageText = observation.text ?? "";
-    const modelElements = observation.elements.filter((element) => !isSensitiveField(element) && (element.visible || isFocused(observation, element) || isModelBusinessField(element)));
+    const queryMatches = observation.elements.filter((element) => !isSensitiveField(element) && matchesObservationQuery(element, observation.query));
+    const ordinaryElements = observation.elements.filter((element) => !isSensitiveField(element) && (isInViewport(element) || isFocused(observation, element) || isModelBusinessField(element)));
+    // Query-scoped observations may intentionally contain an off-screen match.
+    // Put those controls first so a useful hit is not lost behind the generic
+    // 160-control bound; dispatch still requires a live visible target.
+    const modelElements = dedupeElements([...queryMatches, ...ordinaryElements]).slice(0, 160);
+    const queryMeta = observation.queryMeta;
+    const omittedControlCount = queryMeta?.omittedCandidateCount ?? Math.max(0, observation.elements.length - modelElements.length);
+    const textTruncated = observation.textComplete === false || observation.textLength !== undefined && observation.textLength > pageText.length;
+    const matchedControlCount = queryMeta?.matchingCandidateCount ?? queryMatches.length;
+    const metadata = {
+      width: observation.viewport.width,
+      height: observation.viewport.height,
+      deviceScaleFactor: observation.viewport.deviceScaleFactor,
+      zoom: observation.viewport.zoom,
+      scrollX: observation.scroll.x,
+      scrollY: observation.scroll.y,
+      ...(observation.observationMode === undefined ? {} : { observationMode: observation.observationMode }),
+      ...(observation.query === undefined ? {} : { query: observation.query }),
+      complete: observation.complete,
+      textLength: observation.textLength ?? pageText.length,
+      textTruncated,
+      elementCount: observation.elements.length,
+      projectedElementCount: modelElements.length,
+      matchedControlCount,
+      omittedControlCount,
+      hasText: pageText.trim().length > 0,
+      ...(queryMeta === undefined ? {} : {
+        resultOffset: queryMeta.resultOffset,
+        resultLimit: queryMeta.resultLimit,
+        totalCandidateCount: queryMeta.totalCandidateCount,
+        matchingCandidateCount: queryMeta.matchingCandidateCount,
+        returnedCandidateCount: queryMeta.returnedCandidateCount,
+        omittedCandidateCount: queryMeta.omittedCandidateCount,
+        hasMore: queryMeta.hasMore,
+        converged: queryMeta.converged,
+        textComplete: queryMeta.textComplete,
+        projectedTextLength: queryMeta.projectedTextLength,
+        textNeighborhoodCount: queryMeta.textNeighborhoodCount,
+        textMatchCount: queryMeta.textMatchCount,
+        offscreenCandidateCount: queryMeta.offscreenCandidateCount,
+        returnedOffscreenCount: queryMeta.returnedOffscreenCount,
+        ambiguousNameGroups: queryMeta.ambiguousNameGroups,
+        ambiguousNameCandidateCount: queryMeta.ambiguousNameCandidateCount,
+      }),
+      canContinue: !observation.complete || textTruncated || queryMeta?.hasMore === true || queryMeta?.converged === false,
+    };
     const fields = Object.fromEntries([
       ["page:text", { value: pageText.slice(0, 16_000), visible: true, source: "body.innerText" }],
+      ["page:viewport", metadata],
       ...modelElements.slice(0, 160).map((element) => {
         const name = modelName(element, pageText);
         const value = modelValue(element, pageText);
@@ -50,20 +111,33 @@ export class HostBrowserFacade {
             ...(value === undefined ? {} : { value }),
             editable: element.editable,
             visible: element.visible,
+            inViewport: isInViewport(element),
             obstructed: element.obstructed,
             focused: isFocused(observation, element),
+            ...(queryMatches.includes(element) ? { queryMatch: true } : {}),
+            ...(!isInViewport(element) ? { offscreen: true, requiresScroll: true } : {}),
           },
         ] as const;
       }),
     ]);
     const capture = observation as BrowserObservation & { readonly screenshot?: { readonly mediaType: string; readonly dataBase64: string } };
-    return { id: observation.observationId, summary: `${observation.title || "Untitled page"} · ${observation.url} · ${observation.elements.length} controls`, complete: observation.complete, fields, ...(capture.screenshot === undefined ? {} : { image: capture.screenshot }) };
+    const summary = `${observation.title || "Untitled page"} · ${observation.url} · ${observation.elements.length} controls · viewport ${observation.viewport.width}x${observation.viewport.height} at ${observation.scroll.x},${observation.scroll.y}${textTruncated ? " · text truncated" : ""}${observation.query === undefined ? "" : ` · query ${observation.query}${queryMeta?.hasMore ? ` · results ${queryMeta.resultOffset}+${queryMeta.returnedCandidateCount}` : ""}`}`;
+    return { id: observation.observationId, summary, complete: observation.complete, fields, ...(capture.screenshot === undefined ? {} : { image: capture.screenshot }) };
   }
 
   public async evidenceFor(step: any, task: TaskView, signal = new AbortController().signal): Promise<SurfaceEvidence> {
     const result = await this.observeExecution(task, signal);
     if (result.status !== "executed" || !isObservation(result.observation)) throw new Error(result.reason ?? "BROWSER_OBSERVE_FAILED");
     const observation = result.observation;
+    if ((step.action === "navigate" || step.action === "scroll") && step.target?.reference === "page:viewport") return navigationEvidence(observation);
+    if (step.action === "drag") {
+      const from = step.target?.from;
+      const to = step.target?.to;
+      const source = from ? resolveElement({ target: from }, observation) : undefined;
+      const destination = to ? resolveElement({ target: to }, observation) : undefined;
+      if (!source || !destination) throw new Error("DRAG_TARGET_REFERENCE_NOT_FOUND");
+      return dragEvidence(observation, source, destination);
+    }
     const element = resolveElement(step, observation);
     if (!element) throw new Error("TARGET_REFERENCE_NOT_FOUND");
     // Some applications place a real submit button outside the native form
@@ -74,7 +148,7 @@ export class HostBrowserFacade {
     // Review/Execution still require the current approval and mailbox gate.
     const form = formForElement(element, observation);
     const formControls = form ? observation.elements.filter((candidate) => form.controls.includes(candidate.index)) : [element];
-    const editing = step.action === "input_text" || step.action === "type";
+    const editing = step.action === "input_text" || step.action === "type" || step.action === "select";
     const submit = isSubmit(step, element, form, observation);
     const emailEvidence = submit ? emailEvidenceFor(step, element, form, observation) : undefined;
     if (emailEvidence !== undefined) return emailEvidence;
@@ -89,17 +163,28 @@ export class HostBrowserFacade {
     // supplies a stable structural fact; never treat opening an editor as a
     // proven non-writing draft transition.
     const displayInteraction = !editing && !submit && isDisplayInteraction(element);
-    const customButton = !editing && !submit && !safeNavigation && !displayInteraction && (element.role === "button" || element.tag === "button");
+    const readOnlyAid = step.action === "scroll" || step.action === "hover" || step.action === "focus" || step.action === "navigate";
+    const customButton = !editing && !submit && !readOnlyAid && !safeNavigation && !displayInteraction && (element.role === "button" || element.tag === "button");
+    const unknownPressChord = isUnknownPressChord(step);
     const controlKind = editing ? "draft" : submit ? "submit" : "read";
-    const observed = submit ? "commit" : editing ? "draft" : customButton ? "unknown" : "read";
+    const observed = unknownPressChord ? "unknown" : submit ? "commit" : editing ? "draft" : readOnlyAid ? "read" : customButton ? "unknown" : "read";
     const automaticPersistence = editing && !isSensitiveField(element) ? automaticPersistenceFor(element, form, observation) : "absent";
+    // A target scroll is the one read-only operation that intentionally starts
+    // from a CSS-visible element outside the current viewport. It must still
+    // resolve against this observation, but it does not need a viewport
+    // hit-test or an enabled control before scrollIntoView runs. Every other
+    // control action keeps the normal in-viewport/obstruction gate.
+    const scrollIntoView = step.action === "scroll" && step.arguments?.intoView === true;
+    const controlEnabled = scrollIntoView
+      ? element.visible
+      : !element.disabled && isInViewport(element) && !element.obstructed;
     // Password input is an isolated credential handoff, not a business field:
     // the browser backend accepts it only with an explicit synthetic-login
     // opt-in, and its value remains absent from evidence/model history.
     const requiredCandidates = editing && isBusinessField(element)
       ? [element]
       : submit
-        ? controls.filter((candidate) => isBusinessField(candidate) && (candidate.visible || !hasVisibleEquivalent(candidate, controls)))
+        ? controls.filter((candidate) => isBusinessField(candidate) && (isInViewport(candidate) || !hasVisibleEquivalent(candidate, controls)))
         : [];
     return adaptSurfaceEvidence({
       kind: "generic",
@@ -108,14 +193,22 @@ export class HostBrowserFacade {
       // Keep the complete observed value in Host-local evidence. Review owns
       // privacy filtering and 320-character segmentation; a 300-character
       // preview here would look complete and could authorize the wrong text.
-      fields: controls.filter(isBusinessField).map((candidate) => {
-        const value = evidenceValue(candidate, observation);
+      fields: controls.filter(isBusinessField).flatMap((candidate) => {
+        const selectedTarget = step.action === "select" && candidate.index === element.index && candidate.tag === "select";
+        const value = selectedTarget ? selectCurrentValue(candidate, observation) : evidenceValue(candidate, observation);
         const required = requiredCandidates.some((requiredCandidate) => requiredCandidate.index === candidate.index);
-        return { key: `control:${candidate.index}`, label: candidate.name ?? candidate.id ?? candidate.role, value, publicValue: value, visibility: "private" as const, ...(required ? { required: true } : {}), stable: true };
+        const label = candidate.name ?? candidate.id ?? candidate.role;
+        const current = { key: `control:${candidate.index}`, label: selectedTarget && label ? `${label} 当前值` : label, value, publicValue: value, visibility: "private" as const, ...(required ? { required: true } : {}), stable: true };
+        if (!selectedTarget) return [current];
+        const proposed = selectProposal(step.arguments);
+        if (proposed === undefined) return [current];
+        const proposedLabel = label === undefined ? "拟选择" : `${label} 拟选择`;
+        return [current, { key: `control:${candidate.index}:proposed`, label: proposedLabel, value: proposed.value, publicValue: proposed.value, visibility: "private" as const, stable: false }];
       }),
       requiredFields: requiredCandidates.map((candidate) => `control:${candidate.index}`),
-      control: { kind: controlKind, enabled: !element.disabled && element.visible && !element.obstructed, located: !element.obstructed, activation: step.action === "press" ? "keypress" : "click" },
-      facts: { observed, submitBoundary: submit ? "confirmed" : customButton ? "unknown" : "absent", automaticPersistence, consequences: [] },
+      ...(step.action === "select" && (element.tag !== "select" || selectProposal(step.arguments) === undefined) ? { uncertainFields: [`control:${element.index}:proposed`] } : {}),
+      control: { kind: controlKind, enabled: controlEnabled, located: scrollIntoView ? element.visible : !element.obstructed, activation: step.action === "press" ? "keypress" : step.action === "scroll" ? "programmatic" : "click" },
+      facts: { observed, submitBoundary: unknownPressChord ? "unknown" : submit ? "confirmed" : customButton ? "unknown" : "absent", automaticPersistence, consequences: [] },
       source: { kind: "accessibility", direct: true, authoritative: true },
     });
   }
@@ -144,6 +237,104 @@ function isObservation(value: unknown): value is BrowserObservation {
   return Boolean(value && typeof value === "object" && Array.isArray((value as BrowserObservation).elements) && typeof (value as BrowserObservation).url === "string");
 }
 
+function isInViewport(element: BrowserElementSnapshot): boolean {
+  // Older observation fixtures do not carry the newer geometric fact. Keep
+  // their CSS-visible behavior as a compatibility fallback, while all live
+  // browser observations use the explicit viewport result.
+  return element.inViewport ?? element.visible;
+}
+
+function selectProposal(args: unknown): { readonly kind: "label" | "value"; readonly value: string } | undefined {
+  if (!args || typeof args !== "object" || Array.isArray(args)) return undefined;
+  const record = args as Record<string, unknown>;
+  const nested = record.option && typeof record.option === "object" && !Array.isArray(record.option) ? record.option as Record<string, unknown> : record;
+  const label = typeof nested.label === "string" && nested.label.trim() ? nested.label.trim() : undefined;
+  const value = typeof nested.value === "string" && nested.value.trim() ? nested.value.trim() : undefined;
+  if (label !== undefined && value !== undefined || label === undefined && value === undefined) return undefined;
+  return label === undefined ? { kind: "value", value: value! } : { kind: "label", value: label };
+}
+
+function selectCurrentValue(element: BrowserElementSnapshot, observation: BrowserObservation): string | undefined {
+  return element.selected ?? evidenceValue(element, observation);
+}
+
+function pressChord(step: any): { readonly key: string; readonly modifiers: readonly string[] } | undefined {
+  if (step.action !== "press" || typeof step.arguments?.key !== "string" || !step.arguments.key.trim()) return undefined;
+  const parts = step.arguments.key.trim().split("+").map((part: string) => part.trim()).filter(Boolean);
+  const key = parts.at(-1) ?? step.arguments.key.trim();
+  const embedded = parts.length > 1 ? parts.slice(0, -1) : [];
+  const explicit = step.arguments.modifiers;
+  if (explicit !== undefined && (!Array.isArray(explicit) || explicit.some((item: unknown) => typeof item !== "string" || !item.trim()))) return { key, modifiers: ["<invalid>"] };
+  return { key, modifiers: [...embedded, ...(Array.isArray(explicit) ? explicit.map((item: string) => item.trim()) : [])] };
+}
+
+function hasPressModifiers(step: any): boolean {
+  const chord = pressChord(step);
+  return chord !== undefined && chord.modifiers.length > 0;
+}
+
+function isUnknownPressChord(step: any): boolean {
+  const chord = pressChord(step);
+  if (chord === undefined || chord.modifiers.length === 0) return false;
+  try {
+    return !isAllowedBrowserKeyChord(chord.key, chord.modifiers.map((modifier) => modifier.toUpperCase() as BrowserKeyModifier));
+  } catch {
+    return true;
+  }
+}
+
+function matchesObservationQuery(element: BrowserElementSnapshot, query: string | undefined): boolean {
+  const terms = queryTerms(query);
+  if (terms.length === 0) return false;
+  const searchable = [element.name, element.id, element.fieldName, element.role, element.type, element.value]
+    .filter((value): value is string => typeof value === "string")
+    .join(" ")
+    .toLocaleLowerCase();
+  return terms.some((term) => searchable.includes(term));
+}
+
+function dedupeElements(elements: readonly BrowserElementSnapshot[]): BrowserElementSnapshot[] {
+  const seen = new Set<number>();
+  const result: BrowserElementSnapshot[] = [];
+  for (const element of elements) {
+    if (seen.has(element.index)) continue;
+    seen.add(element.index);
+    result.push(element);
+  }
+  return result;
+}
+
+function navigationEvidence(observation: BrowserObservation): SurfaceEvidence {
+  return adaptSurfaceEvidence({
+    kind: "generic",
+    surface: { sessionId: observation.pageId, generation: pageGenerationOf(observation.observationId), origin: observation.origin, path: safePath(observation.url), revision: businessFingerprint(observation) },
+    target: { kind: "page", displayName: "authorized page", identity: observation.pageId, proof: "stable-record" },
+    fields: [],
+    requiredFields: [],
+    control: { kind: "read", enabled: true, located: true, activation: "programmatic" },
+    facts: { observed: "read", submitBoundary: "absent", automaticPersistence: "absent", consequences: [] },
+    source: { kind: "accessibility", direct: true, authoritative: true },
+  });
+}
+
+function dragEvidence(observation: BrowserObservation, source: BrowserElementSnapshot, destination: BrowserElementSnapshot): SurfaceEvidence {
+  const signals = [...(source.actionSignals ?? []), ...(destination.actionSignals ?? [])].join(" ");
+  const persistentSignal = /(?:sort|reorder|move|transfer|drop|upload|attach|save|submit|publish|delete|remove|create|update|assign|kanban|拖动|排序|移动|转移|上传|附件|保存|提交|删除)/iu.test(signals);
+  const localEditable = source.editable || destination.editable || source.type === "range" || destination.type === "range" || source.role === "slider" || destination.role === "slider";
+  const observed = persistentSignal ? "unknown" : localEditable ? "draft" : "unknown";
+  const automaticPersistence = persistentSignal || [source, destination].some((element) => (element.autoSaveSignals?.length ?? 0) > 0) ? "unknown" : "absent";
+  return adaptSurfaceEvidence({
+    kind: "generic",
+    surface: { sessionId: observation.pageId, generation: pageGenerationOf(observation.observationId), origin: observation.origin, path: safePath(observation.url), revision: businessFingerprint(observation) },
+    target: { kind: "control", displayName: `${source.name ?? source.role ?? "source"} -> ${destination.name ?? destination.role ?? "drop target"}`, identity: stableDigest({ from: source.fingerprint, to: destination.fingerprint }), proof: "stable-record" },
+    fields: [],
+    requiredFields: [],
+    control: { kind: observed === "draft" ? "draft" : "read", enabled: !source.disabled && !destination.disabled && isInViewport(source) && isInViewport(destination) && !source.obstructed && !destination.obstructed, located: !source.obstructed && !destination.obstructed, activation: "other" },
+    facts: { observed, submitBoundary: persistentSignal ? "unknown" : "absent", automaticPersistence, consequences: [] },
+    source: { kind: "accessibility", direct: true, authoritative: true },
+  });
+}
+
 function referenceFor(observation: BrowserObservation, element: BrowserElementSnapshot): string {
   const sameRoleName = element.role && element.name
     ? observation.elements.filter((candidate) => candidate.role === element.role && candidate.name === element.name)
@@ -161,7 +352,7 @@ function referenceFor(observation: BrowserObservation, element: BrowserElementSn
     index: element.index,
     fingerprint: element.fingerprint,
     ...(observation.domMutationVersion === undefined ? {} : { domMutationVersion: observation.domMutationVersion }),
-    visible: element.visible,
+    visible: isInViewport(element),
     obstructed: element.obstructed,
     focused,
   };
@@ -170,6 +361,7 @@ function referenceFor(observation: BrowserObservation, element: BrowserElementSn
 
 function resolveElement(step: any, observation: BrowserObservation): BrowserElementSnapshot | undefined {
   const target = step.target ?? {};
+  if (step.action === "drag" && target.from !== undefined) return resolveElement({ target: target.from }, observation);
   if (Array.isArray(target.coordinates) && target.coordinates.length === 2) {
     const [x, y] = target.coordinates.map(Number);
     const candidates = observation.elements.filter((element) => x >= element.rect.x && x <= element.rect.x + element.rect.width && y >= element.rect.y && y <= element.rect.y + element.rect.height);
@@ -194,8 +386,8 @@ function resolveElement(step: any, observation: BrowserObservation): BrowserElem
 
 function isSubmit(step: any, element: BrowserElementSnapshot, form: BrowserObservation["forms"][number] | undefined, observation: BrowserObservation): boolean {
   if (element.type === "submit" || hasCommitSignal(element)) return true;
-  const key = typeof step.arguments?.key === "string" ? step.arguments.key.toLowerCase() : "";
-  if (step.action === "press" && (key === "enter" || key === "return") && form?.method.toLowerCase() === "post") {
+  const key = pressChord(step)?.key.toLowerCase() ?? "";
+  if (step.action === "press" && !hasPressModifiers(step) && (key === "enter" || key === "return") && form?.method.toLowerCase() === "post") {
     return form.controls.some((index) => observation.elements[index]?.type === "submit");
   }
   return false;
@@ -230,7 +422,7 @@ function controlsForForm(form: BrowserObservation["forms"][number], observation:
 }
 
 function anonymousRecipientControls(observation: BrowserObservation): readonly BrowserElementSnapshot[] {
-  return observation.elements.filter((candidate) => candidate.visible
+  return observation.elements.filter((candidate) => isInViewport(candidate)
     && candidate.editable
     && candidate.tag === "input"
     && candidate.role === "combobox"
@@ -241,7 +433,7 @@ function anonymousRecipientControls(observation: BrowserObservation): readonly B
 
 function recipientControlForCompose(controls: readonly BrowserElementSnapshot[], observation: BrowserObservation): BrowserElementSnapshot | undefined {
   const named = uniqueEmailControl(controls, "recipients");
-  if (named !== undefined && (named.visible || evidenceValue(named, observation) !== undefined)) return named;
+  if (named !== undefined && (isInViewport(named) || evidenceValue(named, observation) !== undefined)) return named;
   const anonymous = anonymousRecipientControls(observation);
   return anonymous.length === 1 ? anonymous[0] : undefined;
 }
@@ -320,7 +512,7 @@ function emailEvidenceFor(step: any, element: BrowserElementSnapshot, form: Brow
     observed: "commit",
     submitBoundary: "confirmed",
     automaticPersistence: "absent",
-    control: { kind: "submit", enabled: !element.disabled && element.visible && !element.obstructed, located: !element.obstructed, activation: step.action === "press" ? "keypress" : "click" },
+    control: { kind: "submit", enabled: !element.disabled && isInViewport(element) && !element.obstructed, located: !element.obstructed, activation: step.action === "press" ? "keypress" : "click" },
     source: { kind: "application", direct: true, authoritative: true },
   });
 }
@@ -501,8 +693,8 @@ function automaticPersistenceFor(element: BrowserElementSnapshot, form: BrowserO
 }
 
 function hasVisibleEquivalent(element: BrowserElementSnapshot, controls: readonly BrowserElementSnapshot[]): boolean {
-  if (element.visible) return false;
-  return controls.some((candidate) => candidate.index !== element.index && candidate.visible && candidate.editable && candidate.role === element.role);
+  if (isInViewport(element)) return false;
+  return controls.some((candidate) => candidate.index !== element.index && isInViewport(candidate) && candidate.editable && candidate.role === element.role);
 }
 
 function safePath(url: string): string {

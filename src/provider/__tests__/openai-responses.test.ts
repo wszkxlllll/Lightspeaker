@@ -89,6 +89,16 @@ test("uses non-streaming Terra Responses with only observe and act tools", async
   assert.equal(result.rawResponse !== undefined, true);
 });
 
+test("provider preserves a real observe query offset instead of dropping it during parsing", async () => {
+  const http = new FakeHttp({
+    id: "resp-offset",
+    status: "completed",
+    output: [{ type: "function_call", status: "completed", call_id: "call-offset", name: "observe", arguments: JSON.stringify({ query: "results", scope: "page", offset: 160 }) }],
+  });
+  const result = await new OpenAiResponsesProvider({ apiKey: "fixture-key", httpClient: http }).decide(request(), { signal: new AbortController().signal });
+  assert.deepEqual(result.decision, { kind: "observe", request: { query: "results", scope: "page", offset: 160 } });
+});
+
 test("parses a complete Terra Responses stream only after ordered arguments and completed", async () => {
   const argumentsText = JSON.stringify({ steps: [{ id: "read", action: "readText", arguments: {}, effect: "read", target: { reference: "field-1" } }] });
   const http = new FakeStreamHttp(undefined, sse([

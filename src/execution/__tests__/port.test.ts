@@ -28,6 +28,19 @@ test("read-only preparation requires an authorized source and does not invent a 
   assert.equal(result.receipt, undefined);
 });
 
+test("observe forwards a bounded query offset to the browser backend", async () => {
+  const calls: string[] = [];
+  const session = fakeSession("observe-offset-env", () => undefined, calls);
+  const port = new BrowserExecutionPort({ browserUrl: "https://example.test", browserOrigins: ["https://example.test"] }, {}, async () => session);
+  const result = await port.observe({ task, proposal: observeProposal(task, { scope: "page", query: "item", offset: 4, maxElements: 8 }), signal: new AbortController().signal });
+  assert.equal(result.status, "executed");
+  assert.deepEqual(calls, ["observe-offset:4"]);
+  const invalid = await port.observe({ task, proposal: observeProposal(task, { scope: "page", offset: 1.5 }), signal: new AbortController().signal });
+  assert.equal(invalid.status, "blocked");
+  assert.match(invalid.reason ?? "", /non-negative integer/u);
+  await port.close();
+});
+
 test("concurrent callers share one browser startup and both use the same session", async () => {
   let starts = 0;
   let release!: () => void;
@@ -136,11 +149,59 @@ test("temporary control references cannot cross tasks or revisions", async () =>
   await port.close();
 });
 
-function observeProposal(taskView: typeof task) {
-  return { kind: "observe" as const, taskId: taskView.taskId, revision: taskView.revision, generation: taskView.controlGeneration, request: { scope: "page" as const } };
+test("BrowserExecutionPort forwards rich action arguments without downgrading", async () => {
+  const calls: string[] = [];
+  const session = fakeSession("rich-actions-env", () => undefined, calls);
+  const port = new BrowserExecutionPort({ browserUrl: "https://example.test", browserOrigins: ["https://example.test"] }, {}, async () => session);
+  const target = { reference: "css:#control" };
+  const run = async (step: Record<string, unknown>) => {
+    const result = await port.execute({ task, proposal: { kind: "act", taskId: task.taskId, revision: task.revision, generation: task.controlGeneration, action: { steps: [step] } }, signal: new AbortController().signal });
+    assert.equal(result.status, "executed");
+  };
+  await run({ id: "scroll", action: "scroll", effect: "read", arguments: { deltaY: 300 }, target: { reference: "page:viewport" } });
+  await run({ id: "scroll-into-view", action: "scroll", effect: "read", arguments: { intoView: true }, target });
+  await run({ id: "hover", action: "hover", effect: "read", arguments: {}, target });
+  await run({ id: "focus", action: "focus", effect: "read", arguments: {}, target });
+  await run({ id: "click", action: "click", effect: "read", arguments: { button: "right", clickCount: 2 }, target });
+  await run({ id: "type", action: "type", effect: "draft", arguments: { text: "more", mode: "append" }, target });
+  await run({ id: "press", action: "press", effect: "read", arguments: { key: "A", modifiers: ["CTRL"] }, target });
+  await run({ id: "select", action: "select", effect: "draft", arguments: { label: "Tomorrow" }, target });
+  await run({ id: "drag", action: "drag", effect: "draft", arguments: {}, target: { from: target, to: { reference: "css:#destination" } } });
+  await run({ id: "navigate", action: "navigate", effect: "read", arguments: { mode: "back" }, target: { reference: "page:viewport" } });
+  assert.deepEqual(calls, [
+    "scroll:viewport:0:300", "scroll-into-view", "hover", "focus", "click:right:2", "type:append:more",
+    "press:CTRL:A", "select:Tomorrow", "drag:css:#control->css:#destination", "navigate:back",
+  ]);
+  await port.close();
+});
+
+test("intoView is accepted only by scroll and never silently attached to another action", async () => {
+  const session = fakeSession("into-view-contract-env");
+  const port = new BrowserExecutionPort({ browserUrl: "https://example.test", browserOrigins: ["https://example.test"] }, {}, async () => session);
+  const result = await port.execute({ task, proposal: { kind: "act", taskId: task.taskId, revision: task.revision, generation: task.controlGeneration, action: { steps: [{ id: "click", action: "click", effect: "read", arguments: { intoView: true }, target: { reference: "css:#control" } }] } }, signal: new AbortController().signal });
+  assert.equal(result.status, "blocked");
+  assert.match(result.reason ?? "", /unsupported or incomplete browser action/u);
+  await port.close();
+});
+
+test("execution rejects unsupported modifiers and ambiguous select or drag endpoints", async () => {
+  const session = fakeSession("strict-rich-contract-env");
+  const port = new BrowserExecutionPort({ browserUrl: "https://example.test", browserOrigins: ["https://example.test"] }, {}, async () => session);
+  const run = async (step: Record<string, unknown>) => port.execute({ task, proposal: { kind: "act", taskId: task.taskId, revision: task.revision, generation: task.controlGeneration, action: { steps: [step] } }, signal: new AbortController().signal });
+  const invalidModifier = await run({ id: "press", action: "press", effect: "read", arguments: { key: "A", modifiers: ["SUPER"] }, target: { reference: "css:#control" } });
+  const ambiguousSelect = await run({ id: "select", action: "select", effect: "draft", arguments: { option: { label: "Tomorrow" }, value: "other" }, target: { reference: "css:#control" } });
+  const duplicateDrag = await run({ id: "drag", action: "drag", effect: "draft", arguments: { from: { reference: "css:#source" } }, target: { from: { reference: "css:#source" }, to: { reference: "css:#destination" } } });
+  assert.equal(invalidModifier.status, "blocked");
+  assert.equal(ambiguousSelect.status, "blocked");
+  assert.equal(duplicateDrag.status, "blocked");
+  await port.close();
+});
+
+function observeProposal(taskView: typeof task, request: Record<string, unknown> = { scope: "page" }) {
+  return { kind: "observe" as const, taskId: taskView.taskId, revision: taskView.revision, generation: taskView.controlGeneration, request };
 }
 
-function fakeSession(environmentId: string, onClose: () => void = () => undefined): ManagedBrowserSession {
+function fakeSession(environmentId: string, onClose: () => void = () => undefined, calls: string[] = []): ManagedBrowserSession {
   const observation: BrowserObservation = {
     observationId: `page-${environmentId}:0:1`,
     pageId: `page-${environmentId}`,
@@ -162,11 +223,21 @@ function fakeSession(environmentId: string, onClose: () => void = () => undefine
     environmentId,
     pageId: observation.pageId,
     observe: async () => observation,
-    observeWithOptions: async () => observation,
+    observeWithOptions: async (options?: { offset?: number }) => { if (options?.offset !== undefined) calls.push(`observe-offset:${options.offset}`); return observation; },
     inspect: async () => ({ observationId: observation.observationId, pageId: observation.pageId, pageGeneration: 0, domMutationVersion: 0, url: observation.url, fingerprint: "control", element: observation.elements[0]!, focused: false, targetIsTopmost: true, pageComplete: true }),
     click: async () => ({ status: "performed" as const, pageId: observation.pageId, observationId: observation.observationId, pageGeneration: 0, before: observation, after: observation }),
+    clickWithOptions: async (_target: unknown, options: { button?: string; clickCount?: number }) => { calls.push(`click:${options.button ?? "left"}:${options.clickCount ?? 1}`); return { status: "performed" as const, pageId: observation.pageId, observationId: observation.observationId, pageGeneration: 0, before: observation, after: observation }; },
     inputText: async () => ({ status: "performed" as const, pageId: observation.pageId, observationId: observation.observationId, pageGeneration: 0, before: observation, after: observation, actualValue: "" }),
+    inputTextWithOptions: async (_target: unknown, text: string, options: { mode?: string }) => { calls.push(`type:${options.mode ?? "replace"}:${text}`); return { status: "performed" as const, pageId: observation.pageId, observationId: observation.observationId, pageGeneration: 0, before: observation, after: observation, actualValue: text }; },
     press: async () => ({ status: "performed" as const, pageId: observation.pageId, observationId: observation.observationId, pageGeneration: 0, before: observation, after: observation }),
+    pressWithOptions: async (_target: unknown, key: string, options: { modifiers?: readonly string[] }) => { calls.push(`press:${options.modifiers?.join("+") ?? ""}:${key}`); return { status: "performed" as const, pageId: observation.pageId, observationId: observation.observationId, pageGeneration: 0, before: observation, after: observation }; },
+    scroll: async (_target: unknown, _deltaX: number, deltaY: number, viewport: boolean) => { calls.push(`scroll:${viewport ? "viewport" : "target"}:0:${deltaY}`); return { status: "performed" as const, pageId: observation.pageId, observationId: observation.observationId, pageGeneration: 0, before: observation, after: observation }; },
+    scrollIntoView: async () => { calls.push("scroll-into-view"); return { status: "performed" as const, pageId: observation.pageId, observationId: observation.observationId, pageGeneration: 0, before: observation, after: observation }; },
+    hover: async () => { calls.push("hover"); return { status: "performed" as const, pageId: observation.pageId, observationId: observation.observationId, pageGeneration: 0, before: observation, after: observation }; },
+    focus: async () => { calls.push("focus"); return { status: "performed" as const, pageId: observation.pageId, observationId: observation.observationId, pageGeneration: 0, before: observation, after: observation }; },
+    selectOption: async (_target: unknown, option: { label?: string; value?: string }) => { calls.push(`select:${option.label ?? option.value}`); return { status: "performed" as const, pageId: observation.pageId, observationId: observation.observationId, pageGeneration: 0, before: observation, after: observation }; },
+    drag: async (source: { locator: { kind: string; selector?: string } }, destination: { locator: { kind: string; selector?: string } }) => { calls.push(`drag:${source.locator.kind}:${source.locator.selector ?? ""}->${destination.locator.kind}:${destination.locator.selector ?? ""}`); return { status: "performed" as const, pageId: observation.pageId, observationId: observation.observationId, pageGeneration: 0, before: observation, after: observation }; },
+    navigate: async (request: { mode?: string }) => { calls.push(`navigate:${request.mode}`); return observation; },
     screenshot: async () => new Uint8Array([1, 2, 3]),
   } as unknown as ManagedBrowserSession["page"];
   return { page, visible: false, environmentId, pageId: observation.pageId, observe: async () => observation, navigate: async () => observation, close: async () => { onClose(); } } as unknown as ManagedBrowserSession;

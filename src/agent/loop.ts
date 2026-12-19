@@ -260,6 +260,7 @@ function validateProposal(proposal: GuiProposal, input: AgentTaskInput): { reado
   if (proposal.kind === "observe") {
     const scope = proposal.request.scope;
     if (scope && !input.capabilities.observe.scopes.includes(scope)) return { ok: false, reason: `observe scope is unavailable: ${scope}` };
+    if (proposal.request.offset !== undefined && (!Number.isSafeInteger(proposal.request.offset) || proposal.request.offset < 0)) return { ok: false, reason: "observe offset must be a non-negative integer" };
     if (proposal.request.includeScreenshot && !input.capabilities.observe.supportsScreenshot) return { ok: false, reason: "screenshots are unavailable" };
     if (proposal.request.includeScreenshot && !proposal.request.screenshotReason?.trim()) return { ok: false, reason: "a screenshot request needs a reason" };
     return { ok: true };

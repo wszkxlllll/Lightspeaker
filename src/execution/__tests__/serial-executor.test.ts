@@ -1,7 +1,7 @@
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import type { BrowserBackend, BrowserInspection, BrowserObservation, BrowserOperationResult, BrowserTarget } from "../../browser/types.js";
+import type { BrowserBackend, BrowserClickOptions, BrowserInspection, BrowserNavigationRequest, BrowserObservation, BrowserOperationResult, BrowserPressOptions, BrowserSelectOption, BrowserTarget, BrowserTextOptions } from "../../browser/types.js";
 import { resetExecutionLanesForTests, SerialExecutor, type ExecutionAction, type ExecutionContext } from "../serial-executor.js";
 
 function observation(): BrowserObservation {
@@ -153,6 +153,26 @@ test("possibly-dispatched business operation blocks a replay with a new action i
   executor.clearLaneForTests();
 });
 
+test("driver exceptions after the action boundary are uncertain and block a business-key replay", async () => {
+  resetExecutionLanesForTests();
+  class FailingBackend extends FakeBackend {
+    async click(_target: BrowserTarget): Promise<BrowserOperationResult> {
+      this.calls.push("click");
+      throw new Error("post-dispatch observation failed");
+    }
+  }
+  const backend = new FailingBackend();
+  const executor = new SerialExecutor(backend);
+  const first = await executor.dispatch(click("throwing"), context());
+  assert.equal(first.status, "possibly-dispatched");
+  assert.match(first.reason ?? "", /action boundary/u);
+  const replay = await executor.dispatch(click("throwing-replanned"), context());
+  assert.equal(replay.status, "possibly-dispatched");
+  assert.match(replay.reason ?? "", /unverified/u);
+  assert.deepEqual(backend.calls, ["click"]);
+  executor.clearLaneForTests();
+});
+
 test("pausing task A does not poison task B on the same environment lease", async () => {
   resetExecutionLanesForTests();
   const backend = new FakeBackend();
@@ -201,5 +221,86 @@ test("final gate runs after inspection and a failed receipt hook remains uncerta
   assert.equal(uncertain.status, "possibly-dispatched");
   assert.equal(uncertain.dispatched, true);
   recordingExecutor.clearLaneForTests();
+});
+
+test("rich action variants are consumed by one serial lane without click/type fallback", async () => {
+  resetExecutionLanesForTests();
+  class RichBackend extends FakeBackend {
+    readonly richCalls: string[] = [];
+    async clickWithOptions(_target: BrowserTarget, options?: BrowserClickOptions): Promise<BrowserOperationResult> { this.richCalls.push(`click:${options?.button ?? "left"}:${options?.clickCount ?? 1}`); return { status: "performed", pageId: "page", observationId: "environment:0:1", pageGeneration: 0, before: observation(), after: observation() }; }
+    async inputTextWithOptions(_target: BrowserTarget, text: string, options?: BrowserTextOptions): Promise<BrowserOperationResult> { this.richCalls.push(`type:${options?.mode ?? "replace"}:${text}`); return { status: "performed", pageId: "page", observationId: "environment:0:1", pageGeneration: 0, before: observation(), after: observation(), actualValue: text }; }
+    async pressWithOptions(_target: BrowserTarget, key: string, options?: BrowserPressOptions): Promise<BrowserOperationResult> { this.richCalls.push(`press:${options?.modifiers?.join("+") ?? ""}:${key}`); return { status: "performed", pageId: "page", observationId: "environment:0:1", pageGeneration: 0, before: observation(), after: observation() }; }
+    async scroll(_target: BrowserTarget, deltaX: number, deltaY: number, viewport: boolean): Promise<BrowserOperationResult> { this.richCalls.push(`scroll:${viewport ? "viewport" : "target"}:${deltaX}:${deltaY}:false`); return { status: "performed", pageId: "page", observationId: "environment:0:1", pageGeneration: 0, before: observation(), after: observation() }; }
+    async scrollIntoView(): Promise<BrowserOperationResult> { this.richCalls.push("scroll-into-view"); return { status: "performed", pageId: "page", observationId: "environment:0:1", pageGeneration: 0, before: observation(), after: observation() }; }
+    async hover(): Promise<BrowserOperationResult> { this.richCalls.push("hover"); return { status: "performed", pageId: "page", observationId: "environment:0:1", pageGeneration: 0, before: observation(), after: observation() }; }
+    async focus(): Promise<BrowserOperationResult> { this.richCalls.push("focus"); return { status: "performed", pageId: "page", observationId: "environment:0:1", pageGeneration: 0, before: observation(), after: observation() }; }
+    async selectOption(_target: BrowserTarget, option: BrowserSelectOption): Promise<BrowserOperationResult> { this.richCalls.push(`select:${option.label ?? option.value}`); return { status: "performed", pageId: "page", observationId: "environment:0:1", pageGeneration: 0, before: observation(), after: observation() }; }
+    async drag(_source: BrowserTarget, _destination: BrowserTarget): Promise<BrowserOperationResult> { this.richCalls.push("drag"); return { status: "performed", pageId: "page", observationId: "environment:0:1", pageGeneration: 0, before: observation(), after: observation() }; }
+    async navigate(request: BrowserNavigationRequest): Promise<BrowserObservation> { this.richCalls.push(`navigate:${request.mode}:${request.url ?? ""}`); return observation(); }
+  }
+  const backend = new RichBackend();
+  const executor = new SerialExecutor(backend);
+  const target = { locator: { kind: "css" as const, selector: "#control" } };
+  const result = await executor.dispatchBatch([
+    { kind: "click", target, effect: "read", operationId: "click-variant", button: "right", clickCount: 2 },
+    { kind: "inputText", target, effect: "draft", operationId: "type-append", text: "more", mode: "append" },
+    { kind: "inputText", target, effect: "draft", operationId: "type-replace", text: "exact", mode: "replace" },
+    { kind: "press", target, effect: "read", operationId: "press-combo", key: "A", modifiers: ["CTRL"] },
+    { kind: "scroll", target: { locator: { kind: "page" } }, effect: "read", operationId: "scroll-page", deltaX: 0, deltaY: 400, viewport: true },
+    { kind: "scroll", target, effect: "read", operationId: "scroll-control", deltaX: 0, deltaY: 0, intoView: true },
+    { kind: "hover", target, effect: "read", operationId: "hover-control" },
+    { kind: "focus", target, effect: "read", operationId: "focus-control" },
+    { kind: "select", target, effect: "draft", operationId: "select-option", option: { label: "Tomorrow" } },
+    { kind: "drag", from: target, to: { locator: { kind: "css", selector: "#destination" } }, effect: "draft", operationId: "drag-control" },
+    { kind: "navigate", target: { locator: { kind: "page" } }, effect: "read", operationId: "navigate-back", request: { mode: "back" } },
+  ], context());
+  assert.equal(result.status, "completed");
+  assert.deepEqual(backend.richCalls, [
+    "click:right:2", "type:append:more", "type:replace:exact", "press:CTRL:A", "scroll:viewport:0:400:false", "scroll-into-view",
+    "hover", "focus", "select:Tomorrow", "drag", "navigate:back:",
+  ]);
+  executor.clearLaneForTests();
+});
+
+test("an off-screen observation-bound scroll is authorized before scrollIntoView, while click still needs normal inspection", async () => {
+  resetExecutionLanesForTests();
+  const order: string[] = [];
+  const element = { index: 0, tag: "button", disabled: false, editable: false, rect: { x: 0, y: 900, width: 100, height: 30 }, visible: true, inViewport: false, obstructed: false, fingerprint: "button" };
+  class OffscreenBackend extends FakeBackend {
+    public constructor(private readonly trace: string[]) { super(); }
+    async observe(): Promise<BrowserObservation> { this.trace.push("observe"); return { ...observation(), elements: [element] }; }
+    async inspect(): Promise<BrowserInspection> { this.trace.push("inspect"); throw new Error("TARGET_NOT_IN_VIEWPORT"); }
+    async scrollIntoView(): Promise<BrowserOperationResult> { this.trace.push("scrollIntoView"); return { status: "performed", pageId: "page", observationId: "environment:0:1", pageGeneration: 0, before: observation(), after: observation() }; }
+    async scroll(): Promise<BrowserOperationResult> { this.trace.push("scroll"); return { status: "performed", pageId: "page", observationId: "environment:0:1", pageGeneration: 0, before: observation(), after: observation() }; }
+    async click(): Promise<BrowserOperationResult> { this.trace.push("click"); return { status: "performed", pageId: "page", observationId: "environment:0:1", pageGeneration: 0, before: observation(), after: observation() }; }
+  }
+  const backend = new OffscreenBackend(order);
+  const executor = new SerialExecutor(backend, { onFinalGate: async () => { order.push("finalGate"); return { allowed: true }; } });
+  const target = { locator: { kind: "control" as const, observationId: "environment:0:1", index: 0, fingerprint: "button" } };
+  const scrolled = await executor.dispatch({ kind: "scroll", target, effect: "read", operationId: "offscreen-scroll", deltaX: 0, deltaY: 0, intoView: true }, context());
+  assert.equal(scrolled.status, "performed");
+  assert.deepEqual(order, ["inspect", "observe", "finalGate", "scrollIntoView"]);
+  const clicked = await executor.dispatch({ kind: "click", target, effect: "read", operationId: "offscreen-click" }, context());
+  assert.equal(clicked.status, "not-dispatched");
+  assert.deepEqual(order, ["inspect", "observe", "finalGate", "scrollIntoView", "inspect"]);
+  executor.clearLaneForTests();
+
+  const deniedOrder: string[] = [];
+  const deniedExecutor = new SerialExecutor(new OffscreenBackend(deniedOrder), { onFinalGate: async () => { deniedOrder.push("finalGate"); return { allowed: false, reason: "review denied" }; } });
+  const denied = await deniedExecutor.dispatch({ kind: "scroll", target, effect: "read", operationId: "offscreen-scroll-denied", deltaX: 0, deltaY: 0, intoView: true }, context());
+  assert.equal(denied.status, "blocked");
+  assert.deepEqual(deniedOrder, ["inspect", "observe", "finalGate"]);
+  deniedExecutor.clearLaneForTests();
+});
+
+test("unsupported rich variants are blocked instead of silently becoming old actions", async () => {
+  resetExecutionLanesForTests();
+  const backend = new FakeBackend();
+  const executor = new SerialExecutor(backend);
+  const result = await executor.dispatch({ kind: "inputText", target: { locator: { kind: "css", selector: "#control" } }, effect: "draft", operationId: "append-without-backend", text: "more", mode: "append" }, context());
+  assert.equal(result.status, "blocked");
+  assert.match(result.reason ?? "", /inputTextWithOptions/u);
+  assert.deepEqual(backend.calls, []);
+  executor.clearLaneForTests();
 });
 
