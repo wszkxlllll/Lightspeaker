@@ -209,3 +209,27 @@ test("background verification rechecks delayed evidence once and stops on a mism
   assert.equal(cancelledResult.reason, "VERIFICATION_RECHECK_CANCELLED");
   assert.equal(cancelledCalls, 0);
 });
+
+test("verification recheck keeps an old operation queryable after a task revision", async () => {
+  const taskView = { taskId: "task-old-operation-recheck", status: "active", revision: 1, controlGeneration: 1 };
+  let calls = 0;
+  const persisted: unknown[] = [];
+  const task = {
+    async view() { return taskView; },
+    async recordVerification(_taskId: string, value: unknown) { persisted.push(value); },
+  } as unknown as TaskPort;
+  const handle = scheduleVerificationRecheck({
+    taskId: taskView.taskId,
+    operationId: "operation-old-recheck",
+    revision: 0,
+    controlGeneration: 0,
+    task,
+    verifier: { async verify() { calls += 1; return { status: "confirmed", result: { status: "verified" } }; } },
+    attempts: 1,
+    delayMs: 10,
+  });
+  const result = await handle.done;
+  assert.equal(result.status, "verified");
+  assert.equal(calls, 1);
+  assert.equal(persisted.length, 1);
+});

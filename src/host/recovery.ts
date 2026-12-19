@@ -172,7 +172,10 @@ async function runVerificationRecheck(input: {
     if (signal.aborted) return { taskId: input.taskId, operationId: input.operationId, status: "waiting_verification", reason: "VERIFICATION_RECHECK_CANCELLED" };
     const task = await input.task.view(input.taskId);
     if (task === undefined) return { taskId: input.taskId, operationId: input.operationId, status: "waiting_verification", reason: "RECOVERY_TASK_UNAVAILABLE" };
-    if ((input.revision !== undefined && task.revision !== input.revision) || (input.controlGeneration !== undefined && task.controlGeneration !== input.controlGeneration)) return { taskId: input.taskId, operationId: input.operationId, status: "waiting_verification", reason: "VERIFICATION_RECHECK_STALE_TASK" };
+    // Verification is a read-only reconciliation of the persisted operation;
+    // a later user revision must not silently discard the old write's result.
+    // The proposal below is rebuilt against the current task only so Review /
+    // Execution cannot treat this recheck as a dispatch for the old revision.
     if (["completed", "succeeded", "failed", "cancelled", "canceled"].includes(task.status.toLowerCase())) return { taskId: input.taskId, operationId: input.operationId, status: "waiting_verification", reason: "RECOVERY_TASK_TERMINAL" };
     const proposal = recoveryProposal(task, input.operationId);
     let verification: Awaited<ReturnType<VerifierPort["verify"]>>;

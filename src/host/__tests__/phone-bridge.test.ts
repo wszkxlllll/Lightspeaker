@@ -53,6 +53,8 @@ test("phone bridge exposes the formal page, pairing, and first text task through
   const page = bridge.staticAsset("/phone/app.js");
   assert.equal(page?.contentType, "text/javascript; charset=utf-8");
   assert.ok(page?.body.includes("开启边播边听"));
+  assert.equal(bridge.staticAsset("/phone/mobile-feedback.js")?.contentType, "text/javascript; charset=utf-8");
+  assert.equal(bridge.staticAsset("/phone/mobile-feedback-presenter.js")?.contentType, "text/javascript; charset=utf-8");
   assert.equal(bridge.staticAsset("/manage")?.contentType, "text/html; charset=utf-8");
   assert.ok(bridge.staticAsset("/manage.js")?.body.includes("/api/pairing/challenge"));
 
@@ -338,5 +340,121 @@ test("pending answer uses its question id while an explicit 改口 stays a revis
   assert.equal((late.body as { receipt: { status: string } }).receipt.status, "rejected");
   assert.equal(answers.length, 1);
   assert.equal(commands.length, 1);
+  await bridge.close();
+});
+
+test("terminal follow-up creates one read-only task with public continuation and deduplicates retries", async () => {
+  const oldTask: TaskView = {
+    taskId: "finished-task",
+    status: "succeeded",
+    revision: 2,
+    controlGeneration: 2,
+    userRequest: "查周一开放时间",
+    facts: [{ key: "read.observation", source: "browser", value: { url: "https://example.test/museum?token=private" } }],
+    lastResult: { outcome: "succeeded", text: "周一 10:00 开放。", checkedAt: 10, source: "agent", verified: true },
+    scope: { maxEffect: "commit", allowCommit: true, explicit: true },
+  };
+  const views = new Map<string, TaskView>([[oldTask.taskId, oldTask]]);
+  const createdInputs: Array<Record<string, unknown>> = [];
+  const fakeTask = {
+    async create(input: Record<string, unknown>) {
+      createdInputs.push(input);
+      const next: TaskView = { taskId: "follow-up-task", status: "active", revision: 0, controlGeneration: 0, userRequest: String(input.text), facts: [], scope: { maxEffect: "read", allowCommit: false, explicit: true } };
+      views.set(next.taskId, next);
+      return next;
+    },
+    async view(taskId: string) { return views.get(taskId); },
+    async command(command: { taskId: string; type?: string }) { return { accepted: true, view: views.get(command.taskId) ?? oldTask }; },
+    async close() {},
+  };
+  const services = {
+    task: fakeTask,
+    agent: { cancel() {}, async close() {} },
+    review: { async evaluate() { return { kind: "stop" as const, reason: "test" }; }, async decide() { return { accepted: true }; } },
+    execution: { async stop() { return { confirmed: true }; }, resume() {}, async execute() { return { status: "blocked" as const }; }, async health() { return {}; }, async close() {} },
+    verifier: { async verify() { return { status: "unconfirmed" as const }; } },
+  } as unknown as HostServices;
+  const runtime = {
+    async createTask(input: Record<string, unknown>) {
+      const view = await fakeTask.create(input);
+      await services.interaction?.publish(view);
+      return view;
+    },
+    async view(taskId: string) { return fakeTask.view(taskId); },
+    async command(command: Parameters<HostServices["task"]["command"]>[0]) { return fakeTask.command(command); },
+  };
+  const bridge = createPhoneBridge({ runtime, services, config: { phoneOrigin: "https://localhost:4780", port: 4780 } });
+  const challenge = await bridge.phoneApi.handle({ method: "GET", path: "/api/pairing/challenge", local: true, origin: "https://localhost:4780" });
+  const token = new URL((challenge.body as { pairingUrl: string }).pairingUrl).searchParams.get("pair")!;
+  const request = await bridge.phoneApi.handle({ method: "POST", path: "/api/pairing/request", body: { token, deviceName: "接续手机" } });
+  const requestId = (request.body as { requestId: string }).requestId;
+  await bridge.phoneApi.handle({ method: "POST", path: `/api/pairing/requests/${requestId}`, local: true, body: { action: "approve" } });
+  const status = await bridge.phoneApi.handle({ method: "GET", path: `/api/pairing/requests/${requestId}?token=${encodeURIComponent(token)}` });
+  const session = (status.body as { session: { sessionToken: string; csrfToken: string; deviceId: string } }).session;
+  const auth = { authorization: `Bearer ${session.sessionToken}`, "x-csrf-token": session.csrfToken };
+  assert.equal(bridge.claimTask(oldTask.taskId, session.deviceId), true);
+  await bridge.interaction.publish(oldTask);
+
+  const first = await bridge.phoneApi.handle({ method: "POST", path: "/api/phone/commands", headers: auth, body: { commandId: "terminal-followup", taskId: oldTask.taskId, kind: "text", text: "刚才来源呢" } });
+  assert.equal(first.status, 200);
+  assert.equal((first.body as { snapshot: { taskId: string } }).snapshot.taskId, "follow-up-task");
+  assert.equal(createdInputs.length, 1);
+  const input = createdInputs[0]!;
+  assert.deepEqual(input.scope, { maxEffect: "read", allowCommit: false, explicit: true });
+  const continuation = input.continuation as { parentTaskId: string; originalRequest: string; latestAnswer: { summary: string; sourceUrl?: string } };
+  assert.equal(continuation.parentTaskId, oldTask.taskId);
+  assert.equal(continuation.originalRequest, oldTask.userRequest);
+  assert.equal(continuation.latestAnswer.summary, "周一 10:00 开放。");
+  assert.equal(continuation.latestAnswer.sourceUrl, "https://example.test");
+  assert.equal((oldTask.lastResult as { text?: string }).text, "周一 10:00 开放。");
+
+  const duplicate = await bridge.phoneApi.handle({ method: "POST", path: "/api/phone/commands", headers: auth, body: { commandId: "terminal-followup", taskId: oldTask.taskId, kind: "text", text: "刚才来源呢" } });
+  assert.equal(duplicate.status, 200);
+  assert.equal(createdInputs.length, 1);
+  const conflict = await bridge.phoneApi.handle({ method: "POST", path: "/api/phone/commands", headers: auth, body: { commandId: "terminal-followup", taskId: oldTask.taskId, kind: "text", text: "换一个问题" } });
+  assert.equal(conflict.status, 409);
+  assert.equal((conflict.body as { error: { code: string } }).error.code, "COMMAND_CONFLICT");
+  const lateDifferentCommand = await bridge.phoneApi.handle({ method: "POST", path: "/api/phone/commands", headers: auth, body: { commandId: "terminal-followup-late", taskId: oldTask.taskId, kind: "text", text: "旧的乱序消息" } });
+  assert.equal(lateDifferentCommand.status, 409);
+  assert.equal((lateDifferentCommand.body as { error: { code: string } }).error.code, "TASK_FOLLOWUP_EXISTS");
+  assert.equal(createdInputs.length, 1);
+  await bridge.close();
+});
+
+test("same-device new-task switch stays blocked while a write result is unverified", async () => {
+  const unresolved: TaskView = {
+    taskId: "unresolved-write",
+    status: "waiting_verification",
+    revision: 1,
+    controlGeneration: 0,
+    lastResult: { outcome: "unknown", text: "结果待核实", checkedAt: 1, source: "verifier" },
+    facts: [{ key: "verification.pending", value: { next: "waiting_verification" }, source: "verifier" }],
+  };
+  const fakeTask = {
+    async create() { return unresolved; },
+    async view(taskId: string) { return taskId === unresolved.taskId ? unresolved : undefined; },
+    async command(_command: unknown) { return { accepted: true, view: unresolved }; },
+    async close() {},
+  };
+  const services = {
+    task: fakeTask,
+    agent: { cancel() {}, async close() {} },
+    review: { async evaluate() { return { kind: "stop" as const, reason: "test" }; }, async decide() { return { accepted: true }; } },
+    execution: { async stop() { return { confirmed: true }; }, resume() {}, async execute() { return { status: "blocked" as const }; }, async health() { return {}; }, async close() {} },
+    verifier: { async verify() { return { status: "unconfirmed" as const }; } },
+  } as unknown as HostServices;
+  const runtime = { async createTask() { return unresolved; }, async view(taskId: string) { return fakeTask.view(taskId); }, async command(command: Parameters<HostServices["task"]["command"]>[0]) { return fakeTask.command(command); } };
+  const bridge = createPhoneBridge({ runtime, services, config: { phoneOrigin: "https://localhost:4780", port: 4780 } });
+  const challenge = await bridge.phoneApi.handle({ method: "GET", path: "/api/pairing/challenge", local: true, origin: "https://localhost:4780" });
+  const token = new URL((challenge.body as { pairingUrl: string }).pairingUrl).searchParams.get("pair")!;
+  const request = await bridge.phoneApi.handle({ method: "POST", path: "/api/pairing/request", body: { token, deviceName: "查证手机" } });
+  const requestId = (request.body as { requestId: string }).requestId;
+  await bridge.phoneApi.handle({ method: "POST", path: `/api/pairing/requests/${requestId}`, local: true, body: { action: "approve" } });
+  const status = await bridge.phoneApi.handle({ method: "GET", path: `/api/pairing/requests/${requestId}?token=${encodeURIComponent(token)}` });
+  const session = (status.body as { session: { sessionToken: string; csrfToken: string; deviceId: string } }).session;
+  assert.equal(bridge.claimTask(unresolved.taskId, session.deviceId), true);
+  const result = await bridge.phoneApi.handle({ method: "POST", path: "/api/phone/tasks/new", headers: { authorization: `Bearer ${session.sessionToken}`, "x-csrf-token": session.csrfToken }, body: { scope: { mode: "read", allowCommit: false } } });
+  assert.equal(result.status, 409);
+  assert.equal((result.body as { error: { code: string } }).error.code, "TASK_RESULT_UNVERIFIED");
   await bridge.close();
 });

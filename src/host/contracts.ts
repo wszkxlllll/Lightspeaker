@@ -1,6 +1,7 @@
 import type { Clock } from "../shared/clock.js";
 import type { PublicConfirmation } from "../review/contracts.js";
-import type { TaskApprovalCard, TaskRecoverySnapshot, TaskScope, TaskScopeInput } from "../task/types.js";
+import type { PublicTaskContinuation, TaskApprovalCard, TaskRecoverySnapshot, TaskScope, TaskScopeInput } from "../task/types.js";
+import type { ProgressInput } from "../interaction/protocol.js";
 
 /**
  * The Host owns composition only.  These ports intentionally describe one
@@ -31,6 +32,8 @@ export interface TaskView {
   /** Supplied by Task state, never inferred from the model request. */
   scope?: TaskScope;
   userRequest?: string;
+  /** Derived from the durable task.continuation fact for HostAgentPort. */
+  continuation?: PublicTaskContinuation;
   facts?: readonly { key: string; value: unknown; source?: string }[];
   pendingQuestion?: { questionId: string; question: string; revision: number; controlGeneration: number };
   pendingApproval?: {
@@ -52,7 +55,7 @@ export interface TaskView {
 }
 
 export interface TaskPort {
-  create(input: { text: string; pairingId?: string; scope?: TaskScopeInput }): Promise<TaskView>;
+  create(input: { text: string; pairingId?: string; scope?: TaskScopeInput; continuation?: PublicTaskContinuation }): Promise<TaskView>;
   view(taskId: string): Promise<TaskView | undefined>;
   command(command: HostCommand): Promise<{ accepted: boolean; view: TaskView; reason?: string }>;
   requestClarification?(taskId: string, question: string): Promise<TaskView>;
@@ -161,6 +164,8 @@ export interface VerifierPort {
 
 export interface InteractionPort {
   publish(view: TaskView): Promise<void>;
+  /** Host's redacted stage/waiting projection; no task truth is changed. */
+  publishProgress?(taskId: string, progress: ProgressInput): void;
   close(): Promise<void>;
   phoneApi?: {
     handle(request: { method: string; path: string; headers?: Readonly<Record<string, string | undefined>>; body?: unknown; local?: boolean; origin?: string }): Promise<{ status: number; headers?: Readonly<Record<string, string>>; body?: unknown }>;

@@ -155,6 +155,7 @@ export class BrowserReviewPort implements ReviewPort {
       for (const [approvalId, pending] of this.pending) if (pending.taskId === taskId) this.pending.delete(approvalId);
       for (const [key, permit] of this.permits) if (permit.taskId === taskId) this.permits.delete(key);
       for (const key of this.rejected) if (key.startsWith(`${taskId}\u0000`)) this.rejected.delete(key);
+      for (const key of this.evidenceHistory.keys()) if (key.startsWith(`${taskId}\u0000`)) this.evidenceHistory.delete(key);
     }
     this.revisions.set(taskId, revision);
     this.generations.set(taskId, controlGeneration);

@@ -22,6 +22,9 @@ export class GenericVerifierPort implements VerifierPort {
   public constructor(private readonly resultReader?: BusinessResultReader) {}
 
   public async verify(input: { task: TaskView; proposal: Extract<AgentProposal, { kind: "act" }>; execution: ExecutionResult }): Promise<{ status: "confirmed" | "partial" | "unconfirmed"; result?: unknown; missing?: string[] }> {
+    if (input.proposal.taskId !== input.task.taskId || input.proposal.revision !== input.task.revision || input.proposal.generation !== input.task.controlGeneration) {
+      return { status: "unconfirmed", missing: ["stale task revision or control generation; verification was not applied"] };
+    }
     const steps = (input.proposal.action as { steps?: readonly any[] }).steps ?? [];
     const hasCommit = steps.some((step) => step.effect === "commit" || step.effect === "unknown");
     if (!hasCommit && input.execution.status === "executed") {
@@ -35,6 +38,14 @@ export class GenericVerifierPort implements VerifierPort {
       catch (error) { return { status: "unconfirmed", missing: [`business result reader failed: ${safeError(error)}`] }; }
     }
     if (business?.expected === undefined) return { status: "unconfirmed", missing: [input.execution.reason ?? "independent business result is required"] };
+    const proposalOperationId = operationIdForProposal(input.proposal);
+    if (proposalOperationId !== undefined && business.expected.operationId !== proposalOperationId) {
+      return { status: "unconfirmed", missing: ["business result belongs to a different operation"] };
+    }
+    const executionOperationId = operationIdForExecution(input.execution);
+    if (executionOperationId !== undefined && executionOperationId !== business.expected.operationId) {
+      return { status: "unconfirmed", missing: ["execution receipt belongs to a different operation"] };
+    }
 
     const result = this.verifier.verify({
       expected: business.expected,
@@ -43,6 +54,32 @@ export class GenericVerifierPort implements VerifierPort {
     });
     return mapVerification(result);
   }
+}
+
+function operationIdForProposal(proposal: Extract<AgentProposal, { kind: "act" }>): string | undefined {
+  const steps = (proposal.action as { steps?: readonly unknown[] }).steps;
+  const first = Array.isArray(steps) ? steps[0] : undefined;
+  if (!first || typeof first !== "object") return undefined;
+  const record = first as Record<string, unknown>;
+  if (typeof record.operationId === "string" && record.operationId.trim()) return record.operationId.trim();
+  if (typeof record.id === "string" && record.id.trim()) return record.id.trim();
+  return undefined;
+}
+
+function operationIdForExecution(execution: ExecutionResult): string | undefined {
+  const values: unknown[] = [execution.receipt, execution.observation];
+  for (const value of values) {
+    if (!value || typeof value !== "object") continue;
+    const record = value as Record<string, unknown>;
+    if (typeof record.operationId === "string" && record.operationId.trim()) return record.operationId.trim();
+    if (!Array.isArray(record.receipts)) continue;
+    for (const receipt of record.receipts) {
+      if (!receipt || typeof receipt !== "object") continue;
+      const operationId = (receipt as Record<string, unknown>).operationId;
+      if (typeof operationId === "string" && operationId.trim()) return operationId.trim();
+    }
+  }
+  return undefined;
 }
 
 function extractBusinessEvidence(execution: ExecutionResult): Awaited<ReturnType<BusinessResultReader["read"]>> | undefined {

@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 import { InteractionController, INTERACTION_PROTOCOL, type InteractionCommand, type TaskScopeSelection } from "../interaction/protocol.js";
 import { PairingError, PairingService, type PairingSession } from "./pairing.js";
 import { VoiceAdapterError, VoiceSessionManager } from "./audio.js";
+import { stableDigest } from "../shared/ids.js";
+import type { PublicTaskContinuation } from "../task/types.js";
 
 export type SessionExpiryReason = "control_lease_expired" | "session_revoked" | "session_disconnected" | "session_expired";
 
@@ -26,9 +28,13 @@ export interface PhoneApiOptions {
   readonly voice: VoiceSessionManager;
   readonly interaction?: InteractionController;
   readonly getInteraction?: (session: PairingSession, taskId: string) => InteractionController | undefined;
+  /** Read-only facts for a terminal-task follow-up; never includes authority. */
+  readonly getTaskContinuation?: (session: PairingSession, taskId: string) => Promise<PublicTaskContinuation | undefined> | PublicTaskContinuation | undefined;
   readonly getPublicBootstrap?: (session?: PairingSession) => Readonly<Record<string, unknown>>;
   readonly createTask?: (session: PairingSession, scope?: TaskScopeSelection) => Promise<{ readonly taskId: string; readonly snapshot?: unknown }> | { readonly taskId: string; readonly snapshot?: unknown };
-  readonly createTaskFromText?: (session: PairingSession, text: string, scope?: TaskScopeSelection) => Promise<{ readonly taskId: string }> | { readonly taskId: string };
+  /** Prevent a same-device task switch from hiding an unresolved write. */
+  readonly canStartNewTask?: (session: PairingSession) => Promise<{ allowed: boolean; reason?: string }> | { allowed: boolean; reason?: string };
+  readonly createTaskFromText?: (session: PairingSession, text: string, scope?: TaskScopeSelection, continuation?: PublicTaskContinuation) => Promise<{ readonly taskId: string }> | { readonly taskId: string };
   /** Short control lease independent from the long-lived pairing session. */
   readonly controlLeaseMs?: number;
   readonly onSessionConnected?: (session: PairingSession) => void;
@@ -49,8 +55,10 @@ export class PhoneApi {
   private readonly voice: VoiceSessionManager;
   private readonly interaction?: InteractionController;
   private readonly getInteraction?: PhoneApiOptions["getInteraction"];
+  private readonly getTaskContinuation?: PhoneApiOptions["getTaskContinuation"];
   private readonly getPublicBootstrap?: PhoneApiOptions["getPublicBootstrap"];
   private readonly createTask?: PhoneApiOptions["createTask"];
+  private readonly canStartNewTask?: PhoneApiOptions["canStartNewTask"];
   private readonly createTaskFromText?: PhoneApiOptions["createTaskFromText"];
   private readonly controlLeaseMs: number;
   private readonly onSessionConnected?: PhoneApiOptions["onSessionConnected"];
@@ -62,7 +70,9 @@ export class PhoneApi {
   private readonly leaseUntil = new Map<string, number>();
   private readonly leaseTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly commandTaskIds = new Map<string, string>();
+  private readonly commandDigests = new Map<string, string>();
   private readonly reservedTaskScopes = new Map<string, TaskScopeSelection>();
+  private readonly terminalFollowups = new Map<string, string>();
   private readonly unsubscribePairingExpiry: () => void;
 
   public constructor(options: PhoneApiOptions) {
@@ -70,8 +80,10 @@ export class PhoneApi {
     this.voice = options.voice;
     this.interaction = options.interaction;
     this.getInteraction = options.getInteraction;
+    this.getTaskContinuation = options.getTaskContinuation;
     this.getPublicBootstrap = options.getPublicBootstrap;
     this.createTask = options.createTask;
+    this.canStartNewTask = options.canStartNewTask;
     this.createTaskFromText = options.createTaskFromText;
     this.controlLeaseMs = positiveLease(options.controlLeaseMs, 30_000);
     this.onSessionConnected = options.onSessionConnected;
@@ -80,6 +92,7 @@ export class PhoneApi {
     this.now = options.now ?? Date.now;
     this.defaultOrigin = options.defaultOrigin ?? "https://localhost";
     this.unsubscribePairingExpiry = this.pairing.onSessionExpired((session) => {
+      this.clearDeviceFollowups(session.deviceId);
       this.onSessionExpired?.(session, "session_expired");
     });
   }
@@ -102,6 +115,9 @@ export class PhoneApi {
     for (const timer of this.leaseTimers.values()) clearTimeout(timer);
     this.leaseTimers.clear();
     this.leaseUntil.clear();
+    this.commandTaskIds.clear();
+    this.commandDigests.clear();
+    this.terminalFollowups.clear();
     this.unsubscribePairingExpiry();
   }
 
@@ -200,6 +216,7 @@ export class PhoneApi {
     if (session === undefined) return errorResponse(404, "SESSION_NOT_FOUND", "这台设备已经退出或不存在。");
     this.leaseUntil.delete(session.sessionId);
     this.clearLeaseTimer(session.sessionId);
+    this.clearDeviceFollowups(session.deviceId);
     this.onSessionExpired?.(session, "session_revoked");
     return response(200, { revoked: true, sessionId: session.sessionId, deviceId: session.deviceId });
   }
@@ -236,6 +253,23 @@ export class PhoneApi {
     const body = asRecord(request.body);
     const requestedScope = parseTaskScope(body.scope);
     if (body.scope !== undefined && requestedScope === undefined) return errorResponse(400, "TASK_SCOPE_INVALID", "权限上限无效，请从手机页面提供的三档范围中选择。" );
+    const commandId = stringValue(body.commandId);
+    const commandKey = commandId === undefined ? undefined : `${session.sessionId}:${commandId}`;
+    const commandDigest = commandKey === undefined ? undefined : stableDigest(body);
+    if (commandKey !== undefined) {
+      const priorTaskId = this.commandTaskIds.get(commandKey);
+      const priorDigest = this.commandDigests.get(commandKey);
+      if (priorTaskId !== undefined && priorDigest !== undefined && priorDigest !== commandDigest) {
+        return errorResponse(409, "COMMAND_CONFLICT", "同一个命令编号已经对应了另一项手机操作。" );
+      }
+      if (priorTaskId !== undefined && commandId !== undefined) {
+        const priorController = this.controllerFor(session, priorTaskId);
+        const priorReceipt = priorController?.receipt(commandId);
+        if (priorController && priorReceipt) {
+          return response(priorReceipt.status === "rejected" ? 409 : priorReceipt.status === "outcome_unknown" ? 503 : 200, { receipt: priorReceipt, snapshot: priorController.snapshot() });
+        }
+      }
+    }
     const taskId = stringValue(body.taskId) ?? "default";
     const owner = this.taskOwners.get(taskId);
     if (owner !== undefined && owner !== session.deviceId) return errorResponse(403, "TASK_NOT_OWNED", "这项任务属于另一台已配对设备。");
@@ -244,9 +278,31 @@ export class PhoneApi {
     // create the durable Host task instead of being treated as a revise.
     let controller = taskId.startsWith("pending-") ? undefined : this.controllerFor(session, taskId);
     const initialInput = stringValue(body.kind) === "text" || stringValue(body.kind) === "speech_final";
-    if (!controller && this.createTaskFromText && initialInput && stringValue(body.text)) {
+    const text = stringValue(body.text);
+    let createdFollowup = false;
+    if (controller && initialInput && text && isTerminalInteractionStatus(controller.snapshot().status)) {
+      // A terminal Task is immutable.  A follow-up text command starts a new
+      // same-session task rather than revising the completed/cancelled one.
+      // This fallback is always read-only: a stale client must not smuggle the
+      // previous task's write scope, approvals, or browser bindings forward.
+      // A fresh /tasks/new flow is required for an explicitly chosen scope.
+      if (!this.createTaskFromText) return errorResponse(409, "TASK_TERMINAL", "当前任务已经结束，请先开始新任务。" );
+      const followupKey = `${session.deviceId}:${taskId}`;
+      if (this.terminalFollowups.has(followupKey)) return errorResponse(409, "TASK_FOLLOWUP_EXISTS", "当前任务已经有后续任务，请先同步那项任务。" );
+      const scope = defaultTaskScope();
+      const continuation = await this.getTaskContinuation?.(session, taskId);
+      const created = await this.createTaskFromText(session, text, scope, continuation);
+      if (created.taskId) {
+        createdFollowup = true;
+        this.terminalFollowups.set(followupKey, created.taskId);
+        this.claimTask(created.taskId, session.deviceId);
+        controller = this.controllerFor(session, created.taskId);
+        if (controller) body.taskId = created.taskId;
+      }
+    }
+    if (!controller && !createdFollowup && this.createTaskFromText && initialInput && text) {
       const scope = requestedScope ?? this.reservedTaskScopes.get(taskId) ?? defaultTaskScope();
-      const created = await this.createTaskFromText(session, stringValue(body.text)!, scope);
+      const created = await this.createTaskFromText(session, text, scope);
       if (created.taskId) {
         if (taskId.startsWith("pending-")) this.releaseTask(taskId);
         this.claimTask(created.taskId, session.deviceId);
@@ -260,8 +316,14 @@ export class PhoneApi {
     // Never trust a client-supplied pairing id. The Host bridge uses this
     // authenticated device id for task ownership and audit attribution.
     const command = { ...body, ...(requestedScope === undefined ? {} : { scope: requestedScope }), sessionId: session.sessionId, pairingId: session.deviceId, taskId: activeTaskId, protocol: body.protocol ?? INTERACTION_PROTOCOL } as unknown as InteractionCommand;
-    this.commandTaskIds.set(`${session.sessionId}:${command.commandId}`, activeTaskId);
-    if (this.commandTaskIds.size > 2_048) this.commandTaskIds.delete(this.commandTaskIds.keys().next().value!);
+    const commandKeyForStorage = `${session.sessionId}:${command.commandId}`;
+    this.commandTaskIds.set(commandKeyForStorage, activeTaskId);
+    this.commandDigests.set(commandKeyForStorage, commandDigest ?? stableDigest(body));
+    if (this.commandTaskIds.size > 2_048) {
+      const oldest = this.commandTaskIds.keys().next().value!;
+      this.commandTaskIds.delete(oldest);
+      this.commandDigests.delete(oldest);
+    }
     const receipt = await controller.handle(command);
     return response(receipt.status === "rejected" ? 409 : receipt.status === "outcome_unknown" ? 503 : 200, { receipt, snapshot: controller.snapshot() });
   }
@@ -272,6 +334,7 @@ export class PhoneApi {
     this.pairing.revoke(session.sessionId);
     this.leaseUntil.delete(session.sessionId);
     this.clearLeaseTimer(session.sessionId);
+    this.clearDeviceFollowups(session.deviceId);
     this.onSessionExpired?.(session, "session_disconnected");
     return response(200, { disconnected: true });
   }
@@ -296,6 +359,8 @@ export class PhoneApi {
     const session = this.authorize(request);
     this.requireCsrf(request, session);
     if (!this.createTask) return errorResponse(503, "TASK_CREATE_UNAVAILABLE", "电脑端尚未提供新任务入口，请先在 Host 端开始下一项任务。");
+    const switchGuard = await this.canStartNewTask?.(session);
+    if (switchGuard && !switchGuard.allowed) return errorResponse(409, "TASK_RESULT_UNVERIFIED", switchGuard.reason ?? "上一项写入结果尚未核实，请先查看其状态。" );
     const body = asRecord(request.body);
     const scope = body.scope === undefined ? defaultTaskScope() : parseTaskScope(body.scope);
     if (scope === undefined) return errorResponse(400, "TASK_SCOPE_INVALID", "权限上限无效，请从手机页面提供的三档范围中选择。" );
@@ -367,6 +432,11 @@ export class PhoneApi {
     const timer = this.leaseTimers.get(sessionId);
     if (timer !== undefined) clearTimeout(timer);
     this.leaseTimers.delete(sessionId);
+  }
+
+  private clearDeviceFollowups(deviceId: string): void {
+    const prefix = `${deviceId}:`;
+    for (const key of this.terminalFollowups.keys()) if (key.startsWith(prefix)) this.terminalFollowups.delete(key);
   }
 
   private authorizeOptional(request: PhoneApiRequest): PairingSession | undefined {
@@ -458,6 +528,10 @@ function publicPhoneSession(session: PairingSession): Readonly<Record<string, un
 
 function positiveLease(value: number | undefined, fallback: number): number {
   return value !== undefined && Number.isSafeInteger(value) && value >= 1_000 ? value : fallback;
+}
+
+function isTerminalInteractionStatus(status: string): boolean {
+  return status === "completed" || status === "cancelled" || status === "error";
 }
 
 function defaultTaskScope(): TaskScopeSelection {

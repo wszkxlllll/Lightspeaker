@@ -170,8 +170,12 @@ async function route(
     response.end(asset.body);
     return;
   }
-  if (interaction?.phoneApi && request.method === "GET" && (url.pathname === "/app.js" || url.pathname === "/styles.css" || url.pathname === "/phone/app.js" || url.pathname === "/phone/styles.css")) {
-    const asset = webAsset(url.pathname.endsWith("app.js") ? "app.js" : "styles.css");
+  const phoneModuleAsset = url.pathname === "/app.js" || url.pathname === "/styles.css"
+    || url.pathname === "/mobile-feedback.js" || url.pathname === "/mobile-feedback-presenter.js"
+    || url.pathname === "/phone/app.js" || url.pathname === "/phone/styles.css"
+    || url.pathname === "/phone/mobile-feedback.js" || url.pathname === "/phone/mobile-feedback-presenter.js";
+  if (interaction?.phoneApi && request.method === "GET" && phoneModuleAsset) {
+    const asset = staticAsset?.(url.pathname) ?? webAsset(phoneAssetName(url.pathname));
     if (asset === undefined) { writeJson(response, 404, { error: "PHONE_ASSET_NOT_FOUND" }); return; }
     response.writeHead(200, { ...corsHeaders(), "content-type": asset.contentType, "cache-control": "no-store" });
     response.end(asset.body);
@@ -257,10 +261,18 @@ function formalPhoneHtml(): string {
   return source.replace("</head>", '<script>window.LIGHTSPEAKER_CONFIG={apiBase:""};</script></head>');
 }
 
-function webAsset(relative: "index.html" | "app.js" | "styles.css"): { body: string; contentType: string } | undefined {
+function webAsset(relative: "index.html" | "app.js" | "styles.css" | "mobile-feedback.js" | "mobile-feedback-presenter.js"): { body: string; contentType: string } | undefined {
   const candidates = [join(process.cwd(), "web", relative), join(dirname(fileURLToPath(import.meta.url)), "../../../web", relative)];
   const file = candidates.find((candidate) => { try { readFileSync(candidate); return true; } catch { return false; } });
   if (!file) return undefined;
-  const contentType = relative === "index.html" ? "text/html; charset=utf-8" : relative === "app.js" ? "text/javascript; charset=utf-8" : "text/css; charset=utf-8";
+  const contentType = relative === "index.html" ? "text/html; charset=utf-8" : relative === "styles.css" ? "text/css; charset=utf-8" : "text/javascript; charset=utf-8";
   return { body: readFileSync(file, "utf8"), contentType };
+}
+
+function phoneAssetName(pathname: string): "app.js" | "styles.css" | "mobile-feedback.js" | "mobile-feedback-presenter.js" {
+  const name = pathname.replace(/^\/phone\//u, "").replace(/^\//u, "");
+  if (name === "styles.css") return name;
+  if (name === "mobile-feedback.js") return name;
+  if (name === "mobile-feedback-presenter.js") return name;
+  return "app.js";
 }

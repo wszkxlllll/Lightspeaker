@@ -313,6 +313,83 @@ test("a write receipt binds verification to its operation and publishes waiting_
   await runtime.close();
 });
 
+test("an unconfirmed execution stop does not commit the Host pause or revision", async () => {
+  let current: TaskView = { taskId: "task-stop-unknown", status: "active", revision: 0, controlGeneration: 0 };
+  let taskCommands = 0;
+  const services = {
+    task: {
+      async view() { return current; },
+      async command() { taskCommands += 1; return { accepted: true, view: current }; },
+      async close() {},
+    },
+    agent: { async next() { throw new Error("not reached"); }, cancel() {}, async close() {} },
+    review: { async evaluate() { return { kind: "stop" as const, reason: "not reached" }; } },
+    execution: {
+      async stop() { return { confirmed: false, reason: "driver did not acknowledge" }; },
+      async execute() { return { status: "blocked" as const }; },
+      async health() { return {}; },
+      async close() {},
+    },
+    verifier: { async verify() { return { status: "unconfirmed" as const }; } },
+    interaction: { async publish() {}, async close() {} },
+  } as unknown as HostServices;
+  const runtime = new HostRuntime(services);
+  const paused = await runtime.command({ type: "pause", taskId: current.taskId, commandId: "stop-unknown", pairingId: "device-stop-unknown" });
+  assert.equal(paused.accepted, false);
+  assert.equal(paused.reason, "EXECUTION_STOP_UNCONFIRMED");
+  assert.equal(taskCommands, 0);
+  assert.equal(current.status, "active");
+  await runtime.close();
+});
+
+test("Host projects bounded stage feedback without exposing model or browser payloads", async () => {
+  let current: TaskView = { taskId: "task-progress-projection", status: "active", revision: 0, controlGeneration: 0 };
+  const progress: Array<{ phase: string; text: string }> = [];
+  const services = {
+    task: {
+      async create() { return current; },
+      async view() { return current; },
+      async finish() { current = { ...current, status: "completed" }; },
+      async close() {},
+    },
+    agent: {
+      async next(input: { task: TaskView }) {
+        return {
+          requestId: "progress-finish",
+          proposal: {
+            kind: "finish" as const,
+            taskId: input.task.taskId,
+            revision: input.task.revision,
+            generation: input.task.controlGeneration,
+            result: { status: "success", summary: "已整理公开页面结果。", privateToken: "must-not-project" },
+          },
+        };
+      },
+      cancel() {},
+      async close() {},
+    },
+    review: { async evaluate() { return { kind: "stop" as const, reason: "not reached" }; } },
+    execution: {
+      async stop() { return { confirmed: true }; },
+      async execute() { return { status: "blocked" as const }; },
+      async health() { return {}; },
+      async close() {},
+    },
+    verifier: { async verify() { return { status: "confirmed" as const }; } },
+    interaction: {
+      async publish() {},
+      publishProgress(_taskId: string, value: { phase: string; text: string }) { progress.push({ phase: value.phase, text: value.text }); },
+      async close() {},
+    },
+  } as unknown as HostServices;
+  const runtime = new HostRuntime(services, { maxTurns: 1 });
+  await runtime.createTask({ text: "read", pairingId: "device-progress-projection" });
+  await waitFor(() => progress.some((entry) => entry.phase === "thinking"));
+  assert.equal(progress.some((entry) => entry.text.includes("privateToken")), false);
+  assert.equal(progress.some((entry) => entry.text.includes("正在理解当前要求")), true);
+  await runtime.close();
+});
+
 async function waitFor(predicate: () => boolean): Promise<void> {
   const deadline = Date.now() + 5_000;
   while (!predicate() && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 5));

@@ -11,7 +11,7 @@ import type { VoiceProvider } from "../phone/audio.js";
 import type { SessionExpiryReason } from "../phone/api.js";
 import { createQwenRealtimeVoiceProvider, type QwenVoiceEnvironment } from "../phone/qwen.js";
 import type { PairingSession } from "../phone/pairing.js";
-import type { TaskScopeInput } from "../task/types.js";
+import type { PublicTaskContinuation, TaskScopeInput } from "../task/types.js";
 
 /** Framework-neutral static response for the integration HTTP listener. */
 export interface PhoneStaticAsset {
@@ -65,8 +65,10 @@ export class PhoneBridge {
       onTaskClaimed: (taskId, deviceId) => this.recordTaskClaim(taskId, deviceId),
       now: options.now,
       interactionCallbacks: (taskId) => this.callbacksFor(taskId),
-      createTaskFromText: async (session, text, scope) => {
-        const view = await this.createTaskFromPhone(session, text, scope);
+      getTaskContinuation: (session, taskId) => this.getTaskContinuation(session, taskId),
+      canStartNewTask: (session) => this.canStartNewTask(session),
+      createTaskFromText: async (session, text, scope, continuation) => {
+        const view = await this.createTaskFromPhone(session, text, scope, continuation);
         composed?.phoneApi.claimTask(view.taskId, session.deviceId);
         return { taskId: view.taskId };
       },
@@ -105,7 +107,7 @@ export class PhoneBridge {
       : pathname === "/manage" || pathname === "/manage/" || pathname === "/manage.html"
         ? "manage.html"
       : pathname.replace(/^\/phone\//u, "").replace(/^\//u, "");
-    if (relative !== "index.html" && relative !== "app.js" && relative !== "styles.css" && relative !== "manage.html" && relative !== "manage.js") return undefined;
+    if (relative !== "index.html" && relative !== "app.js" && relative !== "styles.css" && relative !== "mobile-feedback.js" && relative !== "mobile-feedback-presenter.js" && relative !== "manage.html" && relative !== "manage.js") return undefined;
     if (relative.includes("..") || relative.includes("\\")) return undefined;
     const candidates = [
       resolve(process.cwd(), "web", relative),
@@ -116,7 +118,7 @@ export class PhoneBridge {
     const body = readFileSync(normalize(file), "utf8");
     const contentType = relative === "index.html" || relative === "manage.html"
       ? "text/html; charset=utf-8"
-      : relative === "app.js" || relative === "manage.js"
+      : relative === "app.js" || relative === "manage.js" || relative === "mobile-feedback.js" || relative === "mobile-feedback-presenter.js"
         ? "text/javascript; charset=utf-8"
         : "text/css; charset=utf-8";
     return { contentType, body };
@@ -214,11 +216,29 @@ export class PhoneBridge {
     };
   }
 
-  private async createTaskFromPhone(session: PairingSession, text: string, scope?: TaskScopeSelection): Promise<TaskView> {
+  private async createTaskFromPhone(session: PairingSession, text: string, scope?: TaskScopeSelection, continuation?: PublicTaskContinuation): Promise<TaskView> {
     const taskScope = scope === undefined ? undefined : taskScopeFromSelection(scope);
-    const view = await this.runtime.createTask({ text, pairingId: session.deviceId, ...(taskScope === undefined ? {} : { scope: taskScope }) });
+    const view = await this.runtime.createTask({ text, pairingId: session.deviceId, ...(taskScope === undefined ? {} : { scope: taskScope }), ...(continuation === undefined ? {} : { continuation }) });
     this.initialTexts.set(view.taskId, text);
     return view;
+  }
+
+  private async getTaskContinuation(session: PairingSession, taskId: string): Promise<PublicTaskContinuation | undefined> {
+    if (!(this.tasksByDevice.get(session.deviceId)?.has(taskId) ?? false)) return undefined;
+    const view = await this.runtime.view(taskId);
+    if (!view || !isTerminalTask(view.status)) return undefined;
+    return publicContinuationFromView(taskId, view);
+  }
+
+  private async canStartNewTask(session: PairingSession): Promise<{ allowed: boolean; reason?: string }> {
+    for (const taskId of this.tasksByDevice.get(session.deviceId) ?? []) {
+      if (taskId.startsWith("pending-")) continue;
+      const view = await this.runtime.view(taskId);
+      if (view && unresolvedWrite(view)) {
+        return { allowed: false, reason: "上一项写入结果尚未核实，请先查看当前任务状态；不会自动重发。" };
+      }
+    }
+    return { allowed: true };
   }
 
   private recordTaskClaim(taskId: string, deviceId: string): void {
@@ -312,6 +332,80 @@ export class PhoneBridge {
 function taskScopeFromSelection(selection: TaskScopeSelection): TaskScopeInput {
   const maxEffect = selection.mode === "ask_before_commit" ? "commit" : selection.mode;
   return { maxEffect, allowCommit: selection.allowCommit, explicit: true };
+}
+
+function publicContinuationFromView(taskId: string, view: TaskView): PublicTaskContinuation | undefined {
+  const result = view.lastResult && typeof view.lastResult === "object" && !Array.isArray(view.lastResult)
+    ? view.lastResult as Record<string, unknown>
+    : undefined;
+  const summary = publicContinuationText(result?.text, 2_000);
+  const answerStatus = continuationAnswerStatus(result?.outcome ?? result?.status);
+  const revision = Number.isSafeInteger(view.revision) && view.revision >= 0 ? view.revision : undefined;
+  if (!summary || !answerStatus || revision === undefined) return undefined;
+  const sourceUrl = publicContinuationUrl(result?.sourceUrl) ?? publicContinuationUrlFromFacts(view.facts);
+  const sourceKind = result?.sourceKind === "body" || result?.sourceKind === "controls" || result?.sourceKind === "authorized-screen"
+    ? result.sourceKind
+    : undefined;
+  const originalRequest = publicContinuationText(view.userRequest, 1_200);
+  return {
+    parentTaskId: taskId,
+    ...(originalRequest === undefined ? {} : { originalRequest }),
+    latestAnswer: {
+      status: answerStatus,
+      summary,
+      revision,
+      ...(sourceUrl === undefined ? {} : { sourceUrl }),
+      ...(sourceKind === undefined ? {} : { sourceKind }),
+    },
+    latestProgress: "上一项任务的公开结果已保留；当前任务没有继承旧授权。",
+  };
+}
+
+function continuationAnswerStatus(value: unknown): "success" | "partial" | "blocked" | undefined {
+  if (value === "succeeded" || value === "success") return "success";
+  if (value === "partial") return "partial";
+  if (value === "failed" || value === "blocked" || value === "cancelled" || value === "unknown") return "blocked";
+  return undefined;
+}
+
+function publicContinuationText(value: unknown, limit: number): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const clean = value
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/gu, " ")
+    .replace(/-----BEGIN[\s\S]*?-----END[^-]+-----/giu, "[redacted credential]")
+    .replace(/((?:password|passwd|passcode|token|secret|api[_ -]?key|authorization|csrf|密码|口令|令牌|密钥)\s*(?:is|是|为|[:=])\s*)(?:Bearer\s+)?[^\s,，;；。.!！?？]+/giu, "$1[redacted]")
+    .replace(/(Bearer\s+)[^\s,，;；]+/giu, "$1[redacted]")
+    .trim();
+  return clean ? clean.slice(0, limit) : undefined;
+}
+
+function publicContinuationUrl(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  try {
+    const url = new URL(value);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return undefined;
+    return url.origin.slice(0, 500);
+  } catch {
+    return undefined;
+  }
+}
+
+function publicContinuationUrlFromFacts(facts: TaskView["facts"]): string | undefined {
+  for (const fact of facts ?? []) {
+    if (!fact.value || typeof fact.value !== "object" || Array.isArray(fact.value)) continue;
+    const url = publicContinuationUrl((fact.value as Record<string, unknown>).url);
+    if (url !== undefined) return url;
+  }
+  return undefined;
+}
+
+function unresolvedWrite(view: TaskView): boolean {
+  if (view.status !== "waiting_verification") return false;
+  const result = view.lastResult && typeof view.lastResult === "object" && !Array.isArray(view.lastResult)
+    ? view.lastResult as Record<string, unknown>
+    : undefined;
+  if (result?.outcome === "unknown") return true;
+  return (view.facts ?? []).some((fact) => fact.key === "verification.pending");
 }
 
 export function createPhoneBridge(options: PhoneBridgeOptions): PhoneBridge {

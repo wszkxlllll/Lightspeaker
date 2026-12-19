@@ -287,7 +287,11 @@ function toExecutionAction(step: ExecutionStep, context: BrowserExecutionContext
   if (target === undefined) return undefined;
   const operationId = step.operationId?.trim() || `${context.task.taskId}:${step.id}`;
   const approval = toApproval(permit, context);
-  const common = { target, effect: step.effect as BrowserEffect, operationId, operationKey: `${context.task.taskId}:${step.id}`, ...(approval === undefined ? {} : { approval }) };
+  // An explicit operation id is the durable business-operation key. A model
+  // step id is only a compatibility fallback and must not make a re-planned
+  // action look like a new write when the Host already assigned an id.
+  const operationKey = step.operationId?.trim() || `${context.task.taskId}:${step.id}`;
+  const common = { target, effect: step.effect as BrowserEffect, operationId, operationKey, ...(approval === undefined ? {} : { approval }) };
   if (step.action === "click") return { kind: "click", ...common };
   if (step.action === "type" || step.action === "inputText" || step.action === "input_text") {
     const text = stringArgument(step.arguments, "text");
@@ -338,9 +342,14 @@ function stringArgument(args: Record<string, unknown>, key: string): string | un
 
 function toApproval(value: unknown, context: BrowserExecutionContext): ExecutionApproval | undefined {
   if (!value || typeof value !== "object") return undefined;
-  const permit = value as { readonly approvalId?: unknown; readonly permitId?: unknown; readonly revision?: unknown };
+  const permit = value as { readonly approvalId?: unknown; readonly permitId?: unknown; readonly operationId?: unknown; readonly revision?: unknown };
   if (typeof permit.approvalId !== "string" && typeof permit.permitId !== "string") return undefined;
-  return { approvalId: typeof permit.approvalId === "string" ? permit.approvalId : String(permit.permitId), revision: context.task.revision, controlGeneration: context.task.controlGeneration };
+  return {
+    approvalId: typeof permit.approvalId === "string" ? permit.approvalId : String(permit.permitId),
+    ...(typeof permit.operationId === "string" && permit.operationId.trim() ? { operationId: permit.operationId.trim() } : {}),
+    revision: context.task.revision,
+    controlGeneration: context.task.controlGeneration,
+  };
 }
 
 function safeError(error: unknown): string {

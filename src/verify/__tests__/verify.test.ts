@@ -90,6 +90,12 @@ test("ordinary transport receipt cannot report success and must not invite a ret
   assert.ok(/do not submit it again/u.test(result.public.summary));
 });
 
+test("a matching readback cannot turn an explicitly not-dispatched operation into success", () => {
+  const result = new Verifier().verify({ expected, evidence: mailbox(), dispatch: { status: "not_dispatched" } });
+  assert.equal(result.public.status, "unknown");
+  assert.equal(result.public.canReportSuccess, false);
+});
+
 test("missing result, wrong recipient, and partial readback remain non-success states", () => {
   const verifier = new Verifier();
   const absent = verifier.verify({ expected, dispatch: { status: "possibly_dispatched", receiptId: "receipt-2" } });

@@ -331,7 +331,7 @@ export function reduceTask(state: TaskState, event: TaskEvent): TaskState {
         const allSettled = Object.values(next.operations).every((entry) =>
           ["verified", "not_dispatched", "rejected", "cancelled"].includes(entry.status),
         );
-        if (allSettled) {
+        if (allSettled && operation.revision === state.revision && operation.controlGeneration === state.controlGeneration) {
           next.status = "completed";
           next.lastResult = {
             outcome: "succeeded",

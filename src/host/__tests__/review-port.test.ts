@@ -240,3 +240,17 @@ test("task write scope is intersected with the system cap and target allowance",
   const limited = await targetLimited.evaluate(context(limitedTask));
   assert.equal(limited.kind, "stop");
 });
+
+test("a permit cannot cross from one business operation to another in the same task version", async () => {
+  const port = new BrowserReviewPort(fakeBrowser(() => commitEvidence()), config);
+  const first = await port.evaluate(context(baseTask, action("commit", "send-a")));
+  assert.equal(first.kind, "approval");
+  if (first.kind !== "approval") return;
+  assert.equal((await decide(port, baseTask, first.approval.approvalId)).accepted, true);
+  const allowedA = await port.evaluate(context(baseTask, action("commit", "send-a")));
+  assert.equal(allowedA.kind, "allow");
+  if (allowedA.kind !== "allow") return;
+  const crossed = await port.authorize({ task: baseTask, step: stepFor(action("commit", "send-b")), permit: allowedA.permit, evidence: commitEvidence() });
+  assert.equal(crossed.authorized, false);
+  assert.equal(crossed.reason, "APPROVAL_NOT_CURRENT");
+});

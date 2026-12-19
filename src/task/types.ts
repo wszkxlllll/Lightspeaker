@@ -186,6 +186,31 @@ export interface TaskResult {
   source: string;
   operationId?: OperationId;
   verified?: boolean;
+  /** Public origin only; query strings and private paths are never persisted. */
+  sourceUrl?: string;
+}
+
+/**
+ * Public, read-only lineage attached to a fresh follow-up Task.  Task stores
+ * this under the ordinary `task.continuation` fact key so the existing
+ * HostAgentPort facts path can project it to the model.  It is context only:
+ * it carries no scope, approval, browser target, receipt, or dispatch right.
+ */
+export interface PublicTaskContinuation {
+  /** Stable lineage is for audit only; Agent ignores it as a permission. */
+  readonly parentTaskId?: string;
+  /** Shape intentionally matches AgentTaskMemory for the existing HostAgentPort edge. */
+  readonly originalRequest?: string;
+  readonly previousRequests?: readonly string[];
+  readonly latestAnswer?: {
+    readonly status: "success" | "partial" | "blocked";
+    readonly summary: string;
+    readonly revision: number;
+    readonly observationId?: string;
+    readonly sourceUrl?: string;
+    readonly sourceKind?: "body" | "controls" | "authorized-screen";
+  };
+  readonly latestProgress?: string;
 }
 
 export interface WorkItem {

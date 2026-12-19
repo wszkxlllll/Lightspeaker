@@ -4,6 +4,8 @@ import { isCommitEffect } from "../browser/types.js";
 
 export interface ExecutionApproval {
   readonly approvalId: string;
+  /** When present, the permit may authorize only this business operation. */
+  readonly operationId?: string;
   readonly revision: number;
   readonly controlGeneration: number;
   readonly targetFingerprint?: string;
@@ -89,6 +91,8 @@ export interface ResumeReceipt {
 type LaneEntry = {
   readonly operationId: string;
   readonly operationKey?: string;
+  readonly revision: number;
+  readonly controlGeneration: number;
   readonly fingerprint: string;
   readonly promise: Promise<ExecutionReceipt>;
   readonly resolve: (receipt: ExecutionReceipt) => void;
@@ -152,7 +156,7 @@ function actionFingerprint(action: ExecutionAction): string {
     target: action.target,
     ...(action.kind === "inputText" ? { text: action.text } : {}),
     ...(action.kind === "press" ? { key: action.key } : {}),
-    approval: action.approval === undefined ? undefined : { approvalId: action.approval.approvalId, revision: action.approval.revision, controlGeneration: action.approval.controlGeneration },
+    approval: action.approval === undefined ? undefined : { approvalId: action.approval.approvalId, operationId: action.approval.operationId, revision: action.approval.revision, controlGeneration: action.approval.controlGeneration },
   });
 }
 
@@ -241,6 +245,11 @@ export class SerialExecutor {
     const existing = this.lane.operations.get(operationKey);
     const fingerprint = actionFingerprint(action);
     if (existing !== undefined) {
+      if (existing.revision !== context.revision || existing.controlGeneration !== context.controlGeneration) {
+        const receipt = blockedReceipt(this.environmentId, context, action, "operation belongs to an older task revision or control generation");
+        try { await this.hooks.onReceipt?.(receipt); } catch { /* preserve the stale-operation fact */ }
+        return receipt;
+      }
       if (existing.fingerprint !== fingerprint) {
         const receipt = blockedReceipt(this.environmentId, context, action, "operationId already belongs to a different action");
         try { await this.hooks.onReceipt?.(receipt); } catch { /* preserve the rejection fact */ }
@@ -255,7 +264,15 @@ export class SerialExecutor {
     }
     let resolveEntry!: (receipt: ExecutionReceipt) => void;
     const promise = new Promise<ExecutionReceipt>((resolve) => { resolveEntry = resolve; });
-    const entry: LaneEntry = { operationId: action.operationId, operationKey: action.operationKey, fingerprint, promise, resolve: resolveEntry };
+    const entry: LaneEntry = {
+      operationId: action.operationId,
+      operationKey: action.operationKey,
+      revision: context.revision,
+      controlGeneration: context.controlGeneration,
+      fingerprint,
+      promise,
+      resolve: resolveEntry,
+    };
     this.lane.operations.set(operationKey, entry);
     const run = this.lane.tail.catch(() => undefined).then(() => this.runOne(action, context, task));
     this.lane.tail = run.catch(() => undefined);
@@ -385,6 +402,7 @@ export class SerialExecutor {
     if (context.revision < 0 || !Number.isInteger(context.revision)) return "task revision is invalid";
     if (isCommitEffect(action.effect)) {
       if (action.approval === undefined) return "protected action has no current approval";
+      if (action.approval.operationId !== undefined && action.approval.operationId !== action.operationId) return "approval belongs to another business operation";
       if (action.approval.revision !== context.revision) return "approval belongs to another task revision";
       if (action.approval.controlGeneration !== task.controlGeneration) return "approval belongs to an old control generation";
     }

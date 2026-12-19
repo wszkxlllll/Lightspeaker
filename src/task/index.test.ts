@@ -48,6 +48,37 @@ test("task owner pairing is persisted and gates views and commands", async () =>
   }
 });
 
+test("a follow-up task persists one AgentTaskMemory-shaped public continuation fact", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "lightspeaker-task-continuation-"));
+  const port = createTaskPort({ config: { dataDir: directory } });
+  try {
+    const created = await port.create({
+      text: "出处呢",
+      pairingId: "pair-continuation",
+      continuation: {
+        parentTaskId: "task-finished",
+        originalRequest: "查周一开放时间",
+        latestAnswer: {
+          status: "success",
+          summary: "周一 10:00 开放。",
+          revision: 2,
+          sourceUrl: "https://example.test",
+          sourceKind: "body",
+        },
+        latestProgress: "上一项结果已保留。",
+      },
+    });
+    const view = await port.view(created.taskId, "pair-continuation");
+    assert.equal(view?.continuation?.parentTaskId, "task-finished");
+    assert.equal(view?.continuation?.latestAnswer?.sourceUrl, "https://example.test");
+    assert.equal(view?.facts?.some((fact) => fact.key === "task.continuation"), false);
+    assert.equal(view?.scope.maxEffect, "read");
+  } finally {
+    port.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test("task port persists pause/resume generation and rejects stale continuation", async () => {
   const directory = mkdtempSync(join(tmpdir(), "lightspeaker-task-resume-"));
   const port = createTaskPort({ config: { dataDir: directory } });
@@ -483,6 +514,34 @@ test("nested verifier uncertainty becomes durable waiting_verification instead o
     } finally {
       reopened.close();
     }
+  } finally {
+    port.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("an old uncertain write remains independently verifiable after a new user revision", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "lightspeaker-task-old-operation-revision-"));
+  const port = createTaskPort({ config: { dataDir: directory, allowCommit: true } });
+  try {
+    const created = await port.create({ text: "send and check later", pairingId: "pair-old-operation", scope: commitScope });
+    await port.requestApproval(created.taskId, { approvalId: "approval-old-operation", operationId: "operation-old-operation", summary: "send" });
+    assert.equal((await port.command({ type: "approve", taskId: created.taskId, commandId: "approve-old-operation", pairingId: "pair-old-operation", approvalId: "approval-old-operation" })).accepted, true);
+    assert.equal((await port.recordIntent(created.taskId, { operationId: "operation-old-operation", approvalId: "approval-old-operation", effect: "commit" })).accepted, true);
+    await port.recordDispatch({ taskId: created.taskId, operationId: "operation-old-operation", attempt: 1 });
+    await port.recordReceipt({ taskId: created.taskId, operationId: "operation-old-operation", attempt: 1, outcome: "unknown" });
+    const revised = await port.command({ type: "revise", taskId: created.taskId, commandId: "revise-after-unknown", pairingId: "pair-old-operation", text: "prepare a different request" });
+    assert.equal(revised.accepted, true);
+    assert.equal(revised.view.revision, 1);
+    assert.equal(revised.view.status, "active");
+
+    await port.recordVerification(created.taskId, {
+      proposal: { operationId: "operation-old-operation" },
+      verification: { status: "confirmed", result: { operationId: "operation-old-operation", status: "verified" } },
+    });
+    const after = await port.view(created.taskId);
+    assert.equal(after?.revision, 1);
+    assert.notEqual(after?.status, "completed");
   } finally {
     port.close();
     rmSync(directory, { recursive: true, force: true });

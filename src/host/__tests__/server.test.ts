@@ -96,6 +96,13 @@ test("LAN HTTPS phone pairing uses the shared PairingService while /manage stays
     const phonePage = await requestText(`${phoneOrigin}/?pair=${encodeURIComponent(pairingToken!)}`, { ca });
     assert.equal(phonePage.status, 200);
     assert.match(phonePage.body, /光语者|Lightspeaker/u);
+    assert.match(String(phonePage.headers["content-security-policy"] ?? ""), /script-src 'self'/u);
+    for (const asset of ["/mobile-feedback.js", "/mobile-feedback-presenter.js"] as const) {
+      const module = await requestText(`${phoneOrigin}${asset}`, { ca });
+      assert.equal(module.status, 200);
+      assert.match(String(module.headers["content-type"] ?? ""), /javascript/u);
+      assert.match(module.body, /export/u);
+    }
 
     const remoteManagePage = await requestText(`${phoneOrigin}/manage`, { ca, headers: { Origin: phoneOrigin } });
     assert.equal(remoteManagePage.status, 403);
@@ -220,7 +227,7 @@ interface RequestOptions {
   readonly body?: unknown;
 }
 
-async function requestText(url: string, options: RequestOptions = {}): Promise<{ status: number; body: string }> {
+async function requestText(url: string, options: RequestOptions = {}): Promise<{ status: number; body: string; headers: Record<string, string | string[] | undefined> }> {
   const target = new URL(url);
   const headers = { ...(options.headers ?? {}) };
   const body = options.body === undefined ? undefined : JSON.stringify(options.body);
@@ -234,7 +241,7 @@ async function requestText(url: string, options: RequestOptions = {}): Promise<{
     }, (response) => {
       const chunks: Buffer[] = [];
       response.on("data", (chunk: Buffer) => chunks.push(chunk));
-      response.on("end", () => resolve({ status: response.statusCode ?? 0, body: Buffer.concat(chunks).toString("utf8") }));
+      response.on("end", () => resolve({ status: response.statusCode ?? 0, body: Buffer.concat(chunks).toString("utf8"), headers: response.headers }));
     });
     client.once("error", reject);
     if (body !== undefined) client.write(body);

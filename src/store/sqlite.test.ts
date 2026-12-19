@@ -29,6 +29,32 @@ function createWriteTask(store: SqliteStore, taskId: import("../shared/ids.js").
   store.createTask(taskId, request, undefined, { maxEffect: "commit" });
 }
 
+function approveWrite(store: SqliteStore, taskId: import("../shared/ids.js").TaskId, approvalId: import("../shared/ids.js").ApprovalId, pairingId: string): void {
+  const result = store.recordCommand({
+    commandId: asCommandId(`decision-${approvalId}`),
+    pairingId: asPairingId(pairingId),
+    taskId,
+    type: "decide_approval",
+    payload: { approvalId, decisionId: `decision-${approvalId}`, decision: "approved", channel: "button" },
+  });
+  assert.equal(result.accepted, true);
+}
+
+function prepareApprovedOperation(
+  store: SqliteStore,
+  taskId: import("../shared/ids.js").TaskId,
+  operationId: string,
+  approvalId: string,
+  targetKey: string,
+): { operationId: import("../shared/ids.js").OperationId; approvalId: import("../shared/ids.js").ApprovalId } {
+  const typedOperationId = asOperationId(operationId);
+  const typedApprovalId = asApprovalId(approvalId);
+  store.createOperation({ taskId, operationId: typedOperationId, kind: "send", targetKey, revision: 0, controlGeneration: 0 });
+  store.issueApproval({ taskId, approvalId: typedApprovalId, operationId: typedOperationId, revision: 0, controlGeneration: 0, summary: { targetKey } });
+  approveWrite(store, taskId, typedApprovalId, `pair-${operationId}`);
+  return { operationId: typedOperationId, approvalId: typedApprovalId };
+}
+
 test("command dedupe returns first result and rejects content reuse", () => {
   withStore((store) => {
     const taskId = asTaskId("task-command");
@@ -109,6 +135,138 @@ test("approved write intent is occupied once and unknown receipt survives restar
     } finally {
       reopened.close();
     }
+  });
+});
+
+test("an unresolved write blocks a new operation id at the transactional intent boundary", () => {
+  withStore((store) => {
+    const taskId = asTaskId("task-write-cross-operation");
+    createWriteTask(store, taskId, "send once and do not resend while unknown");
+    const old = prepareApprovedOperation(store, taskId, "op-old-unknown", "approval-old-unknown", "recipient:old");
+    assert.equal(store.registerWriteIntent({ taskId, ...old }).accepted, true);
+    store.recordReceipt({ taskId, operationId: old.operationId, attempt: 1, outcome: "unknown", details: { transport: "lost" } });
+
+    const replacement = prepareApprovedOperation(store, taskId, "op-new-target", "approval-new-target", "recipient:new");
+    const rejected = store.registerWriteIntent({ taskId, ...replacement });
+    assert.equal(rejected.accepted, false);
+    assert.equal(rejected.reason, `operation_requires_verification:${old.operationId}`);
+    assert.equal(store.getTaskState(taskId)?.operations[replacement.operationId].status, "planned");
+
+    for (const [operationId, approvalId, targetKey] of [
+      ["op-new-step", "approval-new-step", "step:alternate"],
+      ["op-new-shortcut", "approval-new-shortcut", "shortcut:enter"],
+    ] as const) {
+      const candidate = prepareApprovedOperation(store, taskId, operationId, approvalId, targetKey);
+      const blocked = store.registerWriteIntent({ taskId, ...candidate });
+      assert.equal(blocked.accepted, false);
+      assert.equal(blocked.reason, `operation_requires_verification:${old.operationId}`);
+    }
+    assert.equal(store.getTaskEvents(taskId).filter((event) => event.type === "operation.intent.registered").length, 1);
+  });
+});
+
+test("a new approved operation is allowed after the earlier write is proven not sent, rejected, or verified", () => {
+  withStore((store) => {
+    const taskId = asTaskId("task-write-terminal-outcomes");
+    createWriteTask(store, taskId, "new sends after terminal evidence");
+
+    const notSent = prepareApprovedOperation(store, taskId, "op-not-sent", "approval-not-sent", "target:not-sent");
+    assert.equal(store.registerWriteIntent({ taskId, ...notSent }).accepted, true);
+    store.recordReceipt({ taskId, operationId: notSent.operationId, attempt: 1, outcome: "not_sent" });
+    const afterNotSent = prepareApprovedOperation(store, taskId, "op-after-not-sent", "approval-after-not-sent", "target:after-not-sent");
+    assert.equal(store.registerWriteIntent({ taskId, ...afterNotSent }).accepted, true);
+    store.recordReceipt({ taskId, operationId: afterNotSent.operationId, attempt: 1, outcome: "not_sent" });
+
+    const rejected = { operationId: asOperationId("op-rejected"), approvalId: asApprovalId("approval-rejected") };
+    store.createOperation({ taskId, operationId: rejected.operationId, kind: "send", targetKey: "target:rejected", revision: 0, controlGeneration: 0 });
+    store.issueApproval({ taskId, approvalId: rejected.approvalId, operationId: rejected.operationId, revision: 0, controlGeneration: 0, summary: "rejected" });
+    const rejection = store.recordCommand({
+      commandId: asCommandId("decision-reject-terminal"),
+      pairingId: asPairingId("pair-op-rejected"),
+      taskId,
+      type: "decide_approval",
+      payload: { approvalId: rejected.approvalId, decisionId: "decision-reject-terminal", decision: "rejected", channel: "button" },
+    });
+    assert.equal(rejection.accepted, true);
+    const afterRejected = prepareApprovedOperation(store, taskId, "op-after-rejected", "approval-after-rejected", "target:after-rejected");
+    assert.equal(store.registerWriteIntent({ taskId, ...afterRejected }).accepted, true);
+    store.recordReceipt({ taskId, operationId: afterRejected.operationId, attempt: 1, outcome: "not_sent" });
+
+    // Keep the task non-terminal while checking that a verified operation no
+    // longer blocks a later explicit operation in the same task ledger.
+    const hold = asOperationId("op-hold-planned");
+    store.createOperation({ taskId, operationId: hold, kind: "send", targetKey: "target:hold", revision: 0, controlGeneration: 0 });
+    const verified = prepareApprovedOperation(store, taskId, "op-verified", "approval-verified", "target:verified");
+    assert.equal(store.registerWriteIntent({ taskId, ...verified }).accepted, true);
+    store.recordReceipt({ taskId, operationId: verified.operationId, attempt: 1, outcome: "accepted" });
+    store.recordVerification({ taskId, operationId: verified.operationId, result: "verified", details: { checked: true } });
+    const afterVerified = prepareApprovedOperation(store, taskId, "op-after-verified", "approval-after-verified", "target:after-verified");
+    assert.equal(store.registerWriteIntent({ taskId, ...afterVerified }).accepted, true);
+  });
+});
+
+test("termination preserves an unresolved write for verification and never creates a retry", () => {
+  withStore((store) => {
+    const taskId = asTaskId("task-write-cancelled");
+    const pairingId = asPairingId("pair-write-cancelled");
+    createWriteTask(store, taskId, "cancel after uncertain send");
+    const old = prepareApprovedOperation(store, taskId, "op-cancelled-unknown", "approval-cancelled-unknown", "target:cancelled");
+    assert.equal(store.registerWriteIntent({ taskId, ...old }).accepted, true);
+    store.recordReceipt({ taskId, operationId: old.operationId, attempt: 1, outcome: "unknown" });
+    const terminated = store.recordCommand({
+      commandId: asCommandId("terminate-write-cancelled"),
+      pairingId,
+      taskId,
+      type: "terminate",
+      payload: { reason: "user cancelled follow-up" },
+    });
+    assert.equal(terminated.accepted, false);
+    assert.equal(terminated.reason, `operation_requires_verification:${old.operationId}`);
+    assert.equal(terminated.state.status, "waiting_verification");
+    assert.equal(terminated.state.operations[old.operationId].status, "unknown");
+    assert.equal(store.recover().operations.some((operation) => operation.operationId === old.operationId), true);
+
+    const registeredTask = asTaskId("task-write-registered");
+    createWriteTask(store, registeredTask, "cannot terminate after intent registration");
+    const registered = prepareApprovedOperation(store, registeredTask, "op-registered", "approval-registered", "target:registered");
+    assert.equal(store.registerWriteIntent({ taskId: registeredTask, ...registered }).accepted, true);
+    const registeredTerminate = store.recordCommand({
+      commandId: asCommandId("terminate-write-registered"),
+      pairingId: asPairingId("pair-write-registered"),
+      taskId: registeredTask,
+      type: "terminate",
+      payload: { reason: "user cancelled before dispatch" },
+    });
+    assert.equal(registeredTerminate.accepted, false);
+    assert.equal(registeredTerminate.reason, `operation_requires_verification:${registered.operationId}`);
+    assert.equal(registeredTerminate.state.operations[registered.operationId].status, "intent_registered");
+
+    const dispatchedTask = asTaskId("task-write-dispatched");
+    createWriteTask(store, dispatchedTask, "cannot terminate after dispatch");
+    const dispatched = prepareApprovedOperation(store, dispatchedTask, "op-dispatched", "approval-dispatched", "target:dispatched");
+    assert.equal(store.registerWriteIntent({ taskId: dispatchedTask, ...dispatched }).accepted, true);
+    store.recordDispatch({ taskId: dispatchedTask, operationId: dispatched.operationId, attempt: 1 });
+    const dispatchedTerminate = store.recordCommand({
+      commandId: asCommandId("terminate-write-dispatched"),
+      pairingId: asPairingId("pair-write-dispatched"),
+      taskId: dispatchedTask,
+      type: "terminate",
+      payload: { reason: "user cancelled after dispatch" },
+    });
+    assert.equal(dispatchedTerminate.accepted, false);
+    assert.equal(dispatchedTerminate.reason, `operation_requires_verification:${dispatched.operationId}`);
+    assert.equal(dispatchedTerminate.state.operations[dispatched.operationId].status, "dispatched");
+
+    const failedTask = asTaskId("task-write-failed");
+    createWriteTask(store, failedTask, "fail after uncertain send");
+    const failedOperation = prepareApprovedOperation(store, failedTask, "op-failed-unknown", "approval-failed-unknown", "target:failed");
+    assert.equal(store.registerWriteIntent({ taskId: failedTask, ...failedOperation }).accepted, true);
+    store.recordReceipt({ taskId: failedTask, operationId: failedOperation.operationId, attempt: 1, outcome: "unknown" });
+    const failed = store.finishTask({ taskId: failedTask, status: "failed", reason: "user stopped after uncertainty" });
+    assert.equal(failed.accepted, false);
+    assert.equal(failed.reason, `operation_requires_verification:${failedOperation.operationId}`);
+    assert.equal(failed.state.operations[failedOperation.operationId].status, "unknown");
+    assert.equal(store.recover().operations.some((operation) => operation.operationId === failedOperation.operationId), true);
   });
 });
 

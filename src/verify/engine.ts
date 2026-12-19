@@ -60,6 +60,7 @@ function consequenceMap(consequences: readonly ResultConsequence[]): Map<string,
 }
 
 function statusFor(items: readonly PrivateVerificationItem[], consequenceItems: readonly PrivateVerificationItem[], evidence: ResultEvidence | undefined, dispatch: DispatchState): VerificationStatus {
+  if (dispatch.status === "not_dispatched") return "unknown";
   if (evidence === undefined) return dispatch.status === "accepted" || dispatch.status === "possibly_dispatched" || dispatch.status === "unknown" ? "sent_unverified" : "unknown";
   if (evidence.source.channel === "receipt" || !evidence.source.authoritative) return dispatch.status === "accepted" || dispatch.status === "possibly_dispatched" ? "sent_unverified" : "unknown";
   if (items.some((item) => item.status === "mismatch") || consequenceItems.some((item) => item.status === "mismatch")) return "mismatch";

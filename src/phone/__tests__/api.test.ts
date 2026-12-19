@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { InteractionController } from "../../interaction/protocol.js";
+import type { TaskScopeSelection } from "../../interaction/protocol.js";
 import { PhoneApi } from "../api.js";
 import { UnavailableVoiceProvider, VoiceSessionManager } from "../audio.js";
 import { PairingService } from "../pairing.js";
@@ -123,5 +124,46 @@ test("long-lived pairing expiry is distinct from a short control lease", async (
   assert.equal(expiryReason, "session_expired");
   const bootstrap = await api.handle({ method: "GET", path: "/api/phone/bootstrap", headers: { authorization: `Bearer ${session.sessionToken}` } });
   assert.equal((bootstrap.body as { pairingRequired: boolean }).pairingRequired, true);
+  await voice.close();
+});
+
+test("text sent to a terminal task starts a fresh read-only task instead of revising history", async () => {
+  const pairing = new PairingService({ randomToken: () => "terminal-followup-token-abcdefghijklmnopqrstuvwxyz" });
+  const voice = new VoiceSessionManager(new UnavailableVoiceProvider());
+  const oldController = new InteractionController("old-task");
+  oldController.setResult({ outcome: "succeeded", text: "上一项已核验", checkedAt: 1_000, verified: true });
+  const controllers = new Map<string, InteractionController>([[oldController.taskId, oldController]]);
+  let createdScope: TaskScopeSelection | undefined;
+  const api = new PhoneApi({
+    pairing,
+    voice,
+    getInteraction: (_session, taskId) => controllers.get(taskId),
+    createTaskFromText: async (_session, _text, scope) => {
+      createdScope = scope;
+      const next = new InteractionController("new-task", { onUserText: () => ({ initial: true }) });
+      controllers.set(next.taskId, next);
+      return { taskId: next.taskId };
+    },
+  });
+  const challenge = await api.handle({ method: "GET", path: "/api/pairing/challenge", local: true, origin: "https://localhost:4123" });
+  const token = new URL((challenge.body as { pairingUrl: string }).pairingUrl).searchParams.get("pair")!;
+  const pending = await api.handle({ method: "POST", path: "/api/pairing/request", body: { token, deviceName: "terminal-followup" } });
+  const requestId = (pending.body as { requestId: string }).requestId;
+  await api.handle({ method: "POST", path: `/api/pairing/requests/${requestId}`, local: true, body: { action: "approve" } });
+  const status = await api.handle({ method: "GET", path: `/api/pairing/requests/${requestId}?token=${encodeURIComponent(token)}` });
+  const session = (status.body as { session: { sessionToken: string; csrfToken: string; deviceId: string } }).session;
+  api.claimTask("old-task", session.deviceId);
+
+  const response = await api.handle({
+    method: "POST",
+    path: "/api/phone/commands",
+    headers: { authorization: `Bearer ${session.sessionToken}`, "x-csrf-token": session.csrfToken },
+    body: { commandId: "terminal-followup-command", taskId: "old-task", kind: "text", text: "查询下一项公开安排" },
+  });
+  assert.equal(response.status, 200);
+  const payload = response.body as { snapshot: { taskId: string } };
+  assert.equal(payload.snapshot.taskId, "new-task");
+  assert.equal(createdScope?.mode, "read");
+  assert.equal(oldController.snapshot().result?.text, "上一项已核验");
   await voice.close();
 });

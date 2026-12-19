@@ -86,3 +86,20 @@ test("ordinary read progress is distinguishable from a verified business write",
   assert.equal(result.status, "confirmed");
   assert.equal((result.result as { businessVerified?: boolean }).businessVerified, false);
 });
+
+test("GenericVerifier refuses a stale task version before independent checking", async () => {
+  const result = await new GenericVerifierPort({ read: async () => ({ expected, evidence: evidence() }) }).verify({
+    task: { ...task, revision: 2 },
+    proposal: commitProposal,
+    execution: { status: "uncertain", reason: "late receipt" },
+  });
+  assert.equal(result.status, "unconfirmed");
+  assert.match(result.missing?.[0] ?? "", /stale task revision/u);
+});
+
+test("GenericVerifier refuses a result expectation bound to another operation", async () => {
+  const other = { ...expected, operationId: "other-operation" };
+  const result = await new GenericVerifierPort({ read: async () => ({ expected: other, evidence: evidence() }) }).verify({ task, proposal: commitProposal, execution: { status: "uncertain" } });
+  assert.equal(result.status, "unconfirmed");
+  assert.match(result.missing?.[0] ?? "", /different operation/u);
+});

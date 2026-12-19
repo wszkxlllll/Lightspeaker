@@ -176,6 +176,10 @@ export class SqliteStore {
       const state = this.requireTask(command.taskId);
       let result: StoredCommandResult;
       try {
+        if (command.type === "terminate") {
+          const unresolved = unresolvedWriteOperation(state);
+          if (unresolved !== undefined) throw new TaskTransitionError(`operation_requires_verification:${unresolved.operationId}`);
+        }
         this.checkCommandTarget(state, command);
         const event = this.eventForCommand(state, command);
         const appended = this.appendEventTx(command.taskId, event);
@@ -307,6 +311,12 @@ export class SqliteStore {
       if (alreadyUsed && String(alreadyUsed.operation_id) !== input.operationId) {
         return this.rejectedIntent(state, "approval_already_consumed");
       }
+      // A task may not cross a second write boundary while any other write
+      // remains intent-registered, dispatched, or unknown.  The check lives
+      // inside this transaction so a changed step/target/shortcut cannot
+      // evade it by presenting a new operation id between two callers.
+      const unresolved = unresolvedWriteOperation(state, operation.operationId);
+      if (unresolved !== undefined) return this.rejectedIntent(state, `operation_requires_verification:${unresolved.operationId}`);
 
       const appended = this.appendEventTx(input.taskId, {
         type: "operation.intent.registered",
@@ -440,13 +450,14 @@ export class SqliteStore {
         if (!input.write && !hasCurrentReadEvidence(state)) {
           return { accepted: false, reason: "verifiable_read_evidence_required", state, events: [] };
         }
-        const unresolved = Object.values(state.operations).find((operation) =>
-          ["intent_registered", "dispatched", "unknown"].includes(operation.status),
-        );
+        const unresolved = unresolvedWriteOperation(state);
         if (unresolved) return { accepted: false, reason: `operation_requires_verification:${unresolved.operationId}`, state, events: [] };
         if (input.write && (!input.operationId || state.operations[input.operationId]?.status !== "verified")) {
           return { accepted: false, reason: "write_requires_verified_operation", state, events: [] };
         }
+      } else {
+        const unresolved = unresolvedWriteOperation(state);
+        if (unresolved) return { accepted: false, reason: `operation_requires_verification:${unresolved.operationId}`, state, events: [] };
       }
       const events: TaskEvent[] = [];
       const fact = this.appendEventTx(input.taskId, {
@@ -916,6 +927,13 @@ function parseJson<T = unknown>(value: unknown): T {
 
 function isNonWriteOperation(kind: string): boolean {
   return /^(?:read|draft|edit)(?:[.:_-]|$)/iu.test(kind.trim());
+}
+
+function unresolvedWriteOperation(state: TaskState, excludeOperationId?: OperationId): OperationRecord | undefined {
+  return Object.values(state.operations).find((operation) =>
+    operation.operationId !== excludeOperationId
+    && ["intent_registered", "dispatched", "unknown"].includes(operation.status),
+  );
 }
 
 function hasCurrentReadEvidence(state: TaskState): boolean {

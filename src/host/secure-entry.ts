@@ -307,6 +307,7 @@ export class SecureEntry {
       "x-content-type-options": "nosniff",
       "cross-origin-resource-policy": "same-origin",
       "x-frame-options": "DENY",
+      "content-security-policy": "default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; media-src 'self' blob:; worker-src 'self' blob:",
     };
     if (this.https) headers["strict-transport-security"] = "max-age=31536000";
     const origin = originHeader === undefined ? undefined : this.parseOrigin(originHeader.trim());

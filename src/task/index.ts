@@ -1,7 +1,7 @@
 import { join } from "node:path";
 import { newId, asApprovalId, asCommandId, asOperationId, asPairingId, asTaskId, stableDigest, stableOperationId } from "../shared/ids.js";
 import { SqliteStore } from "../store/sqlite.js";
-import { DEFAULT_TASK_SCOPE, normalizeTaskScope, taskEffectAllowed, type TaskApprovalCard, type TaskCommand, type TaskRecoveryOperation, type TaskRecoverySnapshot, type TaskResult, type TaskScope, type TaskScopeInput, type TaskState } from "./types.js";
+import { DEFAULT_TASK_SCOPE, normalizeTaskScope, taskEffectAllowed, type PublicTaskContinuation, type TaskApprovalCard, type TaskCommand, type TaskRecoveryOperation, type TaskRecoverySnapshot, type TaskResult, type TaskScope, type TaskScopeInput, type TaskState } from "./types.js";
 
 type TaskPortContext = {
   config?: { dataDir?: string; allowCommit?: boolean };
@@ -25,6 +25,8 @@ type TaskView = {
   controlGeneration: number;
   /** Durable latest delegation; clarification answers are facts, not replacements. */
   userRequest?: string;
+  /** Derived from the durable task.continuation fact; no second memory store. */
+  continuation?: PublicTaskContinuation;
   facts?: readonly { key: string; value: unknown; source?: string }[];
   pendingQuestion?: { questionId: string; question: string; revision: number; controlGeneration: number };
   pendingApproval?: {
@@ -60,10 +62,23 @@ export function createTaskPort(context: TaskPortContext = {}) {
   const startupRecovery = store.recover();
 
   return {
-    async create(input: { text: string; pairingId?: string; scope?: TaskScopeInput }): Promise<TaskView> {
+    async create(input: { text: string; pairingId?: string; scope?: TaskScopeInput; continuation?: PublicTaskContinuation }): Promise<TaskView> {
       const taskId = asTaskId(newId("task"));
       const scope = requestedTaskScope(input.scope, context.config?.allowCommit === true);
       store.createOwnedTask(taskId, input.text, asPairingId(input.pairingId ?? "local-host"), undefined, scope);
+      const continuation = normalizePublicContinuation(input.continuation);
+      if (continuation !== undefined) {
+        store.appendEvent(taskId, {
+          type: "fact.recorded",
+          payload: {
+            factId: newId("fact"),
+            kind: "task.continuation",
+            source: "task",
+            payload: continuation,
+          },
+          occurredAt: Date.now(),
+        });
+      }
       return toView(store.getTaskState(taskId));
     },
 
@@ -272,7 +287,11 @@ export function createTaskPort(context: TaskPortContext = {}) {
       const operation = state.operations[operationId];
       if (!operation) throw new Error(`TASK_VERIFICATION_UNKNOWN_OPERATION:${operationId}`);
       if (operation.taskId !== state.taskId) throw new Error(`TASK_VERIFICATION_OPERATION_TASK_MISMATCH:${operationId}`);
-      if (operation.revision !== state.revision || operation.controlGeneration !== state.controlGeneration) {
+      // Independent verification may arrive after a user revision. The old
+      // write remains bound to its own operation record; only a future
+      // operation is invalid. Verification never grants the new revision a
+      // permit or dispatch path.
+      if (operation.revision > state.revision || operation.controlGeneration > state.controlGeneration) {
         throw new Error(`TASK_VERIFICATION_STALE_OPERATION:${operationId}`);
       }
       if (!["dispatched", "unknown"].includes(operation.status)) {
@@ -319,6 +338,7 @@ export function createTaskPort(context: TaskPortContext = {}) {
       const operation = operationId ? state.operations[operationId] : undefined;
       const summary = (stringValue(record.summary) || stringValue(record.reason) || (status === "success" ? "completed" : "blocked")).slice(0, 2_000);
       const outcome = status === "success" ? "succeeded" : status === "partial" ? "partial" : status === "blocked" ? "unknown" : "failed";
+      const sourceUrl = publicContinuationUrl(objectRecord(explicitEvidence).sourceUrl);
       const persistedReadEvidence = state.facts.find((fact) =>
         /^(?:read|observation)\./u.test(fact.kind) &&
         fact.revision === state.revision &&
@@ -341,6 +361,7 @@ export function createTaskPort(context: TaskPortContext = {}) {
           checkedAt: Date.now(),
           source: "agent",
           ...(operationId ? { operationId: asOperationId(operationId) } : {}),
+          ...(sourceUrl === undefined ? {} : { sourceUrl }),
         },
       });
     },
@@ -493,14 +514,18 @@ function toView(state: TaskState | undefined): TaskView {
       approval.revision === state.revision &&
       approval.controlGeneration === state.controlGeneration,
   );
+  const continuationFact = [...state.facts].reverse().find((fact) => fact.kind === "task.continuation");
   return {
     taskId: state.taskId,
     status: state.status === "completed" ? "succeeded" : state.status,
     revision: state.revision,
     controlGeneration: state.controlGeneration,
     userRequest: state.requirement.latest,
+    ...(continuationFact?.payload && typeof continuationFact.payload === "object" ? { continuation: structuredClone(continuationFact.payload) as PublicTaskContinuation } : {}),
     scope: structuredClone(state.scope),
-    facts: state.facts.map((fact) => ({ key: fact.kind, value: fact.payload, source: fact.source })),
+    // Continuation is exposed through the AgentTaskMemory-shaped field above;
+    // keep it out of the ordinary facts list so the model receives one copy.
+    facts: state.facts.filter((fact) => fact.kind !== "task.continuation").map((fact) => ({ key: fact.kind, value: fact.payload, source: fact.source })),
     ...(state.pendingQuestion === undefined ? {} : { pendingQuestion: structuredClone(state.pendingQuestion) }),
     ...(pending
       ? {
@@ -727,6 +752,69 @@ function redactVerificationDetails(value: unknown): unknown {
     output[key] = redactVerificationDetails(entry);
   }
   return output;
+}
+
+function normalizePublicContinuation(value: PublicTaskContinuation | undefined): PublicTaskContinuation | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const parentTaskId = cleanContinuationPart(value.parentTaskId, 180);
+  const originalRequest = cleanContinuationText(value.originalRequest, 1_200);
+  const previousRequests = Array.isArray(value.previousRequests)
+    ? value.previousRequests.map((request) => cleanContinuationText(request, 800)).filter((request): request is string => request !== undefined).slice(-4)
+    : undefined;
+  const answer = value.latestAnswer;
+  const summary = answer && typeof answer === "object" ? cleanContinuationText(answer.summary, 2_000) : undefined;
+  const revision = answer && typeof answer === "object" && Number.isSafeInteger(answer.revision) && answer.revision >= 0 ? answer.revision : undefined;
+  const status = answer?.status === "success" || answer?.status === "partial" || answer?.status === "blocked" ? answer.status : undefined;
+  const sourceUrl = publicContinuationUrl(answer?.sourceUrl);
+  const observationId = cleanContinuationPart(answer?.observationId, 180);
+  const sourceKind = answer?.sourceKind === "body" || answer?.sourceKind === "controls" || answer?.sourceKind === "authorized-screen" ? answer.sourceKind : undefined;
+  const latestProgress = cleanContinuationText(value.latestProgress, 500);
+  if (!parentTaskId && !originalRequest && !previousRequests?.length && !summary) return undefined;
+  return {
+    ...(parentTaskId === undefined ? {} : { parentTaskId }),
+    ...(originalRequest === undefined ? {} : { originalRequest }),
+    ...(previousRequests?.length ? { previousRequests } : {}),
+    ...(summary === undefined || status === undefined || revision === undefined
+      ? {}
+      : {
+          latestAnswer: {
+            status,
+            summary,
+            revision,
+            ...(observationId === undefined ? {} : { observationId }),
+            ...(sourceUrl === undefined ? {} : { sourceUrl }),
+            ...(sourceKind === undefined ? {} : { sourceKind }),
+          },
+        }),
+    ...(latestProgress === undefined ? {} : { latestProgress }),
+  };
+}
+
+function cleanContinuationPart(value: unknown, limit: number): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const clean = value.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/gu, " ").trim();
+  return clean ? clean.slice(0, limit) : undefined;
+}
+
+function cleanContinuationText(value: unknown, limit: number): string | undefined {
+  const clean = cleanContinuationPart(value, limit);
+  if (clean === undefined) return undefined;
+  return clean
+    .replace(/-----BEGIN[\s\S]*?-----END[^-]+-----/giu, "[redacted credential]")
+    .replace(/((?:password|passwd|passcode|token|secret|api[_ -]?key|authorization|csrf|密码|口令|令牌|密钥)\s*(?:is|是|为|[:=])\s*)(?:Bearer\s+)?[^\s,，;；。.!！?？]+/giu, "$1[redacted]")
+    .replace(/(Bearer\s+)[^\s,，;；]+/giu, "$1[redacted]")
+    .slice(0, limit);
+}
+
+function publicContinuationUrl(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  try {
+    const url = new URL(value);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return undefined;
+    return url.origin.slice(0, 500);
+  } catch {
+    return undefined;
+  }
 }
 
 function assertNever(value: never): never {

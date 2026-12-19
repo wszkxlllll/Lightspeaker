@@ -390,3 +390,19 @@ test("a stale approval command cannot pass even when its approval id is still vi
   const stale = await controller.handle(command("task-stale", "stale", "approve", { approvalId: "approval-1", revision: 0, controlGeneration: 99 }));
   assert.equal(stale.status, "rejected");
 });
+
+test("public progress is queryable without a model turn and stale generations cannot overwrite it", async () => {
+  const controller = new InteractionController("task-progress");
+  controller.setWorking();
+  assert.equal(controller.setProgress({ phase: "observing", text: "正在查看当前页面。", revision: 0, controlGeneration: 0 }), true);
+  assert.equal(controller.snapshot().progress?.phase, "observing");
+  assert.equal(controller.snapshot().status, "working");
+  const status = await controller.handle(command("task-progress", "status-progress", "status"));
+  assert.equal(status.status, "accepted");
+  assert.equal(status.message, "正在查看当前页面。");
+  assert.equal(controller.setProgress({ phase: "paused", text: "旧暂停提示", revision: 0, controlGeneration: 1 }), false);
+  assert.equal(controller.snapshot().progress?.text, "正在查看当前页面。");
+  const idle = new InteractionController("task-progress-idle");
+  assert.equal(idle.setProgress({ phase: "error", text: "提示不能改变任务状态", revision: 0, controlGeneration: 0 }), true);
+  assert.equal(idle.snapshot().status, "idle");
+});

@@ -113,6 +113,31 @@ test("commit requires a current one-shot approval", async () => {
   executor.clearLaneForTests();
 });
 
+test("a permit is bound to its business operation and cannot cross an action id", async () => {
+  resetExecutionLanesForTests();
+  const backend = new FakeBackend();
+  const executor = new SerialExecutor(backend);
+  const approval = { approvalId: "approval-bound", operationId: "operation-bound", revision: 1, controlGeneration: 0, targetFingerprint: "button", observationId: "environment:0:1" };
+  const crossed = await executor.dispatch(click("operation-other", "commit", approval), context());
+  assert.equal(crossed.status, "blocked");
+  assert.match(crossed.reason ?? "", /business operation/u);
+  assert.deepEqual(backend.calls, []);
+  executor.clearLaneForTests();
+});
+
+test("a previously completed operation is not replayed under a newer task revision", async () => {
+  resetExecutionLanesForTests();
+  const backend = new FakeBackend();
+  const executor = new SerialExecutor(backend);
+  const first = await executor.dispatch(click("stable-operation"), context());
+  assert.equal(first.status, "performed");
+  const stale = await executor.dispatch(click("stable-operation"), { ...context(), revision: 2 });
+  assert.equal(stale.status, "blocked");
+  assert.match(stale.reason ?? "", /older task revision/u);
+  assert.deepEqual(backend.calls, ["click"]);
+  executor.clearLaneForTests();
+});
+
 test("possibly-dispatched business operation blocks a replay with a new action id", async () => {
   resetExecutionLanesForTests();
   const backend = new FakeBackend();

@@ -148,9 +148,46 @@ export interface ResultView {
   readonly outcome: "succeeded" | "partial" | "rejected" | "cancelled" | "unknown";
   readonly text: string;
   readonly checkedAt: number;
+  /** Public origin only; query strings and private paths are stripped. */
+  readonly sourceUrl?: string;
   /** Host must state this explicitly; a model summary alone is not verified. */
   readonly verified?: boolean;
 }
+
+/**
+ * A short, public progress projection.  It intentionally carries no model
+ * output, browser evidence, credentials, or site-specific fields.  Host maps
+ * its internal event stream to this view; Interaction owns presentation and
+ * drops a projection that belongs to an older task generation.
+ */
+export type ProgressPhase =
+  | "starting"
+  | "thinking"
+  | "observing"
+  | "reviewing"
+  | "waiting_user"
+  | "executing"
+  | "verifying"
+  | "waiting_verification"
+  | "paused"
+  | "blocked"
+  | "completed"
+  | "error";
+
+export interface ProgressView {
+  readonly phase: ProgressPhase;
+  readonly text: string;
+  readonly waitingReason?: string;
+  readonly revision: number;
+  readonly controlGeneration: number;
+  readonly updatedAt: number;
+}
+
+export type ProgressInput = Omit<ProgressView, "revision" | "controlGeneration" | "updatedAt"> & {
+  readonly revision?: number;
+  readonly controlGeneration?: number;
+  readonly updatedAt?: number;
+};
 
 export interface PublicInteractionSnapshot {
   readonly protocol: typeof INTERACTION_PROTOCOL;
@@ -161,6 +198,7 @@ export interface PublicInteractionSnapshot {
   readonly connection: ConnectionState;
   readonly controlPending: boolean;
   readonly latestNotice?: string;
+  readonly progress?: ProgressView;
   readonly approval?: ApprovalView;
   readonly playback?: PlaybackView;
   readonly transcript?: TranscriptView;
@@ -390,6 +428,47 @@ export class InteractionController {
   }
 
   /**
+   * Apply a Host-owned, public progress update.  This is deliberately a
+   * projection rather than task state: it is useful while a model, browser,
+   * or verifier is waiting, but it cannot grant a permit or advance a task.
+   */
+  public setProgress(input: ProgressInput): boolean {
+    const text = input.text.trim();
+    if (!text) return false;
+    const revision = input.revision ?? this.revisionValue;
+    const controlGeneration = input.controlGeneration ?? this.generationValue;
+    // Progress is not an authority for either counter.  A delayed projection
+    // may be ignored, while a future projection waits for Task's next view.
+    if (revision !== this.revisionValue || controlGeneration !== this.generationValue) return false;
+    const previous = this.snapshotValue.progress;
+    if (
+      previous?.phase === input.phase
+      && previous.text === text
+      && previous.waitingReason === input.waitingReason
+    ) return true;
+    const progress: ProgressView = {
+      phase: input.phase,
+      text,
+      ...(input.waitingReason === undefined ? {} : { waitingReason: input.waitingReason }),
+      revision,
+      controlGeneration,
+      updatedAt: input.updatedAt ?? this.now(),
+    };
+    if (this.snapshotValue.status === "disconnected" && input.phase !== "paused") return false;
+    // Progress is presentation only.  Task sync remains the sole authority
+    // for status/terminal transitions; a notice must never open a new task or
+    // hide a durable cancellation while it is still being persisted.
+    this.snapshotValue = { ...this.snapshotValue, progress, latestNotice: text };
+    this.emit("notice", {
+      text,
+      delivery: "polite",
+      phase: input.phase,
+      ...(input.waitingReason === undefined ? {} : { waitingReason: input.waitingReason }),
+    });
+    return true;
+  }
+
+  /**
    * Host-facing projection hook. It accepts only public task facts; the phone
    * cannot use it to grant a permit or dispatch an action.
    */
@@ -434,9 +513,13 @@ export class InteractionController {
       this.generationValue = Math.max(this.generationValue, nextGeneration);
       this.approvalValue = undefined;
       this.invalidatePlayback("task_view_changed");
+      this.snapshotValue = { ...this.snapshotValue, progress: undefined };
     }
     const status = normalizeStatus(view.status, this.snapshotValue.status);
     const priorNotice = this.snapshotValue.latestNotice;
+    const progress = status === "completed" || status === "cancelled" || status === "error"
+      ? undefined
+      : this.snapshotValue.progress;
     const currentQuestion = this.snapshotValue.question;
     const currentQuestionId = currentQuestion?.questionId;
     if (currentQuestion !== undefined && currentQuestionId !== undefined && (
@@ -457,6 +540,7 @@ export class InteractionController {
       revision: this.revisionValue,
       controlGeneration: this.generationValue,
       status,
+      progress,
       ...(view.scope === undefined ? {} : { scope: normalizeTaskScope(view.scope) }),
       ...(pendingQuestionIsCurrent
         ? { question: { ...(pendingQuestion.questionId === undefined ? {} : { questionId: pendingQuestion.questionId }), question: pendingQuestion.question, revision: this.revisionValue, controlGeneration: this.generationValue }, latestNotice: pendingQuestion.question }
@@ -501,6 +585,7 @@ export class InteractionController {
       const result = view.lastResult as Record<string, unknown>;
       const text = typeof result.text === "string" ? result.text : typeof result.message === "string" ? result.message : undefined;
       const verified = result.verified === true || result.status === "verified";
+      const sourceUrl = publicSourceOrigin(result.sourceUrl);
       const outcome = result.outcome === undefined && status === "completed"
         ? "succeeded"
         : result.outcome === "succeeded"
@@ -514,7 +599,7 @@ export class InteractionController {
       // terminal user result. Only consume it when the Host explicitly marks
       // independent verification; otherwise keep the paused projection.
       if (text && !(result.source === "task" && !verified && result.status !== "verified")) {
-        this.setResult({ outcome, text, checkedAt: this.now(), ...(verified ? { verified: true } : {}) });
+        this.setResult({ outcome, text, checkedAt: this.now(), ...(verified ? { verified: true } : {}), ...(sourceUrl === undefined ? {} : { sourceUrl }) });
       }
     }
   }
@@ -522,9 +607,16 @@ export class InteractionController {
   public setResult(result: ResultView): void {
     this.retireQuestion(this.snapshotValue.question?.questionId);
     this.resultValue = structuredClone(result);
+    const resultStatus = result.outcome === "succeeded"
+      ? "completed"
+      : result.outcome === "cancelled"
+        ? "cancelled"
+        : result.outcome === "unknown" && this.snapshotValue.status === "waiting_verification"
+          ? "waiting_verification"
+          : "error";
     this.snapshotValue = {
       ...this.snapshotValue,
-      status: result.outcome === "succeeded" ? "completed" : result.outcome === "cancelled" ? "cancelled" : "error",
+      status: resultStatus,
       result: this.resultValue,
       latestNotice: result.text,
       question: undefined,
@@ -569,6 +661,7 @@ export class InteractionController {
       playback: undefined,
       transcript: undefined,
       controlPending: false,
+      latestNotice: "等待你确认当前操作。",
     };
     this.emit("notice", { text: approval.speakText, delivery: "polite", approvalId: approval.approvalId });
     return true;
@@ -661,7 +754,11 @@ export class InteractionController {
   private async apply(command: InteractionCommand): Promise<CommandReceipt> {
     if (!isSafeId(command.commandId) || !isSafeId(command.sessionId)) return this.rejected(command.commandId, "命令编号无效。", "invalid_command");
     if (command.protocol !== undefined && command.protocol !== INTERACTION_PROTOCOL) return this.rejected(command.commandId, "手机和 Host 的交互协议版本不一致。", "protocol_mismatch");
-    if (command.kind === "status") return this.accepted(command.commandId, "已返回当前任务状态。");
+    if (command.kind === "status") {
+      const progress = this.snapshotValue.progress;
+      const message = progress?.text ?? this.snapshotValue.latestNotice ?? statusMessage(this.snapshotValue.status);
+      return this.accepted(command.commandId, message, false);
+    }
     if (command.kind === "pause" || command.kind === "urgent_stop" || command.kind === "cancel" || command.kind === "speech_onset") {
       return this.applyControl(command);
     }
@@ -748,6 +845,8 @@ export class InteractionController {
       controlPending: true,
       approval: undefined,
       playback: this.playbackValue ? this.snapshotValue.playback : undefined,
+      progress: undefined,
+      latestNotice: kind === "cancel" ? "正在取消当前任务。" : "正在请求暂停后续操作。",
     };
     this.approvalValue = undefined;
     this.emit("control.requested", { kind, reason: command.kind === "speech_onset" ? "speech_onset" : "user" });
@@ -760,12 +859,14 @@ export class InteractionController {
       reason: command.kind === "speech_onset" ? "speech_onset" : "user",
     });
     if (receipt?.applied) {
-      this.snapshotValue = { ...this.snapshotValue, controlPending: false };
-      this.emit("control.applied", { kind, message: receipt.message });
-      return this.accepted(command.commandId, receipt.message ?? (kind === "cancel" ? "已取消当前任务。" : "已暂停后续操作。"));
+      const message = receipt.message ?? (kind === "cancel" ? "已取消当前任务。" : "已暂停后续操作。");
+      this.snapshotValue = { ...this.snapshotValue, controlPending: false, latestNotice: message };
+      this.emit("control.applied", { kind, message });
+      return this.accepted(command.commandId, message);
     }
-    this.snapshotValue = { ...this.snapshotValue, controlPending: true, connection: "reconnecting" };
-    this.emit("control.uncertain", { kind, message: receipt?.message ?? "暂停尚未确认。" });
+    const message = receipt?.message ?? "暂停尚未确认。";
+    this.snapshotValue = { ...this.snapshotValue, controlPending: true, connection: "reconnecting", latestNotice: message };
+    this.emit("control.uncertain", { kind, message });
     return {
       commandId: command.commandId,
       status: "outcome_unknown",
@@ -777,17 +878,19 @@ export class InteractionController {
   private async applyResume(command: InteractionCommand): Promise<CommandReceipt> {
     if (this.snapshotValue.connection !== "connected") return this.rejected(command.commandId, "连接尚未恢复，不能继续。", "connection_unavailable");
     this.generationValue += 1;
-    this.snapshotValue = { ...this.snapshotValue, controlGeneration: this.generationValue, status: "working", controlPending: true };
+    this.snapshotValue = { ...this.snapshotValue, controlGeneration: this.generationValue, status: "working", controlPending: true, progress: undefined, latestNotice: "正在恢复任务。" };
     this.emit("control.requested", { kind: "resume", reason: "user" });
     const receipt = await this.callbacks.requestControl?.({ taskId: this.taskId, pairingId: command.pairingId, revision: this.revisionValue, controlGeneration: this.generationValue, kind: "resume", reason: "user" });
     if (!receipt?.applied) {
-      this.snapshotValue = { ...this.snapshotValue, status: "paused", controlPending: true };
-      this.emit("control.uncertain", { kind: "resume", message: receipt?.message ?? "继续尚未确认。" });
-      return { commandId: command.commandId, status: "outcome_unknown", message: receipt?.message ?? "继续尚未确认。", eventSequence: this.sequence };
+      const message = receipt?.message ?? "继续尚未确认。";
+      this.snapshotValue = { ...this.snapshotValue, status: "paused", controlPending: true, latestNotice: message };
+      this.emit("control.uncertain", { kind: "resume", message });
+      return { commandId: command.commandId, status: "outcome_unknown", message, eventSequence: this.sequence };
     }
-    this.snapshotValue = { ...this.snapshotValue, controlPending: false };
-    this.emit("control.applied", { kind: "resume" });
-    return this.accepted(command.commandId, "已恢复接收新的任务进度。");
+    const message = "已恢复接收新的任务进度。";
+    this.snapshotValue = { ...this.snapshotValue, controlPending: false, latestNotice: message };
+    this.emit("control.applied", { kind: "resume", message });
+    return this.accepted(command.commandId, message);
   }
 
   private applyReplay(command: InteractionCommand): CommandReceipt {
@@ -974,6 +1077,8 @@ export class InteractionController {
         question: undefined,
         playback: undefined,
         controlPending: false,
+        progress: undefined,
+        latestNotice: "已接收初始委托。",
       };
       return this.accepted(command.commandId, "已接收初始委托。" );
     }
@@ -992,6 +1097,8 @@ export class InteractionController {
       playback: undefined,
       transcript: this.transcriptValue,
       controlPending: false,
+      progress: undefined,
+      latestNotice: "已采用最新要求，旧确认内容已失效。",
     };
     this.emit("revision.changed", { text, source });
     return this.accepted(command.commandId, "已采用最新要求，旧确认内容已失效。");
@@ -1029,10 +1136,18 @@ export class InteractionController {
     }
     this.approvalValue = undefined;
     this.speechOnsetValue = undefined;
-    this.snapshotValue = { ...this.snapshotValue, approval: undefined, status: kind === "reject" ? "paused" : "working", controlPending: kind === "reject" ? false : true };
+    const message = kind === "approve" ? "已记录本次确认，正在做派发前复查。" : "已拒绝本次操作，未向执行器派发。";
+    this.snapshotValue = {
+      ...this.snapshotValue,
+      approval: undefined,
+      status: kind === "reject" ? "paused" : "working",
+      controlPending: kind === "reject" ? false : true,
+      progress: undefined,
+      latestNotice: message,
+    };
     this.emit("decision.recorded", { approvalId: approval.approvalId, operationId: approval.operationId, kind, source });
     if (kind === "approve") this.snapshotValue = { ...this.snapshotValue, controlPending: false };
-    return this.accepted(command.commandId, kind === "approve" ? "已记录本次确认，正在做派发前复查。" : "已拒绝本次操作，未向执行器派发。" );
+    return this.accepted(command.commandId, message);
   }
 
   private isEligibleVoiceDecision(command: InteractionCommand): boolean {
@@ -1058,7 +1173,7 @@ export class InteractionController {
     this.approvalValue = undefined;
     this.speechOnsetValue = undefined;
     this.invalidatePlayback("expired");
-    this.snapshotValue = { ...this.snapshotValue, approval: undefined, playback: undefined, status: "paused" };
+    this.snapshotValue = { ...this.snapshotValue, approval: undefined, playback: undefined, progress: undefined, status: "paused", latestNotice: "确认单已过期，请重新取证和朗读。" };
     this.emit("decision.expired", { approvalId });
     return this.rejected(commandId, "确认单已过期，请重新取证和朗读。", "approval_expired");
   }
@@ -1134,6 +1249,28 @@ function normalizeStatus(value: string | undefined, fallback: InteractionStatus)
   if (value === "failed" || value === "error") return "error";
   if (value === "cancelled") return "cancelled";
   return fallback;
+}
+
+function statusMessage(status: InteractionStatus): string {
+  if (status === "waiting_user") return "正在等待你的决定或补充。";
+  if (status === "waiting_verification") return "正在等待结果核实。";
+  if (status === "paused") return "任务已暂停，未确认的操作不会继续。";
+  if (status === "completed") return "任务已有结果。";
+  if (status === "cancelled") return "任务已取消。";
+  if (status === "error") return "任务暂时受阻，保留已有进展。";
+  if (status === "working") return "电脑正在处理当前任务。";
+  return "当前没有进行中的任务。";
+}
+
+function publicSourceOrigin(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  try {
+    const url = new URL(value);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return undefined;
+    return url.origin;
+  } catch {
+    return undefined;
+  }
 }
 
 function normalizeTaskScope(value: TaskScopeView): TaskScopeView {

@@ -1,7 +1,8 @@
-import { InteractionController, type ApprovalConsequence, type ApprovalDifference, type ApprovalField, type InteractionCallbacks, type PendingQuestionView, type TaskScopeSelection, type TaskScopeView } from "./protocol.js";
+import { InteractionController, type ApprovalConsequence, type ApprovalDifference, type ApprovalField, type InteractionCallbacks, type PendingQuestionView, type ProgressInput, type TaskScopeSelection, type TaskScopeView } from "./protocol.js";
 import { PhoneApi, type SessionExpiryReason } from "../phone/api.js";
 import { UnavailableVoiceProvider, VoiceSessionManager, type VoiceProvider } from "../phone/audio.js";
 import { PairingService, type PairingSession } from "../phone/pairing.js";
+import type { PublicTaskContinuation } from "../task/types.js";
 
 interface PublicTaskView {
   readonly taskId: string;
@@ -35,6 +36,8 @@ interface PublicTaskView {
 
 export interface InteractionPort {
   publish(view: PublicTaskView): Promise<void>;
+  /** Public, redacted Host progress; it never mutates Task state. */
+  publishProgress?(taskId: string, progress: ProgressInput): void;
   close(): Promise<void>;
   readonly pairing: PairingService;
   readonly voice: VoiceSessionManager;
@@ -48,7 +51,9 @@ export interface PhonePortContext {
   readonly config?: { readonly port?: number; readonly phoneOrigin?: string };
   readonly interactionCallbacks?: (taskId: string) => InteractionCallbacks | undefined;
   readonly createTask?: (session: PairingSession) => Promise<{ readonly taskId: string; readonly snapshot?: unknown }>;
-  readonly createTaskFromText?: (session: PairingSession, text: string, scope?: TaskScopeSelection) => Promise<{ readonly taskId: string }>;
+  readonly createTaskFromText?: (session: PairingSession, text: string, scope?: TaskScopeSelection, continuation?: PublicTaskContinuation) => Promise<{ readonly taskId: string }>;
+  readonly getTaskContinuation?: (session: PairingSession, taskId: string) => Promise<PublicTaskContinuation | undefined> | PublicTaskContinuation | undefined;
+  readonly canStartNewTask?: (session: PairingSession) => Promise<{ allowed: boolean; reason?: string }> | { allowed: boolean; reason?: string };
   readonly voiceProvider?: VoiceProvider;
   readonly pairingService?: PairingService;
   readonly getPublicBootstrap?: (session?: PairingSession) => Readonly<Record<string, unknown>>;
@@ -87,6 +92,9 @@ export function createInteractionPort(context: PhonePortContext = {}): Interacti
     async publish(view) {
       port.controller(view.taskId).syncTaskView(view);
     },
+    publishProgress(taskId, progress) {
+      port.controller(taskId).setProgress(progress);
+    },
     async close() {
       port.phoneApi.close();
       await voice.close();
@@ -100,6 +108,8 @@ export function createInteractionPort(context: PhonePortContext = {}): Interacti
     getPublicBootstrap: context.getPublicBootstrap,
     createTask: context.createTask,
     createTaskFromText: context.createTaskFromText,
+    getTaskContinuation: context.getTaskContinuation,
+    canStartNewTask: context.canStartNewTask,
     controlLeaseMs: context.controlLeaseMs,
     onSessionConnected: context.onSessionConnected,
     onSessionExpired: context.onSessionExpired,

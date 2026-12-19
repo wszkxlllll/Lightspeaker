@@ -7,7 +7,8 @@ import type {
   ReviewDecision,
   TaskView,
 } from "./contracts.js";
-import type { TaskScopeInput } from "../task/types.js";
+import type { PublicTaskContinuation, TaskScopeInput } from "../task/types.js";
+import type { ProgressInput } from "../interaction/protocol.js";
 import { scheduleVerificationRecheck, shouldScheduleVerification, type VerificationRecheckHandle } from "./recovery.js";
 
 type Listener = (event: HostEvent) => void;
@@ -47,7 +48,7 @@ export class HostRuntime {
 
   private readonly eventLog: HostEvent[] = [];
 
-  async createTask(input: { text: string; pairingId?: string; scope?: TaskScopeInput }): Promise<TaskView> {
+  async createTask(input: { text: string; pairingId?: string; scope?: TaskScopeInput; continuation?: PublicTaskContinuation }): Promise<TaskView> {
     this.ensureOpen();
     const view = await this.services.task.create(input);
     this.emit("task.created", view.taskId, { status: view.status, revision: view.revision });
@@ -113,6 +114,7 @@ export class HostRuntime {
   async command(command: HostCommand): Promise<{ accepted: boolean; view: TaskView; reason?: string }> {
     this.ensureOpen();
     const isStop = command.type === "pause" || command.type === "cancel" || command.type === "revise";
+    let stopUnconfirmed: { view: TaskView; reason: string } | undefined;
     if (isStop) {
       // The execution port owns the last local gate.  It is called before the
       // task command so no old model result can enqueue a new input while the
@@ -127,10 +129,29 @@ export class HostRuntime {
         });
         if (!stopped.confirmed) {
           this.emit("execution.stop.unconfirmed", command.taskId, { commandId: command.commandId });
+          stopUnconfirmed = {
+            view: current,
+            reason: "EXECUTION_STOP_UNCONFIRMED",
+          };
         }
       }
       this.services.agent.cancel(command.taskId);
       this.controllers.get(command.taskId)?.abort();
+    }
+
+    // Do not commit a pause/revision/cancel to durable Task state until the
+    // local execution gate confirms that no old input can still be sent.  The
+    // phone receives an outcome-unknown control receipt and remains unable to
+    // approve or resume until a fresh connection/status sync resolves it.
+    if (stopUnconfirmed !== undefined) {
+      this.emit("task.command", command.taskId, {
+        commandId: command.commandId,
+        type: command.type,
+        accepted: false,
+        reason: stopUnconfirmed.reason,
+      });
+      await this.publish(stopUnconfirmed.view);
+      return { accepted: false, view: stopUnconfirmed.view, reason: stopUnconfirmed.reason };
     }
 
     const result = command.type === "resume" && this.services.task.resume
@@ -200,7 +221,11 @@ export class HostRuntime {
       for (let turn = 0; turn < maxTurns && !controller.signal.aborted; turn += 1) {
         const task = await this.services.task.view(taskId);
         if (!task || terminalTask(task.status)) return;
-        this.emit("agent.turn.started", taskId, { turn, revision: task.revision });
+        this.emit("agent.turn.started", taskId, {
+          turn,
+          revision: task.revision,
+          controlGeneration: task.controlGeneration,
+        });
         let response;
         try {
           response = await this.services.agent.next({ task, signal: controller.signal });
@@ -224,13 +249,22 @@ export class HostRuntime {
           });
           continue;
         }
-        this.emit("agent.proposal", taskId, { requestId: response.requestId, kind: response.proposal.kind });
+        this.emit("agent.proposal", taskId, {
+          requestId: response.requestId,
+          kind: response.proposal.kind,
+          revision: current.revision,
+          controlGeneration: current.controlGeneration,
+        });
 
         if (response.proposal.kind === "clarify") {
           const waiting = this.services.task.requestClarification
             ? await this.services.task.requestClarification(taskId, response.proposal.question)
             : current;
-          this.emit("task.waiting_for_user", taskId, { question: response.proposal.question });
+          this.emit("task.waiting_for_user", taskId, {
+            question: response.proposal.question,
+            revision: current.revision,
+            controlGeneration: current.controlGeneration,
+          });
           await this.publish(waiting);
           return;
         }
@@ -282,7 +316,12 @@ export class HostRuntime {
           proposal: { ...proposal, kind: "act", action: { effect: "read", request: proposal.request } },
           signal,
         });
-    this.emit("execution.observed", taskId, { status: result.status, receipt: result.receipt });
+    this.emit("execution.observed", taskId, {
+      status: result.status,
+      receipt: result.receipt,
+      revision: task.revision,
+      controlGeneration: task.controlGeneration,
+    });
     await this.services.task.recordFact?.(taskId, {
       kind: "read.observation",
       source: "browser",
@@ -304,7 +343,11 @@ export class HostRuntime {
     // and asks the model for the next step after the live receipt is recorded.
     const single = singleStepProposal(proposal);
     const decision = await this.services.review.evaluate({ task, proposal: single, signal });
-    this.emit("review.finished", taskId, { kind: decision.kind });
+    this.emit("review.finished", taskId, {
+      kind: decision.kind,
+      revision: task.revision,
+      controlGeneration: task.controlGeneration,
+    });
     if (decision.kind === "stop") {
       const reason = (decision.reason?.trim() || "当前动作未通过安全检查").slice(0, 1_000);
       // A stopped review is a user-visible state transition. Leaving the Task
@@ -339,12 +382,19 @@ export class HostRuntime {
       this.emit("approval.requested", taskId, {
         approvalId: decision.approval.approvalId,
         summary: decision.approval.summary,
+        revision: task.revision,
+        controlGeneration: task.controlGeneration,
       });
       return "wait";
     }
 
     const result = await this.services.execution.execute({ task, proposal: single, permit: decision.permit, signal });
-    this.emit("execution.finished", taskId, { status: result.status, receipt: result.receipt });
+    this.emit("execution.finished", taskId, {
+      status: result.status,
+      receipt: result.receipt,
+      revision: task.revision,
+      controlGeneration: task.controlGeneration,
+    });
     await this.services.task.recordReceipt?.(taskId, { proposal: single, result });
     const postObservation = postActionObservation(result);
     if (postObservation !== undefined) {
@@ -359,7 +409,11 @@ export class HostRuntime {
       // Read/draft progress has no durable write operation. Never pass a
       // receipt-generated id to Task verification: those ids are local driver
       // bookkeeping and do not exist in the durable operation ledger.
-      this.emit("verification.finished", taskId, verification);
+      this.emit("verification.finished", taskId, {
+        ...verification,
+        revision: task.revision,
+        controlGeneration: task.controlGeneration,
+      });
       this.services.agent.record?.(taskId, { kind: "act", execution: result, verification });
       await this.services.task.recordExecution?.(taskId, { proposal: single, result, verification });
       const updated = await this.services.task.view(taskId);
@@ -369,7 +423,11 @@ export class HostRuntime {
     const operationId = operationIdForExecution(single, result);
     const durableProposal = operationId === undefined ? single : { ...single, operationId };
     const durableVerification = operationId === undefined ? verification : { ...verification, operationId };
-    this.emit("verification.finished", taskId, durableVerification);
+    this.emit("verification.finished", taskId, {
+      ...durableVerification,
+      revision: task.revision,
+      controlGeneration: task.controlGeneration,
+    });
     await this.services.task.recordVerification?.(taskId, { proposal: durableProposal, verification: durableVerification });
     if (durableVerification.status !== "confirmed") {
       this.emit("verification.pending", taskId, {
@@ -378,6 +436,8 @@ export class HostRuntime {
         missing: durableVerification.missing,
         next: "waiting_verification",
         automaticRetry: false,
+        revision: task.revision,
+        controlGeneration: task.controlGeneration,
       });
       await this.services.task.recordFact?.(taskId, {
         kind: "verification.pending",
@@ -416,7 +476,13 @@ export class HostRuntime {
       verifier: this.services.verifier,
       onUpdate: async (view) => {
         if (this.closed) return;
-        this.emit("verification.recheck.updated", taskId, { operationId, status: view.status, lastResult: view.lastResult });
+        this.emit("verification.recheck.updated", taskId, {
+          operationId,
+          status: view.status,
+          lastResult: view.lastResult,
+          revision: task.revision,
+          controlGeneration: task.controlGeneration,
+        });
         await this.publish(view);
       },
     });
@@ -440,6 +506,25 @@ export class HostRuntime {
     const event: HostEvent = { sequence: ++this.sequence, at: this.services.clock?.now() ?? Date.now(), type, taskId, data };
     this.eventLog.push(event);
     for (const listener of this.listeners) listener(event);
+    this.projectProgress(event);
+  }
+
+  /** Keep public stage feedback on the existing Host -> Interaction lane. */
+  private projectProgress(event: HostEvent): void {
+    if (!event.taskId) return;
+    const publish = this.services.interaction?.publishProgress;
+    if (!publish) return;
+    const progress = progressForEvent(event);
+    if (!progress) return;
+    const record = event.data && typeof event.data === "object" ? event.data as Record<string, unknown> : undefined;
+    const revision = integerValue(record?.revision);
+    const controlGeneration = integerValue(record?.controlGeneration);
+    publish(event.taskId, {
+      ...progress,
+      ...(revision === undefined ? {} : { revision }),
+      ...(controlGeneration === undefined ? {} : { controlGeneration }),
+      updatedAt: event.at,
+    });
   }
 
   private ensureOpen(): void {
@@ -460,16 +545,83 @@ function terminalTask(status: string): boolean {
   return ["finished", "succeeded", "failed", "cancelled", "canceled"].includes(status.toLowerCase());
 }
 
-function publicFinishResult(value: unknown): { outcome: "succeeded" | "partial" | "unknown"; text: string; checkedAt: number } | undefined {
+function publicFinishResult(value: unknown): { outcome: "succeeded" | "partial" | "unknown"; text: string; checkedAt: number; sourceUrl?: string } | undefined {
   if (!value || typeof value !== "object") return undefined;
   const record = value as Record<string, unknown>;
   if (typeof record.summary !== "string" || !record.summary.trim()) return undefined;
   const outcome = record.status === "success" ? "succeeded" : record.status === "partial" ? "partial" : record.status === "blocked" ? "unknown" : undefined;
-  return outcome === undefined ? undefined : { outcome, text: record.summary, checkedAt: Date.now() };
+  const evidence = record.evidence && typeof record.evidence === "object" && !Array.isArray(record.evidence) ? record.evidence as Record<string, unknown> : undefined;
+  const sourceUrl = publicSourceOrigin(evidence?.sourceUrl);
+  return outcome === undefined ? undefined : { outcome, text: record.summary, checkedAt: Date.now(), ...(sourceUrl === undefined ? {} : { sourceUrl }) };
+}
+
+function publicSourceOrigin(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  try {
+    const url = new URL(value);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return undefined;
+    return url.origin;
+  } catch {
+    return undefined;
+  }
 }
 
 function safeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function progressForEvent(event: HostEvent): ProgressInput | undefined {
+  const data = event.data && typeof event.data === "object" ? event.data as Record<string, unknown> : undefined;
+  switch (event.type) {
+    case "task.created":
+      return { phase: "starting", text: "已收到委托，准备开始。" };
+    case "agent.turn.started":
+      return { phase: "thinking", text: "正在理解当前要求，准备下一步。" };
+    case "agent.proposal":
+      return data?.kind === "observe"
+        ? { phase: "observing", text: "正在查看当前页面。" }
+        : data?.kind === "act"
+          ? { phase: "reviewing", text: "正在检查下一步是否安全。" }
+          : undefined;
+    case "execution.observed":
+      return data?.status === "failed" || data?.status === "blocked" || data?.status === "uncertain"
+        ? { phase: "blocked", text: "查看遇到阻碍，等待补充或恢复。", waitingReason: "页面信息暂时不足或读取未完成。" }
+        : { phase: "observing", text: "已取得页面信息，正在整理结果。" };
+    case "review.finished":
+      return data?.kind === "approval"
+        ? { phase: "waiting_user", text: "当前操作需要你的确认。", waitingReason: "关键操作必须由你决定是否继续。" }
+        : data?.kind === "stop"
+          ? { phase: "blocked", text: "安全检查未通过，等待你改口或暂停。", waitingReason: "当前动作无法安全执行。" }
+          : { phase: "reviewing", text: "正在检查下一步是否安全。" };
+    case "approval.requested":
+      return { phase: "waiting_user", text: "等待你确认当前操作。", waitingReason: "确认单已准备好，未收到决定前不会派发。" };
+    case "task.waiting_for_user":
+      return { phase: "waiting_user", text: "正在等待你的补充。", waitingReason: "下一步需要你的回答。" };
+    case "execution.finished":
+      return data?.status === "executed"
+        ? { phase: "executing", text: "页面步骤已完成，正在核对当前结果。" }
+        : { phase: "blocked", text: "操作没有完成，正在保留当前状态。", waitingReason: "执行器尚未确认可以继续。" };
+    case "verification.pending":
+      return { phase: "waiting_verification", text: "操作已发出，正在核实结果；不会自动重发。", waitingReason: "业务结果尚未得到独立查证。" };
+    case "verification.finished":
+      return data?.status === "confirmed"
+        ? { phase: "verifying", text: "结果已核实，正在整理反馈。" }
+        : { phase: "waiting_verification", text: "结果还缺少独立核验，正在等待查证。", waitingReason: "查证未完成，不会重复提交。" };
+    case "verification.recheck.updated":
+      return { phase: "waiting_verification", text: "正在核实上一项操作的结果。", waitingReason: "只读查证仍在进行，不会自动重发。" };
+    case "agent.failed":
+      return { phase: "error", text: "模型暂时没有给出可用结果，任务停在这里。", waitingReason: "可以修改要求或稍后重试。" };
+    case "agent.budget.exhausted":
+      return { phase: "blocked", text: "处理次数已用尽，保留已有进展，等待你决定下一步。", waitingReason: "没有新的可验证进展，未自动重复尝试。" };
+    case "execution.stop.unconfirmed":
+      return { phase: "paused", text: "暂停尚未由电脑确认，暂不允许提交。", waitingReason: "执行器未确认已阻止后续输入。" };
+    default:
+      return undefined;
+  }
+}
+
+function integerValue(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) ? value : undefined;
 }
 
 function operationIdForExecution(
