@@ -628,7 +628,6 @@ function addTimeline(event) {
 function renderApproval(approval) {
   if (!approval) {
     if (dom.phoneApp) dom.phoneApp.dataset.revising = "false";
-    if (dom.textEntry) dom.textEntry.open = true;
     dom.approvalCard.classList.add("hidden");
     if (dom.approvalAvailability) dom.approvalAvailability.textContent = "";
     dom.approvalCard.removeAttribute("data-speech-complete");
