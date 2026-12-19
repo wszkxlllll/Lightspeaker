@@ -1,11 +1,74 @@
 import type { AgentProposal, ExecutionResult, TaskPort, TaskView, VerifierPort } from "./contracts.js";
 import type { TaskRecoveryOperation, TaskRecoverySnapshot } from "../task/types.js";
+import { setTimeout as delay } from "node:timers/promises";
 
 export interface RecoveryOutcome {
   readonly taskId: string;
   readonly operationId: string;
   readonly status: "verified" | "waiting_verification";
   readonly reason?: string;
+}
+
+export interface VerificationRecheckHandle {
+  readonly done: Promise<RecoveryOutcome>;
+  cancel(): void;
+}
+
+/**
+ * Schedule a small, cancellable independent-result recheck after a first
+ * transient partial result. This never receives an ExecutionPort and can only
+ * call the verifier/Task persistence path.
+ */
+export function scheduleVerificationRecheck(input: {
+  readonly taskId: string;
+  readonly operationId: string;
+  readonly revision?: number;
+  readonly controlGeneration?: number;
+  readonly task: TaskPort;
+  readonly verifier: VerifierPort;
+  readonly attempts?: number;
+  readonly delayMs?: number;
+  readonly onUpdate?: (view: TaskView) => Promise<void> | void;
+}): VerificationRecheckHandle {
+  const controller = new AbortController();
+  const done = runVerificationRecheck(input, controller.signal);
+  return { done, cancel: () => controller.abort() };
+}
+
+export function shouldScheduleVerification(verification: Awaited<ReturnType<VerifierPort["verify"]>>): boolean {
+  if (verification.status !== "partial" && verification.status !== "unconfirmed") return false;
+  const result = verification.result && typeof verification.result === "object" ? verification.result as Record<string, unknown> : {};
+  if (result.status === "verified") return false;
+  if (result.status === "mismatch" && !isTransientMailboxAbsence(result)) return false;
+  const missing = verification.missing ?? [];
+  return !missing.some((item) => /MAILBOX_(?:RECOVERY_UNAVAILABLE|EXPECTATION_REQUIRED|BASELINE|ACCOUNT_NOT_CONFIGURED|HOST_MUST|UIDVALIDITY)|(?:wrong recipient|duplicate|forbidden|mismatch)/iu.test(item));
+}
+
+/**
+ * The mailbox adapter represents a not-yet-indexed message as a mismatch
+ * consequence because there is no matching message to compare. Only retry
+ * when every ordinary field is still absent; a concrete field mismatch or an
+ * integrity-only result with otherwise complete fields is final evidence.
+ */
+function isTransientMailboxAbsence(result: Record<string, unknown>): boolean {
+  const items = result.items;
+  if (!Array.isArray(items) || items.length === 0) return false;
+  let integrityMismatch = false;
+  let ordinaryItemCount = 0;
+  for (const value of items) {
+    if (!value || typeof value !== "object") return false;
+    const item = value as Record<string, unknown>;
+    const key = item.key;
+    const status = item.status;
+    if (key === "unexpected-consequence:mailbox-delivery-integrity") {
+      if (status !== "mismatch") return false;
+      integrityMismatch = true;
+      continue;
+    }
+    ordinaryItemCount += 1;
+    if (status !== "missing" && status !== "uncertain") return false;
+  }
+  return integrityMismatch && ordinaryItemCount > 0;
 }
 
 /**
@@ -57,7 +120,7 @@ async function recoverOne(operation: TaskRecoveryOperation, taskPort: TaskPort, 
 
   const current = await taskPort.view(operation.taskId);
   if (current === undefined) return { taskId: operation.taskId, operationId: operation.operationId, status: "waiting_verification", reason: "RECOVERY_TASK_UNAVAILABLE" };
-  const proposal = recoveryProposal(current, operation);
+  const proposal = recoveryProposal(current, operation.operationId);
   const execution: ExecutionResult = {
     status: "uncertain",
     reason: operation.action === "check_before_dispatch" ? "HOST_RECOVERY_CHECK_BEFORE_DISPATCH" : "HOST_RECOVERY_VERIFY_BEFORE_ANY_RETRY",
@@ -86,9 +149,56 @@ async function recoverOne(operation: TaskRecoveryOperation, taskPort: TaskPort, 
   return { taskId: operation.taskId, operationId: operation.operationId, status: "waiting_verification", reason };
 }
 
+async function runVerificationRecheck(input: {
+  readonly taskId: string;
+  readonly operationId: string;
+  readonly revision?: number;
+  readonly controlGeneration?: number;
+  readonly task: TaskPort;
+  readonly verifier: VerifierPort;
+  readonly attempts?: number;
+  readonly delayMs?: number;
+  readonly onUpdate?: (view: TaskView) => Promise<void> | void;
+}, signal: AbortSignal): Promise<RecoveryOutcome> {
+  const attempts = Math.max(1, Math.min(input.attempts ?? 2, 3));
+  const delayMs = Math.max(100, Math.min(input.delayMs ?? 1_000, 5_000));
+  let lastReason = "VERIFICATION_RECHECK_UNCONFIRMED";
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    try {
+      await delay(delayMs, { signal });
+    } catch {
+      return { taskId: input.taskId, operationId: input.operationId, status: "waiting_verification", reason: "VERIFICATION_RECHECK_CANCELLED" };
+    }
+    if (signal.aborted) return { taskId: input.taskId, operationId: input.operationId, status: "waiting_verification", reason: "VERIFICATION_RECHECK_CANCELLED" };
+    const task = await input.task.view(input.taskId);
+    if (task === undefined) return { taskId: input.taskId, operationId: input.operationId, status: "waiting_verification", reason: "RECOVERY_TASK_UNAVAILABLE" };
+    if ((input.revision !== undefined && task.revision !== input.revision) || (input.controlGeneration !== undefined && task.controlGeneration !== input.controlGeneration)) return { taskId: input.taskId, operationId: input.operationId, status: "waiting_verification", reason: "VERIFICATION_RECHECK_STALE_TASK" };
+    if (["completed", "succeeded", "failed", "cancelled", "canceled"].includes(task.status.toLowerCase())) return { taskId: input.taskId, operationId: input.operationId, status: "waiting_verification", reason: "RECOVERY_TASK_TERMINAL" };
+    const proposal = recoveryProposal(task, input.operationId);
+    let verification: Awaited<ReturnType<VerifierPort["verify"]>>;
+    try {
+      verification = await input.verifier.verify({
+        task,
+        proposal,
+        execution: { status: "uncertain", reason: "HOST_ASYNC_VERIFICATION_RECHECK" },
+      });
+    } catch (error) {
+      verification = { status: "unconfirmed", missing: [`VERIFICATION_RECHECK_FAILED:${safeError(error)}`] };
+    }
+    const persisted = await persistVerification(input.task, { taskId: input.taskId, operationId: input.operationId }, proposal, verification);
+    if (!persisted.ok) return { taskId: input.taskId, operationId: input.operationId, status: "waiting_verification", reason: persisted.reason };
+    const updated = await input.task.view(input.taskId);
+    if (updated !== undefined) await input.onUpdate?.(updated);
+    if (verification.status === "confirmed") return { taskId: input.taskId, operationId: input.operationId, status: "verified" };
+    lastReason = verification.missing?.join(" ") || "VERIFICATION_RECHECK_UNCONFIRMED";
+    if (!shouldScheduleVerification(verification)) return { taskId: input.taskId, operationId: input.operationId, status: "waiting_verification", reason: lastReason };
+  }
+  return { taskId: input.taskId, operationId: input.operationId, status: "waiting_verification", reason: lastReason };
+}
+
 async function persistVerification(
   taskPort: TaskPort,
-  operation: TaskRecoveryOperation,
+  operation: { readonly taskId: string; readonly operationId: string },
   proposal: Extract<AgentProposal, { kind: "act" }>,
   verification: Awaited<ReturnType<VerifierPort["verify"]>>,
 ): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }> {
@@ -107,7 +217,7 @@ async function persistVerification(
   }
 }
 
-function recoveryProposal(task: TaskView, operation: TaskRecoveryOperation): Extract<AgentProposal, { kind: "act" }> {
+function recoveryProposal(task: TaskView, operationId: string): Extract<AgentProposal, { kind: "act" }> {
   return {
     kind: "act",
     taskId: task.taskId,
@@ -115,8 +225,8 @@ function recoveryProposal(task: TaskView, operation: TaskRecoveryOperation): Ext
     generation: task.controlGeneration,
     action: {
       steps: [{
-        id: operation.operationId,
-        operationId: operation.operationId,
+        id: operationId,
+        operationId,
         action: "recover_business_result",
         effect: "commit",
         arguments: {},

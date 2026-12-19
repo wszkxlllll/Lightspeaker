@@ -268,6 +268,51 @@ test("Host facts keep semantic visible evidence but never persist raw browser re
   await runtime.close();
 });
 
+test("a write receipt binds verification to its operation and publishes waiting_verification", async () => {
+  let current: TaskView = { taskId: "task-verification-binding", status: "active", revision: 0, controlGeneration: 0 };
+  let verificationInput: any;
+  let pendingFact: any;
+  const published: TaskView[] = [];
+  const services = {
+    task: {
+      async create() { return current; },
+      async view() { return current; },
+      async recordVerification(_taskId: string, input: any) {
+        verificationInput = input;
+        current = { ...current, status: "waiting_verification", lastResult: { outcome: "unknown", text: "核验中", checkedAt: Date.now(), source: "verifier", operationId: "operation-verification" } };
+      },
+      async recordFact(_taskId: string, fact: any) { pendingFact = fact; },
+      async recordExecution() {},
+      async close() {},
+    },
+    agent: {
+      async next(input: { task: TaskView }) {
+        return { requestId: "verification-binding-response", proposal: { kind: "act" as const, taskId: input.task.taskId, revision: input.task.revision, generation: input.task.controlGeneration, action: { steps: [{ id: "send", operationId: "operation-verification", action: "click", effect: "commit", arguments: {}, target: { reference: "css:#send" } }] } } };
+      },
+      cancel() {},
+      async close() {},
+    },
+    review: { async evaluate() { return { kind: "allow" as const, permit: { approvalId: "approval-verification" } }; } },
+    execution: {
+      async execute() { return { status: "executed" as const, receipt: { receipts: [{ operationId: "operation-verification", status: "performed" }] } }; },
+      async stop() { return { confirmed: true }; },
+      async health() { return {}; },
+      async close() {},
+    },
+    verifier: { async verify() { return { status: "unconfirmed" as const, missing: ["mailbox-delivery-integrity"] }; } },
+    interaction: { async publish(view: TaskView) { published.push(view); }, async close() {} },
+  } as unknown as HostServices;
+  const runtime = new HostRuntime(services, { maxTurns: 1 });
+  await runtime.createTask({ text: "send the synthetic message", pairingId: "device-verification-binding" });
+  await waitFor(() => verificationInput !== undefined);
+  assert.equal(verificationInput.proposal.operationId, "operation-verification");
+  assert.equal(verificationInput.verification.operationId, "operation-verification");
+  assert.equal(pendingFact.kind, "verification.pending");
+  assert.equal(pendingFact.payload.next, "waiting_verification");
+  assert.equal(published.at(-1)?.status, "waiting_verification");
+  await runtime.close();
+});
+
 async function waitFor(predicate: () => boolean): Promise<void> {
   const deadline = Date.now() + 5_000;
   while (!predicate() && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 5));

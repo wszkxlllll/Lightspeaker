@@ -8,6 +8,7 @@ import type {
   TaskView,
 } from "./contracts.js";
 import type { TaskScopeInput } from "../task/types.js";
+import { scheduleVerificationRecheck, shouldScheduleVerification, type VerificationRecheckHandle } from "./recovery.js";
 
 type Listener = (event: HostEvent) => void;
 
@@ -21,6 +22,7 @@ export class HostRuntime {
   private readonly controllers = new Map<string, AbortController>();
   /** A revision may arrive while the old model turn is still unwinding. */
   private readonly pendingRuns = new Set<string>();
+  private readonly verificationRechecks = new Map<string, VerificationRecheckHandle>();
   private readonly listeners = new Set<Listener>();
   private sequence = 0;
   private closed = false;
@@ -181,6 +183,8 @@ export class HostRuntime {
     for (const controller of this.controllers.values()) controller.abort();
     this.controllers.clear();
     this.pendingRuns.clear();
+    for (const handle of this.verificationRechecks.values()) handle.cancel();
+    this.verificationRechecks.clear();
     await this.services.execution.close();
     await this.services.interaction?.close();
     await this.services.agent.close?.();
@@ -351,17 +355,79 @@ export class HostRuntime {
       });
     }
     const verification = await this.services.verifier.verify({ task, proposal: single, execution: result });
-    this.emit("verification.finished", taskId, verification);
-    await this.services.task.recordVerification?.(taskId, { proposal: single, verification });
-    this.services.agent.record?.(taskId, { kind: "act", execution: result, verification });
-    await this.services.task.recordExecution?.(taskId, { proposal: single, result, verification });
+    if (!proposalHasCommit(single)) {
+      // Read/draft progress has no durable write operation. Never pass a
+      // receipt-generated id to Task verification: those ids are local driver
+      // bookkeeping and do not exist in the durable operation ledger.
+      this.emit("verification.finished", taskId, verification);
+      this.services.agent.record?.(taskId, { kind: "act", execution: result, verification });
+      await this.services.task.recordExecution?.(taskId, { proposal: single, result, verification });
+      const updated = await this.services.task.view(taskId);
+      if (updated) await this.publish(updated);
+      return result.status === "executed" && verification.status === "confirmed" ? "continue" : "wait";
+    }
+    const operationId = operationIdForExecution(single, result);
+    const durableProposal = operationId === undefined ? single : { ...single, operationId };
+    const durableVerification = operationId === undefined ? verification : { ...verification, operationId };
+    this.emit("verification.finished", taskId, durableVerification);
+    await this.services.task.recordVerification?.(taskId, { proposal: durableProposal, verification: durableVerification });
+    if (durableVerification.status !== "confirmed") {
+      this.emit("verification.pending", taskId, {
+        ...(operationId === undefined ? {} : { operationId }),
+        status: durableVerification.status,
+        missing: durableVerification.missing,
+        next: "waiting_verification",
+        automaticRetry: false,
+      });
+      await this.services.task.recordFact?.(taskId, {
+        kind: "verification.pending",
+        source: "verifier",
+        payload: {
+          ...(operationId === undefined ? {} : { operationId }),
+          status: durableVerification.status,
+          missing: durableVerification.missing ?? [],
+          next: "waiting_verification",
+          automaticRetry: false,
+        },
+      });
+    }
+    if (operationId !== undefined && shouldScheduleVerification(durableVerification)) this.scheduleVerificationRecheck(task, operationId);
+    this.services.agent.record?.(taskId, { kind: "act", execution: result, verification: durableVerification });
+    await this.services.task.recordExecution?.(taskId, { proposal: durableProposal, result, verification: durableVerification });
     const updated = await this.services.task.view(taskId);
     if (updated) await this.publish(updated);
-    return result.status === "executed" && verification.status === "confirmed" ? "continue" : "wait";
+    return result.status === "executed" && durableVerification.status === "confirmed" ? "continue" : "wait";
   }
 
   private async publish(view: TaskView): Promise<void> {
     await this.services.interaction?.publish(view);
+  }
+
+  private scheduleVerificationRecheck(task: TaskView, operationId: string): void {
+    const taskId = task.taskId;
+    const key = `${taskId}\u0000${operationId}`;
+    if (this.verificationRechecks.has(key)) return;
+    const handle = scheduleVerificationRecheck({
+      taskId,
+      operationId,
+      revision: task.revision,
+      controlGeneration: task.controlGeneration,
+      task: this.services.task,
+      verifier: this.services.verifier,
+      onUpdate: async (view) => {
+        if (this.closed) return;
+        this.emit("verification.recheck.updated", taskId, { operationId, status: view.status, lastResult: view.lastResult });
+        await this.publish(view);
+      },
+    });
+    this.verificationRechecks.set(key, handle);
+    void handle.done.then((outcome) => {
+      if (this.verificationRechecks.get(key) === handle) this.verificationRechecks.delete(key);
+      if (!this.closed) this.emit("verification.recheck.finished", taskId, outcome);
+    }, (error) => {
+      if (this.verificationRechecks.get(key) === handle) this.verificationRechecks.delete(key);
+      if (!this.closed) this.emit("verification.recheck.failed", taskId, { operationId, reason: safeError(error) });
+    });
   }
 
   private async failTask(taskId: string, reason: string): Promise<void> {
@@ -404,6 +470,43 @@ function publicFinishResult(value: unknown): { outcome: "succeeded" | "partial" 
 
 function safeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function operationIdForExecution(
+  proposal: Extract<AgentProposal, { kind: "act" }>,
+  execution: unknown,
+): string | undefined {
+  const executionRecord = execution && typeof execution === "object" ? execution as Record<string, unknown> : {};
+  const receipt = executionRecord.receipt;
+  if (receipt && typeof receipt === "object") {
+    const receiptRecord = receipt as Record<string, unknown>;
+    const receipts = receiptRecord.receipts;
+    if (Array.isArray(receipts)) {
+      for (let index = receipts.length - 1; index >= 0; index -= 1) {
+        const operationId = receipts[index] && typeof receipts[index] === "object"
+          ? (receipts[index] as Record<string, unknown>).operationId
+          : undefined;
+        if (typeof operationId === "string" && operationId.trim()) return operationId.trim();
+      }
+    }
+    if (typeof receiptRecord.operationId === "string" && receiptRecord.operationId.trim()) return receiptRecord.operationId.trim();
+  }
+  const action = proposal.action as { readonly steps?: readonly unknown[] };
+  const first = Array.isArray(action.steps) ? action.steps[0] : undefined;
+  if (first && typeof first === "object" && typeof (first as Record<string, unknown>).operationId === "string") {
+    const operationId = (first as Record<string, unknown>).operationId as string;
+    if (operationId.trim()) return operationId.trim();
+  }
+  return undefined;
+}
+
+function proposalHasCommit(proposal: Extract<AgentProposal, { kind: "act" }>): boolean {
+  const action = proposal.action as { readonly steps?: readonly unknown[] };
+  return Array.isArray(action.steps) && action.steps.some((step) => {
+    if (!step || typeof step !== "object") return false;
+    const effect = (step as Record<string, unknown>).effect;
+    return effect === "commit" || effect === "unknown";
+  });
 }
 
 function readFact(result: { observation?: unknown; receipt?: unknown; status: string; reason?: string }, taskId?: string): unknown {

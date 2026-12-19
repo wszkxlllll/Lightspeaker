@@ -5,7 +5,7 @@ import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { recoverOutstandingVerifications } from "../recovery.js";
+import { recoverOutstandingVerifications, scheduleVerificationRecheck } from "../recovery.js";
 import { createTaskPort } from "../../task/index.js";
 import type { TaskPort, VerifierPort } from "../contracts.js";
 
@@ -95,4 +95,117 @@ test("Host restart recovery verifies durably without dispatching and preserves w
     first?.close();
     await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
+});
+
+test("background verification rechecks delayed evidence once and stops on a mismatch", async () => {
+  const taskView = { taskId: "task-recheck", status: "waiting_verification", revision: 0, controlGeneration: 0 };
+  let calls = 0;
+  const persisted: unknown[] = [];
+  const task = {
+    async view() { return taskView; },
+    async recordVerification(_taskId: string, value: unknown) { persisted.push(value); },
+  } as unknown as TaskPort;
+  const delayedVerifier: VerifierPort = {
+    async verify({ execution }) {
+      calls += 1;
+      assert.equal(execution.status, "uncertain");
+      return calls === 1
+        ? { status: "partial", result: { status: "partial" }, missing: ["mailbox delivery is not indexed yet"] }
+        : { status: "confirmed", result: { status: "verified" } };
+    },
+  };
+  const handle = scheduleVerificationRecheck({ taskId: taskView.taskId, operationId: "task-recheck:send", task, verifier: delayedVerifier, attempts: 2, delayMs: 10 });
+  const result = await handle.done;
+  assert.equal(result.status, "verified");
+  assert.equal(calls, 2);
+  assert.equal(persisted.length, 2);
+
+  let mismatchCalls = 0;
+  const mismatch = scheduleVerificationRecheck({
+    taskId: taskView.taskId,
+    operationId: "task-recheck:wrong-recipient",
+    task,
+    verifier: { async verify() { mismatchCalls += 1; return { status: "unconfirmed", result: { status: "mismatch" }, missing: ["wrong recipient"] }; } },
+    attempts: 3,
+    delayMs: 10,
+  });
+  const mismatchResult = await mismatch.done;
+  assert.equal(mismatchResult.status, "waiting_verification");
+  assert.equal(mismatchCalls, 1);
+
+  let delayedMailboxCalls = 0;
+  const delayedMailbox = scheduleVerificationRecheck({
+    taskId: taskView.taskId,
+    operationId: "task-recheck:delayed-mailbox",
+    task,
+    verifier: {
+      async verify() {
+        delayedMailboxCalls += 1;
+        return delayedMailboxCalls === 1
+          ? {
+              status: "unconfirmed" as const,
+              result: {
+                status: "mismatch",
+                items: [
+                  { key: "recipients", status: "missing" },
+                  { key: "subject", status: "missing" },
+                  { key: "body", status: "missing" },
+                  { key: "unexpected-consequence:mailbox-delivery-integrity", status: "mismatch" },
+                ],
+              },
+              missing: ["recipients", "subject", "body", "mailbox-delivery-integrity"],
+            }
+          : { status: "confirmed" as const, result: { status: "verified" } };
+      },
+    },
+    attempts: 2,
+    delayMs: 10,
+  });
+  const delayedMailboxResult = await delayedMailbox.done;
+  assert.equal(delayedMailboxResult.status, "verified");
+  assert.equal(delayedMailboxCalls, 2);
+
+  let duplicateCalls = 0;
+  const duplicate = scheduleVerificationRecheck({
+    taskId: taskView.taskId,
+    operationId: "task-recheck:duplicate-mailbox",
+    task,
+    verifier: {
+      async verify() {
+        duplicateCalls += 1;
+        return {
+          status: "unconfirmed" as const,
+          result: {
+            status: "mismatch",
+            items: [
+              { key: "recipients", status: "verified" },
+              { key: "subject", status: "verified" },
+              { key: "body", status: "verified" },
+              { key: "unexpected-consequence:mailbox-delivery-integrity", status: "mismatch" },
+            ],
+          },
+          missing: ["mailbox-delivery-integrity"],
+        };
+      },
+    },
+    attempts: 3,
+    delayMs: 10,
+  });
+  const duplicateResult = await duplicate.done;
+  assert.equal(duplicateResult.status, "waiting_verification");
+  assert.equal(duplicateCalls, 1);
+
+  let cancelledCalls = 0;
+  const cancelled = scheduleVerificationRecheck({
+    taskId: taskView.taskId,
+    operationId: "task-recheck:cancelled",
+    task,
+    verifier: { async verify() { cancelledCalls += 1; return { status: "confirmed" }; } },
+    attempts: 2,
+    delayMs: 100,
+  });
+  cancelled.cancel();
+  const cancelledResult = await cancelled.done;
+  assert.equal(cancelledResult.reason, "VERIFICATION_RECHECK_CANCELLED");
+  assert.equal(cancelledCalls, 0);
 });

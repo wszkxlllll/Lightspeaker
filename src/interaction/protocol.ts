@@ -12,6 +12,7 @@ export type InteractionStatus =
   | "idle"
   | "working"
   | "waiting_user"
+  | "waiting_verification"
   | "paused"
   | "disconnected"
   | "completed"
@@ -1127,6 +1128,7 @@ function isSafeId(value: string): boolean {
 function normalizeStatus(value: string | undefined, fallback: InteractionStatus): InteractionStatus {
   if (value === "active" || value === "running") return "working";
   if (value === "waiting_approval" || value === "waiting_user") return "waiting_user";
+  if (value === "waiting_verification") return "waiting_verification";
   if (value === "paused") return "paused";
   if (value === "completed" || value === "succeeded" || value === "finished") return "completed";
   if (value === "failed" || value === "error") return "error";
