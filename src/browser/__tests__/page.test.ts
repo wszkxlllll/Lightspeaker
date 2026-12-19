@@ -1,7 +1,7 @@
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
 import { BROWSER_NAMED_KEYS } from "../types.js";
-import { browserKeyChordInfo, browserKeyInfo, isScreenshotSensitiveVisible } from "../page.js";
+import { browserKeyChordInfo, browserKeyInfo, isBrowserPageReady, isScreenshotSensitiveVisible } from "../page.js";
 
 test("browser key table supports the named navigation keys exposed to the model", () => {
   assert.deepEqual(BROWSER_NAMED_KEYS.slice(-4), ["HOME", "END", "PAGEUP", "PAGEDOWN"]);
@@ -37,4 +37,10 @@ test("screenshot safety uses viewport intersection instead of CSS visibility alo
   assert.equal(isScreenshotSensitiveVisible({ ...base, visible: false }, viewport), false);
   // Older observations may omit inViewport; geometry remains the conservative fallback.
   assert.equal(isScreenshotSensitiveVisible({ ...base }, viewport), true);
+});
+
+test("page readiness uses DOM readyState while capture completeness remains independent", () => {
+  assert.equal(isBrowserPageReady({ readyState: "interactive" }), true);
+  assert.equal(isBrowserPageReady({ readyState: "complete" }), true);
+  assert.equal(isBrowserPageReady({ readyState: "loading" }), false);
 });

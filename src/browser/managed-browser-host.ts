@@ -58,6 +58,8 @@ export interface ManagedBrowserChild {
 export interface ManagedBrowserShutdownPlan {
   /** The endpoint discovered after this host launched its browser. */
   readonly endpoint?: DevToolsEndpoint;
+  /** The exact profile used by this launch; only its matching endpoint file may be removed. */
+  readonly profileRoot?: string;
   /** True only after the profile-local endpoint has been re-read and matched. */
   readonly endpointOwned: boolean;
   readonly browserCdp?: ManagedBrowserControl;
@@ -230,11 +232,39 @@ export async function closeManagedBrowserResources(plan: ManagedBrowserShutdownP
     }
   }
   const child = plan.child;
-  if (child === undefined) return;
-  await waitForExit(child, plan.childGraceMs ?? 3_000);
-  if (child.exitCode === null && child.signalCode === null) {
-    try { child.kill(); } catch { /* the process already exited */ }
-    await waitForExit(child, plan.childKillGraceMs ?? 1_000);
+  if (child !== undefined) {
+    await waitForExit(child, plan.childGraceMs ?? 3_000);
+    if (child.exitCode === null && child.signalCode === null) {
+      try { child.kill(); } catch { /* the process already exited */ }
+      await waitForExit(child, plan.childKillGraceMs ?? 1_000);
+    }
+  }
+  await removeOwnedDevToolsActivePort(plan);
+}
+
+async function removeOwnedDevToolsActivePort(plan: ManagedBrowserShutdownPlan): Promise<void> {
+  if (plan.profileRoot === undefined || plan.endpointOwned !== true || plan.endpoint === undefined) return;
+  const endpoint = await readDevToolsActivePort(plan.profileRoot).catch(() => undefined);
+  if (endpoint === undefined || !sameDevToolsEndpoint(endpoint, plan.endpoint)) return;
+  const endpointState = await probeDevToolsEndpoint(endpoint);
+  if (endpointState !== "refused") throw errorWithCode("BROWSER_PROFILE_CLEANUP_UNCERTAIN", `owned browser DevTools endpoint cleanup is ${endpointState}; kept profile marker`);
+  // The endpoint was re-read after the owned child had exited. Remove only
+  // this exact profile-local marker; never touch a replaced or unknown file.
+  await rm(join(plan.profileRoot, "DevToolsActivePort"), { force: true }).catch(() => undefined);
+}
+
+async function probeDevToolsEndpoint(endpoint: DevToolsEndpoint): Promise<"responding" | "refused" | "unknown"> {
+  try {
+    const response = await fetch(`http://127.0.0.1:${endpoint.port}/json/version`, { signal: AbortSignal.timeout(500) });
+    if (!response.ok) return "unknown";
+    const value = await response.json() as { readonly webSocketDebuggerUrl?: unknown };
+    return value.webSocketDebuggerUrl === endpoint.browserWebSocketUrl ? "responding" : "unknown";
+  } catch (error) {
+    const cause = error && typeof error === "object" && "cause" in error
+      ? (error as { readonly cause?: { readonly code?: unknown } }).cause?.code
+      : undefined;
+    const code = cause ?? (error && typeof error === "object" && "code" in error ? (error as { readonly code?: unknown }).code : undefined);
+    return code === "ECONNREFUSED" || code === "ECONNRESET" ? "refused" : "unknown";
   }
 }
 
@@ -393,6 +423,7 @@ export class ManagedBrowserHost {
     this.browserCdp = undefined;
     await closeManagedBrowserResources({
       endpoint: this.endpoint,
+      profileRoot: this.profileRoot,
       endpointOwned: this.endpointOwned,
       browserCdp,
       child,

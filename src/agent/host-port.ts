@@ -776,7 +776,11 @@ function observationEvidence(observation: AgentObservation, answer: string, task
     // not to a home-grown semantic field parser.  The claim checks remain a
     // diagnostic trace for callers that want to explain a conflict, but a
     // body answer is still usable when its wording does not repeat the page.
-    relevant: observation.complete === true && sourceKinds.length > 0,
+    // A readable authorized body is enough for a read-only answer even when
+    // the page capture is still marked incomplete (for example, a late
+    // control/resource mutation). Keep `complete=false` in the evidence; it
+    // remains visible to the model and still gates control-only evidence.
+    relevant: sourceKinds.includes("body") || observation.complete === true && sourceKinds.length > 0,
   };
 }
 

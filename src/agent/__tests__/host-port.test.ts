@@ -111,6 +111,26 @@ test("Host agent keeps a readable source binding for a cross-language paraphrase
   assert.equal(evidence?.independentVerification, false);
 });
 
+test("Host agent allows a read-only body answer while preserving incomplete capture evidence", async () => {
+  const provider = new QueueProvider([response("finish-incomplete-body", { kind: "finish", status: "success", summary: "正文中的公开要点。" })]);
+  const browser = {
+    capabilities: () => capabilities,
+    async observeForAgent() {
+      return { id: "obs-incomplete-body", summary: "official page · https://example.test/detail", complete: false, fields: { "page:text": { value: "正文中的公开要点。" } } };
+    },
+  };
+  const port = createHostAgentPort({ provider, browser });
+  const task = { taskId: "task-incomplete-body", revision: 0, controlGeneration: 0, userRequest: "只读概括", facts: [] };
+  const result = await port.next({ task, signal: new AbortController().signal });
+  assert.equal(result.proposal.kind, "finish");
+  if (result.proposal.kind !== "finish") return;
+  const evidence = (result.proposal.result as { evidence?: { complete?: boolean; relevant?: boolean; sourceKinds?: readonly string[] } }).evidence;
+  assert.equal((result.proposal.result as { status?: string }).status, "success");
+  assert.equal(evidence?.complete, false);
+  assert.equal(evidence?.relevant, true);
+  assert.deepEqual(evidence?.sourceKinds, ["body"]);
+});
+
 test("Host agent replays the exact pending proposal after approval without a second model operation", async () => {
   const act = { kind: "act" as const, steps: [{ id: "send", action: "click", arguments: {}, effect: "read" as const, target: { reference: "control:1" } }] };
   const provider = new QueueProvider([response("first", act), response("next", act)]);

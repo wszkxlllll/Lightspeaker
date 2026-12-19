@@ -633,6 +633,27 @@ test("read completion rejects unrelated, stale, and source-less evidence", () =>
       occurredAt: 1_001,
     });
     assert.equal(store.finishTask({ taskId: noSource, status: "completed", reason: "missing source", evidence: { observationId: "obs-no-source" } }).reason, "verifiable_read_evidence_required");
+
+    const readableIncomplete = asTaskId("task-readable-incomplete");
+    store.createTask(readableIncomplete, "read");
+    const incomplete = store.finishTask({
+      taskId: readableIncomplete,
+      status: "completed",
+      reason: "readable body is sufficient",
+      evidence: {
+        source: "browser-observation",
+        taskId: readableIncomplete,
+        revision: 0,
+        generation: 0,
+        observationId: "obs-readable-incomplete",
+        complete: false,
+        relevant: true,
+        sourceKinds: ["body"],
+        sourceLocated: true,
+        sourceUrl: "https://example.test/incomplete",
+      },
+    });
+    assert.equal(incomplete.accepted, true);
   });
 });
 

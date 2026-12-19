@@ -959,8 +959,9 @@ function verifiableFinishEvidence(value: unknown, state: TaskState): boolean {
   if (record.taskId !== undefined && record.taskId !== state.taskId) return false;
   if (record.revision !== state.revision || record.generation !== state.controlGeneration) return false;
   if (typeof record.observationId !== "string" || !record.observationId.trim()) return false;
-  if (record.complete !== true || record.relevant !== true) return false;
   const sourceKinds = record.sourceKinds;
+  const bodyBackedIncomplete = record.complete === false && record.relevant === true && Array.isArray(sourceKinds) && sourceKinds.includes("body");
+  if ((record.complete !== true && !bodyBackedIncomplete) || record.relevant !== true) return false;
   if (!Array.isArray(sourceKinds) || sourceKinds.length === 0 || sourceKinds.some((kind) => kind !== "body" && kind !== "controls" && kind !== "authorized-screen")) return false;
   if (record.sourceLocated !== true && !sourceKinds.includes("authorized-screen")) return false;
   if (record.sourceUrl !== undefined && (typeof record.sourceUrl !== "string" || !/^https?:\/\//iu.test(record.sourceUrl))) return false;
@@ -973,7 +974,6 @@ function verifiableReadPayload(value: unknown, taskId: TaskId): boolean {
   if (typeof record.taskId === "string" && record.taskId !== taskId) return false;
   if (typeof record.observationId !== "string" || !record.observationId.trim()) return false;
   if (typeof record.url !== "string" || !/^https?:\/\//iu.test(record.url)) return false;
-  if (record.complete === false) return false;
   if (typeof record.text === "string" && record.text.trim()) return true;
   const fields = record.fields;
   if (!fields || typeof fields !== "object" || Array.isArray(fields)) return false;

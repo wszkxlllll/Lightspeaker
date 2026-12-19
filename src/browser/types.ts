@@ -138,6 +138,8 @@ export interface BrowserElementSnapshot {
   readonly autoSaveSignals?: readonly string[];
   /** Sanitized DOM/application action markers (for example command=form submit). */
   readonly actionSignals?: readonly string[];
+  /** The observed link would otherwise open a new browsing context. */
+  readonly opensNewContext?: boolean;
   readonly disabled: boolean;
   readonly editable: boolean;
   readonly rect: BrowserRect;

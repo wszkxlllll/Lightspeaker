@@ -270,12 +270,14 @@ function resolveLocator(locator: BrowserLocator): RawResolution {
     const type = element instanceof HTMLInputElement ? element.type.toLowerCase() : element instanceof HTMLButtonElement ? element.type.toLowerCase() : element.tagName.toLowerCase();
     const sensitive = sensitiveOf(element);
     const value = valueOf(element);
+    const javascriptHref = /^javascript:/iu.test(element.getAttribute("href") ?? "");
+    const opensNewContext = element instanceof HTMLAnchorElement && (element.target.toLowerCase() === "_blank" || javascriptHref);
     const autoSaveSignals = ["data-autosave", "data-auto-save", "hx-post", "formaction", "oninput", "onchange"].filter((name) => element.hasAttribute(name));
-    const actionSignals = ["command", "data-command", "data-action", "data-event", "onclick", "formaction", "href", "download", "class", "data-content-button", "aria-controls", "aria-expanded", "aria-selected"].flatMap((name) => { const value = element.getAttribute(name)?.trim(); return value ? [`${name}=${value.slice(0, 160)}`] : []; });
+    const actionSignals = ["command", "data-command", "data-action", "data-event", "onclick", "formaction", "href", "download", "class", "data-content-button", "aria-controls", "aria-expanded", "aria-selected"].flatMap((name) => { const value = element.getAttribute(name)?.trim(); return value ? [`${name}=${name === "href" ? value : value.slice(0, 160)}`] : []; });
     // Accessible names may be the live text of a contenteditable/button and
     // therefore change as part of a legitimate input. Identity is structural;
     // the current name remains observable separately.
-    const fingerprint = JSON.stringify({ tag: element.tagName.toLowerCase(), id: element.id || undefined, fieldName, type, role, form: element.closest("form")?.id || element.closest("form")?.getAttribute("name") || undefined });
+    const fingerprint = JSON.stringify({ tag: element.tagName.toLowerCase(), id: element.id || undefined, fieldName, type, role, target: opensNewContext ? "_blank" : undefined, form: element.closest("form")?.id || element.closest("form")?.getAttribute("name") || undefined });
     return {
       index,
       tag: element.tagName.toLowerCase(),
@@ -286,6 +288,7 @@ function resolveLocator(locator: BrowserLocator): RawResolution {
       ...(displayRelation ? { displayRelation: true } : {}),
       ...(type ? { type } : {}),
       ...(sensitive ? { sensitive: true } : {}),
+      ...(opensNewContext ? { opensNewContext: true } : {}),
       ...(value === undefined ? {} : { value }),
       ...(element instanceof HTMLInputElement && ["checkbox", "radio"].includes(type) ? { checked: element.checked } : {}),
       ...(element instanceof HTMLSelectElement ? { selected: value ?? "" } : {}),
@@ -358,7 +361,7 @@ function snapshotExpression(): string {
     const nameOf = (element) => { const aria = element.getAttribute("aria-label")?.trim(); if (aria) return aria; const by = element.getAttribute("aria-labelledby")?.trim(); if (by) { const text = by.split(/\\s+/u).map((id) => document.getElementById(id)?.textContent ?? "").join(" ").trim(); if (text) return text; } const html = element; if ("labels" in html && html.labels?.length) { const text = Array.from(html.labels).map((label) => label.textContent ?? "").join(" ").trim(); if (text) return text; } const title = element.getAttribute("title")?.trim(); if (title) return title; const placeholder = element.getAttribute("placeholder")?.trim(); if (placeholder) return placeholder; const text = (element.textContent ?? "").replace(/\\s+/gu, " ").trim(); if (text) return text.slice(0,300); if (element instanceof HTMLInputElement && element.value && ["button","submit","reset"].includes(element.type.toLowerCase())) return element.value.slice(0,300); return ""; };
     const valueOf = (element) => { if (sensitiveOf(element)) return undefined; if (element instanceof HTMLInputElement) return element.value; if (element instanceof HTMLTextAreaElement) return element.value; if (element instanceof HTMLSelectElement) return Array.from(element.selectedOptions).map((option) => option.textContent?.trim() ?? option.value).join(", "); if (element.isContentEditable) return element.textContent ?? ""; return undefined; };
     const editableOf = (element) => element.isContentEditable || element instanceof HTMLInputElement && !["button","submit","reset","checkbox","radio","file","hidden","password"].includes(element.type.toLowerCase()) || element instanceof HTMLTextAreaElement || element instanceof HTMLSelectElement;
-    const one = (element, index) => { const r = element.getBoundingClientRect(); const style = getComputedStyle(element); const visible = r.width > 0 && r.height > 0 && style.visibility !== "hidden" && style.display !== "none" && style.opacity !== "0"; const inViewport = visible && r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth; const x = Math.min(Math.max(r.x + r.width/2,0),Math.max(innerWidth-1,0)); const y = Math.min(Math.max(r.y + r.height/2,0),Math.max(innerHeight-1,0)); const hit = inViewport ? document.elementFromPoint(x,y) : null; const topmost = inViewport && (hit === element || hit instanceof Node && element.contains(hit)); const role = roleOf(element); const name = nameOf(element); const fieldName = element.getAttribute("name") ?? undefined; const controlledIds = (element.getAttribute("aria-controls") || "").trim().split(/\s+/u).filter(Boolean); const displayRelation = controlledIds.length > 0 && controlledIds.every((id) => { const controlled = document.getElementById(id); const controlledRole = controlled?.getAttribute("role")?.trim().toLowerCase(); const controlledTag = controlled?.tagName.toLowerCase(); return controlled !== null && (["region", "tabpanel", "dialog", "menu", "listbox", "tree", "grid", "group"].includes(controlledRole || "") || ["section", "dialog", "details"].includes(controlledTag || "")); }); const type = element instanceof HTMLInputElement ? element.type.toLowerCase() : element instanceof HTMLButtonElement ? element.type.toLowerCase() : element.tagName.toLowerCase(); const sensitive = sensitiveOf(element); const value = valueOf(element); const autoSaveSignals = ["data-autosave","data-auto-save","hx-post","formaction","oninput","onchange"].filter((name) => element.hasAttribute(name)); const actionSignals = ["command","data-command","data-action","data-event","onclick","formaction","href","download","class","data-content-button","aria-controls","aria-expanded","aria-selected"].flatMap((name) => { const value = element.getAttribute(name)?.trim(); return value ? [name+"="+value.slice(0,160)] : []; }); const fingerprint = JSON.stringify({tag:element.tagName.toLowerCase(),id:element.id||undefined,fieldName,type,role,form:element.closest("form")?.id||element.closest("form")?.getAttribute("name")||undefined}); return {index,tag:element.tagName.toLowerCase(),role,...(name?{name}:{}),...(element.id?{id:element.id}:{}),...(fieldName?{fieldName}:{}),...(displayRelation?{displayRelation:true}:{}),...(type?{type}:{}),...(sensitive?{sensitive:true}:{}),...(value===undefined?{}:{value}),...(element instanceof HTMLInputElement && ["checkbox","radio"].includes(type)?{checked:element.checked}:{}),...(element instanceof HTMLSelectElement?{selected:value??""}:{}),...(autoSaveSignals.length?{autoSaveSignals}:{}),...(actionSignals.length?{actionSignals}:{}),disabled:element.disabled===true,editable:editableOf(element),rect:{x:r.x,y:r.y,width:r.width,height:r.height},visible,inViewport,obstructed:inViewport&&visible&&!topmost,...(!topmost&&hit instanceof HTMLElement?{obstruction:{tag:hit.tagName.toLowerCase(),...(hit.id?{id:hit.id}:{}),...(hit.getAttribute("role")?{role:hit.getAttribute("role")}: {})}}:{}),fingerprint}; };
+    const one = (element, index) => { const r = element.getBoundingClientRect(); const style = getComputedStyle(element); const visible = r.width > 0 && r.height > 0 && style.visibility !== "hidden" && style.display !== "none" && style.opacity !== "0"; const inViewport = visible && r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth; const x = Math.min(Math.max(r.x + r.width/2,0),Math.max(innerWidth-1,0)); const y = Math.min(Math.max(r.y + r.height/2,0),Math.max(innerHeight-1,0)); const hit = inViewport ? document.elementFromPoint(x,y) : null; const topmost = inViewport && (hit === element || hit instanceof Node && element.contains(hit)); const role = roleOf(element); const name = nameOf(element); const fieldName = element.getAttribute("name") ?? undefined; const controlledIds = (element.getAttribute("aria-controls") || "").trim().split(/\s+/u).filter(Boolean); const displayRelation = controlledIds.length > 0 && controlledIds.every((id) => { const controlled = document.getElementById(id); const controlledRole = controlled?.getAttribute("role")?.trim().toLowerCase(); const controlledTag = controlled?.tagName.toLowerCase(); return controlled !== null && (["region", "tabpanel", "dialog", "menu", "listbox", "tree", "grid", "group"].includes(controlledRole || "") || ["section", "dialog", "details"].includes(controlledTag || "")); }); const type = element instanceof HTMLInputElement ? element.type.toLowerCase() : element instanceof HTMLButtonElement ? element.type.toLowerCase() : element.tagName.toLowerCase(); const sensitive = sensitiveOf(element); const value = valueOf(element); const javascriptHref = /^javascript:/iu.test(element.getAttribute("href") || ""); const opensNewContext = element instanceof HTMLAnchorElement && (element.target.toLowerCase() === "_blank" || javascriptHref); const autoSaveSignals = ["data-autosave","data-auto-save","hx-post","formaction","oninput","onchange"].filter((name) => element.hasAttribute(name)); const actionSignals = ["command","data-command","data-action","data-event","onclick","formaction","href","download","class","data-content-button","aria-controls","aria-expanded","aria-selected"].flatMap((name) => { const value = element.getAttribute(name)?.trim(); return value ? [name+(name === "href" ? "="+value : "="+value.slice(0,160))] : []; }); const fingerprint = JSON.stringify({tag:element.tagName.toLowerCase(),id:element.id||undefined,fieldName,type,role,target:opensNewContext?"_blank":undefined,form:element.closest("form")?.id||element.closest("form")?.getAttribute("name")||undefined}); return {index,tag:element.tagName.toLowerCase(),role,...(name?{name}:{}),...(element.id?{id:element.id}:{}),...(fieldName?{fieldName}:{}),...(displayRelation?{displayRelation:true}:{}),...(type?{type}:{}),...(sensitive?{sensitive:true}:{}),...(opensNewContext?{opensNewContext:true}:{}),...(value===undefined?{}:{value}),...(element instanceof HTMLInputElement && ["checkbox","radio"].includes(type)?{checked:element.checked}:{}),...(element instanceof HTMLSelectElement?{selected:value??""}:{}),...(autoSaveSignals.length?{autoSaveSignals}:{}),...(actionSignals.length?{actionSignals}:{}),disabled:element.disabled===true,editable:editableOf(element),rect:{x:r.x,y:r.y,width:r.width,height:r.height},visible,inViewport,obstructed:inViewport&&visible&&!topmost,...(!topmost&&hit instanceof HTMLElement?{obstruction:{tag:hit.tagName.toLowerCase(),...(hit.id?{id:hit.id}:{}),...(hit.getAttribute("role")?{role:hit.getAttribute("role")}: {})}}:{}),fingerprint}; };
     const elements = controls.map(one); const forms = Array.from(document.forms).map((form,index) => ({index,...(form.id?{id:form.id}:{}),...(form.getAttribute("name")?{name:form.getAttribute("name")}:{}),action:form.action,method:(form.method||"get").toLowerCase(),controls:Array.from(form.elements).map((element)=>controls.indexOf(element)).filter((item)=>item>=0)})); const active = document.activeElement; const focused = active instanceof HTMLElement ? (() => { const i = controls.indexOf(active); const item = i >= 0 ? elements[i] : undefined; return item === undefined ? {tag:active.tagName.toLowerCase(),...(active.id?{id:active.id}: {})} : {tag:item.tag,...(item.id?{id:item.id}:{}),...(item.fieldName?{fieldName:item.fieldName}:{}),...(item.value===undefined?{}:{value:item.value})}; })() : undefined; const viewport = {width:innerWidth,height:innerHeight,deviceScaleFactor:devicePixelRatio||1,zoom:visualViewport?.scale||1}; const bodyText = (document.body?.innerText || "").replace(/\\s+/gu, " ").trim(); const text = bodyText.slice(0, ${MAX_CAPTURE_TEXT_CHARS}); return {url:location.href,origin:location.origin,title:document.title,text,textLength:bodyText.length,textComplete:bodyText.length <= ${MAX_CAPTURE_TEXT_CHARS},readyState:document.readyState,viewport,scroll:{x:scrollX,y:scrollY},domMutationVersion:Number(window.__lightspeakerDomMutationVersion||0),...(focused?{focused}:{}),elements,forms,complete:document.readyState === "complete",pageFingerprint:JSON.stringify({url:location.href,title:document.title,readyState:document.readyState,viewport,scroll:{x:scrollX,y:scrollY},elements:elements.map((item)=>({fingerprint:item.fingerprint,value:item.value,checked:item.checked,selected:item.selected,rect:item.rect,visible:item.visible,obstructed:item.obstructed})),forms})};
   })()`;
 }
@@ -604,7 +607,7 @@ export class BrowserPage implements BrowserBackend {
       if (request.target.locator.kind !== "page") throw navigationError("NAVIGATION_TARGET_INVALID", "navigation target must be page:viewport");
       const current = await this.observe(signal);
       this.assertTargetContext(request.target, current);
-      if (request.source === "observed" && parsed.origin !== current.origin) throw navigationError("BROWSER_SOURCE_NOT_AUTHORIZED", "observed navigation must stay on the current origin");
+      if (request.source === "observed" && !this.approvedOrigins.has(parsed.origin)) throw navigationError("BROWSER_SOURCE_NOT_AUTHORIZED", "observed navigation must stay within the approved browser origins");
     }
     this.recordNavigationEvidence(parsed.href, "get");
     const beforeGeneration = this.pageGeneration;
@@ -720,6 +723,15 @@ export class BrowserPage implements BrowserBackend {
     this.assertTargetContext(target, before);
     const inspection = await this.inspect(target, signal);
     this.assertDispatchable(inspection, target);
+    const observedNavigation = observedNavigationTarget(inspection.element.actionSignals, before.url);
+    if (inspection.element.opensNewContext) {
+      if (observedNavigation === undefined) throw fail("BROWSER_NAVIGATION_TARGET_UNREADABLE", "new-context link did not expose a safe HTTP(S) href");
+      const parsed = new URL(observedNavigation.url, before.url);
+      if (!this.approvedOrigins.has(parsed.origin)) throw fail("BROWSER_SOURCE_NOT_AUTHORIZED", "new-context navigation stayed outside the approved browser origins");
+      const pageTarget: BrowserTarget = { locator: { kind: "page" }, expectedPageId: this.pageId, expectedObservationId: before.observationId };
+      const after = await this.navigate({ mode: "open", url: parsed.href, source: "observed", target: pageTarget }, signal);
+      return { status: "performed", pageId: this.pageId, observationId: before.observationId, pageGeneration: inspection.pageGeneration, before, after };
+    }
     const rect = inspection.element.rect;
     const x = target.locator.kind === "point" ? target.locator.x : rect.x + rect.width / 2;
     const y = target.locator.kind === "point" ? target.locator.y : rect.y + rect.height / 2;
@@ -998,6 +1010,7 @@ export class BrowserPage implements BrowserBackend {
     const deadline = Date.now() + timeoutMs;
     let lastUrl = "unknown";
     let lastComplete = false;
+    let lastReadyState = "unknown";
     let lastGeneration = this.pageGeneration;
     while (Date.now() < deadline) {
       signal?.throwIfAborted();
@@ -1015,13 +1028,14 @@ export class BrowserPage implements BrowserBackend {
       }
       lastUrl = observation.url;
       lastComplete = observation.complete;
+      lastReadyState = observation.readyState;
       lastGeneration = this.pageGeneration;
       if (observation.modal !== undefined) throw navigationError("BROWSER_MODAL_BLOCKED", "browser dialog blocks navigation; no dialog decision was dispatched");
       const sameRequestedPage = expectedUrl !== undefined && observation.url === expectedUrl && this.approvedOrigins.has(new URL(observation.url).origin);
-      if ((this.pageGeneration >= minimumGeneration || sameRequestedPage) && observation.complete && observation.modal === undefined) return;
+      if ((this.pageGeneration >= minimumGeneration || sameRequestedPage) && isBrowserPageReady(observation) && observation.modal === undefined) return;
       await delay(50, undefined, { signal });
     }
-    throw new Error(`browser page did not become ready (url=${lastUrl}; complete=${lastComplete}; generation=${lastGeneration}; minimum=${minimumGeneration})`);
+    throw new Error(`browser page did not become ready (url=${lastUrl}; readyState=${lastReadyState}; captureComplete=${lastComplete}; generation=${lastGeneration}; minimum=${minimumGeneration})`);
   }
 
   public close(): void {
@@ -1090,6 +1104,28 @@ export class BrowserPage implements BrowserBackend {
     if (inspection.element.disabled) throw fail("TARGET_DISABLED", "browser target is disabled");
     if (!inspection.targetIsTopmost || inspection.element.obstructed) throw fail("TARGET_OBSTRUCTED", "browser target is covered by another element");
     if (target.expectedValue !== undefined && target.expectedValue !== inspection.element.value) throw fail("TARGET_VALUE_CHANGED", "browser target value changed");
+  }
+}
+
+/**
+ * DOM readiness is separate from observation capture completeness. An
+ * interactive document already has a usable authorized body; keep the
+ * capture's `complete=false` visible to the model rather than waiting for an
+ * unrelated late resource. Dispatch still performs its own live target gate.
+ */
+export function isBrowserPageReady(observation: Pick<BrowserObservation, "readyState">): boolean {
+  return observation.readyState === "complete" || observation.readyState === "interactive";
+}
+
+function observedNavigationTarget(actionSignals: readonly string[] | undefined, baseUrl?: string): { readonly url: string } | undefined {
+  const signal = actionSignals?.find((value) => value.startsWith("href="));
+  if (signal === undefined) return undefined;
+  const href = signal.slice("href=".length).trim();
+  try {
+    const parsed = new URL(href, baseUrl);
+    return ["http:", "https:"].includes(parsed.protocol) ? { url: parsed.href } : undefined;
+  } catch {
+    return undefined;
   }
 }
 

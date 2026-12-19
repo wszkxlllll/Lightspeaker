@@ -1,5 +1,9 @@
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
+import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   buildIsolatedBrowserLaunchArgs,
   closeManagedBrowserResources,
@@ -79,6 +83,60 @@ test("a stale or replaced endpoint is never sent Browser.close", async () => {
   assert.equal(commandCount, 0);
   assert.equal(connected, false);
   assert.equal(socketClosed, true);
+});
+
+test("owned endpoint marker is released after the exact child exits", async () => {
+  const profileRoot = await mkdtemp(join(tmpdir(), "lightspeaker-endpoint-release-"));
+  const endpointFile = join(profileRoot, "DevToolsActivePort");
+  await writeFile(endpointFile, `${endpoint.port}\n${endpoint.browserPath}\n`, { encoding: "utf8" });
+  try {
+    await closeManagedBrowserResources({
+      endpoint,
+      profileRoot,
+      endpointOwned: true,
+      endpointStillOwned: async () => true,
+      child: exitedChild(),
+      childGraceMs: 0,
+      childKillGraceMs: 0,
+    });
+    await assert.rejects(() => access(endpointFile));
+  } finally {
+    await rm(profileRoot, { recursive: true, force: true });
+  }
+});
+
+test("live owned endpoint is kept when Browser.close cannot prove the browser stopped", async () => {
+  const server = createServer((_request, response) => {
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end(JSON.stringify({ webSocketDebuggerUrl: liveEndpoint.browserWebSocketUrl }));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as { readonly port: number }).port;
+  const liveEndpoint: DevToolsEndpoint = {
+    port,
+    browserPath: "/devtools/browser/live-instance",
+    browserWebSocketUrl: `ws://127.0.0.1:${port}/devtools/browser/live-instance`,
+  };
+  const profileRoot = await mkdtemp(join(tmpdir(), "lightspeaker-live-endpoint-"));
+  const endpointFile = join(profileRoot, "DevToolsActivePort");
+  await writeFile(endpointFile, `${liveEndpoint.port}\n${liveEndpoint.browserPath}\n`, { encoding: "utf8" });
+  try {
+    const error = await closeManagedBrowserResources({
+      endpoint: liveEndpoint,
+      profileRoot,
+      endpointOwned: true,
+      endpointStillOwned: async () => true,
+      connectOwnedEndpoint: async () => ({ command: async () => { throw new Error("Browser.close failed"); }, close: () => undefined }),
+      child: exitedChild(),
+      childGraceMs: 0,
+      childKillGraceMs: 0,
+    }).then(() => undefined, (value: unknown) => value);
+    assert.equal((error as { readonly code?: unknown }).code, "BROWSER_PROFILE_CLEANUP_UNCERTAIN");
+    await access(endpointFile);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(profileRoot, { recursive: true, force: true });
+  }
 });
 
 test("browser launch defaults to headless and keeps visible mode explicit", () => {
