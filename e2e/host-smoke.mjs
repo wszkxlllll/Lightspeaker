@@ -14,9 +14,19 @@ const pairingToken = pairingTokenFromArgs(args);
 if (!pairingToken) fail("Pass --pairing-url from Host startup output, or --pairing-token. The formal pairing flow is required.");
 const approvePairing = args["approve-pairing"] === true;
 const taskScope = parseTaskScope(args.scope ?? args["task-scope"]);
+const expectedApproval = ["expected-to", "expected-subject", "expected-body"].some((key) => args[key] !== undefined)
+  ? {
+      to: String(args["expected-to"] ?? "").trim().toLowerCase(),
+      subject: String(args["expected-subject"] ?? ""),
+      body: String(args["expected-body"] ?? ""),
+    }
+  : undefined;
+if (expectedApproval !== undefined && (!expectedApproval.to || !expectedApproval.subject || !expectedApproval.body)) fail("approval oracle requires --expected-to, --expected-subject, and --expected-body");
 const timeoutMs = Number(args.timeout ?? 900_000);
 const stallTimeoutMs = Number(args["stall-timeout"] ?? 60_000);
+const verificationGraceTimeoutMs = Number(args["verification-grace-timeout"] ?? 30_000);
 if (!Number.isSafeInteger(stallTimeoutMs) || stallTimeoutMs < 5_000) fail("--stall-timeout must be at least 5000 ms");
+if (!Number.isSafeInteger(verificationGraceTimeoutMs) || verificationGraceTimeoutMs < 5_000) fail("--verification-grace-timeout must be at least 5000 ms");
 const decisionSequence = String(args.decisions ?? args.decision ?? "")
   .split(",")
   .map((value) => value.trim())
@@ -84,6 +94,7 @@ let lastDecision;
 let answerIndex = 0;
 let lastProgressAt = Date.now();
 let lastStateSignature = "";
+let verificationWaitingAt;
 while (Date.now() < deadline) {
   const state = await request(`/api/phone/state?taskId=${encodeURIComponent(taskId)}&after=${cursor}`, { headers: auth });
   const snapshot = state.snapshot;
@@ -126,6 +137,14 @@ while (Date.now() < deadline) {
   const approval = snapshot?.approval;
   const decision = decisionSequence[decisionIndex];
   if (approval && decision) {
+    if (decision === "approve" && expectedApproval !== undefined) {
+      const mismatches = approvalMismatches(approval, expectedApproval);
+      if (mismatches.length > 0) {
+        console.log(JSON.stringify({ phase: "approval-mismatch", taskId, approvalId: approval.approvalId, mismatches, next: "Approval was not sent; fix the draft or issue a new explicit request." }));
+        process.exitCode = 2;
+        process.exit();
+      }
+    }
     decisionSent = true;
     lastDecision = decision;
     decisionIndex += 1;
@@ -160,6 +179,18 @@ while (Date.now() < deadline) {
     process.exitCode = snapshot.status === "completed" && snapshot.result?.outcome !== "unknown" ? 0 : 2;
     process.exit();
   }
+  if (snapshot?.status === "waiting_verification") {
+    if (verificationWaitingAt === undefined) {
+      verificationWaitingAt = Date.now();
+      console.log(JSON.stringify({ phase: "verification-waiting", taskId, graceTimeoutMs: verificationGraceTimeoutMs, next: "The Host is checking the already-dispatched operation; this harness will not replay it." }));
+    }
+    if (Date.now() - verificationWaitingAt < verificationGraceTimeoutMs) {
+      await new Promise((resolve) => setTimeout(resolve, 1_000));
+      continue;
+    }
+  } else {
+    verificationWaitingAt = undefined;
+  }
   if (Date.now() - lastProgressAt >= stallTimeoutMs) {
     console.log(JSON.stringify({
       phase: "stalled",
@@ -168,6 +199,7 @@ while (Date.now() < deadline) {
       question: snapshot?.question?.question ?? null,
       approval: snapshot?.approval?.approvalId ?? null,
       stallTimeoutMs,
+      ...(verificationWaitingAt === undefined ? {} : { verificationGraceTimeoutMs }),
       next: "Inspect the Host state or stop it; the harness will not dispatch a browser action or invent a reply.",
     }));
     process.exitCode = 2;
@@ -212,6 +244,17 @@ function parseTaskScope(value) {
   const mode = String(value);
   if (!["read", "draft", "ask_before_commit"].includes(mode)) fail("--scope must be read, draft, or ask_before_commit");
   return { mode, allowCommit: mode === "ask_before_commit", explicit: true };
+}
+
+function approvalMismatches(approval, expected) {
+  const fields = Array.isArray(approval.fields) ? approval.fields : [];
+  const field = (key) => fields.find((item) => item?.key === key || item?.label === key)?.value ?? "";
+  const actualTo = String(field("recipients")).trim().toLowerCase();
+  const mismatches = [];
+  if (actualTo !== expected.to) mismatches.push({ field: "recipients", expected: expected.to, actual: actualTo });
+  if (String(field("subject")) !== expected.subject) mismatches.push({ field: "subject", expected: expected.subject, actual: String(field("subject")) });
+  if (String(field("body")) !== expected.body) mismatches.push({ field: "body", expected: expected.body, actual: String(field("body")) });
+  return mismatches;
 }
 
 function parseArgs(argv) {

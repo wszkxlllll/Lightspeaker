@@ -62,7 +62,10 @@ const baselineAddresses = ["sender@exhibit.test", "lin@exhibit.test", "chen@exhi
 let mail;
 let host;
 try {
-  mail = startProcess(node, [path.join(root, "e2e/mail-lab/mail-lab.mjs"), "start", `--lab-root=${labRoot}`, `--smtp-port=${smtpPort}`, `--imap-port=${imapPort}`, `--http-port=${httpPort}`], path.join(runRoot, "mail.stdout.log"), path.join(runRoot, "mail.stderr.log"));
+  const mailArgs = [path.join(root, "e2e/mail-lab/mail-lab.mjs"), "start", `--lab-root=${labRoot}`, `--smtp-port=${smtpPort}`, `--imap-port=${imapPort}`, `--http-port=${httpPort}`];
+  if (args["source-root"] !== undefined) mailArgs.push(`--source-root=${path.resolve(String(args["source-root"]))}`);
+  if (args.java !== undefined) mailArgs.push(`--java=${String(args.java)}`);
+  mail = startProcess(node, mailArgs, path.join(runRoot, "mail.stdout.log"), path.join(runRoot, "mail.stderr.log"));
   await waitFor(async () => (await httpReady(httpPort) && await tcpReady("127.0.0.1", smtpPort) && await tcpReady("127.0.0.1", imapPort)) ? true : undefined, 60_000, "isolated mail lab");
   const seed = await runNode(node, [path.join(root, "e2e/mail-preseed.mjs"), "--host", "127.0.0.1", "--port", String(smtpPort), "--from", "lin@exhibit.test", "--to", "sender@exhibit.test", "--subject", "Synthetic isolated notice", "--body", "A local notification for the formal model to read."]);
   if (seed.code !== 0) fail(`mail preseed failed: ${trimOutput(seed.stderr)}`);
@@ -81,7 +84,9 @@ try {
   }, 120_000, "formal Host pairing URL");
   console.log(JSON.stringify({ phase: "ready", decision, host: `http://127.0.0.1:${hostPort}`, roundcube: `http://127.0.0.1:${httpPort}/`, pairingUrl: startup, loginPrecondition: "completed outside the model", mailboxVerification: true }));
 
-  const smoke = await runNode(node, [path.join(root, "e2e/host-smoke.mjs"), "--base-url", `http://127.0.0.1:${hostPort}`, "--pairing-url", startup, "--approve-pairing", "--scope", "ask_before_commit", "--task", task, "--decision", decision, "--timeout", String(args.timeout ?? 420_000)], { inherit: true });
+  const smokeArgs = [path.join(root, "e2e/host-smoke.mjs"), "--base-url", `http://127.0.0.1:${hostPort}`, "--pairing-url", startup, "--approve-pairing", "--scope", "ask_before_commit", "--task", task, "--decision", decision, "--timeout", String(args.timeout ?? 420_000)];
+  if (args.answers !== undefined || args.answer !== undefined) smokeArgs.push("--answers", String(args.answers ?? args.answer));
+  const smoke = await runNode(node, smokeArgs, { inherit: true });
   console.log(JSON.stringify({ phase: "phone-protocol-finished", exitCode: smoke.code }));
   const after = await captureMailboxBaselineSnapshot(mailboxConfig, baselineAddresses);
   if (decision === "reject") {
