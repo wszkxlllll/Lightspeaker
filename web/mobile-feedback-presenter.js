@@ -1,5 +1,13 @@
 import { MOBILE_FEEDBACK_PRIORITY } from "./mobile-feedback.js";
 
+const PUBLIC_TARGET_TYPE_LABELS = Object.freeze({
+  "mail-compose": "邮件编辑",
+  mailbox: "邮箱",
+  "record-form": "记录表单",
+  form: "表单",
+  control: "当前控件",
+});
+
 /**
  * Adapts public Host snapshots/events to the presentation scheduler.  It is
  * deliberately separate from app.js so polling, event de-duplication and
@@ -174,6 +182,29 @@ export class MobileFeedbackPresenter {
   }
 }
 
+export function publicApprovalTargetText(target) {
+  const kind = String(target?.kind || "").trim();
+  const kindLabel = PUBLIC_TARGET_TYPE_LABELS[kind.toLocaleLowerCase()] || "操作对象";
+  const supplied = String(target?.displayName || "").trim();
+  if (!supplied) return kindLabel;
+  const withoutInternalKind = kind
+    ? supplied.replace(new RegExp(`\\s*[（(]\\s*${escapeRegExp(kind)}\\s*[）)]`, "giu"), "").trim()
+    : supplied;
+  if (!withoutInternalKind || withoutInternalKind === kind || withoutInternalKind === kindLabel) return kindLabel;
+  if (withoutInternalKind === kindLabel || withoutInternalKind.startsWith(`${kindLabel}（`)) return withoutInternalKind;
+  return `${withoutInternalKind}（${kindLabel}）`;
+}
+
+export function taskHeadingText(snapshot) {
+  if (!snapshot || snapshot.taskId === "default" || snapshot.status === "idle") return "你想查什么？";
+  if (snapshot.status === "working" || snapshot.status === "waiting_verification") return "正在处理";
+  if (snapshot.status === "waiting_user") return snapshot.approval ? "请核对这一步" : "请补充信息";
+  if (snapshot.status === "paused") return "任务已暂停";
+  if (snapshot.status === "completed") return "任务结果";
+  if (snapshot.status === "cancelled" || snapshot.status === "error") return "任务已结束";
+  return "你想查什么？";
+}
+
 /** Small, stateless projection for public recap actions. */
 export function cleanFeedbackText(value) {
   return String(value || "")
@@ -222,4 +253,8 @@ function publicSourceLabel(value) {
     const parsed = new URL(value);
     return `${parsed.origin}${parsed.pathname === "/" ? "" : parsed.pathname}`;
   } catch { return ""; }
+}
+
+function escapeRegExp(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
 }

@@ -1,10 +1,16 @@
 #!/usr/bin/env node
 
 import assert from "node:assert/strict";
-import { MobileFeedbackPresenter, decisionButtonsDisabled, isLocalReplayCommand, replayPauseNotice } from "../../web/mobile-feedback-presenter.js";
+import { MobileFeedbackPresenter, decisionButtonsDisabled, isLocalReplayCommand, publicApprovalTargetText, replayPauseNotice, taskHeadingText } from "../../web/mobile-feedback-presenter.js";
 
 for (const text of ["重听", "重听。", "再听一遍", "再 听 一 遍！", "重新念一次"]) assert.equal(isLocalReplayCommand(text), true, text);
 for (const text of ["把重听两个字发给他", "重听，改到明天", "重听重听", "再听"]) assert.equal(isLocalReplayCommand(text), false, text);
+assert.equal(publicApprovalTargetText({ kind: "mail-compose", displayName: "隔离联系人（mail-compose）" }), "隔离联系人（邮件编辑）");
+assert.equal(publicApprovalTargetText({ kind: "record-form" }), "记录表单");
+assert.equal(publicApprovalTargetText({ kind: "unknown-internal", displayName: "对象（unknown-internal）" }), "对象（操作对象）");
+assert.equal(taskHeadingText({ taskId: "task-ui", status: "working" }), "正在处理");
+assert.equal(taskHeadingText({ taskId: "default", status: "working" }), "你想查什么？");
+assert.equal(taskHeadingText({ taskId: "task-ui", status: "waiting_user", approval: {} }), "请核对这一步");
 
 const announced = [];
 const presenterState = { taskId: "task-replay", snapshot: undefined, lastFeedbackKey: undefined };
@@ -48,4 +54,4 @@ assert.deepEqual(decisionButtonsDisabled({ approval: completeApproval, now: 1_00
 assert.deepEqual(decisionButtonsDisabled({ approval: completeApproval, now: 1_000 }), { pending: false, approve: false, reject: false }, "both decision buttons restore after the receipt clears");
 assert.equal(decisionButtonsDisabled({ approval: completeApproval, now: 11_000 }).approve, true, "expired approval cannot be approved");
 assert.equal(decisionButtonsDisabled({ approval: completeApproval, now: 11_000 }).reject, true, "expired approval cannot be rejected");
-console.log(JSON.stringify({ ok: true, checks: ["exact-local-command", "mixed-task-rejection", "replay-bypasses-dedupe", "plain-confirmation-prompts", "uncertain-control-wording", "approval-notice-playback-dedupe", "approval-precedence", "paired-decision-button-lock"] }));
+console.log(JSON.stringify({ ok: true, checks: ["exact-local-command", "mixed-task-rejection", "replay-bypasses-dedupe", "plain-confirmation-prompts", "uncertain-control-wording", "approval-notice-playback-dedupe", "public-target-label", "task-heading-state", "approval-precedence", "paired-decision-button-lock"] }));

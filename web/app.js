@@ -1,5 +1,5 @@
 import { MobileFeedback, normalizeFeedbackMode } from "./mobile-feedback.js";
-import { MobileFeedbackPresenter, cleanFeedbackText, decisionButtonsDisabled, isLocalReplayCommand, replayPauseNotice } from "./mobile-feedback-presenter.js";
+import { MobileFeedbackPresenter, cleanFeedbackText, decisionButtonsDisabled, isLocalReplayCommand, publicApprovalTargetText, replayPauseNotice, taskHeadingText } from "./mobile-feedback-presenter.js";
 
 const configuration = window.LIGHTSPEAKER_CONFIG || {};
 const apiBase = String(configuration.apiBase || "").replace(/\/$/u, "");
@@ -43,6 +43,7 @@ const dom = {
   pairDeviceName: document.querySelector("#pairDeviceName"),
   pairRetryButton: document.querySelector("#pairRetryButton"),
   taskCard: document.querySelector("#taskCard"),
+  taskTitle: document.querySelector("#taskTitle"),
   taskInput: document.querySelector("#taskInput"),
   taskForm: document.querySelector("#taskForm"),
   textEntry: document.querySelector("#textEntry"),
@@ -673,7 +674,7 @@ function renderApproval(approval) {
     target.className = "approval-field";
     target.setAttribute("role", "listitem");
     const label = document.createElement("dt"); label.textContent = "对象";
-    const value = document.createElement("dd"); value.textContent = `${approval.target.displayName || approval.target.kind}（${approval.target.kind}）`;
+    const value = document.createElement("dd"); value.textContent = publicApprovalTargetText(approval.target);
     target.append(label, value);
     dom.approvalFields.append(target);
   }
@@ -745,6 +746,7 @@ function renderSnapshot(snapshot) {
   const priorSnapshot = state.snapshot;
   const priorApprovalId = state.snapshot?.approval?.approvalId;
   state.snapshot = snapshot;
+  if (dom.taskTitle) dom.taskTitle.textContent = taskHeadingText(snapshot);
   const view = snapshot.approval ? "approval" : snapshot.result ? "result" : "task";
   if (dom.phoneApp) dom.phoneApp.dataset.taskState = snapshot.status || "idle";
   if (view === "approval" && priorApprovalId !== snapshot.approval?.approvalId) {
@@ -1856,6 +1858,7 @@ function toggleVoice() {
 
 async function enterPairing(message) {
   clearSession();
+  if (dom.taskTitle) dom.taskTitle.textContent = taskHeadingText(undefined);
   renderRecap(undefined);
   invalidateResultHandoff();
   feedback.clear();
