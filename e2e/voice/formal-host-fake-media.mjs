@@ -157,7 +157,7 @@ try {
   const transcript = await waitForDomValue(cdp, "document.querySelector('#transcriptText')?.textContent || ''", /查|东|馆|参观|安排/u, timeoutMs);
   if (args["wait-result"]) {
     phase = "result-waiting";
-    await waitForDom(cdp, "document.querySelector('#resultCard') && !document.querySelector('#resultCard').classList.contains('hidden')", timeoutMs);
+    await waitForResultProjection(cdp, timeoutMs);
   }
   const status = await evaluate(cdp, `({ voice: document.querySelector('#voiceStatus')?.textContent || '', transcript: document.querySelector('#transcriptText')?.textContent || '', task: document.querySelector('#taskStatus')?.textContent || '', result: document.querySelector('#resultText')?.textContent || '', taskId: sessionStorage.getItem('lightspeaker.phone.task.v1') || '', viewport: { width: innerWidth, height: innerHeight }, metrics: window.__LIGHTSPEAKER_VOICE_METRICS__ || {}, commands: window.__LIGHTSPEAKER_PHONE_COMMANDS__ || [], pageVoiceStartAt: ${Number(voiceStartedAt) || 0}, pageFinalTranscriptAt: ${Number(finalTranscriptAt) || 0}, pageOnsetToFinalMs: ${(Number(finalTranscriptAt) || 0) - (Number(voiceStartedAt) || 0)} })`);
   phase = "success";
@@ -200,6 +200,19 @@ async function waitForDom(client, expression, timeout) {
     await delay(200);
   }
   fail(`browser condition timed out: ${expression}`);
+}
+
+async function waitForResultProjection(client, timeout) {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    const state = await evaluate(client, "({ resultVisible: Boolean(document.querySelector('#resultCard') && !document.querySelector('#resultCard').classList.contains('hidden')), status: document.querySelector('#taskStatus')?.textContent || '', result: document.querySelector('#resultText')?.textContent || '' })");
+    if (state?.resultVisible) return state;
+    const status = String(state?.status ?? "");
+    if (/partial|部分/u.test(status)) fail("result partial: terminal status was partial");
+    if (/failed|失败|不足|错误/u.test(status)) fail("result failed: terminal status was failed");
+    await delay(200);
+  }
+  fail("result projection timed out");
 }
 
 async function waitForDomValue(client, expression, pattern, timeout) {
@@ -250,6 +263,8 @@ function classifyFakeError(error) {
   if (phase === "pairing" || phase === "startup") return message.includes("pairing") ? "PAIRING_FAILED" : "FAKE_MEDIA_START_FAILED";
   if (phase === "waiting-for-first-model-request") return "FIRST_MODEL_REQUEST_GATE_FAILED";
   if (phase.startsWith("transcription") || phase === "microphone-starting") return "TRANSCRIPTION_FAILED";
+  if (/partial|部分/u.test(message)) return "RESULT_PARTIAL";
+  if (/failed|失败|不足|错误/u.test(message)) return "RESULT_FAILED";
   if (phase === "result-waiting") return "RESULT_WAIT_TIMEOUT";
   return "FORMAL_FAKE_MEDIA_FAILED";
 }

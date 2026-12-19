@@ -8,7 +8,7 @@
  */
 
 import { randomBytes } from "node:crypto";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { spawn } from "node:child_process";
 import path from "node:path";
@@ -33,6 +33,7 @@ const correction = String(args.correction ?? "").trim();
 const expectedTo = String(args["expected-to"] ?? "lin@exhibit.test").trim().toLowerCase();
 const expectedSubject = String(args["expected-subject"] ?? "");
 const expectedBody = String(args["expected-body"] ?? "");
+const retainEvidence = args["retain-evidence"] === true || args["retain-evidence"] === "true";
 if (!task) fail("--task is required; this runner never invents model work");
 if (!correction) fail("--correction is required; the formal mail round must exercise a user revision");
 if (decision !== "approve" && decision !== "reject") fail("--decision must be approve or reject");
@@ -56,6 +57,37 @@ process.env.LIGHTSPEAKER_ALLOW_COMMIT = "true";
 process.env.LIGHTSPEAKER_MODEL = process.env.LIGHTSPEAKER_MODEL ?? "gpt-6.1-terra";
 process.env.NODE_USE_ENV_PROXY = process.env.NODE_USE_ENV_PROXY ?? "1";
 
+const systemEnvironment = pickEnvironment([
+  "SystemRoot", "WINDIR", "PATH", "Path", "PATHEXT", "COMSPEC", "SystemDrive",
+  "USERPROFILE", "ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA", "TEMP", "TMP",
+]);
+const providerEnvironment = pickEnvironment([
+  "OPENAI_API_KEY", "OPENAI_BASE_URL", "LIGHTSPEAKER_MODEL", "NODE_USE_ENV_PROXY",
+  "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
+]);
+const mailLabEnvironment = {
+  ...systemEnvironment,
+  MAIL_LAB_PASSWORD: password,
+  MAIL_LAB_SMTP_PORT: String(smtpPort),
+  MAIL_LAB_IMAP_PORT: String(imapPort),
+  MAIL_LAB_HTTP_PORT: String(httpPort),
+};
+const hostEnvironment = {
+  ...systemEnvironment,
+  ...providerEnvironment,
+  MAIL_LAB_PASSWORD: password,
+  MAIL_LAB_IMAP_PORT: String(imapPort),
+  LIGHTSPEAKER_MAIL_IMAP_HOST: "127.0.0.1",
+  LIGHTSPEAKER_MAIL_IMAP_PORT: String(imapPort),
+  LIGHTSPEAKER_MAIL_PASSWORD: password,
+  LIGHTSPEAKER_MAIL_USERNAME: "sender@exhibit.test",
+  LIGHTSPEAKER_MAIL_ACCOUNTS: "sender@exhibit.test,lin@exhibit.test,chen@exhibit.test",
+  LIGHTSPEAKER_MAIL_CHANNEL: "greenmail",
+};
+const preseedEnvironment = { ...systemEnvironment, MAIL_LAB_SMTP_PORT: String(smtpPort) };
+const formalPhoneEnvironment = { ...systemEnvironment };
+const stopEnvironment = { ...systemEnvironment };
+
 const mailboxConfig = {
   host: "127.0.0.1",
   port: imapPort,
@@ -65,14 +97,20 @@ const mailboxConfig = {
 const baselineAddresses = ["sender@exhibit.test", "lin@exhibit.test", "chen@exhibit.test"];
 let mail;
 let host;
+let phase = "initialization";
+let retainWorkspaceOnFailure = false;
 try {
+  phase = "start-mail-lab";
   const mailArgs = [path.join(root, "e2e/mail-lab/mail-lab.mjs"), "start", `--lab-root=${labRoot}`, `--smtp-port=${smtpPort}`, `--imap-port=${imapPort}`, `--http-port=${httpPort}`];
   if (args["source-root"] !== undefined) mailArgs.push(`--source-root=${path.resolve(String(args["source-root"]))}`);
   if (args.java !== undefined) mailArgs.push(`--java=${String(args.java)}`);
-  mail = startProcess(node, mailArgs);
+  mail = startProcess(node, mailArgs, { env: mailLabEnvironment });
+  phase = "wait-mail-lab";
   await waitFor(async () => (await httpReady(httpPort) && await tcpReady("127.0.0.1", smtpPort) && await tcpReady("127.0.0.1", imapPort)) ? true : undefined, 60_000, "isolated mail lab");
-  const seed = await runNode(node, [path.join(root, "e2e/mail-preseed.mjs"), "--host", "127.0.0.1", "--port", String(smtpPort), "--from", "lin@exhibit.test", "--to", "sender@exhibit.test", "--subject", "Synthetic isolated notice", "--body", "A local notification for the formal model to read."]);
+  phase = "preseed-mailbox";
+  const seed = await runNode(node, [path.join(root, "e2e/mail-preseed.mjs"), "--host", "127.0.0.1", "--port", String(smtpPort), "--from", "lin@exhibit.test", "--to", "sender@exhibit.test", "--subject", "Synthetic isolated notice", "--body", "A local notification for the formal model to read."], { env: preseedEnvironment });
   if (seed.code !== 0) fail(`mail preseed failed: ${trimOutput(seed.stderr)}`);
+  phase = "capture-mailbox-baseline";
   const baseline = await captureMailboxBaselineSnapshot(mailboxConfig, baselineAddresses);
 
   process.env.LIGHTSPEAKER_PORT = String(hostPort);
@@ -80,24 +118,34 @@ try {
   process.env.LIGHTSPEAKER_AGENT_TRACE_FILE = path.join(runRoot, "agent-trace.jsonl");
   process.env.LIGHTSPEAKER_MODEL_USAGE_FILE = path.join(runRoot, "model-usage.jsonl");
   process.env.LIGHTSPEAKER_BROWSER_PROFILE_ROOT = path.join(runRoot, "browser-profile");
+  phase = "start-host-preauth";
   const hostVisibility = args.visible === true ? ["--open"] : ["--no-open"];
-  host = startProcess(node, [path.join(root, "e2e/host-preauth-run.mjs"), ...hostVisibility, "--max-turns", "80", `--port=${hostPort}`, `--data-dir=${process.env.LIGHTSPEAKER_DATA_DIR}`, `--agent-trace-file=${process.env.LIGHTSPEAKER_AGENT_TRACE_FILE}`, `--model-usage-file=${process.env.LIGHTSPEAKER_MODEL_USAGE_FILE}`, `--browser-profile-root=${process.env.LIGHTSPEAKER_BROWSER_PROFILE_ROOT}`, `--browser-url=http://127.0.0.1:${httpPort}/?_task=mail&_action=compose`, `--approved-origin=http://127.0.0.1:${httpPort}`, "--allow-commit"], { ipc: true });
+  host = startProcess(node, [path.join(root, "e2e/host-preauth-run.mjs"), ...hostVisibility, "--max-turns", "80", `--port=${hostPort}`, `--data-dir=${process.env.LIGHTSPEAKER_DATA_DIR}`, `--agent-trace-file=${process.env.LIGHTSPEAKER_AGENT_TRACE_FILE}`, `--model-usage-file=${process.env.LIGHTSPEAKER_MODEL_USAGE_FILE}`, `--browser-profile-root=${process.env.LIGHTSPEAKER_BROWSER_PROFILE_ROOT}`, `--browser-url=http://127.0.0.1:${httpPort}/?_task=mail&_action=compose`, `--approved-origin=http://127.0.0.1:${httpPort}`, "--allow-commit"], { ipc: true, env: hostEnvironment });
+  phase = "wait-host-pairing";
   const startup = await waitFor(async () => {
+    if (host.child.exitCode !== null || host.child.signalCode !== null) {
+      fail(`formal Host exited before pairing (code=${host.child.exitCode ?? "null"}, signal=${host.child.signalCode ?? "null"}): ${host.stderrTail()}`);
+    }
     return host.pairingUrl;
   }, 120_000, "formal Host pairing URL");
   console.log(JSON.stringify({ phase: "ready", decision, host: `http://127.0.0.1:${hostPort}`, roundcube: `http://127.0.0.1:${httpPort}/`, pairingUrl: "redacted", loginPrecondition: "completed outside the model", mailboxVerification: true }));
 
+  phase = "formal-phone-round";
   const formalArgs = [path.join(root, "e2e/formal-phone-mail.mjs"), "--base-url", `http://127.0.0.1:${hostPort}`, "--pairing-url", startup, "--task", task, "--correction", correction, "--decision", decision, "--timeout", String(args.timeout ?? 420_000)];
   formalArgs.push("--expected-to", expectedTo, "--expected-subject", expectedSubject, "--expected-body", expectedBody);
   if (args.visible === true) formalArgs.push("--visible");
   if (args.answers !== undefined || args.answer !== undefined) fail("formal web mail acceptance does not invent clarification answers; rerun with a task that reaches a confirmation card");
-  const smoke = await runNode(node, formalArgs);
+  const smoke = await runNode(node, formalArgs, { env: formalPhoneEnvironment });
   console.log(JSON.stringify({ phase: "formal-phone-page-finished", exitCode: smoke.code }));
+  phase = "post-decision-mailbox-check";
   const after = await captureMailboxBaselineSnapshot(mailboxConfig, baselineAddresses);
   if (decision === "reject") {
     const unchanged = baselineAddresses.every((address) => JSON.stringify(baseline[address]?.uids ?? []) === JSON.stringify(after[address]?.uids ?? []));
     console.log(JSON.stringify({ phase: "independent-reject-check", unchanged, senderNew: difference(after["sender@exhibit.test"]?.uids, baseline["sender@exhibit.test"]?.uids), linNew: difference(after["lin@exhibit.test"]?.uids, baseline["lin@exhibit.test"]?.uids), chenNew: difference(after["chen@exhibit.test"]?.uids, baseline["chen@exhibit.test"]?.uids) }));
-    if (smoke.code !== 0 || !unchanged) process.exitCode = 2;
+    if (smoke.code !== 0 || !unchanged) {
+      retainWorkspaceOnFailure = true;
+      process.exitCode = 2;
+    }
   } else {
     const expectation = {
       taskId: "host-mail-acceptance",
@@ -124,8 +172,23 @@ try {
       parserDiagnostic = parsed.evidence.fields.map((field) => ({ key: field.key, publicValue: field.publicValue ?? null }));
     }
     console.log(JSON.stringify({ phase: "independent-approve-check", status: checked.dispatch.status, complete: checked.evidence.completeness.complete, missing: checked.evidence.completeness.missing, uncertain: checked.evidence.completeness.uncertain, uidCounts: Object.fromEntries(Object.entries(afterSnapshot).map(([address, snapshot]) => [address, snapshot.uids.length])), fields: checked.evidence.fields.map((field) => field.key), publicValues: checked.evidence.fields.map((field) => ({ key: field.key, publicValue: field.publicValue ?? null })), ...(parserDiagnostic === undefined ? {} : { parserDiagnostic }) }));
-    if (smoke.code !== 0 || checked.dispatch.status !== "accepted" || !checked.evidence.completeness.complete) process.exitCode = 2;
+    if (smoke.code !== 0 || checked.dispatch.status !== "accepted" || !checked.evidence.completeness.complete) {
+      retainWorkspaceOnFailure = true;
+      process.exitCode = 2;
+    }
   }
+} catch (error) {
+  retainWorkspaceOnFailure = true;
+  try {
+    writeFileSync(path.join(runRoot, "failure.json"), JSON.stringify({
+      phase,
+      error: redactFailure(error),
+      recordedAt: new Date().toISOString(),
+    }, null, 2) + "\n", "utf8");
+  } catch {
+    // Preserve the original failure if the diagnostic record itself cannot be written.
+  }
+  throw error;
 } finally {
   let cleanupSafe = true;
   try {
@@ -136,7 +199,7 @@ try {
     console.error("host-mail-acceptance: graceful Host shutdown failed; details withheld");
   }
   if (mail?.child.exitCode === null) {
-    await runNode(node, [path.join(root, "e2e/mail-lab/mail-lab.mjs"), "stop", `--lab-root=${labRoot}`, `--smtp-port=${smtpPort}`, `--imap-port=${imapPort}`, `--http-port=${httpPort}`]).catch((error) => {
+    await runNode(node, [path.join(root, "e2e/mail-lab/mail-lab.mjs"), "stop", `--lab-root=${labRoot}`, `--smtp-port=${smtpPort}`, `--imap-port=${imapPort}`, `--http-port=${httpPort}`], { env: stopEnvironment }).catch((error) => {
       cleanupSafe = false;
       process.exitCode = 1;
       console.error("host-mail-acceptance: mail lab stop request failed; details withheld");
@@ -147,19 +210,32 @@ try {
       console.error("host-mail-acceptance: mail lab did not exit gracefully; details withheld");
     });
   }
-  if (cleanupSafe) await lifecycleWorkspace.cleanup().catch((error) => {
+  if (cleanupSafe && !retainWorkspaceOnFailure && !retainEvidence) await lifecycleWorkspace.cleanup().catch((error) => {
     process.exitCode = 1;
     console.error("host-mail-acceptance: private workspace cleanup failed; details withheld");
   });
   else console.error("host-mail-acceptance: retaining owned workspace for manual recovery; path withheld");
 }
 
+function redactFailure(error) {
+  let message = error instanceof Error ? error.message : String(error);
+  for (const value of [process.env.MAIL_LAB_PASSWORD, task, correction, expectedSubject, expectedBody]) {
+    if (value) message = message.split(value).join("[redacted]");
+  }
+  return message.replace(/(?:password|api[_-]?key|pairing(?:Url|Code)?)[^\s,;]*/giu, "[redacted]");
+}
+
+function pickEnvironment(keys) {
+  return Object.fromEntries(keys.filter((key) => process.env[key] !== undefined).map((key) => [key, process.env[key]]));
+}
+
 function startProcess(executable, childArgs, options = {}) {
   const child = options.ipc
-    ? spawnOwnedHost(executable, childArgs, { cwd: root, env: process.env })
-    : spawn(executable, childArgs, { cwd: root, env: process.env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+    ? spawnOwnedHost(executable, childArgs, { cwd: root, env: options.env ?? systemEnvironment })
+    : spawn(executable, childArgs, { cwd: root, env: options.env ?? systemEnvironment, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
   let lineBuffer = "";
   let pairingUrl;
+  let stderrBuffer = "";
   child.stdout.setEncoding("utf8");
   child.stderr.setEncoding("utf8");
   child.stdout.on("data", (chunk) => {
@@ -177,12 +253,20 @@ function startProcess(executable, childArgs, options = {}) {
     }
     if (lineBuffer.length > 16_384) lineBuffer = lineBuffer.slice(-1_024);
   });
+  child.stderr.on("data", (chunk) => {
+    stderrBuffer += String(chunk);
+    if (stderrBuffer.length > 16_384) stderrBuffer = stderrBuffer.slice(-8_192);
+  });
   child.stderr.resume();
-  return { child, get pairingUrl() { return pairingUrl; } };
+  return {
+    child,
+    get pairingUrl() { return pairingUrl; },
+    stderrTail() { return redactFailure(stderrBuffer).slice(-4_000); },
+  };
 }
 
 async function runNode(executable, childArgs, options = {}) {
-  const child = spawn(executable, childArgs, { cwd: root, env: process.env, windowsHide: true, stdio: options.inherit ? "inherit" : ["ignore", "pipe", "pipe"] });
+  const child = spawn(executable, childArgs, { cwd: root, env: options.env ?? systemEnvironment, windowsHide: true, stdio: options.inherit ? "inherit" : ["ignore", "pipe", "pipe"] });
   if (options.inherit) return await waitForChild(child);
   child.stdout.resume();
   child.stderr.resume();

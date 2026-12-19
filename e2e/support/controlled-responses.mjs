@@ -1,5 +1,10 @@
 export const CONTROLLED_RESPONSES_PATH = "/responses";
 export const CONTROLLED_OPENAI_KEY = "lightspeaker-controlled-local-key";
+export const CONTROLLED_SAMPLE_FACTS = Object.freeze({
+  place: "故宫博物院",
+  schedule: "周二至周日 08:30-17:00",
+  entrance: "午门",
+});
 
 export function controlledResponsesEndpoint(origin) {
   const url = new URL(origin);
@@ -51,6 +56,29 @@ export async function waitForUnansweredRequest(requests, timeoutMs, delayMs = 50
     await new Promise((resolve) => setTimeout(resolve, delayMs));
   }
   throw new Error("first controlled Responses request was not received before the voice gate timeout");
+}
+
+export function inspectControlledContext(input) {
+  const text = collectStrings(input).join(" ");
+  const normalized = text.replace(/\s+/gu, " ");
+  return {
+    hasRevisionRequirement: normalized.includes(CONTROLLED_SAMPLE_FACTS.place) && normalized.includes("参观") && normalized.includes("安排"),
+    hasObservationFacts: normalized.includes(CONTROLLED_SAMPLE_FACTS.place)
+      && normalized.includes(CONTROLLED_SAMPLE_FACTS.schedule)
+      && normalized.includes(CONTROLLED_SAMPLE_FACTS.entrance),
+  };
+}
+
+export function controlledAnswerForContext(context) {
+  if (!context?.hasRevisionRequirement || !context?.hasObservationFacts) return undefined;
+  return "故宫博物院的受控示例安排是周二至周日 08:30 到 17:00，参观请从午门进入。";
+}
+
+function collectStrings(value, output = []) {
+  if (typeof value === "string") output.push(value);
+  else if (Array.isArray(value)) for (const item of value) collectStrings(item, output);
+  else if (value && typeof value === "object") for (const item of Object.values(value)) collectStrings(item, output);
+  return output;
 }
 
 export function summarizeHostReadyOutput(value) {

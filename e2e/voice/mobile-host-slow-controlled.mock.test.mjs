@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { once } from "node:events";
-import { CONTROLLED_OPENAI_KEY, CONTROLLED_RESPONSES_PATH, controlledModelEnvironment, controlledResponsesEndpoint, readSelectedEnvironment, summarizeProcessOutput } from "../support/controlled-responses.mjs";
+import { CONTROLLED_OPENAI_KEY, CONTROLLED_RESPONSES_PATH, CONTROLLED_SAMPLE_FACTS, controlledAnswerForContext, controlledModelEnvironment, controlledResponsesEndpoint, inspectControlledContext, readSelectedEnvironment, summarizeProcessOutput } from "../support/controlled-responses.mjs";
 
 const server = createServer((request, response) => {
   const pathname = new URL(request.url ?? "/", "http://127.0.0.1").pathname;
@@ -27,10 +27,15 @@ try {
 
   const selected = readSelectedEnvironment("OPENAI_BASE_URL=https://wrong.example/v1\nOPENAI_API_KEY=real-secret\nDASHSCOPE_API_KEY=qwen-key\n", ["DASHSCOPE_API_KEY"]);
   assert.deepEqual(selected, { DASHSCOPE_API_KEY: "qwen-key" });
-  const childEnvironment = controlledModelEnvironment({ OPENAI_BASE_URL: "https://wrong.example/v1", OPENAI_API_KEY: "real-secret" }, selected, origin);
-  assert.equal(childEnvironment.OPENAI_BASE_URL, origin);
+  const childEnvironment = controlledModelEnvironment({ OPENAI_BASE_URL: "https://wrong.example/v1", OPENAI_API_KEY: "real-secret" }, selected, endpoint);
+  assert.equal(childEnvironment.OPENAI_BASE_URL, endpoint);
   assert.equal(childEnvironment.OPENAI_API_KEY, CONTROLLED_OPENAI_KEY);
   assert.notEqual(childEnvironment.OPENAI_API_KEY, "real-secret");
+  const context = inspectControlledContext([{ role: "user", content: `请查${CONTROLLED_SAMPLE_FACTS.place}参观安排` }, { role: "user", content: `当前页面：${CONTROLLED_SAMPLE_FACTS.place} ${CONTROLLED_SAMPLE_FACTS.schedule} 入口${CONTROLLED_SAMPLE_FACTS.entrance}` }]);
+  assert.equal(context.hasRevisionRequirement, true);
+  assert.equal(context.hasObservationFacts, true);
+  assert.match(controlledAnswerForContext(context), /故宫博物院/u);
+  assert.equal(controlledAnswerForContext({ hasRevisionRequirement: true, hasObservationFacts: false }), undefined);
   assert.deepEqual(summarizeProcessOutput("OpenAI returned HTTP 404.\n/path/private\n"), { lineCount: 2, hasOutput: true, errorCodes: ["HTTP 404"] });
   console.log(JSON.stringify({ ok: true, endpointPath: new URL(endpoint).pathname, status: response.status, selectedKeys: Object.keys(selected), diagnosticsRedacted: true }));
 } finally {

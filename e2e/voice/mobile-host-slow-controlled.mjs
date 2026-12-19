@@ -17,7 +17,7 @@ import { createServer } from "node:http";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createPrivateWorkspace, requestOwnedHostShutdown, spawnOwnedHost } from "../support/lifecycle.mjs";
-import { CONTROLLED_RESPONSES_PATH, controlledModelEnvironment, controlledResponsesEndpoint, readSelectedEnvironment, summarizeErrorMessage, summarizeProcessOutput, waitForUnansweredRequest } from "../support/controlled-responses.mjs";
+import { CONTROLLED_RESPONSES_PATH, CONTROLLED_SAMPLE_FACTS, controlledAnswerForContext, controlledModelEnvironment, controlledResponsesEndpoint, inspectControlledContext, readSelectedEnvironment, summarizeErrorMessage, summarizeProcessOutput, waitForUnansweredRequest } from "../support/controlled-responses.mjs";
 
 const root = resolve(fileURLToPath(new URL("../..", import.meta.url)));
 const args = parseArgs(process.argv.slice(2));
@@ -44,6 +44,7 @@ const evidencePath = workspace.path("evidence.json");
 const releaseFile = workspace.path("model-gate.txt");
 const requests = [];
 const unexpectedRequests = [];
+const contextEvidence = [];
 let host;
 let fakeMedia;
 let modelServer;
@@ -88,9 +89,7 @@ async function waitForHttp(url, timeoutMs) {
 }
 
 function controlledResponse(index) {
-  const summary = index === 1
-    ? "旧受控响应（若仍被采纳则说明暂停失败）"
-    : "受控模型已收到最新改口要求，任务继续完成。";
+  const summary = index === 1 ? "旧受控响应（若仍被采纳则说明暂停失败）" : undefined;
   return {
     id: "controlled-response-" + index,
     object: "response",
@@ -151,9 +150,19 @@ try {
     if (index === 1) await delay(8_000);
     else await delay(100);
     if (record.aborted || record.clientClosed) return;
+    const context = inspectControlledContext(body.input);
+    contextEvidence.push({ index, ...context });
+    const answer = index === 1 ? "旧受控响应（若仍被采纳则说明暂停失败）" : controlledAnswerForContext(context);
+    if (answer === undefined) {
+      response.writeHead(422, { "content-type": "application/json; charset=utf-8" });
+      response.end(JSON.stringify({ error: { code: "CONTROLLED_CONTEXT_MISSING" } }));
+      return;
+    }
     response.writeHead(200, { "content-type": "application/json; charset=utf-8" });
     record.responseSent = true;
-    response.end(JSON.stringify(controlledResponse(index)));
+    const payload = controlledResponse(index);
+    payload.output[0].content[0].text = JSON.stringify({ kind: "finish", status: "success", summary: answer });
+    response.end(JSON.stringify(payload));
   });
   modelPort = await listenLocal(modelServer);
   const modelOrigin = `http://127.0.0.1:${modelPort}`;
@@ -165,7 +174,7 @@ try {
       return;
     }
     response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-    response.end("<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><title>受控慢推理公开页面</title></head><body><main><h1>受控慢推理公开页面</h1><p>这是本轮正式 BrowserExecution 观察的只读页面。</p><p id=\"status\">查询页面已就绪。</p></main></body></html>");
+    response.end(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>受控慢推理公开页面</title></head><body><main><h1>${CONTROLLED_SAMPLE_FACTS.place}参观安排</h1><p id="notice">公开示例信息：${CONTROLLED_SAMPLE_FACTS.place}的参观时间为${CONTROLLED_SAMPLE_FACTS.schedule}，入口在${CONTROLLED_SAMPLE_FACTS.entrance}。</p><p id="status">查询页面已就绪。</p></main></body></html>`);
   });
   pagePort = await listenLocal(pageServer);
   hostPort = await reservePort();
@@ -185,7 +194,7 @@ try {
   ];
   host = spawnOwnedHost(node, hostArgs, {
     cwd: root,
-    env: { ...controlledModelEnvironment(process.env, selectedEnvironment, modelOrigin), NODE_USE_ENV_PROXY: "0", HTTP_PROXY: "", HTTPS_PROXY: "", ALL_PROXY: "", http_proxy: "", https_proxy: "", all_proxy: "", NO_PROXY: "127.0.0.1,localhost", no_proxy: "127.0.0.1,localhost" },
+    env: { ...controlledModelEnvironment(process.env, selectedEnvironment, expectedModelEndpoint), NODE_USE_ENV_PROXY: "0", HTTP_PROXY: "", HTTPS_PROXY: "", ALL_PROXY: "", http_proxy: "", https_proxy: "", all_proxy: "", NO_PROXY: "127.0.0.1,localhost", no_proxy: "127.0.0.1,localhost" },
   });
   collect(host);
   await waitForHttp("http://127.0.0.1:" + hostPort + "/api/pairing/challenge", 30_000);
@@ -231,6 +240,7 @@ try {
     modelEndpoint: expectedModelEndpoint,
     hostExit: fakeExit,
     modelRequests: requests,
+    contextEvidence,
     unexpectedModelRequests: unexpectedRequests,
     commandKinds,
     fakeResult,
@@ -240,7 +250,8 @@ try {
       oldRequestAborted: requests[0]?.aborted === true || requests[0]?.clientClosed === true,
       realSpeechOnsetReachedPhone: commandKinds.includes("speech_onset"),
       reviseReachedHost: commandKinds.includes("speech_final"),
-      latestResultVisible: typeof fakeResult?.status?.result === "string" && fakeResult.status.result.includes("最新改口"),
+      latestResultVisible: typeof fakeResult?.status?.result === "string" && fakeResult.status.result.includes("故宫博物院") && fakeResult.status.result.includes("午门"),
+      contextBoundAnswer: contextEvidence.some((item) => item.index === 2 && item.hasRevisionRequirement && item.hasObservationFacts),
     },
   };
   phase = "evidence-written";
@@ -250,6 +261,7 @@ try {
   assert.equal(evidence.assertions.realSpeechOnsetReachedPhone, true, "phone did not send a speech onset during working task");
   assert.equal(evidence.assertions.reviseReachedHost, true, "voice revision did not reach Host");
   assert.equal(evidence.assertions.latestResultVisible, true, "latest controlled result was not visible on the phone");
+  assert.equal(evidence.assertions.contextBoundAnswer, true, "second model request did not contain the revised requirement and current page facts");
   testSucceeded = true;
   console.log(JSON.stringify({ ok: true, evidence: evidencePath, assertions: evidence.assertions, modelRequests: requests.map(({ index, model, inputCount, hasTools, aborted, clientClosed }) => ({ index, model, inputCount, hasTools, aborted, clientClosed })), commandKinds }));
 } catch (error) {
