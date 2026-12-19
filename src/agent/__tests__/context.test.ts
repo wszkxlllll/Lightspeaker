@@ -21,6 +21,7 @@ test("decision instructions route write approval through commit act and Review",
   }, [], "request-write-instructions");
   assert.match(request.instructions, /Never use a clarify decision to ask for approval/u);
   assert.match(request.instructions, /effect=commit/u);
+  assert.match(request.instructions, /permission ceiling is not a request to submit/u);
   assert.match(request.instructions, /A plain user reply never approves a write/u);
   const act = request.tools.find((tool) => tool.name === "act");
   assert.match(act?.description ?? "", /Review owns the approval card/u);

@@ -182,8 +182,8 @@ test("Host agent does not forward an approval request as an ordinary clarificati
   const result = await port.next({ task, signal: new AbortController().signal });
   assert.equal(result.proposal.kind, "clarify");
   if (result.proposal.kind !== "clarify") return;
-  assert.match(result.proposal.question, /未生成审批单|effect=commit/u);
-  assert.doesNotMatch(result.proposal.question, /approve|reject|批准|拒绝|发送/u);
+  assert.match(result.proposal.question, /不能确认提交结果|核对当前状态/u);
+  assert.doesNotMatch(result.proposal.question, /effect=commit|Review|approve|reject/u);
 });
 
 test("Host agent preserves a factual partial write rejection instead of asking for website evidence", async () => {
@@ -201,25 +201,20 @@ test("Host agent preserves a factual partial write rejection instead of asking f
   assert.equal(JSON.stringify(result.proposal.result).includes("官网原文"), false);
 });
 
-test("Host agent blocks a write success claim without an independently verified operation", async () => {
-  const provider = new QueueProvider([response("write-success-without-verification", { kind: "finish", status: "success", summary: "邮件已发送。" })]);
+test("Host agent keeps an unbound protected finish neutral without a second model request", async () => {
+  const provider = new QueueProvider([response("unbound-commit-finish", { kind: "finish", status: "success", summary: "已发送。" })]);
   const browser = {
     capabilities: () => ({ ...capabilities, actions: [{ ...capabilities.actions[0], effects: ["read", "draft", "commit"] as const }] }),
-    async observeForAgent() { return { id: "obs-write-success", summary: "Compose page · https://example.test", complete: true, fields: { "page:text": { value: "邮件已发送。" } } }; },
+    async observeForAgent() { return { id: "obs-unbound-commit", summary: "Compose page · https://example.test", complete: true, fields: { "page:text": { value: "draft send" } } }; },
   };
   const port = createHostAgentPort({ provider, browser });
-  const task = {
-    taskId: "task-write-success",
-    revision: 1,
-    controlGeneration: 1,
-    scope: { maxEffect: "commit", allowCommit: true },
-    userRequest: "send the prepared message",
-    facts: [{ key: "execution", source: "host", value: { proposal: { operationId: "op-draft" }, verification: { status: "confirmed", result: { status: "performed", businessVerified: false } } } }],
-  };
+  const task = { taskId: "task-unbound-commit", revision: 1, controlGeneration: 1, scope: { maxEffect: "commit", allowCommit: true }, userRequest: "send the message", facts: [] };
   const result = await port.next({ task, signal: new AbortController().signal });
   assert.equal(result.proposal.kind, "clarify");
-  assert.match(result.proposal.kind === "clarify" ? result.proposal.question : "", /独立验证|effect=commit/u);
-  assert.doesNotMatch(result.proposal.kind === "clarify" ? result.proposal.question : "", /官网原文|继续查找/u);
+  if (result.proposal.kind !== "clarify") return;
+  assert.match(result.proposal.question, /不能确认提交结果|核对当前状态/u);
+  assert.doesNotMatch(result.proposal.question, /effect=commit|Review|草稿已准备/u);
+  assert.equal(provider.requests.length, 1);
 });
 
 test("Host evidence checks numeric, location, status, URL, and text claims independently", async () => {

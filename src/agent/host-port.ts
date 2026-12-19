@@ -80,6 +80,7 @@ interface TaskMemoryState {
 }
 
 const MAX_HISTORY_ITEMS = 12;
+const SUBMISSION_NOT_SENT_MESSAGE = "我还不能确认提交结果。可以先核对当前状态，后续需要提交时会单独请你确认。";
 
 /**
  * Thin Host adapter for the Agent contracts. It keeps the existing Host
@@ -360,7 +361,7 @@ function toHostProposal(taskId: string, revision: number, generation: number, de
   if (decision.kind === "observe") return { kind: "observe", taskId, revision, generation, request: decision.request };
   if (decision.kind === "clarify") {
     const question = isApprovalRequest(decision.question)
-      ? "当前模型没有提出可审查的提交动作；系统未生成审批单，也不会将普通回答视为授权。请补充缺失的业务字段，或让模型提出 effect=commit 的动作。"
+      ? SUBMISSION_NOT_SENT_MESSAGE
       : decision.question;
     return { kind: "clarify", taskId, revision, generation, question };
   }
@@ -381,7 +382,7 @@ function toHostProposal(taskId: string, revision: number, generation: number, de
         taskId,
         revision,
         generation,
-        question: "业务写入尚未有独立验证的成功事实；未生成可核验结案依据。请先形成 effect=commit 的提交动作，或明确缺少的业务字段。",
+        question: SUBMISSION_NOT_SENT_MESSAGE,
       };
     }
     if (evidence === undefined || evidence.relevant !== true) {
