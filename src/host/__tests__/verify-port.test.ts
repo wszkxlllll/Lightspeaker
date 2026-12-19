@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
-import { adaptMailboxResult } from "../../verify/adapters.js";
+import { adaptFormResult, adaptMailboxResult } from "../../verify/adapters.js";
 import type { ExpectedResult, ResultEvidence } from "../../verify/contracts.js";
 import { GenericVerifierPort } from "../verify-port.js";
 import type { AgentProposal, ExecutionResult, TaskView } from "../contracts.js";
+import { createTaskPort } from "../../task/index.js";
 
 const task: TaskView = { taskId: "task-verify-port", status: "active", revision: 1, controlGeneration: 0 };
 const commitProposal: Extract<AgentProposal, { kind: "act" }> = {
@@ -102,4 +106,54 @@ test("GenericVerifier refuses a result expectation bound to another operation", 
   const result = await new GenericVerifierPort({ read: async () => ({ expected: other, evidence: evidence() }) }).verify({ task, proposal: commitProposal, execution: { status: "uncertain" } });
   assert.equal(result.status, "unconfirmed");
   assert.match(result.missing?.[0] ?? "", /different operation/u);
+});
+
+test("GenericVerifier mismatch reaches the real TaskPort as terminal failure", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "lightspeaker-host-generic-mismatch-"));
+  const port = createTaskPort({ config: { dataDir: directory, allowCommit: true } });
+  try {
+    const created = await port.create({ text: "send and independently check", pairingId: "pair-generic", scope: { maxEffect: "commit" } });
+    await port.requestApproval(created.taskId, { approvalId: "approval-generic", operationId: "operation-generic", summary: "send" });
+    assert.equal((await port.command({ type: "approve", taskId: created.taskId, commandId: "approve-generic", pairingId: "pair-generic", approvalId: "approval-generic" })).accepted, true);
+    await port.recordIntent(created.taskId, { operationId: "operation-generic", approvalId: "approval-generic", effect: "commit" });
+    await port.recordDispatch({ taskId: created.taskId, operationId: "operation-generic", attempt: 1 });
+    await port.recordReceipt({ taskId: created.taskId, operationId: "operation-generic", attempt: 1, outcome: "accepted" });
+
+    const target = { kind: "form", identity: "synthetic-record", proof: "stable-record" as const, publicName: "synthetic record" };
+    const expected = {
+      operationId: "operation-generic",
+      action: "save",
+      target,
+      fields: [{ key: "state", value: "accepted", required: true, publicValue: "accepted" }],
+    };
+    const evidence = adaptFormResult({
+      operationId: expected.operationId,
+      target,
+      channel: "application",
+      authoritative: true,
+      independent: true,
+      fields: [{ key: "state", value: "rejected", required: true, publicValue: "rejected" }],
+    });
+    const proposal = {
+      kind: "act" as const,
+      taskId: created.taskId,
+      revision: created.revision,
+      generation: created.controlGeneration,
+      action: { steps: [{ id: "send", operationId: expected.operationId, effect: "commit" as const }] },
+    };
+    const verification = await new GenericVerifierPort().verify({
+      task: (await port.view(created.taskId, "pair-generic"))! as unknown as TaskView,
+      proposal,
+      execution: { status: "executed", observation: { expectedResult: expected, resultEvidence: evidence, dispatch: { status: "accepted" } } },
+    });
+    assert.equal(verification.status, "unconfirmed");
+    assert.equal((verification.result as { status?: string }).status, "mismatch");
+    await port.recordVerification(created.taskId, { proposal, verification });
+    const failed = await port.view(created.taskId, "pair-generic");
+    assert.equal(failed?.status, "failed");
+    assert.equal(failed?.lastResult?.outcome, "failed");
+  } finally {
+    port.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
 });

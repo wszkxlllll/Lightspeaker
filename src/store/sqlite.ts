@@ -447,7 +447,7 @@ export class SqliteStore {
       if (input.status === "completed") {
         if (input.write && !taskEffectAllowed(state.scope, "commit")) return { accepted: false, reason: "task_scope_forbids_commit", state, events: [] };
         if (input.evidence === undefined) return { accepted: false, reason: "completion_evidence_required", state, events: [] };
-        if (!input.write && !hasCurrentReadEvidence(state)) {
+        if (!input.write && !hasCurrentReadEvidence(state, input.evidence)) {
           return { accepted: false, reason: "verifiable_read_evidence_required", state, events: [] };
         }
         const unresolved = unresolvedWriteOperation(state);
@@ -936,7 +936,8 @@ function unresolvedWriteOperation(state: TaskState, excludeOperationId?: Operati
   );
 }
 
-function hasCurrentReadEvidence(state: TaskState): boolean {
+function hasCurrentReadEvidence(state: TaskState, explicitEvidence?: unknown): boolean {
+  if (verifiableFinishEvidence(explicitEvidence, state)) return true;
   return state.facts.some((fact) =>
     /^(?:read|observation)\./u.test(fact.kind) &&
     fact.revision === state.revision &&
@@ -944,6 +945,26 @@ function hasCurrentReadEvidence(state: TaskState): boolean {
     /^(?:browser|web|application)$/iu.test(fact.source) &&
     verifiableReadPayload(fact.payload, state.taskId),
   );
+}
+
+/**
+ * HostAgentPort binds this compact proof to one real observation.  It is
+ * sufficient for a read-only/partial answer; it never authorizes a write.
+ * Deliberately no fixed field names or semantic parser are required.
+ */
+function verifiableFinishEvidence(value: unknown, state: TaskState): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  if (record.source !== "browser-observation") return false;
+  if (record.taskId !== undefined && record.taskId !== state.taskId) return false;
+  if (record.revision !== state.revision || record.generation !== state.controlGeneration) return false;
+  if (typeof record.observationId !== "string" || !record.observationId.trim()) return false;
+  if (record.complete !== true || record.relevant !== true) return false;
+  const sourceKinds = record.sourceKinds;
+  if (!Array.isArray(sourceKinds) || sourceKinds.length === 0 || sourceKinds.some((kind) => kind !== "body" && kind !== "controls" && kind !== "authorized-screen")) return false;
+  if (record.sourceLocated !== true && !sourceKinds.includes("authorized-screen")) return false;
+  if (record.sourceUrl !== undefined && (typeof record.sourceUrl !== "string" || !/^https?:\/\//iu.test(record.sourceUrl))) return false;
+  return true;
 }
 
 function verifiableReadPayload(value: unknown, taskId: TaskId): boolean {

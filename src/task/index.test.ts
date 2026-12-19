@@ -500,7 +500,7 @@ test("nested verifier uncertainty becomes durable waiting_verification instead o
     await port.recordReceipt({ taskId: created.taskId, operationId: "operation-unknown", attempt: 1, outcome: "accepted" });
     await port.recordVerification(created.taskId, {
       proposal: { action: { steps: [{ operationId: "operation-unknown" }] } },
-      verification: { status: "unconfirmed", result: { operationId: "operation-unknown", summary: "mailbox not available" } },
+      verification: { status: "unconfirmed", result: { operationId: "operation-unknown", status: "verified", summary: "mailbox not available" } },
     });
     const waiting = await port.view(created.taskId, "pair-unknown");
     assert.equal(waiting?.status, "waiting_verification");
@@ -562,6 +562,38 @@ test("finish hook does not trust a model-only success without a persisted read f
     });
     await port.finish(created.taskId, { status: "success", summary: "facts are complete" });
     assert.equal((await port.view(created.taskId))?.status, "succeeded");
+  } finally {
+    port.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("finish hook accepts a compact current observation proof without fixed fields", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "lightspeaker-task-finish-evidence-"));
+  const port = createTaskPort({ config: { dataDir: directory } });
+  try {
+    const created = await port.create({ text: "普通网页查询", pairingId: "pair-evidence" });
+    const result = await port.finish(created.taskId, {
+      status: "success",
+      summary: "页面正文足以回答，来源为当前获准页面。",
+      evidence: {
+        source: "browser-observation",
+        taskId: created.taskId,
+        revision: 0,
+        generation: 0,
+        observationId: "observation-current",
+        sourceUrl: "https://example.test/private/path?token=redacted",
+        complete: true,
+        sourceKinds: ["body"],
+        sourceLocated: true,
+        relevant: true,
+      },
+    });
+    assert.equal(result.accepted, true);
+    const view = await port.view(created.taskId, "pair-evidence");
+    assert.equal(view?.status, "succeeded");
+    const completion = view?.facts?.find((fact) => fact.key === "task.completion.evidence")?.value as { sourceUrl?: string } | undefined;
+    assert.equal(completion?.sourceUrl, "https://example.test");
   } finally {
     port.close();
     rmSync(directory, { recursive: true, force: true });

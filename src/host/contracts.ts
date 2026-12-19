@@ -74,7 +74,7 @@ export interface TaskPort {
   recordReceipt?(taskId: string, receipt: unknown): Promise<void>;
   recordVerification?(taskId: string, verification: unknown): Promise<void>;
   recordFact?(taskId: string, fact: { kind: string; source: string; payload: unknown }): Promise<void>;
-  finish?(taskId: string, result: unknown): Promise<void>;
+  finish?(taskId: string, result: unknown): Promise<void | { accepted: boolean; reason?: string; view?: TaskView }>;
   fail?(taskId: string, reason: string): Promise<void>;
   /** Returns the startup-only durable recovery snapshot; no dispatch is implied. */
   recover?(): Promise<TaskRecoverySnapshot> | TaskRecoverySnapshot | void;

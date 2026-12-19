@@ -270,7 +270,11 @@ export class HostRuntime {
         }
         if (response.proposal.kind === "finish") {
           this.emit("task.finished.proposed", taskId, { result: response.proposal.result });
-          await this.services.task.finish?.(taskId, response.proposal.result);
+          const finishedWrite = await this.services.task.finish?.(taskId, response.proposal.result);
+          if (finishedWrite && finishedWrite.accepted === false) {
+            await this.handleFinishRejection(taskId, finishedWrite.reason, finishedWrite.view);
+            return;
+          }
           const finished = await this.services.task.view(taskId);
           if (finished) {
             const report = publicFinishResult(response.proposal.result);
@@ -499,6 +503,20 @@ export class HostRuntime {
   private async failTask(taskId: string, reason: string): Promise<void> {
     await this.services.task.fail?.(taskId, reason);
     const view = await this.services.task.view(taskId);
+    if (view) await this.publish(view);
+  }
+
+  private async handleFinishRejection(taskId: string, reason: string | undefined, suppliedView?: TaskView): Promise<void> {
+    const bounded = (reason?.trim() || "结案证据不足，未把模型回答当作已完成").slice(0, 1_000);
+    this.emit("task.finish.rejected", taskId, { reason: bounded, automaticRetry: false });
+    const verificationWait = bounded.startsWith("operation_requires_verification:") || bounded === "write_requires_verified_operation";
+    if (!verificationWait) {
+      // A read answer without a current observation is a visible, recoverable
+      // failure, not an active task that silently waits forever.  Task.fail
+      // persists the bounded reason and cannot dispatch anything.
+      await this.services.task.fail?.(taskId, `当前获准页面没有足够证据结案：${bounded}`);
+    }
+    const view = verificationWait ? suppliedView ?? await this.services.task.view(taskId) : await this.services.task.view(taskId);
     if (view) await this.publish(view);
   }
 

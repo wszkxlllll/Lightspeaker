@@ -299,12 +299,18 @@ export function createTaskPort(context: TaskPortContext = {}) {
       }
       const status = stringValue(verification.status);
       const verificationResult = objectRecord(verification.result);
-      const resultStatus = status || stringValue(verificationResult.status) || stringValue(record.status);
-      const result = resultStatus === "confirmed" || resultStatus === "verified"
-        ? "verified"
-        : resultStatus === "mismatch" || resultStatus === "failed"
-          ? "mismatch"
-          : "unknown";
+      const nestedStatus = stringValue(verificationResult.status);
+      // GenericVerifier returns a public mismatch inside an outer
+      // `unconfirmed` envelope. That is concrete negative evidence, not an
+      // indeterminate delivery state. Keep the stricter rule for success:
+      // only the outer Host verifier status `confirmed` can mark verified.
+      const result = isTrustedVerificationMismatch(verificationResult, operationId)
+        ? "mismatch"
+        : status === "confirmed" && (nestedStatus === "" || nestedStatus === "confirmed" || nestedStatus === "verified")
+          ? "verified"
+          : nestedStatus === "failed"
+            ? "mismatch"
+            : "unknown";
       store.recordVerification({ taskId: asTaskId(taskId), operationId: asOperationId(operationId), result, details: redactExecutionFact(value, operationId) });
     },
 
@@ -328,17 +334,18 @@ export function createTaskPort(context: TaskPortContext = {}) {
       });
     },
 
-    async finish(taskId: string, value: unknown): Promise<void> {
+    async finish(taskId: string, value: unknown): Promise<{ accepted: boolean; reason?: string; view?: TaskView }> {
       const record = objectRecord(value);
       const status = stringValue(record.status);
       const state = store.getTaskState(asTaskId(taskId));
-      if (!state) return;
+      if (!state) return { accepted: false, reason: "TASK_NOT_FOUND" };
       const explicitEvidence = record.evidence;
+      const safeEvidence = explicitEvidence === undefined ? undefined : redactVerificationDetails(explicitEvidence);
       const operationId = stringValue(record.operationId);
       const operation = operationId ? state.operations[operationId] : undefined;
       const summary = (stringValue(record.summary) || stringValue(record.reason) || (status === "success" ? "completed" : "blocked")).slice(0, 2_000);
       const outcome = status === "success" ? "succeeded" : status === "partial" ? "partial" : status === "blocked" ? "unknown" : "failed";
-      const sourceUrl = publicContinuationUrl(objectRecord(explicitEvidence).sourceUrl);
+      const sourceUrl = publicContinuationUrl(objectRecord(safeEvidence).sourceUrl);
       const persistedReadEvidence = state.facts.find((fact) =>
         /^(?:read|observation)\./u.test(fact.kind) &&
         fact.revision === state.revision &&
@@ -346,13 +353,13 @@ export function createTaskPort(context: TaskPortContext = {}) {
         fact.source !== "agent" &&
         fact.source !== "model",
       );
-      await this.finishTask({
+      const result = await this.finishTask({
         taskId,
         status: status === "success" ? "completed" : "failed",
         reason: summary,
-        ...(explicitEvidence === undefined && persistedReadEvidence === undefined
+        ...(safeEvidence === undefined && persistedReadEvidence === undefined
           ? {}
-          : { evidence: explicitEvidence ?? { kind: persistedReadEvidence?.kind, factId: persistedReadEvidence?.factId, source: persistedReadEvidence?.source } }),
+          : { evidence: safeEvidence ?? { kind: persistedReadEvidence?.kind, factId: persistedReadEvidence?.factId, source: persistedReadEvidence?.source } }),
         ...(operationId ? { operationId } : {}),
         ...(operation?.kind === "commit" ? { write: true } : {}),
         result: {
@@ -364,6 +371,12 @@ export function createTaskPort(context: TaskPortContext = {}) {
           ...(sourceUrl === undefined ? {} : { sourceUrl }),
         },
       });
+      const latest = store.getTaskState(asTaskId(taskId));
+      return {
+        accepted: result.accepted,
+        ...(result.reason === undefined ? {} : { reason: result.reason }),
+        ...(latest === undefined ? {} : { view: toView(latest) }),
+      };
     },
 
     async fail(taskId: string, reason: string): Promise<void> {
@@ -631,6 +644,13 @@ function numberValue(value: unknown): number | undefined {
   return typeof value === "number" && Number.isSafeInteger(value) ? value : undefined;
 }
 
+function isTrustedVerificationMismatch(result: Record<string, unknown>, operationId: string): boolean {
+  if (stringValue(result.status) !== "mismatch") return false;
+  const resultOperationId = stringValue(result.operationId);
+  if (resultOperationId && resultOperationId !== operationId) return false;
+  return result.canReportSuccess !== true;
+}
+
 function redactExecutionFact(result: unknown, operationIdOverride?: string): Record<string, unknown> {
   const record = result && typeof result === "object" ? (result as Record<string, unknown>) : {};
   const proposal = record.proposal && typeof record.proposal === "object" ? (record.proposal as Record<string, unknown>) : {};
@@ -749,6 +769,11 @@ function redactVerificationDetails(value: unknown): unknown {
   const output: Record<string, unknown> = {};
   for (const [key, entry] of Object.entries(value as Record<string, unknown>).slice(0, 80)) {
     if (/password|secret|token|cookie|authorization|private.?key|raw|body|content|screenshot|audio/iu.test(key)) continue;
+    if (key === "sourceUrl") {
+      const safeUrl = publicContinuationUrl(entry);
+      if (safeUrl !== undefined) output[key] = safeUrl;
+      continue;
+    }
     output[key] = redactVerificationDetails(entry);
   }
   return output;
