@@ -1,22 +1,34 @@
 # Lightspeaker V2 运行与验收
 
-这份说明只描述新仓库的正式 Host 入口。旧展览目录只用于隔离环境回归，不会被 Host 在运行时导入，也不会代替新版本的验收。
+**先选体验方式。** 默认使用电脑浏览器模拟手机端，适合直接尝试任务和改口。实体手机需要受信任的局域网 HTTPS。隔离邮件需要单独的测试环境。当前验收范围见[接续记录](docs/roadmap.md#当前接续记录)。
 
-## 1. 普通电脑：双击可体验
+## 1. 从一个语音任务开始
 
-拿到便携产品包后，在包目录按下面顺序操作，不需要打开 PowerShell：
+### 电脑上先走一遍
 
-1. 双击 `setup.cmd`，只填写授权的 `.env` 路径、明确允许打开的起始网页和模型；首次设置只保存路径，不复制密钥。
-2. 双击 `check.cmd`，确认 Node、Edge、Host 入口和配置状态正常。
-3. 双击 `start.cmd`，使用电脑管理入口完成本机配对确认；手机端打开启动输出或管理页显示的一次性配对链接。
-4. 体验中可在手机按“暂停/停止”、改口、重听、拒绝或批准；需要切换使用者时先断开当前手机，再开始新任务。
-5. 双击 `check.cmd` 查看健康状态；结束时双击 `stop.cmd`。它只关闭本包登记的 Host，不回滚已经发生的外部变化。
+1. 已预选网址和配置的中文本机版，直接双击 `启动光语者.cmd`。新便携包先双击 `setup.cmd`，选择已授权配置文件和起始网页，再双击 `start.cmd`。程序使用包内 Node，电脑需要可用的 Edge。没有模型凭据时可检查入口，无法完成自主任务。
+2. 在电脑管理页选择“在此电脑打开手机体验”。发送配对请求，回到管理页核对并允许本次设备。链接只对本次配对有效，不要转发给别人。
+3. 选择“只查看”。在已配置的博物馆官网上输入或说“帮我查参观路线”，处理期间改成“只看周一通常的开放时间”。核对用户端回答和来源。若网页只列常规时段，不把它当成具体日期的开放承诺。
+4. 试一次暂停和继续，观察当前任务、等待原因及结果。语音条件不具备时使用文字和可读屏按键。换人前结束旧任务、撤销设备并复位。不要通过开启下一项掩盖在途提交。
+5. 运行中用 `check.cmd` 检查状态。尚未启动时会报告服务未运行。中文本机版可用 `修改网址.cmd` 更换起始页，`停止光语者.cmd` 或便携包 `stop.cmd` 关闭本包服务。关停不能撤回已发出的操作。
 
-默认包只监听本机并使用隔离 Edge 配置，不接管用户现有窗口；没有 API 密钥也能启动入口和自检，但不会声称完成模型任务。手机跨局域网体验必须另外配置 LAN HTTPS 证书，不能把本机 HTTP 页面转发给手机。
+### 在实体手机上演练
 
-## 2. 开发/联调：干净目录启动
+在具备[手机连接向导](scripts/phone-access/README.md)的版本中，选择展机私有网卡和对应的受信证书，电脑与手机连接同一受控网络。手机扫描管理页生成的一次性二维码，电脑确认。回环入口只供本机，不能把 `127.0.0.1` 发给手机。没有可信证书时使用同机入口，不忽略证书错误。
 
-在 Windows PowerShell 中，从解压后的产品目录开始。启动器优先使用产品包内的 Node 24；不要把开发机路径写进产品配置。
+先告知语音识别服务和音频去向，再由用户启用麦克风。先试带麦耳机，再试外放、读屏和旁人说话。请操作者不看电脑，听到一半打断、追问其中一项、要求重听或暂停。核对手机停止朗读和电脑确认暂停两个时刻。不能稳定判别回答时，保留可读屏确认键，关闭免手持批准。
+
+### 邮件和日历
+
+使用已准备好 Roundcube 与 GreenMail 的[隔离邮件演练入口](scripts/mail-lab/README.md)。需要模型时选择 `smart-start.cmd`，由操作者登录本轮合成账号。普通只读包不自动拥有提交权限。若发布包缺少演练资源或查证条件，请保留只读或草稿体验。
+
+可先让用户听取一封通知，改为只听下午的安排，再决定是否回复。演练提交时需明确选择“提交前问我”。要求原样输入时用引号标清正文范围。先听真实确认单，修改后重新核对。只有本次明确批准才可发出。选择拒绝时应当没有投递。请勿用真实联系人演练。
+
+日历作为下一项跨应用演练。只在实际版本已接入并验证后演示，详见[展台安排](docs/roadmap.md#展台按体验组织)。
+
+## 2. 开发与联调
+
+以下命令供开发人员在 Windows PowerShell 中使用。从源码仓库根目录开始，先按 `package.json` 安装依赖并构建，使用 Node 24。便携包使用者只需阅读第 1 节。
 
 ```powershell
 $productRoot = (Get-Location).Path
@@ -25,7 +37,7 @@ $env:NODE_USE_ENV_PROXY = '1'
 & .\scripts\start.ps1 --check
 ```
 
-首次使用先完成依赖安装和构建（具体命令以根目录 `package.json` 为准），然后执行不接触模型、浏览器和邮件的预检：
+展览预检只检查环境，不请求模型或操作邮箱。
 
 ```powershell
 & .\scripts\exhibition\preflight.ps1
@@ -52,7 +64,7 @@ $envFile = Read-Host 'Authorized env file containing OPENAI_API_KEY (blank for n
 if ($envFile) { & .\scripts\start.ps1 --check --env-file $envFile } else { & .\scripts\start.ps1 --check }
 ```
 
-确认预检结果后，先选择本次明确允许的起始网页和来源 origin；两者留空时 Host 只启动手机入口，不会猜测或打开任意网站。`--host 0.0.0.0` 仅在需要同一局域网内手机访问时使用；默认 `127.0.0.1` 只适合电脑本机体验。`--visible` 是隔离浏览器可见模式，未指定时使用无头模式。`--open` 才会让 Host 打开一个独立 Edge 窗口，默认不会抢占用户当前窗口。
+选择明确允许的起始网页和来源。两者留空时 Host 只启动用户入口。`--visible` 让隔离浏览器可见，`--open` 用于打开管理页。默认只监听本机，手机访问按下方 `lan-https` 示例配置。
 
 ```powershell
 $browserUrl = Read-Host 'Approved starting webpage URL (blank keeps browser disabled)'
@@ -67,9 +79,7 @@ if ($browserUrl) { $hostArgs += @('--browser-url', $browserUrl, '--approved-orig
 & .\scripts\start.ps1 @hostArgs
 ```
 
-启动输出会给出一次性配对 URL。手机必须和展机在同一受控网络，打开 URL 后提交设备名；电脑本地页面确认这次配对，手机端只得到当前任务的脱敏状态、确认内容和控制按钮，原始事件、令牌和完整页面证据留在 Host/执行器一侧。
-
-电脑确认页是同一 Host 的 `/manage`（只允许本机访问）；手机配对请求未在此页确认前不会获得会话。不要把管理页或配对令牌转发给其他设备。
+使用电脑本机 `/manage` 管理配对。局域网模式下只把 HTTPS 手机链接交给手机，配对批准仍在独立的本机管理口完成。请以启动器实际输出为准。
 
 没有 API 密钥时仍可启动入口和检查配对，但不能声称已完成真实模型任务；`/api/health` 的 `modelConfigured` 必须为 `true` 才可进行模型联调。
 
@@ -83,11 +93,9 @@ if ($browserUrl) { $hostArgs += @('--browser-url', $browserUrl, '--approved-orig
 
 ## 4. 正式入口能做什么
 
-- 统一通过 `observe` / `act` 模型循环提出下一步；模型提议不等于执行许可。
-- `Review` 决定观察、补证、等待用户批准或停止；唯一的真实输入路径由 `Execution` 持有。
-- 每次执行后由 `Verifier` 逐项查证；Host 不根据模型自述或点击回执报告成功。
-- 手机的暂停、取消和改口先关闭执行器当前代次，再归并任务事实；迟到模型结果会被丢弃。
-- 用户可在等待批准时重听、拒绝或改口。正式批准必须绑定当前审批编号和修订，批准一次即消费。
+- 普通查询按需使用 `observe / act`。模型负责选择操作和说明网页内容，结果附带来源。当前源码仍有只读事实匹配逻辑，后续简化方向见[交互规则](docs/interaction.md#6-哪些时候能结束)。
+- Review 根据授权与实际后果放行、补证或等待用户决定。只有 Execution 能派发输入。每步保留回执，关键提交根据实际证据另行查证。点击成功不能单独证明业务已经生效。
+- 用户暂停、改口或撤权时先阻止未发动作。普通澄清回答只补充信息，不能代替批准。重听、修改、拒绝和批准关联当前确认单，内容变化后原决定失效。
 
 ## 5. 隔离邮件联调
 
@@ -107,9 +115,7 @@ $env:LIGHTSPEAKER_MAIL_ACCOUNTS = 'lin@exhibit.test,chen@exhibit.test' # 本轮�
 & $node e2e/mail-lab/mail-lab.mjs start
 ```
 
-另一个受控 PowerShell 窗口用同一进程内密码启动 Host，并显式把 Roundcube URL 和 origin 作为浏览器授权范围。不要把密码写进仓库、任务脚本或网页；不要预填收件人、主题、正文或审批决定。停止或复位前先保存仅含计数、状态和 UID 的脱敏证据：
-
-Host 进程还应显式设置 `LIGHTSPEAKER_MAIL_IMAP_PORT` 和本轮要检查的新/旧收件箱 `LIGHTSPEAKER_MAIL_ACCOUNTS`；这样批准后的独立查账才会同时检查目标收件箱与未获批准的旧收件箱。
+若手工联调，须把同一轮合成密码和对应的 IMAP 端口、账号范围显式传给 Host。另开的 PowerShell 不会继承前一个终端设置的进程环境。优先使用上面的智能演练入口。复位前保存脱敏计数与状态，分别核对允许和禁止投递的收件箱。
 
 ```powershell
 & $node e2e/mail-lab/mail-lab.mjs health --lab-root $labRoot
@@ -155,15 +161,9 @@ $env:MAIL_LAB_PASSWORD = '<本轮新合成密码>'
 
 正式隔离邮箱联调可用 `e2e/host-mail-acceptance.mjs` 管理一轮本机 GreenMail、同进程登录前置条件和正式手机协议。首次使用新的 `--lab-root` 时同时传 `--source-root '<旧展览开源资产根目录>'`，脚本会先准备独立运行树。它要求操作者提供 `--task`、`--decision` 以及（批准时）独立查账所需的当前期望字段；脚本不会填写字段、替模型按键或生成决定。Roundcube 的已发送副本保存若导致长等待，应先按启动输出报告“核实中”，不要重发。
 
-最近一次受控回答→继续证据位于 `E:\Lightspeaker-Acceptance-20261219\host-answer-controlled-lane2\run`：模型先提出澄清，操作者通过正式手机命令提交带当前 `questionId` 的回答，随后 Terra 继续撰写并读回收件人、主题和正文；5 次请求共 30,283 tokens，独立 IMAP 三个合成账号均无新增。该目录只作脱敏诊断，重跑时必须换新的 `--lab-root`、`--run-root` 和端口。三轮拒绝确认演练分别位于 `host-mail-reject-formal`、`host-mail-reject-answer`、`host-mail-reject-double-answer`；它们均在模型重复澄清时由 60 秒 stall 保护停止，独立 IMAP 仍零新增，不能当作正式拒绝终态。
+**如何记录结论。** 历史上“零投递”也曾来自模型停在普通澄清。判定用户拒绝时，要能定位真实确认单和拒绝决定，再查派发次数及各收件箱增量。判定批准成功时，将明确的用户要求、批准时的界面、实际收件内容分开比较。如果原样正文不同，应先指出差异，不能靠删除标点通过验收。
 
-最新同初态对照：`mail-approve-async-final3/run` 真实出现审批卡并由手机批准，IMAP 独立读回 lin 新增恰好一封，parserDiagnostic 已核对 sender、收件人、主题、正文和 messageId；Task 已持久 `waiting_verification`、operation `unknown` 和 `verification.pending`，但本轮 60 秒内独立 reader 尚未完成最终 confirmed/terminal，不能报告产品成功。旧 `mail-reject-final/run` 在同样委托下回答拒绝后没有审批卡，模型转为“当前观察没有与这段回答直接对应的官网原文或可核对字段……”澄清，approval 为空；三箱 IMAP 零新增。批准轮最新 10 次请求/116,645 tokens；拒绝轮 11 次请求/114,222 tokens；两组使用独立 lab/profile/端口，不混用初态。
-
-最新结构化拒绝验收位于 `E:\Lightspeaker-Acceptance-20261219\mail-reject-card-final\run`：不提供任何 `--answer`，Terra 自主完成撰写并生成 Host 审批卡，手机协议发送 reject；Task 事件包含 `approval.issued` 与 `approval.decided: rejected`，终态 paused，sender/lin/chen 三箱均零新增。该轮 11 次请求、123,866 tokens（输入 123,047、输出 819、缓存输入 19,217）。`host-smoke` 现对 `waiting_verification` 只等待独立核验 grace，不会重派浏览器或在 grace 内关闭 Host。
-
-最新批准终态位于 `E:\Lightspeaker-Acceptance-20261219\mail-approve-final4\run`：审批→批准→Task/手机 `completed/succeeded`，operation `verified`，lin 新增 1 封。12 次请求、145,098 tokens（输入 144,213、输出 885、缓存输入 20,964）。独立查账核对 sender、收件人、主题、Message-ID 正确，但实际正文为 `Controlled approval body`，委托期望为 `Controlled approval body.`，因此本轮标为“终态成功但业务正文存在末尾句号差异”，不能当作字段完全匹配成功。
-
-如果模型回答后重复提出相同“批准/拒绝”问题，先检查 loop 的 fact projection 是否保留 `clarification.answer` 的 `text/questionId`，再重跑；不要用脚本继续代答或改写业务字段。Host Task 落库的 read facts 只保留可见语义、脱 query URL、观察引用、状态和失败原因，不保留 raw receipt、DOM、before/after 或隐藏控件。
+历次结果和性能口径集中保存在[第 6 节](docs/roadmap.md#6-怎么证明效果)与[当前接续记录](docs/roadmap.md#当前接续记录)。排查时从实际回执和手机状态定位等待原因，不把模型的澄清、文本“同意”或脚本超时当成批准或拒绝。
 
 实时查看状态：
 
@@ -171,7 +171,7 @@ $env:MAIL_LAB_PASSWORD = '<本轮新合成密码>'
 Invoke-RestMethod http://127.0.0.1:4780/api/health
 ```
 
-随时停止：在 Host 终端按 `Ctrl+C`，或在手机按“停止”。暂停/取消未收到执行器确认时，界面必须显示“尚未确认”，不能把停播冒充为电脑已停止；如果动作可能已经发出，后续只做核验，不自动重试。
+在 Host 终端按 `Ctrl+C` 可结束该进程。手机上的暂停、取消与退出是不同操作。暂停或取消未收到执行器确认时，界面必须提示“尚未确认”。如果动作可能已经发出，只核查结果，不自动重试。
 
 ## 7. 当前能力边界
 
