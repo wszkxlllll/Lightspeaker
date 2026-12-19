@@ -6,6 +6,7 @@ import { join, parse, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { CdpClient, assertLoopbackWebSocket, listDevToolsPages, readDevToolsActivePort, waitForDevToolsActivePort, type DevToolsEndpoint } from "./cdp.js";
 import { BrowserPage } from "./page.js";
+import type { BrowserSession } from "./session.js";
 import type { BrowserObservation } from "./types.js";
 
 export type BrowserKind = "edge" | "chromium";
@@ -292,7 +293,7 @@ async function inspectOwnedProfileRoot(profileRoot: string): Promise<OwnedProfil
   }
 }
 
-export class ManagedBrowserSession {
+export class ManagedBrowserSession implements BrowserSession {
   private closed = false;
 
   public constructor(

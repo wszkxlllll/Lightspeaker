@@ -15,6 +15,17 @@ test("formal execution port requires an authorized non-blank entry URL", async (
   assert.match(blank.reason ?? "", /authorization|blank/u);
 });
 
+test("remote backend never falls back to the managed Edge launcher without an endpoint", async () => {
+  await assert.rejects(
+    new BrowserExecutionPort({
+      browserUrl: "https://example.test",
+      browserOrigins: ["https://example.test"],
+      browserBackend: "remote-cdp",
+    }).prepareRead({ taskId: task.taskId, revision: task.revision, controlGeneration: task.controlGeneration, signal: new AbortController().signal }),
+    /cdpEndpoint/u,
+  );
+});
+
 test("read-only preparation requires an authorized source and does not invent a candidate action", async () => {
   const result = await new BrowserExecutionPort({}).prepareRead({
     taskId: task.taskId,
@@ -102,6 +113,25 @@ test("concurrent callers share one browser startup and both use the same session
   assert.deepEqual(results.map((result) => result.status), ["executed", "executed"]);
   await port.close();
   assert.equal(closes, 1);
+});
+
+test("execution injects the selected browser backend without changing the execution contract", async () => {
+  const session = fakeSession("remote-config-env");
+  let started: Record<string, unknown> | undefined;
+  const port = new BrowserExecutionPort({
+    browserUrl: "https://example.test",
+    browserOrigins: ["https://example.test"],
+    browserBackend: "remote-cdp",
+    browserCdpEndpoint: "ws://127.0.0.1:9222/devtools/browser/tunnel-token",
+  }, {}, async (options) => {
+    started = options as unknown as Record<string, unknown>;
+    return session;
+  });
+  const result = await port.prepareRead({ taskId: task.taskId, revision: task.revision, controlGeneration: task.controlGeneration, signal: new AbortController().signal });
+  assert.equal(result.status, "executed");
+  assert.equal(started?.backend, "remote-cdp");
+  assert.equal(started?.cdpEndpoint, "ws://127.0.0.1:9222/devtools/browser/tunnel-token");
+  await port.close();
 });
 
 test("aborting one waiter does not cancel a shared startup needed by another task", async () => {

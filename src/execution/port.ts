@@ -1,4 +1,5 @@
-import { ManagedBrowserHost, type ManagedBrowserHostOptions, type ManagedBrowserSession } from "../browser/managed-browser-host.js";
+import { createBrowserSession, type BrowserBackendKind, type BrowserSessionStartOptions } from "../browser/session-factory.js";
+import type { BrowserSession } from "../browser/session.js";
 import { decodeBrowserControlReference, isCommitEffect, type BrowserEffect, type BrowserKeyModifier, type BrowserLocator, type BrowserNavigationMode, type BrowserObserveOptions, type BrowserTarget } from "../browser/types.js";
 import { SerialExecutor, type ClickButton, type ClickCount, type ExecutionAction, type ExecutionApproval, type ExecutionIntent, type ExecutionReceipt, type InputTextMode, type SelectOption } from "./serial-executor.js";
 
@@ -73,6 +74,10 @@ interface BrowserConfig {
   readonly browserExecutablePath?: string;
   readonly browserProfileRoot?: string;
   readonly allowSensitiveFields?: boolean;
+  /** Defaults to the existing self-managed Edge path. */
+  readonly browserBackend?: BrowserBackendKind;
+  /** Browser-level websocket supplied by a trusted loopback CDP tunnel. */
+  readonly browserCdpEndpoint?: string;
 }
 
 interface FactoryContext {
@@ -81,7 +86,7 @@ interface FactoryContext {
 }
 
 /** Injectable only so offline execution tests can model startup races without Edge. */
-export type BrowserSessionStarter = (options: ManagedBrowserHostOptions, signal: AbortSignal) => Promise<ManagedBrowserSession>;
+export type BrowserSessionStarter = (options: BrowserSessionStartOptions, signal: AbortSignal) => Promise<BrowserSession>;
 
 export interface BrowserExecutionHooks {
   /** Re-fetch the current form/control evidence immediately before dispatch. */
@@ -103,9 +108,9 @@ export async function createExecutionPort(context: FactoryContext = {}): Promise
 }
 
 export class BrowserExecutionPort implements ExecutionPort {
-  private session: ManagedBrowserSession | undefined;
+  private session: BrowserSession | undefined;
   private executor: SerialExecutor | undefined;
-  private sessionStart: Promise<ManagedBrowserSession | undefined> | undefined;
+  private sessionStart: Promise<BrowserSession | undefined> | undefined;
   private sessionStartController: AbortController | undefined;
   private closePromise: Promise<void> | undefined;
   private started = false;
@@ -118,7 +123,7 @@ export class BrowserExecutionPort implements ExecutionPort {
   public constructor(
     private readonly config: BrowserConfig & { readonly browserMode?: "headless" | "visible"; readonly openBrowser?: boolean },
     hooks: BrowserExecutionHooks = {},
-    private readonly startBrowser: BrowserSessionStarter = (options, signal) => ManagedBrowserHost.start(options, signal),
+    private readonly startBrowser: BrowserSessionStarter = (options, signal) => createBrowserSession(options, signal),
   ) {
     this.hooks = hooks;
   }
@@ -282,7 +287,7 @@ export class BrowserExecutionPort implements ExecutionPort {
     return this.closePromise;
   }
 
-  private async ensureSession(signal: AbortSignal): Promise<ManagedBrowserSession | undefined> {
+  private async ensureSession(signal: AbortSignal): Promise<BrowserSession | undefined> {
     signal.throwIfAborted();
     if (this.session !== undefined) return waitForSignal(Promise.resolve(this.session), signal);
     if (this.closed) return undefined;
@@ -294,7 +299,7 @@ export class BrowserExecutionPort implements ExecutionPort {
     return waitForSignal(starting, signal);
   }
 
-  private beginSession(url: string, origins: readonly string[]): Promise<ManagedBrowserSession | undefined> {
+  private beginSession(url: string, origins: readonly string[]): Promise<BrowserSession | undefined> {
     const controller = new AbortController();
     this.sessionStartController = controller;
     const starting = this.startSession(url, origins, controller.signal);
@@ -308,17 +313,22 @@ export class BrowserExecutionPort implements ExecutionPort {
     return starting;
   }
 
-  private async startSession(url: string, origins: readonly string[], signal: AbortSignal): Promise<ManagedBrowserSession | undefined> {
-    let session: ManagedBrowserSession | undefined;
+  private async startSession(url: string, origins: readonly string[], signal: AbortSignal): Promise<BrowserSession | undefined> {
+    let session: BrowserSession | undefined;
     try {
-      session = await this.startBrowser({
+      const backend = configuredBrowserBackend(this.config.browserBackend ?? process.env.LIGHTSPEAKER_BROWSER_BACKEND);
+      const cdpEndpoint = this.config.browserCdpEndpoint ?? process.env.LIGHTSPEAKER_BROWSER_CDP_ENDPOINT;
+      const startOptions: BrowserSessionStartOptions = {
         url,
         approvedOrigins: origins,
         executablePath: this.config.browserExecutablePath ?? process.env.LIGHTSPEAKER_EDGE_PATH,
         profileRoot: this.config.browserProfileRoot,
         allowSensitiveFields: this.config.allowSensitiveFields === true,
         visible: this.config.browserMode === "visible",
-      }, signal);
+        ...(backend === undefined ? {} : { backend }),
+        ...(cdpEndpoint === undefined ? {} : { cdpEndpoint }),
+      };
+      session = await this.startBrowser(startOptions, signal);
       // close() can win while the browser launcher is handing the session back.
       // Do not publish a session after the lease has been closed.
       if (this.closed) {
@@ -361,7 +371,7 @@ export class BrowserExecutionPort implements ExecutionPort {
     this.observationContexts.set(observationId, { taskId: task.taskId, revision: task.revision, controlGeneration: task.controlGeneration });
   }
 
-  private canReturnObservation(input: { readonly task: ExecutionTaskView; readonly signal: AbortSignal }, session: ManagedBrowserSession, observation: { readonly observationId: string; readonly pageId: string }): boolean {
+  private canReturnObservation(input: { readonly task: ExecutionTaskView; readonly signal: AbortSignal }, session: BrowserSession, observation: { readonly observationId: string; readonly pageId: string }): boolean {
     if (this.closed || input.signal.aborted || this.session !== session || session.pageId !== observation.pageId) return false;
     if (this.taskGenerations.get(input.task.taskId) !== input.task.controlGeneration) return false;
     const parts = observation.observationId.split(":");
@@ -648,6 +658,12 @@ function toApproval(value: unknown, context: BrowserExecutionContext): Execution
 
 function safeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function configuredBrowserBackend(value: unknown): BrowserBackendKind | undefined {
+  if (value === undefined) return undefined;
+  if (value === "managed-edge" || value === "remote-cdp") return value;
+  throw new Error(`unsupported browser backend: ${String(value)}`);
 }
 
 function isSensitiveScreenshotError(error: unknown): boolean {
