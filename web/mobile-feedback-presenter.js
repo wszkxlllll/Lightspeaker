@@ -47,6 +47,10 @@ export class MobileFeedbackPresenter {
 
   enqueueEvent(event) {
     if (!event || event.type.startsWith("playback.") || event.type.startsWith("speech.")) return;
+    // Approval text is spoken only by the playback item bound to this
+    // approval. The controller also emits a notice carrying the same text;
+    // forwarding both would read the confirmation twice.
+    if (event.type === "notice" && event.data?.approvalId) return;
     if (event.type === "result" && this.#state.snapshot?.result?.text === String(event.data?.text || "")) return;
     const text = this.#eventText(event);
     if (!text || text === "状态已更新。") return;
@@ -82,18 +86,21 @@ export class MobileFeedbackPresenter {
     let text;
     if (!accepted) {
       text = kind === "resume"
-        ? "电脑尚未确认继续；手机会保持暂停。"
-        : "手机播报已停止；电脑暂停回执尚未确认，暂不继续提交。";
+        ? "电脑还没确认继续，任务先保持暂停。"
+        : kind === "cancel"
+          ? "取消请求已发出，但电脑还没确认；手机播报已停止，恢复后先核实当前状态。"
+          : "暂停请求已发出，但电脑还没确认；手机播报已停止，恢复后先核实当前状态。";
     } else if (kind === "resume") {
-      text = "电脑已确认继续接收新的进度。";
+      text = "任务已继续，电脑会播报新的进展。";
     } else if (kind === "speech_onset" && this.#state.snapshot?.status === "waiting_user") {
-      text = "已绑定这次发言；当前确认单仍由按钮决定。";
+      const isSend = String(this.#state.snapshot?.approval?.target?.kind || "").toLocaleLowerCase() === "mail-compose";
+      text = isSend ? "请说想改的地方。发送前还需要你手动确认。" : "请说想改的地方。最后请点按确认。";
     } else if (kind === "speech_onset") {
-      text = "电脑已确认暂停后续输入，正在听你的改口。";
+      text = "任务已暂停，现在可以说出新的要求。";
     } else if (kind === "cancel") {
-      text = "电脑已确认取消，后续操作不会继续派发。";
+      text = "任务已取消，电脑不会再继续操作。";
     } else {
-      text = "电脑已确认暂停后续操作；手机播报已停止。";
+      text = "任务已暂停，手机播报也停了。";
     }
     this.#setTaskStatus(message && !accepted ? `${text} ${message}` : text);
     this.enqueue({

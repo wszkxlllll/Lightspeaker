@@ -583,6 +583,15 @@ export class InteractionController {
     if (pendingQuestionIsCurrent) {
       if (priorNotice !== pendingQuestion.question) this.emit("notice", { text: pendingQuestion.question, delivery: "polite" });
     }
+    if (view.pendingApproval === undefined && status !== "waiting_user" && (this.approvalValue !== undefined || this.snapshotValue.approval !== undefined)) {
+      // A terminal or resumed Host view without a new approval supersedes the
+      // old card. Do not let its bound playback keep the confirmation visible
+      // or compete with the result announcement.
+      this.approvalValue = undefined;
+      this.speechOnsetValue = undefined;
+      this.playbackValue = undefined;
+      this.snapshotValue = { ...this.snapshotValue, approval: undefined, playback: undefined };
+    }
     if (view.pendingApproval !== undefined && view.pendingApproval.approvalId) {
       const pending = view.pendingApproval;
       const consequence = pending.summary || pending.consequences?.map((item) => `${item.label}：${item.value}`).join("；") || "请核对当前操作的对象和后果。";
@@ -875,6 +884,7 @@ export class InteractionController {
       this.emit("speech.onset", { utteranceId: command.utteranceId, playbackId: command.playbackId });
       return this.accepted(command.commandId, "已开始听取当前确认单的回答。", false);
     }
+    const priorStatus = this.snapshotValue.status;
     this.generationValue += 1;
     this.speechOnsetValue = undefined;
     this.invalidatePlayback("control");
@@ -886,7 +896,7 @@ export class InteractionController {
       approval: undefined,
       playback: this.playbackValue ? this.snapshotValue.playback : undefined,
       progress: undefined,
-      latestNotice: kind === "cancel" ? "正在取消当前任务。" : "正在请求暂停后续操作。",
+      latestNotice: kind === "cancel" ? "正在取消当前任务。" : "正在暂停电脑操作。",
     };
     this.approvalValue = undefined;
     this.emit("control.requested", { kind, reason: command.kind === "speech_onset" ? "speech_onset" : "user" });
@@ -899,18 +909,18 @@ export class InteractionController {
       reason: command.kind === "speech_onset" ? "speech_onset" : "user",
     });
     if (receipt?.applied) {
-      const message = receipt.message ?? (kind === "cancel" ? "已取消当前任务。" : "已暂停后续操作。");
+      const message = receipt.message ?? (kind === "cancel" ? "任务已取消。" : "任务已暂停，之后的操作先不继续。");
       this.snapshotValue = { ...this.snapshotValue, controlPending: false, latestNotice: message };
       this.emit("control.applied", { kind, message });
       return this.accepted(command.commandId, message);
     }
-    const message = receipt?.message ?? "暂停尚未确认。";
-    this.snapshotValue = { ...this.snapshotValue, controlPending: true, connection: "reconnecting", latestNotice: message };
+    const message = receipt?.message ?? "暂停还没确认。";
+    this.snapshotValue = { ...this.snapshotValue, status: priorStatus, controlPending: true, connection: "reconnecting", latestNotice: message };
     this.emit("control.uncertain", { kind, message });
     return {
       commandId: command.commandId,
       status: "outcome_unknown",
-      message: receipt?.message ?? "暂停尚未确认，连接恢复前不会提交受保护操作。",
+      message: receipt?.message ?? "暂停还没确认，连接恢复前不会提交受保护操作。",
       eventSequence: this.sequence,
     };
   }
@@ -922,12 +932,12 @@ export class InteractionController {
     this.emit("control.requested", { kind: "resume", reason: "user" });
     const receipt = await this.callbacks.requestControl?.({ taskId: this.taskId, pairingId: command.pairingId, revision: this.revisionValue, controlGeneration: this.generationValue, kind: "resume", reason: "user" });
     if (!receipt?.applied) {
-      const message = receipt?.message ?? "继续尚未确认。";
+      const message = receipt?.message ?? "电脑还没确认继续。";
       this.snapshotValue = { ...this.snapshotValue, status: "paused", controlPending: true, latestNotice: message };
       this.emit("control.uncertain", { kind: "resume", message });
       return { commandId: command.commandId, status: "outcome_unknown", message, eventSequence: this.sequence };
     }
-    const message = "已恢复接收新的任务进度。";
+    const message = "任务已继续，电脑会播报新的进展。";
     this.snapshotValue = { ...this.snapshotValue, controlPending: false, latestNotice: message };
     this.emit("control.applied", { kind: "resume", message });
     return this.accepted(command.commandId, message);
@@ -1118,9 +1128,9 @@ export class InteractionController {
         playback: undefined,
         controlPending: false,
         progress: undefined,
-        latestNotice: "已接收初始委托。",
+        latestNotice: "收到你的要求，开始处理。",
       };
-      return this.accepted(command.commandId, "已接收初始委托。" );
+      return this.accepted(command.commandId, "收到你的要求，开始处理。" );
     }
     this.revisionValue = nextRevision;
     this.generationValue = nextGeneration;
@@ -1138,10 +1148,10 @@ export class InteractionController {
       transcript: this.transcriptValue,
       controlPending: false,
       progress: undefined,
-      latestNotice: "已采用最新要求，旧确认内容已失效。",
+      latestNotice: "已按你最新的要求继续，之前的确认作废。",
     };
     this.emit("revision.changed", { text, source });
-    return this.accepted(command.commandId, "已采用最新要求，旧确认内容已失效。");
+    return this.accepted(command.commandId, "已按你最新的要求继续，之前的确认作废。");
   }
 
   private async applyDecision(kind: "approve" | "reject", command: InteractionCommand, source: "button" | "voice" | "text", text?: string): Promise<CommandReceipt> {
@@ -1176,7 +1186,7 @@ export class InteractionController {
     }
     this.approvalValue = undefined;
     this.speechOnsetValue = undefined;
-    const message = kind === "approve" ? "已记录本次确认，正在做派发前复查。" : "已拒绝本次操作，未向执行器派发。";
+    const message = kind === "approve" ? "已收到你的确认，正在最后核对。" : "你拒绝了这次操作，没有发出去。";
     this.snapshotValue = {
       ...this.snapshotValue,
       approval: undefined,
@@ -1213,9 +1223,9 @@ export class InteractionController {
     this.approvalValue = undefined;
     this.speechOnsetValue = undefined;
     this.invalidatePlayback("expired");
-    this.snapshotValue = { ...this.snapshotValue, approval: undefined, playback: undefined, progress: undefined, status: "paused", latestNotice: "确认单已过期，请重新取证和朗读。" };
+    this.snapshotValue = { ...this.snapshotValue, approval: undefined, playback: undefined, progress: undefined, status: "paused", latestNotice: "这张确认已过期，请重新查看后再决定。" };
     this.emit("decision.expired", { approvalId });
-    return this.rejected(commandId, "确认单已过期，请重新取证和朗读。", "approval_expired");
+    return this.rejected(commandId, "这张确认已过期，请重新查看后再决定。", "approval_expired");
   }
 
   private invalidatePlayback(reason: string): void {
@@ -1294,7 +1304,7 @@ function normalizeStatus(value: string | undefined, fallback: InteractionStatus)
 function statusMessage(status: InteractionStatus): string {
   if (status === "waiting_user") return "正在等待你的决定或补充。";
   if (status === "waiting_verification") return "正在等待结果核实。";
-  if (status === "paused") return "任务已暂停，未确认的操作不会继续。";
+  if (status === "paused") return "任务已暂停，没确认的操作不会继续。";
   if (status === "completed") return "任务已有结果。";
   if (status === "cancelled") return "任务已取消。";
   if (status === "error") return "任务暂时受阻，保留已有进展。";

@@ -95,7 +95,7 @@ try {
   await browser.page.navigate(`${origin}/`);
   await browser.page.options.cdp.command("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: true, screenWidth: 390, screenHeight: 844 });
   await waitFor(browser.page.options.cdp, "document.querySelector('#approvalCard')?.classList.contains('hidden') === false", "incomplete approval card");
-  const incompleteVisible = await evaluate(browser.page.options.cdp, "document.querySelector('#approvalCard')?.dataset.speechComplete === 'false' && document.querySelector('#playbackText')?.textContent.includes('完整语音证据')");
+  const incompleteVisible = await evaluate(browser.page.options.cdp, "document.querySelector('#approvalCard')?.dataset.speechComplete === 'false' && document.querySelector('#playbackText')?.textContent.includes('确认内容还没完整读出来')");
   await evaluate(browser.page.options.cdp, "document.querySelector('#approvalCard')?.scrollIntoView({ block: 'start' })");
   const beforePath = join(outputDir, "voice-incomplete-approval.png");
   const beforeImage = await browser.page.screenshot();

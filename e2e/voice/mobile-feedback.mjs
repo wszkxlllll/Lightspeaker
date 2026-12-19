@@ -70,6 +70,22 @@ feedback.announce({ id: "stale", dedupeKey: "stale", text: "旧版本", taskId: 
 feedback.invalidate({ taskId: "task-1", revision: 2 });
 assert.ok(events.includes("stale-interrupted"), "revision change must cancel current stale feedback");
 
+const coalesceSynthesis = new FakeSynthesis();
+const coalesceFeedback = new MobileFeedback({ liveRegion: region(), urgentRegion: region(), synthesis: coalesceSynthesis });
+coalesceFeedback.announce({ id: "coalesce-current", text: "当前旧进度", taskId: "task-coalesce", revision: 0, kind: "progress" });
+coalesceFeedback.announce({ id: "coalesce-stale", text: "排队旧进度", taskId: "task-coalesce", revision: 0, kind: "progress" });
+coalesceFeedback.announce({ id: "coalesce-latest", text: "最新进度", taskId: "task-coalesce", revision: 0, kind: "progress" });
+coalesceSynthesis.utterances[0].onend?.();
+assert.equal(coalesceSynthesis.utterances.at(-1).text, "最新进度", "same-revision progress must coalesce to the latest fact");
+
+const urgentQueueSynthesis = new FakeSynthesis();
+const urgentQueueFeedback = new MobileFeedback({ liveRegion: region(), urgentRegion: region(), synthesis: urgentQueueSynthesis });
+urgentQueueFeedback.announce({ id: "urgent-current", text: "当前进度", taskId: "task-urgent", revision: 0, kind: "progress" });
+urgentQueueFeedback.announce({ id: "urgent-stale", text: "不应在确认后播出的旧进度", taskId: "task-urgent", revision: 0, kind: "progress" });
+urgentQueueFeedback.announce({ id: "urgent-approval", text: "请确认当前内容", taskId: "task-urgent", revision: 0, kind: "approval", priority: 100, interrupt: true });
+urgentQueueSynthesis.current?.onend?.();
+assert.equal(urgentQueueSynthesis.utterances.at(-1).text, "请确认当前内容", "urgent approval must not drain stale progress afterward");
+
 feedback.setMode("screen-reader");
 let unavailableReason;
 feedback.announce({ id: "reader-progress-1", dedupeKey: "reader-progress-1", text: "正在读取旧进度", taskId: "task-1", revision: 2, kind: "progress" });
@@ -118,4 +134,4 @@ timeoutFeedback.announce({ id: "timeout-item", text: "没有起声的播报", on
 await new Promise((resolve) => setTimeout(resolve, 20));
 assert.deepEqual(timeoutEvents, ["speech_start_timeout"], "a silent browser start must not remain queued forever");
 
-console.log(JSON.stringify({ ok: true, checks: ["priority-preemption", "dedupe", "late-callback-ignored", "stale-cancellation", "screen-reader-mode", "silent-mode", "gesture-unlock", "discard-stale-queue", "async-synthesis-error", "speech-start-timeout"] }));
+console.log(JSON.stringify({ ok: true, checks: ["priority-preemption", "dedupe", "late-callback-ignored", "stale-cancellation", "same-revision-progress-coalescing", "urgent-progress-drain-prevention", "screen-reader-mode", "silent-mode", "gesture-unlock", "discard-stale-queue", "async-synthesis-error", "speech-start-timeout"] }));

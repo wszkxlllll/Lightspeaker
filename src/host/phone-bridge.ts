@@ -156,7 +156,7 @@ export class PhoneBridge {
         const result = await this.runtime.command(command);
         await this.interaction.publish(result.view);
         return result.accepted
-          ? { applied: true, message: request.kind === "cancel" ? "已取消当前任务。" : "已暂停后续操作。" }
+          ? { applied: true, message: request.kind === "cancel" ? "任务已取消。" : "任务已暂停，之后的操作先不继续。" }
           : { applied: false, message: result.reason ?? "电脑没有确认暂停。" };
       },
       onDecision: async (decision) => {

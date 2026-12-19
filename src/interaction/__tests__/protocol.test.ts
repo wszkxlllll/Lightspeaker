@@ -132,6 +132,20 @@ test("explicit cancel is distinct from the urgent pause control", async () => {
   assert.equal(controller.snapshot().status, "cancelled");
 });
 
+test("uncertain pause and cancel keep the prior task status until Host confirmation", async () => {
+  for (const [kind, taskId] of [["pause", "task-uncertain-pause"], ["cancel", "task-uncertain-cancel"]] as const) {
+    const controller = new InteractionController(taskId, {
+      requestControl: async () => ({ applied: false, message: "电脑没有回传确认" }),
+    });
+    controller.setWorking();
+    const receipt = await controller.handle(command(taskId, `${kind}-uncertain`, kind));
+    assert.equal(receipt.status, "outcome_unknown");
+    assert.equal(controller.snapshot().status, "working", `${kind} must not become a terminal state before confirmation`);
+    assert.equal(controller.snapshot().controlPending, true);
+    assert.equal(controller.snapshot().connection, "reconnecting");
+  }
+});
+
 test("speech onset after a complete approval playback stays bound to that approval", async () => {
   let now = 1_000;
   const decisions: string[] = [];
@@ -316,6 +330,17 @@ test("Host succeeded view closes the public phone task instead of leaving it wor
   const controller = new InteractionController("task-completed-projection");
   controller.syncTaskView({ taskId: "task-completed-projection", status: "succeeded", revision: 1, controlGeneration: 1, lastResult: { text: "已完成" } });
   assert.equal(controller.snapshot().status, "completed");
+  assert.equal(controller.snapshot().result?.text, "已完成");
+});
+
+test("terminal Host view without a replacement approval retires the old approval playback", () => {
+  const controller = new InteractionController("task-terminal-retires-approval");
+  controller.syncTaskView({ taskId: "task-terminal-retires-approval", status: "waiting_approval", revision: 0, controlGeneration: 0, pendingApproval: { approvalId: "approval-terminal", operationId: "operation-terminal", summary: "准备发送通知", speech: { text: "准备发送通知", complete: true } } });
+  assert.equal(controller.snapshot().approval?.approvalId, "approval-terminal");
+  assert.ok(controller.snapshot().playback);
+  controller.syncTaskView({ taskId: "task-terminal-retires-approval", status: "completed", revision: 1, controlGeneration: 1, lastResult: { status: "verified", outcome: "succeeded", text: "已完成" } });
+  assert.equal(controller.snapshot().approval, undefined);
+  assert.equal(controller.snapshot().playback, undefined);
   assert.equal(controller.snapshot().result?.text, "已完成");
 });
 

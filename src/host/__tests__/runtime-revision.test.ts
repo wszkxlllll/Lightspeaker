@@ -842,6 +842,60 @@ test("a clarification answer delegates to Task and resumes the same revision pat
   await runtime.close();
 });
 
+test("an unconfirmed clarification stop keeps the answer unapplied and does not resume the task", async () => {
+  let current: TaskView = {
+    taskId: "task-review-answer-stop-unknown",
+    status: "waiting_user",
+    revision: 0,
+    controlGeneration: 0,
+    userRequest: "prepare the notice",
+    pendingQuestion: { questionId: "question-stop-unknown", question: "Which notice?", revision: 0, controlGeneration: 0 },
+  };
+  let answerCalls = 0;
+  let cancelCalls = 0;
+  let resumeCalls = 0;
+  const published: TaskView[] = [];
+  const services = {
+    task: {
+      async view() { return current; },
+      async answerClarification() {
+        answerCalls += 1;
+        throw new Error("answerClarification must not be called after an unconfirmed stop");
+      },
+      async close() {},
+    },
+    agent: {
+      async next() { return { requestId: "unused", proposal: { kind: "clarify" as const, taskId: current.taskId, revision: current.revision, generation: current.controlGeneration, question: "unused" } }; },
+      cancel() { cancelCalls += 1; },
+      async close() {},
+    },
+    review: { async evaluate() { return { kind: "stop" as const, reason: "unused" }; } },
+    execution: {
+      async stop() { return { confirmed: false, reason: "in-flight desktop input may still complete" }; },
+      resume() { resumeCalls += 1; },
+      async execute() { return { status: "blocked" as const }; },
+      async health() { return {}; },
+      async close() {},
+    },
+    verifier: { async verify() { return { status: "unconfirmed" as const }; } },
+    interaction: { async publish(view: TaskView) { published.push(view); }, async close() {} },
+  } as unknown as HostServices;
+  const runtime = new HostRuntime(services, { maxTurns: 1 });
+  const result = await runtime.answerClarification({ taskId: current.taskId, questionId: "question-stop-unknown", text: "Use the current notice.", pairingId: "device-review-answer-stop-unknown" });
+  assert.equal(result.accepted, false);
+  assert.equal(result.reason, "EXECUTION_STOP_UNCONFIRMED");
+  assert.equal(answerCalls, 0);
+  assert.equal(cancelCalls, 1);
+  assert.equal(resumeCalls, 0);
+  assert.equal(current.revision, 0);
+  assert.equal(current.pendingQuestion?.questionId, "question-stop-unknown");
+  assert.equal(published.at(-1)?.pendingQuestion?.questionId, "question-stop-unknown");
+  const events = runtime.events(current.taskId);
+  assert.equal(events.some((event) => event.type === "execution.stop.unconfirmed"), true);
+  assert.equal(events.some((event) => event.type === "task.clarification.answered" && (event.data as { accepted?: boolean }).accepted === false), true);
+  await runtime.close();
+});
+
 test("Host facts keep semantic visible evidence but never persist raw browser receipts", async () => {
   let current: TaskView = { taskId: "task-read-fact", status: "active", revision: 0, controlGeneration: 0, userRequest: "read the synthetic page" };
   let fact: { kind: string; source: string; payload: unknown } | undefined;

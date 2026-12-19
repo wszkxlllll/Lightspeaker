@@ -119,7 +119,16 @@ export class MobileFeedback {
     this.#nextSequence += 1;
     this.#known.set(dedupeKey, item.id);
     if (this.#known.size > 512) this.#known.delete(this.#known.keys().next().value);
-    if (item.interrupt && this.#current && item.priority >= this.#current.item.priority) this.stop("preempted", { drain: false });
+    // A progress stream is a moving fact, not a playlist.  Keep the sentence
+    // currently being spoken intact, but replace any waiting progress from
+    // the same task/revision with the newest fact.  Also clear waiting
+    // progress when an urgent item preempts playback; otherwise an old status
+    // could speak after the current approval/result has finished.
+    if (item.kind === "progress") this.#discardQueuedProgress(item.taskId, item.revision);
+    if (item.interrupt && this.#current && item.priority >= this.#current.item.priority) {
+      this.#discardQueuedProgress();
+      this.stop("preempted", { drain: false });
+    }
     this.#queue.push(item);
     this.#queue.sort((left, right) => right.priority - left.priority || left.sequence - right.sequence);
     this.#drain();
@@ -281,6 +290,17 @@ export class MobileFeedback {
   #discardQueued() {
     for (const item of this.#queue) this.#known.delete(item.dedupeKey);
     this.#queue = [];
+  }
+
+  #discardQueuedProgress(taskId, revision) {
+    const keep = [];
+    for (const item of this.#queue) {
+      const sameTask = taskId === undefined || item.taskId === taskId;
+      const sameRevision = revision === undefined || item.revision === revision;
+      if (item.kind === "progress" && sameTask && sameRevision) this.#known.delete(item.dedupeKey);
+      else keep.push(item);
+    }
+    this.#queue = keep;
   }
 
   #applyLiveRegionMode() {

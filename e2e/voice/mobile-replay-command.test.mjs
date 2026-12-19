@@ -7,9 +7,10 @@ for (const text of ["重听", "重听。", "再听一遍", "再 听 一 遍！",
 for (const text of ["把重听两个字发给他", "重听，改到明天", "重听重听", "再听"]) assert.equal(isLocalReplayCommand(text), false, text);
 
 const announced = [];
+const presenterState = { taskId: "task-replay", snapshot: undefined, lastFeedbackKey: undefined };
 const presenter = new MobileFeedbackPresenter({
   scheduler: { announce(value) { announced.push(value); }, stop() {} },
-  state: { taskId: "task-replay", snapshot: undefined, lastFeedbackKey: undefined },
+  state: presenterState,
   statusText: (snapshot) => snapshot.progress.text,
   eventText: () => "",
   setTaskStatus() {},
@@ -20,6 +21,21 @@ assert.notEqual(announced[0].dedupeKey, announced[1].dedupeKey);
 assert.equal(presenter.replayLatestPublic("task-replay", 1), true);
 assert.notEqual(announced[1].dedupeKey, announced[2].dedupeKey, "rapid explicit replays must not share a timestamp dedupe key");
 assert.equal(presenter.replayLatestPublic("other-task", 1), false);
+presenterState.snapshot = { status: "waiting_user", approval: { target: { kind: "mail-compose" } }, revision: 1 };
+presenter.showControlReceipt("speech_onset", "applied");
+assert.equal(announced.at(-1).text, "请说想改的地方。发送前还需要你手动确认。", "send approval uses a plain manual-confirmation prompt");
+presenterState.snapshot = { status: "waiting_user", approval: { target: { kind: "record-form" } }, revision: 1 };
+presenter.showControlReceipt("speech_onset", "applied");
+assert.equal(announced.at(-1).text, "请说想改的地方。最后请点按确认。", "non-send approval uses a generic confirmation prompt");
+presenter.showControlReceipt("pause", "outcome_unknown");
+assert.match(announced.at(-1).text, /暂停请求已发出/u);
+presenter.showControlReceipt("cancel", "outcome_unknown");
+assert.match(announced.at(-1).text, /取消请求已发出/u);
+const beforeApprovalNotice = announced.length;
+presenterState.snapshot = { status: "waiting_user", approval: { approvalId: "approval-notice", target: { kind: "mail-compose" } }, revision: 1 };
+presenter.enqueueEvent({ sequence: 100, type: "notice", taskId: "task-replay", revision: 1, data: { approvalId: "approval-notice", text: "完整确认内容" } });
+presenter.enqueueEvent({ sequence: 101, type: "playback.queued", taskId: "task-replay", revision: 1, data: { approvalId: "approval-notice", playbackId: "playback-notice", text: "完整确认内容" } });
+assert.equal(announced.length, beforeApprovalNotice, "approval notice and playback event must not create a second app announcement");
 presenter.announcePreviousAnswer({ taskId: "task-replay", revision: 1, controlPending: false, recap: { previousAnswer: "上一轮答案", sourceUrl: "https://example.test/public" } });
 assert.equal(presenter.replayLatestPublic("task-replay", 1), true);
 presenter.announcePreviousAnswer({ taskId: "task-replay", revision: 1, approval: { approvalId: "approval-1" }, recap: { previousAnswer: "旧答案" } });
@@ -32,4 +48,4 @@ assert.deepEqual(decisionButtonsDisabled({ approval: completeApproval, now: 1_00
 assert.deepEqual(decisionButtonsDisabled({ approval: completeApproval, now: 1_000 }), { pending: false, approve: false, reject: false }, "both decision buttons restore after the receipt clears");
 assert.equal(decisionButtonsDisabled({ approval: completeApproval, now: 11_000 }).approve, true, "expired approval cannot be approved");
 assert.equal(decisionButtonsDisabled({ approval: completeApproval, now: 11_000 }).reject, true, "expired approval cannot be rejected");
-console.log(JSON.stringify({ ok: true, checks: ["exact-local-command", "mixed-task-rejection", "replay-bypasses-dedupe", "approval-precedence", "paired-decision-button-lock"] }));
+console.log(JSON.stringify({ ok: true, checks: ["exact-local-command", "mixed-task-rejection", "replay-bypasses-dedupe", "plain-confirmation-prompts", "uncertain-control-wording", "approval-notice-playback-dedupe", "approval-precedence", "paired-decision-button-lock"] }));

@@ -3,9 +3,13 @@ import { MobileFeedbackPresenter, cleanFeedbackText, decisionButtonsDisabled, is
 
 const configuration = window.LIGHTSPEAKER_CONFIG || {};
 const apiBase = String(configuration.apiBase || "").replace(/\/$/u, "");
-const SESSION_KEY = "lightspeaker.phone.session.v1";
-const TASK_KEY = "lightspeaker.phone.task.v1";
-const FEEDBACK_MODE_KEY = "lightspeaker.phone.feedback-mode.v1";
+const storageNamespace = String(configuration.storageNamespace || apiBase || "loopback")
+  .replace(/[^A-Za-z0-9._/-]/gu, "_")
+  .replace(/^\/+|\/+$/gu, "") || "loopback";
+const STORAGE_SUFFIX = `:${storageNamespace}`;
+const SESSION_KEY = `lightspeaker.phone.session.v1${STORAGE_SUFFIX}`;
+const TASK_KEY = `lightspeaker.phone.task.v1${STORAGE_SUFFIX}`;
+const FEEDBACK_MODE_KEY = `lightspeaker.phone.feedback-mode.v1${STORAGE_SUFFIX}`;
 // A positive value must be supplied by a separately verified deployment. The
 // phone never treats a transcript as approval merely because speech playback
 // happened to work in this browser.
@@ -296,7 +300,7 @@ function formatClock(timestamp) {
 
 function statusText(snapshot) {
   if (!snapshot) return "已连接，等待你的委托。";
-  if (snapshot.connection !== "connected") return "连接暂时中断；受保护操作已停下，恢复后会先同步当前状态。";
+  if (snapshot.connection !== "connected") return "连接暂时中断，无法确认电脑是否停下；恢复后先核实当前状态。";
   if (snapshot.controlPending) return "正在请求电脑暂停，收到确认前不会继续提交。";
   if (typeof snapshot.progress?.text === "string" && snapshot.progress.text.trim()) {
     const reason = typeof snapshot.progress.waitingReason === "string" && snapshot.progress.waitingReason.trim()
@@ -307,11 +311,11 @@ function statusText(snapshot) {
   if (snapshot.result?.text) return resultAnnouncementText(snapshot);
   if (typeof snapshot.latestNotice === "string" && snapshot.latestNotice.trim()) return snapshot.latestNotice.trim();
   if (snapshot.question?.question) return `电脑需要你补充：${snapshot.question.question}。请在上方输入答案并发送。`;
-  if (snapshot.status === "working") return "电脑正在处理，随时可以说“等一下”或修改要求。";
-  if (snapshot.status === "paused") return "已暂停后续操作。你可以修改要求，或等待电脑核对在途结果。";
+  if (snapshot.status === "working") return "电脑正在处理，可以随时说“等一下”或改要求。";
+  if (snapshot.status === "paused") return "任务已暂停，没确认的操作不会继续。你可以修改要求，或者等电脑核对在途结果。";
   if (snapshot.status === "waiting_user") return "请听完当前确认内容，再批准、拒绝或说出修改。";
   if (snapshot.status === "completed") return "这项任务已有结果。需要下一项时，可以重新开始。";
-  if (snapshot.status === "cancelled") return "当前任务已取消，没有继续派发。需要新任务时可以重新开始。";
+  if (snapshot.status === "cancelled") return "任务已取消，电脑不会再继续操作。需要新任务时可以重新开始。";
   if (snapshot.status === "disconnected") return "手机与电脑暂时断开，旧确认不会自动恢复。";
   return "已连接，等待你的委托。";
 }
@@ -595,17 +599,17 @@ function renderTaskScope(snapshot) {
 
 function eventText(event) {
   const data = event.data || {};
-  if (event.type === "control.requested") return "已发出暂停请求，正在阻止后续输入。";
-  if (event.type === "control.applied") return "电脑确认已暂停后续操作。";
-  if (event.type === "control.uncertain") return "暂停尚未确认，暂不允许提交。";
-  if (event.type === "revision.changed") return "已采用最新要求，旧确认内容作废。";
-  if (event.type === "decision.recorded") return data.kind === "approve" ? "已记录批准，正在做派发前复查。" : "已记录拒绝，没有向执行器派发。";
-  if (event.type === "playback.queued") return "准备朗读新的确认内容。";
-  if (event.type === "playback.started") return "开始朗读。";
-  if (event.type === "playback.ended") return "确认内容已完整播放。";
-  if (event.type === "playback.interrupted" || event.type === "playback.invalidated") return "这次朗读已停止，原确认不能直接使用。";
-  if (event.type === "speech.onset") return "检测到你开始说话，已让出播报声音。";
-  if (event.type === "speech.final") return `已收到语音：${String(data.text || "")}`;
+  if (event.type === "control.requested") return "正在暂停电脑操作。";
+  if (event.type === "control.applied") return "任务已暂停，之后的操作先不继续。";
+  if (event.type === "control.uncertain") return "还没确认暂停，先不提交。";
+  if (event.type === "revision.changed") return "已按你最新的要求继续，之前的确认作废。";
+  if (event.type === "decision.recorded") return data.kind === "approve" ? "已记录你的选择，电脑正在最后核对。" : "你拒绝了这次操作，没有发出去。";
+  if (event.type === "playback.queued") return "准备读出确认内容。";
+  if (event.type === "playback.started") return "正在读出确认内容。";
+  if (event.type === "playback.ended") return "确认内容已经读完。";
+  if (event.type === "playback.interrupted" || event.type === "playback.invalidated") return "刚才的确认没读完，不能直接使用。";
+  if (event.type === "speech.onset") return "听到你开始说话了，播报已停。";
+  if (event.type === "speech.final") return `已收到你的话：${String(data.text || "")}`;
   if (event.type === "result") return String(data.text || "任务结果已更新。");
   if (event.type === "connection.changed") return data.connection === "connected" ? "连接已恢复，正在同步。" : "连接状态发生变化。";
   if (event.type === "notice") return String(data.text || "");
@@ -658,10 +662,10 @@ function renderApproval(approval) {
       ? "这张确认单已过期，不能再批准；请等待电脑生成最新内容。"
       : buttonAvailable
         ? voiceAvailable
-          ? "内容已准备好；请重听后选择拒绝或批准。"
-          : "内容已准备好；请阅读或重听后选择拒绝或批准。"
+          ? "内容已准备好；请读完或重听，然后选择拒绝或批准。"
+          : "内容已准备好；请读完或重听，然后选择拒绝或批准。"
         : "内容还不完整，暂时不能批准；请等待电脑补齐后再决定。";
-    if (decisionPending) dom.approvalAvailability.textContent = "正在处理刚才的决定；批准和拒绝暂时锁定，仍可改口或等待回执。";
+    if (decisionPending) dom.approvalAvailability.textContent = "正在处理刚才的选择，暂时不能再点确认或拒绝；可以改口或等结果。";
   }
   dom.approvalFields.replaceChildren();
   if (approval.target) {
@@ -729,11 +733,11 @@ function updateApprovalPlaybackStatus(approval, playback) {
   }
   dom.playbackRow.dataset.state = "incomplete";
   if (playback?.state === "ended") {
-    dom.playbackText.textContent = "已播放，但这张确认单没有完整语音证据；请重听或阅读上方内容后再决定。";
+    dom.playbackText.textContent = "刚才已经播放过，但确认内容没有读完整。请重听或直接看上面的内容，再决定。";
   } else if (playback?.state === "started") {
-    dom.playbackText.textContent = "正在朗读，完整语音证据尚未确认；请听完或重听。";
+    dom.playbackText.textContent = "正在朗读；请听完或重听。";
   } else {
-    dom.playbackText.textContent = "语音内容尚未完整提供，完整语音证据未确认；请重听或阅读上方确认单。";
+    dom.playbackText.textContent = "确认内容还没完整读出来。请重听或直接看上面的确认单。";
   }
 }
 
@@ -757,7 +761,7 @@ function renderSnapshot(snapshot) {
     keepIds: snapshot.playback?.playbackId ? [`playback:${snapshot.playback.playbackId}`] : [],
   });
   if (snapshot.connection === "offline") setConnection("offline", "等待重新连接");
-  else if (snapshot.connection === "reconnecting") setConnection("reconnecting", "暂停尚未确认");
+  else if (snapshot.connection === "reconnecting") setConnection("reconnecting", "暂停还没确认");
   else if (snapshot.connection === "connected") setConnection("connected", "已连接");
   setTaskStatus(statusText(snapshot));
   renderRecap(snapshot);
@@ -806,7 +810,7 @@ function renderSnapshot(snapshot) {
   if (snapshot.playback) {
     dom.playbackRow.classList.remove("hidden");
     state.lastPlaybackId = snapshot.playback.playbackId;
-    dom.playbackText.textContent = snapshot.playback.state === "ended" ? "已完整播放。" : snapshot.playback.state === "started" ? "正在朗读……" : snapshot.playback.state === "invalidated" || snapshot.playback.state === "stopped" ? "朗读已停止。" : "准备朗读……";
+    dom.playbackText.textContent = snapshot.playback.state === "ended" ? "确认内容已经读完。" : snapshot.playback.state === "started" ? "正在朗读……" : snapshot.playback.state === "invalidated" || snapshot.playback.state === "stopped" ? "朗读已停止。" : "准备朗读……";
     if (snapshot.playback.state === "queued" && state.lastPlaybackAnnouncedId !== snapshot.playback.playbackId) void playPlayback(snapshot.playback);
     if (snapshot.playback.state === "stopped" || snapshot.playback.state === "invalidated") {
       feedback.cancelByPrefix(`playback:${snapshot.playback.playbackId}`, { drain: false });
@@ -860,7 +864,7 @@ async function playPlayback(playback) {
       void markPlayback("started", playback.playbackId);
     },
     onEnded: () => {
-      dom.playbackText.textContent = "已完整播放。";
+      dom.playbackText.textContent = "确认内容已经读完。";
       dom.stopPlaybackButton.disabled = true;
       void markPlayback("ended", playback.playbackId);
     },
@@ -868,7 +872,7 @@ async function playPlayback(playback) {
       dom.playbackText.textContent = reason === "preempted"
         ? "播报已让出给更重要的提示。"
         : reason === "speech_error"
-          ? "手机朗读失败；请阅读确认单、重听或使用按钮。"
+          ? "手机朗读失败；请看确认内容、重听或使用按钮。"
           : "已在手机停止播报；电脑暂停回执另行显示。";
       dom.stopPlaybackButton.disabled = true;
       void markPlayback("interrupted", playback.playbackId);
@@ -876,14 +880,14 @@ async function playPlayback(playback) {
     onUnavailable: ({ reason }) => {
       dom.stopPlaybackButton.disabled = true;
       dom.playbackText.textContent = reason === "silent_mode"
-        ? "安静模式未播放；请阅读确认单后使用按钮。"
+        ? "安静模式未播放；请看确认内容后使用按钮。"
         : reason === "screen_reader_mode"
-          ? "已交给读屏提示；请阅读确认单后使用按钮。"
+          ? "已交给读屏；请看确认内容后使用按钮。"
           : reason === "speech_start_timeout"
-            ? "浏览器没有开始朗读；请点击重听，或阅读确认单后使用按钮。"
+            ? "浏览器没有开始朗读；请重听或看确认内容后使用按钮。"
             : reason === "speech_synthesis_error"
-              ? "浏览器朗读失败；请点击重听，或阅读确认单后使用按钮。"
-          : "浏览器不支持自动朗读，请用读屏阅读确认单后使用按钮。";
+              ? "浏览器朗读失败；请重听或看确认内容后使用按钮。"
+          : "浏览器不支持自动朗读，请用读屏看确认内容后使用按钮。";
       if (["speech_start_timeout", "speech_synthesis_error", "speech_synthesis_unavailable"].includes(reason)) {
         void markPlayback("interrupted", playback.playbackId);
       }
@@ -1159,8 +1163,8 @@ async function urgentStop() {
   try {
     const payload = await sendCommand("urgent_stop", { revision: state.snapshot?.revision, controlGeneration: state.snapshot?.controlGeneration });
     setVoiceStatus(payload?.receipt?.status === "accepted" || payload?.receipt?.status === "applied"
-      ? "电脑已确认暂停；手机播报已停止。"
-      : "手机播报已停止；电脑暂停回执尚未确认。", "error");
+      ? "任务已暂停；手机播报也停了。"
+      : "手机播报已停止，但电脑还没确认暂停。", "error");
   } finally {
     dom.stopButton.disabled = false;
   }
@@ -1178,7 +1182,7 @@ async function resumeTask() {
 async function cancelTask() {
   const snapshot = state.snapshot;
   if (!snapshot || snapshot.taskId === "default" || ["completed", "cancelled", "error"].includes(snapshot.status)) return;
-  if (typeof window.confirm === "function" && !window.confirm("确定取消当前任务吗？这会撤销当前确认并停止后续派发。")) return;
+  if (typeof window.confirm === "function" && !window.confirm("确定取消当前任务吗？这会撤销当前确认，电脑不会再继续操作。")) return;
   if (pendingCommandKind("cancel")) return;
   dom.cancelButton.disabled = true;
   try { await sendCommand("cancel", { revision: snapshot.revision, controlGeneration: snapshot.controlGeneration }); }
@@ -1431,7 +1435,7 @@ async function sendDeferredSpeechOnset(onset) {
     onset.accepted = status === "accepted" || status === "applied";
     if (onset.accepted) {
       onset.context = currentVoiceContext();
-      setVoiceStatus("电脑已确认改口开始，旧确认已作废。", "listening");
+      setVoiceStatus("旧要求已停下，请说新的要求。", "listening");
     }
     return onset.accepted;
   }).catch(() => false);

@@ -376,7 +376,7 @@ function confirmationSpeech(
   factsComplete: boolean,
 ): { readonly text: string; readonly segments: readonly string[]; readonly complete: boolean } {
   const fieldSegments = fields.length === 0
-    ? ["逐项字段：无。"]
+    ? ["需要确认的内容：没有。"]
     : fields.flatMap((field) => {
       const values = field.segments?.length ? field.segments : [field.value];
       return values.map((value, index) => {
@@ -387,7 +387,7 @@ function confirmationSpeech(
   const changed = differences.filter((item) => item.kind !== "unchanged");
   const differenceSegments = changed.length === 0 ? ["变化：无。"] : changed.map(differenceSpeech);
   const consequenceSegments = consequences.length === 0
-    ? ["附带后果：无已确认的附带后果。"]
+    ? ["附带后果：没有已确认的后果。"]
     : consequences.map((item) => `附带后果，${item.label}：${item.value}${item.redacted ? "（已脱敏，未朗读真实内容）" : item.truncated ? "（内容过长，未完整朗读）" : ""}。`);
   const segments = [
     `${title}。`,
@@ -395,7 +395,7 @@ function confirmationSpeech(
     ...fieldSegments,
     ...differenceSegments,
     ...consequenceSegments,
-    "本确认单只批准一项操作。",
+    "这次只会执行这一项操作。",
   ];
   const publicPresentationComplete = fields.every((field) => !field.redacted && !field.truncated)
     && differences.every((item) => !item.beforeRedacted && !item.afterRedacted && !item.beforeTruncated && !item.afterTruncated)

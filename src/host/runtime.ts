@@ -138,6 +138,18 @@ export class HostRuntime {
     this.emit("execution.stop.requested", input.taskId, { kind: "clarification_answer", confirmed: stopped.confirmed, reason: stopped.reason });
     this.services.agent.cancel(input.taskId);
     this.controllers.get(input.taskId)?.abort();
+    // A clarification answer changes the durable task revision and resumes
+    // the model only after the old execution lane confirms that no input can
+    // still be admitted.  If the SDK reports an outcome-unknown stop, keep
+    // the current question and task facts intact; the old input may still
+    // finish and a new answer must not make the task look active beside it.
+    if (!stopped.confirmed) {
+      const reason = "EXECUTION_STOP_UNCONFIRMED";
+      this.emit("execution.stop.unconfirmed", input.taskId, { kind: "clarification_answer", reason, ...(stopped.reason === undefined ? {} : { detail: stopped.reason }) });
+      this.emit("task.clarification.answered", input.taskId, { accepted: false, reason });
+      await this.publish(current);
+      return { accepted: false, view: current, reason };
+    }
     const result = await this.services.task.answerClarification({ taskId: input.taskId, questionId: input.questionId, text, ...(input.pairingId === undefined ? {} : { pairingId: input.pairingId }) });
     this.emit("task.clarification.answered", input.taskId, { accepted: result.accepted, reason: result.reason });
     await this.publish(result.view);
