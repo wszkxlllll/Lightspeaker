@@ -105,6 +105,9 @@ async function check() {
   for (const relative of requiredFiles) {
     if (!fs.existsSync(path.join(root, relative))) problems.push(`缺少包文件: ${relative}`);
   }
+  for (const relative of ["web/mobile-recap.js", "web/result-handoff.js"]) {
+    if (!fs.existsSync(path.join(root, relative))) warnings.push(`可选手机模块缺失：${relative}；不影响 Host 启动、健康检查或停止`);
+  }
   const storedConfig = readConfig();
   if (!storedConfig) problems.push("尚未完成首次设置，请运行 setup.cmd");
   if (storedConfig?.envFile && !fs.existsSync(storedConfig.envFile)) problems.push(`.env 路径不存在（未读取内容）: ${storedConfig.envFile}`);

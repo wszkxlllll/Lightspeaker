@@ -155,6 +155,17 @@ export interface ResultView {
 }
 
 /**
+ * Public-only recap for the phone/result handoff. It is derived from the
+ * durable Task continuation and current progress; it contains no events,
+ * private evidence, permissions, or browser payloads.
+ */
+export interface RecapView {
+  readonly previousAnswer?: string;
+  readonly sourceUrl?: string;
+  readonly stage?: string;
+}
+
+/**
  * A short, public progress projection.  It intentionally carries no model
  * output, browser evidence, credentials, or site-specific fields.  Host maps
  * its internal event stream to this view; Interaction owns presentation and
@@ -198,6 +209,7 @@ export interface PublicInteractionSnapshot {
   readonly connection: ConnectionState;
   readonly controlPending: boolean;
   readonly latestNotice?: string;
+  readonly recap?: RecapView;
   readonly progress?: ProgressView;
   readonly approval?: ApprovalView;
   readonly playback?: PlaybackView;
@@ -418,12 +430,22 @@ export class InteractionController {
 
   public setWorking(notice?: string): void {
     if (this.snapshotValue.status === "disconnected") return;
-    this.snapshotValue = { ...this.snapshotValue, status: "working", latestNotice: notice };
+    this.snapshotValue = {
+      ...this.snapshotValue,
+      status: "working",
+      latestNotice: notice,
+      recap: updateRecapStage(this.snapshotValue.recap, notice ?? statusMessage("working")),
+    };
     if (notice) this.emit("notice", { text: notice, delivery: "polite" });
   }
 
   public setWaiting(notice?: string): void {
-    this.snapshotValue = { ...this.snapshotValue, status: "waiting_user", latestNotice: notice };
+    this.snapshotValue = {
+      ...this.snapshotValue,
+      status: "waiting_user",
+      latestNotice: notice,
+      recap: updateRecapStage(this.snapshotValue.recap, notice ?? statusMessage("waiting_user")),
+    };
     if (notice) this.emit("notice", { text: notice, delivery: "polite" });
   }
 
@@ -458,7 +480,12 @@ export class InteractionController {
     // Progress is presentation only.  Task sync remains the sole authority
     // for status/terminal transitions; a notice must never open a new task or
     // hide a durable cancellation while it is still being persisted.
-    this.snapshotValue = { ...this.snapshotValue, progress, latestNotice: text };
+    this.snapshotValue = {
+      ...this.snapshotValue,
+      progress,
+      latestNotice: text,
+      recap: updateRecapStage(this.snapshotValue.recap, text),
+    };
     this.emit("notice", {
       text,
       delivery: "polite",
@@ -477,6 +504,11 @@ export class InteractionController {
     readonly status?: string;
     readonly revision?: number;
     readonly controlGeneration?: number;
+    /** Public Task continuation only; no private facts or permissions. */
+    readonly continuation?: {
+      readonly latestAnswer?: { readonly summary?: string; readonly sourceUrl?: string };
+      readonly latestProgress?: string;
+    };
     readonly pendingQuestion?: { readonly questionId?: string; readonly question: string; readonly revision?: number; readonly controlGeneration?: number };
     readonly pendingApproval?: {
       readonly approvalId: string;
@@ -520,6 +552,7 @@ export class InteractionController {
     const progress = status === "completed" || status === "cancelled" || status === "error"
       ? undefined
       : this.snapshotValue.progress;
+    const recap = recapFromTaskView(view.continuation, status, progress?.text);
     const currentQuestion = this.snapshotValue.question;
     const currentQuestionId = currentQuestion?.questionId;
     if (currentQuestion !== undefined && currentQuestionId !== undefined && (
@@ -540,6 +573,7 @@ export class InteractionController {
       revision: this.revisionValue,
       controlGeneration: this.generationValue,
       status,
+      recap,
       progress,
       ...(view.scope === undefined ? {} : { scope: normalizeTaskScope(view.scope) }),
       ...(pendingQuestionIsCurrent
@@ -1266,6 +1300,39 @@ function statusMessage(status: InteractionStatus): string {
   if (status === "error") return "任务暂时受阻，保留已有进展。";
   if (status === "working") return "电脑正在处理当前任务。";
   return "当前没有进行中的任务。";
+}
+
+type PublicContinuationProjection = {
+  readonly latestAnswer?: { readonly summary?: string; readonly sourceUrl?: string };
+  readonly latestProgress?: string;
+};
+
+function recapFromTaskView(
+  continuation: PublicContinuationProjection | undefined,
+  status: InteractionStatus,
+  progressText: string | undefined,
+): RecapView {
+  const previousAnswer = publicRecapText(continuation?.latestAnswer?.summary);
+  const sourceUrl = publicSourceOrigin(continuation?.latestAnswer?.sourceUrl);
+  const stage = status === "completed" || status === "cancelled" || status === "error"
+    ? statusMessage(status)
+    : publicRecapText(progressText) ?? publicRecapText(continuation?.latestProgress) ?? statusMessage(status);
+  return {
+    ...(previousAnswer === undefined ? {} : { previousAnswer }),
+    ...(sourceUrl === undefined ? {} : { sourceUrl }),
+    stage,
+  };
+}
+
+function updateRecapStage(recap: RecapView | undefined, stage: string): RecapView {
+  const safeStage = publicRecapText(stage) ?? statusMessage("idle");
+  return { ...(recap ?? {}), stage: safeStage };
+}
+
+function publicRecapText(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const text = value.trim();
+  return text ? text.slice(0, 2_000) : undefined;
 }
 
 function publicSourceOrigin(value: unknown): string | undefined {

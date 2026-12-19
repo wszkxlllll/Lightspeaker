@@ -97,7 +97,7 @@ test("LAN HTTPS phone pairing uses the shared PairingService while /manage stays
     assert.equal(phonePage.status, 200);
     assert.match(phonePage.body, /光语者|Lightspeaker/u);
     assert.match(String(phonePage.headers["content-security-policy"] ?? ""), /script-src 'self'/u);
-    for (const asset of ["/mobile-feedback.js", "/mobile-feedback-presenter.js"] as const) {
+    for (const asset of ["/mobile-feedback.js", "/mobile-feedback-presenter.js", "/mobile-recap.js", "/result-handoff.js", "/phone/mobile-recap.js", "/phone/result-handoff.js"] as const) {
       const module = await requestText(`${phoneOrigin}${asset}`, { ca });
       assert.equal(module.status, 200);
       assert.match(String(module.headers["content-type"] ?? ""), /javascript/u);

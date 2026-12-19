@@ -105,8 +105,59 @@ export class MobileFeedbackPresenter {
     });
   }
 
+  announceRecapProgress(snapshot) {
+    const text = cleanFeedbackText(snapshot?.recap?.stage);
+    if (!text || snapshot?.approval || snapshot?.controlPending) return;
+    this.enqueue({
+      id: `recap-progress:${snapshot.taskId}:${snapshot.revision}:${snapshot.controlGeneration}`,
+      dedupeKey: `recap-progress:${snapshot.taskId}:${snapshot.revision}:${text}`,
+      text,
+      taskId: snapshot.taskId,
+      revision: snapshot.revision,
+      kind: "progress",
+      priority: MOBILE_FEEDBACK_PRIORITY.progress,
+      expiresAt: Date.now() + 12_000,
+    });
+  }
+
+  announcePreviousAnswer(snapshot) {
+    const answer = cleanFeedbackText(snapshot?.recap?.previousAnswer);
+    if (!answer || snapshot?.approval || snapshot?.controlPending) return;
+    const source = publicSourceLabel(snapshot?.recap?.sourceUrl);
+    const text = source ? `${answer} 来源：${source}` : answer;
+    this.enqueue({
+      id: `recap-answer:${snapshot.taskId}:${snapshot.revision}`,
+      dedupeKey: `recap-answer:${snapshot.taskId}:${snapshot.revision}:${text}`,
+      text,
+      taskId: snapshot.taskId,
+      revision: snapshot.revision,
+      kind: "result",
+      priority: MOBILE_FEEDBACK_PRIORITY.result,
+      interrupt: true,
+      expiresAt: Date.now() + 30_000,
+    });
+  }
+
   invalidateCurrentPlayback(reason = "stopped") {
     this.#state.lastPlaybackAnnouncedId = undefined;
     return this.#scheduler.stop(reason);
   }
+}
+
+/** Small, stateless projection for public recap actions. */
+export function cleanFeedbackText(value) {
+  return String(value || "")
+    .replace(/\[([^\]]+)\]\((?:[^)]+)\)/gu, "$1")
+    .replace(/[*_`~]/gu, "")
+    .replace(/^#{1,6}\s+/gmu, "")
+    .replace(/\s+/gu, " ")
+    .trim();
+}
+
+function publicSourceLabel(value) {
+  if (typeof value !== "string" || !value.trim()) return "";
+  try {
+    const parsed = new URL(value);
+    return `${parsed.origin}${parsed.pathname === "/" ? "" : parsed.pathname}`;
+  } catch { return ""; }
 }

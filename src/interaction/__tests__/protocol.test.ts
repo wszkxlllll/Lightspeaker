@@ -357,6 +357,25 @@ test("a durable Task failure is visible on the phone instead of being mistaken f
   assert.match(controller.snapshot().result?.text ?? "", /没有足够证据结案/u);
 });
 
+test("public continuation and current progress project into one recap without exposing private facts", () => {
+  const controller = new InteractionController("task-recap");
+  controller.syncTaskView({
+    taskId: "task-recap",
+    status: "active",
+    continuation: {
+      latestAnswer: { summary: "上一项公开页面给出了周一开放时间。", sourceUrl: "https://example.test/visit?token=private" },
+      latestProgress: "上一项公开结果已保留；当前任务没有继承旧授权。",
+    },
+  });
+  assert.equal(controller.snapshot().recap?.previousAnswer, "上一项公开页面给出了周一开放时间。");
+  assert.equal(controller.snapshot().recap?.sourceUrl, "https://example.test");
+  assert.match(controller.snapshot().recap?.stage ?? "", /上一项公开结果已保留/u);
+
+  assert.equal(controller.setProgress({ phase: "observing", text: "正在查看当前页面。", revision: 0, controlGeneration: 0 }), true);
+  assert.equal(controller.snapshot().recap?.stage, "正在查看当前页面。");
+  assert.equal("facts" in controller.snapshot().recap!, false);
+});
+
 test("a revision before approval invalidates the old voice answer", async () => {
   let now = 1_000;
   const controller = new InteractionController("task-revise-before-approval", { now: () => now, onUserText: () => undefined });

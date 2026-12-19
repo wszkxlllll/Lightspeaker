@@ -96,9 +96,15 @@ textarea { resize: vertical; min-height: 128px; line-height: 1.6; }
 .text-button { min-height: 44px; border: 0; padding: 8px 4px; background: transparent; color: var(--teal-dark); font-weight: 800; text-decoration: underline; text-underline-offset: 3px; }
 .text-button:hover { color: var(--ink); }
 .result-card { border-inline-start: 5px solid var(--teal); }
+.recap-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin: 8px 0 4px; }
+.recap-actions .help-text { flex-basis: 100%; margin: 0; }
 .result-text { margin: 0; font-size: 1rem; line-height: 1.75; overflow-wrap: anywhere; }
 .result-source { margin: 10px 0 0; color: var(--muted); font-size: .9rem; line-height: 1.6; overflow-wrap: anywhere; }
 .result-source a { color: var(--teal-dark); text-decoration: underline; text-underline-offset: 3px; }
+.result-handoff { margin-top: 12px; padding-top: 10px; border-top: 1px solid #d8e2e8; }
+.result-handoff-title { margin: 0 0 6px; font-size: .98rem; }
+.result-handoff-note, .result-handoff-status { margin: 6px 0; color: var(--muted); font-size: .86rem; line-height: 1.5; }
+.result-handoff-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .timeline { display: grid; gap: 0; list-style: none; margin: 0; padding: 0; }
 .timeline li { position: relative; border-left: 2px solid #c7d5df; padding: 0 0 16px 17px; color: var(--muted); font-size: .92rem; line-height: 1.6; }
 .timeline li:last-child { border-left-color: transparent; padding-bottom: 0; }

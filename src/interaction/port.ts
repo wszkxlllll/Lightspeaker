@@ -10,6 +10,7 @@ interface PublicTaskView {
   readonly revision?: number;
   readonly controlGeneration?: number;
   readonly scope?: TaskScopeView;
+  readonly continuation?: PublicTaskContinuation;
   readonly pendingQuestion?: PendingQuestionView;
   readonly pendingApproval?: {
     readonly approvalId: string;

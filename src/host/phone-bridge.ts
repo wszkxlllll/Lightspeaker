@@ -12,6 +12,7 @@ import type { SessionExpiryReason } from "../phone/api.js";
 import { createQwenRealtimeVoiceProvider, type QwenVoiceEnvironment } from "../phone/qwen.js";
 import type { PairingSession } from "../phone/pairing.js";
 import type { PublicTaskContinuation, TaskScopeInput } from "../task/types.js";
+import { contentTypeForAsset, isHostStaticAssetName } from "./static-assets.js";
 
 /** Framework-neutral static response for the integration HTTP listener. */
 export interface PhoneStaticAsset {
@@ -107,7 +108,7 @@ export class PhoneBridge {
       : pathname === "/manage" || pathname === "/manage/" || pathname === "/manage.html"
         ? "manage.html"
       : pathname.replace(/^\/phone\//u, "").replace(/^\//u, "");
-    if (relative !== "index.html" && relative !== "app.js" && relative !== "styles.css" && relative !== "mobile-feedback.js" && relative !== "mobile-feedback-presenter.js" && relative !== "manage.html" && relative !== "manage.js") return undefined;
+    if (!isHostStaticAssetName(relative)) return undefined;
     if (relative.includes("..") || relative.includes("\\")) return undefined;
     const candidates = [
       resolve(process.cwd(), "web", relative),
@@ -116,12 +117,7 @@ export class PhoneBridge {
     const file = candidates.find((candidate) => existsSync(candidate));
     if (!file) return undefined;
     const body = readFileSync(normalize(file), "utf8");
-    const contentType = relative === "index.html" || relative === "manage.html"
-      ? "text/html; charset=utf-8"
-      : relative === "app.js" || relative === "manage.js" || relative === "mobile-feedback.js" || relative === "mobile-feedback-presenter.js"
-        ? "text/javascript; charset=utf-8"
-        : "text/css; charset=utf-8";
-    return { contentType, body };
+    return { contentType: contentTypeForAsset(relative), body };
   }
 
   public async close(): Promise<void> {

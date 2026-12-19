@@ -58,6 +58,11 @@
           <button class="icon-button" id="newTaskButton" type="button" aria-label="开始下一项任务" title="开始下一项任务">＋</button>
         </div>
         <div class="task-status" id="taskStatus" role="status" aria-live="off">已连接，等待你的委托。</div>
+        <div class="recap-actions hidden" id="recapActions" role="group" aria-label="任务回顾">
+          <p class="help-text hidden" id="recapSummary"></p>
+          <button class="text-button hidden" id="hearProgressButton" type="button">听进度</button>
+          <button class="text-button hidden" id="replayPreviousButton" type="button">重听上次结果</button>
+        </div>
         <form id="taskForm" class="task-form">
           <label class="sr-only" for="taskInput">任务或修改要求</label>
           <div class="scope-choice">
@@ -134,6 +139,7 @@
         </div>
         <p id="resultText" class="result-text"></p>
         <p id="resultSource" class="result-source hidden"><span>来源：</span><a id="resultSourceLink" target="_blank" rel="noopener noreferrer"></a></p>
+        <div id="resultHandoff"></div>
         <button class="button button-secondary full-width" id="nextTaskButton" type="button">开始下一项任务</button>
       </section>
 

@@ -183,6 +183,8 @@ $requiredFiles = @(
   'web/styles.css',
   'web/mobile-feedback.js',
   'web/mobile-feedback-presenter.js',
+  'web/mobile-recap.js',
+  'web/result-handoff.js',
   'setup.cmd',
   'start.cmd',
   'check.cmd',
@@ -266,7 +268,7 @@ $manifest = [ordered]@{
   restart = 'restart.cmd'
   check = 'check.cmd'
   chineseEntrypoints = @('启动光语者.cmd', '首次设置光语者.cmd', '检查光语者.cmd', '核心自检光语者.cmd', '停止光语者.cmd', '重开光语者.cmd')
-  webAssets = @('index.html', 'app.js', 'manage.html', 'manage.js', 'styles.css', 'mobile-feedback.js', 'mobile-feedback-presenter.js')
+  webAssets = @('index.html', 'app.js', 'manage.html', 'manage.js', 'styles.css', 'mobile-feedback.js', 'mobile-feedback-presenter.js', 'mobile-recap.js', 'result-handoff.js')
   compiledEntries = @('dist/src/host/main.js', 'dist/src/task/standalone.js')
   mailEntrypoints = @('启动隔离邮箱.cmd', '启动智能隔离邮箱.cmd', '检查隔离邮箱.cmd', '停止隔离邮箱.cmd')
   mailLabRequiresExternalAssets = $true

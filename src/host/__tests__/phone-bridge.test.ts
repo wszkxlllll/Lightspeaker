@@ -55,6 +55,10 @@ test("phone bridge exposes the formal page, pairing, and first text task through
   assert.ok(page?.body.includes("开启边播边听"));
   assert.equal(bridge.staticAsset("/phone/mobile-feedback.js")?.contentType, "text/javascript; charset=utf-8");
   assert.equal(bridge.staticAsset("/phone/mobile-feedback-presenter.js")?.contentType, "text/javascript; charset=utf-8");
+  assert.equal(bridge.staticAsset("/phone/mobile-recap.js")?.contentType, "text/javascript; charset=utf-8");
+  const handoff = bridge.staticAsset("/phone/result-handoff.js");
+  assert.equal(handoff?.contentType, "text/javascript; charset=utf-8");
+  assert.match(handoff?.body ?? "", /createResultHandoff/u);
   assert.equal(bridge.staticAsset("/manage")?.contentType, "text/html; charset=utf-8");
   assert.ok(bridge.staticAsset("/manage.js")?.body.includes("/api/pairing/challenge"));
 

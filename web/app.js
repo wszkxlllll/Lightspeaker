@@ -1,5 +1,5 @@
 import { MobileFeedback, normalizeFeedbackMode } from "./mobile-feedback.js";
-import { MobileFeedbackPresenter } from "./mobile-feedback-presenter.js";
+import { MobileFeedbackPresenter, cleanFeedbackText } from "./mobile-feedback-presenter.js";
 
 const configuration = window.LIGHTSPEAKER_CONFIG || {};
 const apiBase = String(configuration.apiBase || "").replace(/\/$/u, "");
@@ -48,6 +48,10 @@ const dom = {
   newTaskButton: document.querySelector("#newTaskButton"),
   nextTaskButton: document.querySelector("#nextTaskButton"),
   taskStatus: document.querySelector("#taskStatus"),
+  recapActions: document.querySelector("#recapActions"),
+  recapSummary: document.querySelector("#recapSummary"),
+  hearProgressButton: document.querySelector("#hearProgressButton"),
+  replayPreviousButton: document.querySelector("#replayPreviousButton"),
   taskScope: document.querySelector("#taskScope"),
   taskScopeStatus: document.querySelector("#taskScopeStatus"),
   feedbackMode: document.querySelector("#feedbackMode"),
@@ -75,6 +79,7 @@ const dom = {
   resultText: document.querySelector("#resultText"),
   resultSource: document.querySelector("#resultSource"),
   resultSourceLink: document.querySelector("#resultSourceLink"),
+  resultHandoff: document.querySelector("#resultHandoff"),
   timeline: document.querySelector("#timeline"),
   syncText: document.querySelector("#syncText"),
   connectionPill: document.querySelector("#connectionPill"),
@@ -282,7 +287,7 @@ function publicSourceUrl(value) {
 function resultAnnouncementText(snapshot) {
   const prefix = snapshot.result.verified === true ? "已核验结果：" : "任务结果：";
   const source = publicSourceUrl(snapshot.result.sourceUrl);
-  return `${prefix}${snapshot.result.text}${source ? ` 来源：${source}` : ""}`;
+  return `${prefix}${cleanFeedbackText(snapshot.result.text)}${source ? ` 来源：${source}` : ""}`;
 }
 
 function setTaskStatus(text) {
@@ -297,6 +302,78 @@ const feedbackPresenter = new MobileFeedbackPresenter({
   setTaskStatus,
   eventText,
 });
+
+let recapProjection;
+let recapLoading;
+
+async function loadRecapProjection() {
+  if (recapProjection !== undefined) return recapProjection;
+  recapLoading ??= import("./mobile-recap.js").then(({ MobileRecapProjection }) => {
+    recapProjection = new MobileRecapProjection({
+      root: dom.recapActions,
+      progressButton: dom.hearProgressButton,
+      previousButton: dom.replayPreviousButton,
+      summary: dom.recapSummary,
+      onProgress: () => { try { feedbackPresenter.announceRecapProgress(state.snapshot); } catch { /* optional recap */ } },
+      onPrevious: () => { try { feedbackPresenter.announcePreviousAnswer(state.snapshot); } catch { /* optional recap */ } },
+    });
+    return recapProjection;
+  }).catch(() => { recapProjection = null; return null; });
+  return recapLoading;
+}
+
+void loadRecapProjection();
+
+function renderRecap(snapshot) {
+  if (recapProjection?.render) {
+    try { recapProjection.render(snapshot); } catch { /* optional recap must not block the task page */ }
+  } else if (recapProjection === undefined) {
+    void loadRecapProjection().then((projection) => { try { projection?.render(snapshot); } catch { /* optional recap */ } });
+  }
+}
+
+let resultHandoff;
+let resultHandoffLoading;
+let resultHandoffBinding;
+let resultHandoffKey;
+
+async function updateResultHandoff(snapshot) {
+  if (!dom.resultHandoff || resultHandoff === false) return;
+  if (resultHandoff === undefined) {
+    resultHandoffLoading ??= import("./result-handoff.js").then((module) => {
+      resultHandoff = typeof module.createResultHandoff === "function"
+        ? module.createResultHandoff({ root: dom.resultHandoff })
+        : false;
+    }).catch(() => { resultHandoff = false; });
+    await resultHandoffLoading;
+    if (!resultHandoff || resultHandoff === false) return;
+  }
+  if (state.snapshot?.taskId !== snapshot?.taskId || state.snapshot?.revision !== snapshot?.revision) return;
+  const result = snapshot?.result;
+  const key = [snapshot?.taskId || "", snapshot?.revision ?? "", result?.text || "", result?.sourceUrl || ""].join("|");
+  if (key !== resultHandoffKey) {
+    resultHandoffBinding = resultHandoff.bind();
+    resultHandoffKey = key;
+  }
+  const eligible = snapshot?.status === "completed"
+    && snapshot?.approval === undefined
+    && snapshot?.controlPending !== true
+    && result?.outcome === "succeeded"
+    && result?.verified !== false
+    && typeof result?.text === "string"
+    && typeof result?.sourceUrl === "string";
+  if (eligible) {
+    resultHandoff.render({ outcome: result.outcome, verified: result.verified, text: result.text, sourceUrl: result.sourceUrl, status: snapshot.status }, resultHandoffBinding);
+  } else {
+    resultHandoff.clear(resultHandoffBinding);
+  }
+}
+
+function invalidateResultHandoff() {
+  if (resultHandoff && resultHandoff !== false) resultHandoff.invalidate(resultHandoffBinding);
+  resultHandoffBinding = undefined;
+  resultHandoffKey = undefined;
+}
 
 function focusApprovalCard() {
   if (!dom.approvalTitle || dom.approvalCard.classList.contains("hidden")) return;
@@ -535,7 +612,9 @@ function renderSnapshot(snapshot) {
   else if (snapshot.connection === "reconnecting") setConnection("reconnecting", "暂停尚未确认");
   else if (snapshot.connection === "connected") setConnection("connected", "已连接");
   setTaskStatus(statusText(snapshot));
-  feedbackPresenter.enqueueSnapshot(snapshot);
+  renderRecap(snapshot);
+  void updateResultHandoff(snapshot).catch(() => undefined);
+  try { feedbackPresenter.enqueueSnapshot(snapshot); } catch { state.lastFeedbackKey = undefined; }
   renderTaskScope(snapshot);
   const canResume = snapshot.connection === "connected" && snapshot.status === "paused" && !snapshot.controlPending;
   dom.resumeButton.classList.toggle("hidden", !canResume);
@@ -1322,6 +1401,8 @@ function toggleVoice() {
 
 async function enterPairing(message) {
   clearSession();
+  renderRecap(undefined);
+  invalidateResultHandoff();
   feedback.clear();
   clearTimeout(state.approvalExpiryTimer);
   state.approvalExpiryTimer = undefined;
@@ -1348,6 +1429,8 @@ async function disconnectPhone() {
   sessionStorage.removeItem(TASK_KEY);
   state.taskId = "default";
   state.snapshot = undefined;
+  renderRecap(undefined);
+  invalidateResultHandoff();
   await enterPairing("已退出这台手机；如需继续，请让电脑重新生成配对链接。");
 }
 
