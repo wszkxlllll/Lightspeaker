@@ -44,11 +44,11 @@
           <p class="sidebar-note">手机只能在获得许可后连接。允许、撤销和结束体验，都从设备列表操作。</p>
           <details class="manage-safety">
             <summary>连接安全</summary>
-            <p>配对入口只在当前电脑生效。不要把链接或会话令牌发给别人。</p>
+            <p>管理页只在当前电脑生效。配对地址只发给你正在使用的手机，不要把地址或会话令牌发给别人。</p>
             <ul>
-              <li>手机和电脑接入同一受控网络。</li>
-              <li>局域网入口必须是受支持的 HTTPS 地址。</li>
-              <li>显示“仅本机”时，手机不能访问回环地址。</li>
+              <li>显示“当前仅电脑本机体验”时，地址是回环地址，手机不能访问；可在这台电脑直接打开。</li>
+              <li>显示“局域网 HTTPS 连接地址”时，手机和电脑接入同一受控网络，证书必须覆盖该地址。</li>
+              <li>显示“公网 HTTPS 手机入口”时，地址由已部署的 public-reverse 转到展机手机 listener；保持公网隧道开启。</li>
             </ul>
           </details>
         </aside>
@@ -58,16 +58,16 @@
             <div class="manage-heading">
               <div>
                 <h1>连接手机</h1>
-                <p class="manage-lede">手机体验从这里开始；连接实体手机前，请先查看“连接安全”。</p>
+                <p class="manage-lede">手机体验从这里开始；生成一次性地址后，可在这台电脑直接打开，也可复制给手机。连接前请先查看“连接安全”。</p>
               </div>
               <button class="button button-quiet" id="refreshRequestsButton" type="button">刷新</button>
             </div>
 
             <section class="pairing-primary" id="pairingPrimary" aria-labelledby="pairingTitle">
               <div class="pairing-primary-copy">
-                <h2 id="pairingTitle">生成连接码</h2>
-                <p>生成连接码后，可在这台电脑上打开手机体验。实体手机需先配置局域网 HTTPS。</p>
-                <button class="button button-primary" id="newChallengeButton" type="button">生成连接码</button>
+                <h2 id="pairingTitle">生成一次性连接地址</h2>
+                <p>生成后会得到一次性地址。二维码只是可选快捷方式；没有二维码时，可以复制完整地址给手机，或在这台电脑直接打开。</p>
+                <button class="button button-primary" id="newChallengeButton" type="button">生成连接地址</button>
               </div>
               <div class="computer-illustration" aria-hidden="true">
                 <svg viewBox="0 0 190 132" focusable="false">
@@ -83,27 +83,29 @@
             <section class="challenge-result hidden" id="challengeResult" aria-labelledby="challengeResultTitle">
               <div class="challenge-result-heading">
                 <div>
-                  <p class="manage-kicker">连接码已生成</p>
+                <p class="manage-kicker">一次性连接地址已生成</p>
                   <h2 id="challengeResultTitle">等待手机连接</h2>
                 </div>
                 <span class="challenge-state">仅本次有效</span>
               </div>
               <div class="challenge-content">
                 <div class="challenge-copy">
-                  <p class="mini-label">核对码</p>
-                  <div class="code-display" id="challengeCode" aria-label="本次配对核对码">——</div>
-                  <p class="help-text pairing-code-help">只用于确认两端是同一次配对，不能单独登录。</p>
+                  <p class="mini-label" id="challengeCodeLabel">本次连接标识</p>
+                  <output class="code-display" id="challengeCode" aria-labelledby="challengeCodeLabel">——</output>
+                  <p class="help-text pairing-code-help">连接标识只用于在电脑端区分这次短时配对，不是登录密码，也不能单独登录；真正确认请看手机名称和申请时间。</p>
                   <label class="sr-only" for="challengeUrl">手机配对链接</label>
                   <div class="copy-row">
-                    <input id="challengeUrl" type="text" readonly aria-label="手机配对链接">
-                    <button class="button button-secondary" id="copyChallengeButton" type="button">复制地址</button>
+                    <input id="challengeUrl" type="text" readonly tabindex="-1" aria-hidden="true" aria-describedby="challengeUrlHelp">
+                    <button class="button button-secondary" id="copyChallengeButton" type="button" aria-describedby="challengeUrlHelp">复制完整地址</button>
+                    <button class="button button-quiet" id="showChallengeUrlButton" type="button" aria-controls="challengeUrl" aria-expanded="false" aria-describedby="challengeUrlHelp">显示地址供手动复制</button>
                   </div>
+                  <p class="help-text" id="challengeUrlHelp">地址含本次临时凭据，不会放进状态播报或按钮名称。需要键盘手动复制时，先点“显示地址供手动复制”。</p>
                   <button class="button button-secondary open-phone-button" id="openPhoneButton" type="button" disabled>在这台电脑打开手机体验</button>
                   <p class="help-text" id="challengeExpiry"></p>
                 </div>
                 <div class="challenge-qr-wrap">
-                  <div class="challenge-qr hidden" id="challengeQr" aria-label="局域网手机配对二维码"></div>
-                  <p class="help-text challenge-qr-help hidden" id="challengeQrHelp">仅当局域网 HTTPS 可用时显示二维码。</p>
+                  <div class="challenge-qr hidden" id="challengeQr" aria-label="用于打开本次手机配对地址的二维码"></div>
+                  <p class="help-text challenge-qr-help hidden" id="challengeQrHelp">当前可由手机访问的 HTTPS 地址支持二维码；二维码不可用时请复制完整地址。</p>
                 </div>
               </div>
               <div class="entry-summary" id="phoneEntrySummary" aria-live="polite">
@@ -157,7 +159,7 @@
                   <p class="help-text" id="experienceBindingStatus" role="status" aria-live="polite">开启本机经验前，请明确选择一台当前已连接的手机。</p>
                 </div>
               </div>
-              <div class="experience-actions" aria-label="本机长期经验设置">
+              <div class="experience-actions" role="group" aria-labelledby="experienceModeTitle" aria-describedby="experienceModeHint">
                 <button class="button button-primary" id="enableExperienceButton" type="button">开启自动归纳</button>
                 <button class="button button-secondary" id="pauseExperienceButton" type="button">暂停自动归纳</button>
                 <button class="button button-danger" id="clearExperienceButton" type="button" disabled>删除已学经验</button>

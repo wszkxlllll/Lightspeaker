@@ -13,6 +13,7 @@ const dom = {
   challengeQr: document.querySelector("#challengeQr"),
   challengeQrHelp: document.querySelector("#challengeQrHelp"),
   copyChallenge: document.querySelector("#copyChallengeButton"),
+  showChallengeUrl: document.querySelector("#showChallengeUrlButton"),
   openPhone: document.querySelector("#openPhoneButton"),
   phoneEntryMode: document.querySelector("#phoneEntryMode"),
   phoneEntryHint: document.querySelector("#phoneEntryHint"),
@@ -46,7 +47,62 @@ let experienceRefreshInFlight = false;
 let availableDevices = [];
 let currentExperienceSnapshot = {};
 let experienceServiceAvailable = true;
+let phoneEntryCapabilities = {};
+let pendingRenderSignature = "";
+let deviceRenderSignature = "";
+let experienceDeviceOptionsSignature = "";
 const decisionsInFlight = new Set();
+
+function safeErrorMessage(error, fallback = "管理接口不可用") {
+  const value = error instanceof Error ? error.message : String(error ?? "");
+  const sanitized = value
+    .replace(/https?:\/\/[^\s"'<>]+/giu, "[地址已隐藏]")
+    .replace(/([?&](?:pair|token|sessionToken|accessToken)=)[^&\s]+/giu, "$1[已隐藏]")
+    .trim();
+  return sanitized || fallback;
+}
+
+function focusWithoutScroll(element) {
+  if (!(element instanceof HTMLElement)) return;
+  element.tabIndex = -1;
+  element.focus({ preventScroll: true });
+}
+
+function captureManageFocus() {
+  const active = document.activeElement;
+  if (!(active instanceof HTMLElement)) return undefined;
+  const key = active.dataset.manageFocusKey;
+  return key ? { key } : undefined;
+}
+
+function restoreManageFocus(snapshot) {
+  if (!snapshot) return false;
+  const active = document.activeElement;
+  if (active instanceof HTMLElement && active !== document.body && active !== document.documentElement) return false;
+  const target = [...document.querySelectorAll("[data-manage-focus-key]")]
+    .find((item) => item instanceof HTMLElement && item.dataset.manageFocusKey === snapshot.key);
+  if (!(target instanceof HTMLElement) || target.disabled) return false;
+  focusWithoutScroll(target);
+  return true;
+}
+
+function focusStatus(statusNode) {
+  if (!(statusNode instanceof HTMLElement)) return;
+  focusWithoutScroll(statusNode);
+}
+
+function setTextIfChanged(node, value) {
+  if (node && node.textContent !== value) node.textContent = value;
+}
+
+function setChallengeUrlVisibility(visible, focus = false) {
+  dom.challengeUrl.setAttribute("aria-hidden", visible ? "false" : "true");
+  dom.challengeUrl.tabIndex = visible ? 0 : -1;
+  dom.challengeUrl.classList.toggle("challenge-url-hidden", !visible);
+  dom.showChallengeUrl.setAttribute("aria-expanded", visible ? "true" : "false");
+  dom.showChallengeUrl.textContent = visible ? "隐藏地址" : "显示地址供手动复制";
+  if (focus && visible) focusWithoutScroll(dom.challengeUrl);
+}
 
 async function request(path, options = {}) {
   const response = await fetch(path, { ...options, headers: { Accept: "application/json", ...(options.body ? { "Content-Type": "application/json" } : {}), ...(options.headers || {}) }, cache: "no-store" });
@@ -87,24 +143,24 @@ function wireViewNavigation() {
 
 function setConnection(connected, message) {
   dom.connection.dataset.state = connected ? "connected" : "offline";
-  dom.connectionText.textContent = message;
+  setTextIfChanged(dom.connectionText, message);
 }
 
 function setChallengeStatus(message, tone = "info") {
-  dom.challengeStatus.textContent = message;
+  setTextIfChanged(dom.challengeStatus, message);
   dom.challengeStatus.dataset.tone = tone;
   dom.challengeStatus.classList.toggle("hidden", !message);
 }
 
 function formatExpiry(value) {
-  return value ? `有效期至 ${new Date(value).toLocaleString("zh-CN")}；连接码只可使用一次，允许或拒绝后立即失效。` : "";
+  return value ? `有效期至 ${new Date(value).toLocaleString("zh-CN")}；连接地址只可使用一次，允许或拒绝后立即失效。` : "";
 }
 
 function isLoopbackHostname(hostname) {
   return ["localhost", "127.0.0.1", "[::1]"].includes(hostname);
 }
 
-function isLanHttpsUrl(value) {
+function isPhoneHttpsUrl(value) {
   try {
     const parsed = new URL(value);
     return parsed.protocol === "https:" && !isLoopbackHostname(parsed.hostname);
@@ -121,7 +177,7 @@ function clearChallengeQr() {
 
 function renderChallengeQr(value) {
   clearChallengeQr();
-  if (!isLanHttpsUrl(value)) return undefined;
+  if (!isPhoneHttpsUrl(value)) return undefined;
   try {
     const code = qrcode(0, "M");
     code.addData(value);
@@ -141,36 +197,36 @@ function renderChallengeQr(value) {
     dom.challengeQrHelp.classList.remove("hidden");
     return true;
   } catch {
-    setChallengeStatus("二维码生成失败，请复制完整 HTTPS 地址；本次链接仍可正常配对。", "warning");
+    setChallengeStatus("二维码生成失败，请复制完整 HTTPS 地址；本次地址仍可正常配对。", "warning");
     return false;
   }
 }
 
-function updatePhoneEntry(url) {
+function updatePhoneEntry(url, capabilities = phoneEntryCapabilities) {
   if (!url) {
-    dom.phoneEntryMode.textContent = "等待生成链接";
-    dom.phoneEntryHint.textContent = "没有局域网 HTTPS 时，只能在这台电脑上体验；不要把 127.0.0.1 发给手机。";
+    setTextIfChanged(dom.phoneEntryMode, "等待生成链接");
+    setTextIfChanged(dom.phoneEntryHint, "生成后会显示当前入口类型；回环地址只能在这台电脑打开。");
     return;
   }
   try {
     const parsed = new URL(url);
     const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(parsed.hostname);
-    if (parsed.protocol === "https:" && !loopback && parsed.pathname !== "/") {
-      dom.phoneEntryMode.textContent = "公网 HTTPS 手机入口";
-      dom.phoneEntryHint.textContent = "服务器会把这条固定 HTTPS 前缀转到展机手机 listener；保持公网隧道开启，再把完整地址交给手机。";
+    if (capabilities.phonePublic === true) {
+      setTextIfChanged(dom.phoneEntryMode, "公网 HTTPS 手机入口");
+      setTextIfChanged(dom.phoneEntryHint, "已部署的 public-reverse 会把这条固定 HTTPS 前缀转到展机手机 listener；保持公网隧道开启，再把完整地址交给手机。");
     } else if (parsed.protocol === "https:" && !loopback) {
-      dom.phoneEntryMode.textContent = "局域网 HTTPS 连接地址";
-      dom.phoneEntryHint.textContent = "让手机与电脑接入同一受控网络，再打开这条完整 HTTPS 地址；证书必须覆盖这个地址。";
+      setTextIfChanged(dom.phoneEntryMode, "局域网 HTTPS 连接地址");
+      setTextIfChanged(dom.phoneEntryHint, "让手机与电脑接入同一受控网络，再打开这条完整 HTTPS 地址；证书必须覆盖这个地址。");
     } else if (loopback) {
-      dom.phoneEntryMode.textContent = "当前仅电脑本机体验";
-      dom.phoneEntryHint.textContent = "这是回环地址，手机不能访问。请点“在这台电脑打开手机体验”，或先按安全提示配置局域网 HTTPS。";
+      setTextIfChanged(dom.phoneEntryMode, "当前仅电脑本机体验");
+      setTextIfChanged(dom.phoneEntryHint, "这是回环地址，手机不能访问；请点“在这台电脑打开手机体验”，或先配置局域网/公网 HTTPS 入口。");
     } else {
-      dom.phoneEntryMode.textContent = "手机入口需要 HTTPS";
-      dom.phoneEntryHint.textContent = "当前地址不是受支持的局域网 HTTPS 入口；不要把它发给手机。";
+      setTextIfChanged(dom.phoneEntryMode, "手机入口需要 HTTPS");
+      setTextIfChanged(dom.phoneEntryHint, "当前地址不是受支持的局域网或公网 HTTPS 入口；不要把它发给手机。");
     }
   } catch {
-    dom.phoneEntryMode.textContent = "链接格式无法确认";
-    dom.phoneEntryHint.textContent = "请重新生成链接；不要手工改写地址或把它发给手机。";
+    setTextIfChanged(dom.phoneEntryMode, "链接格式无法确认");
+    setTextIfChanged(dom.phoneEntryHint, "请重新生成链接；不要手工改写地址或把它发给手机。");
   }
 }
 
@@ -184,11 +240,12 @@ function scheduleChallengeExpiry(challenge) {
   const expiresAt = new Date(challenge.expiresAt).getTime();
   if (!Number.isFinite(expiresAt)) return;
   challengeTimer = window.setTimeout(() => {
-    if (currentChallenge !== undefined) consumeChallenge("连接码已到期，请重新生成；旧地址不会再接受手机请求。", "warning");
+    if (currentChallenge !== undefined) consumeChallenge("连接地址已到期，请重新生成；旧地址不会再接受手机请求。", "warning");
   }, Math.max(0, expiresAt - Date.now()) + 50);
 }
 
 function consumeChallenge(message, tone = "info") {
+  const focusChallenge = dom.challengeResult.contains(document.activeElement);
   clearChallengeTimer();
   currentChallenge = undefined;
   currentChallengeRequestId = undefined;
@@ -196,14 +253,17 @@ function consumeChallenge(message, tone = "info") {
   dom.challengeResult.classList.add("hidden");
   dom.challengeCode.textContent = "——";
   dom.challengeUrl.value = "";
+  setChallengeUrlVisibility(false);
   dom.challengeExpiry.textContent = "";
   clearChallengeQr();
   dom.openPhone.disabled = true;
   updatePhoneEntry("");
   setChallengeStatus(message, tone);
+  if (focusChallenge) focusWithoutScroll(document.querySelector("#pairingTitle"));
 }
 
 async function createChallenge() {
+  const focusCreateButton = document.activeElement === dom.newChallenge;
   dom.newChallenge.disabled = true;
   clearChallengeTimer();
   currentChallengeRequestId = undefined;
@@ -214,17 +274,19 @@ async function createChallenge() {
     dom.challengeResult.classList.remove("hidden");
     dom.challengeCode.textContent = currentChallenge.code || "——";
     dom.challengeUrl.value = currentChallenge.pairingUrl || "";
+    setChallengeUrlVisibility(false);
     dom.openPhone.disabled = !currentChallenge.pairingUrl;
     dom.challengeExpiry.textContent = formatExpiry(currentChallenge.expiresAt);
     updatePhoneEntry(currentChallenge.pairingUrl);
     const qrState = renderChallengeQr(currentChallenge.pairingUrl);
     scheduleChallengeExpiry(currentChallenge);
-    if (qrState === false) setChallengeStatus("二维码生成失败，请复制连接地址；这组连接码仍可正常使用。", "warning");
+    if (qrState === false) setChallengeStatus("二维码生成失败，请复制连接地址；这条地址仍可正常使用。", "warning");
     else setChallengeStatus("");
     setConnection(true, "本机已就绪");
     await refreshRequests();
+    if (focusCreateButton) focusWithoutScroll(document.querySelector("#challengeResultTitle"));
   } catch (error) {
-    consumeChallenge(`没有生成链接：${error.message}。请确认在电脑 Host 上打开本页。`, "warning");
+    consumeChallenge(`没有生成链接：${safeErrorMessage(error)}。请确认在电脑 Host 上打开本页。`, "warning");
     setConnection(false, "配对接口不可用");
   } finally { dom.newChallenge.disabled = false; }
 }
@@ -232,33 +294,41 @@ async function createChallenge() {
 async function refreshRequests() {
   if (refreshInFlight) return;
   refreshInFlight = true;
+  const focusSnapshot = captureManageFocus();
   try {
     const [result, health] = await Promise.all([
       request("/api/pairing/sessions"),
       request("/api/health").catch(() => undefined),
     ]);
     const pending = result.pending || [];
-    dom.requestList.replaceChildren();
-    dom.requestsSection.classList.toggle("is-empty", pending.length === 0);
-    dom.requestsMessage.textContent = pending.length ? `有 ${pending.length} 台手机等待确认。` : "还没有新的配对请求。";
-    for (const item of pending) renderRequest(item);
+    const pendingSignature = JSON.stringify(pending.map((item) => ({ requestId: item.requestId, challengeId: item.challengeId, deviceName: item.deviceName, deciding: decisionsInFlight.has(item.requestId) })));
+    if (pendingSignature !== pendingRenderSignature) {
+      dom.requestList.replaceChildren();
+      dom.requestsSection.classList.toggle("is-empty", pending.length === 0);
+      for (const item of pending) renderRequest(item);
+      pendingRenderSignature = pendingSignature;
+    }
+    setTextIfChanged(dom.requestsMessage, pending.length ? `有 ${pending.length} 台手机等待确认。` : "还没有新的配对请求。");
     renderDevices(result.devices || []);
     const matching = currentChallenge === undefined ? undefined : pending.find((item) => item.challengeId === currentChallenge.challengeId);
     if (matching !== undefined) currentChallengeRequestId = matching.requestId;
     else if (currentChallengeRequestId !== undefined) consumeChallenge("这次配对请求已处理；一次性链接已失效。请重新生成后再配对。", "info");
-    const phonePublic = health?.capabilities?.phonePublic === true;
-    const phoneHttps = health?.capabilities?.phoneHttps === true;
+    if (health?.capabilities && typeof health.capabilities === "object") phoneEntryCapabilities = health.capabilities;
+    updatePhoneEntry(currentChallenge?.pairingUrl, phoneEntryCapabilities);
+    const phonePublic = phoneEntryCapabilities.phonePublic === true;
+    const phoneHttps = phoneEntryCapabilities.phoneHttps === true;
     setConnection(true, phonePublic ? "本机已就绪 · 公网手机 HTTPS" : phoneHttps ? "本机已就绪 · 手机 HTTPS" : "本机已就绪 · 仅电脑");
   } catch (error) {
     setConnection(false, "配对接口不可用");
-    dom.requestsMessage.textContent = `无法读取请求：${error.message}`;
+    setTextIfChanged(dom.requestsMessage, `无法读取请求：${safeErrorMessage(error)}`);
   } finally {
     refreshInFlight = false;
+    restoreManageFocus(focusSnapshot);
   }
 }
 
 function setExperienceStatus(message, tone = "info") {
-  dom.experienceStatus.textContent = message;
+  setTextIfChanged(dom.experienceStatus, message);
   dom.experienceStatus.dataset.tone = tone;
 }
 
@@ -290,20 +360,24 @@ function renderExperienceDeviceOptions() {
     dom.enableExperience.disabled = true;
     return;
   }
-  const previous = selectedExperienceDeviceId();
-  dom.experienceDeviceSelect.replaceChildren();
-  const placeholder = document.createElement("option");
-  placeholder.value = "";
-  placeholder.textContent = availableDevices.length ? "选择一台手机" : "没有已连接手机";
-  dom.experienceDeviceSelect.append(placeholder);
-  for (const item of availableDevices) {
-    if (typeof item.deviceId !== "string" || !item.deviceId.trim()) continue;
-    const option = document.createElement("option");
-    option.value = item.deviceId;
-    option.textContent = item.deviceName || "未命名手机";
-    dom.experienceDeviceSelect.append(option);
+  const optionsSignature = JSON.stringify(availableDevices.map((item) => ({ deviceId: item.deviceId, deviceName: item.deviceName })));
+  if (optionsSignature !== experienceDeviceOptionsSignature) {
+    const previous = selectedExperienceDeviceId();
+    dom.experienceDeviceSelect.replaceChildren();
+    const placeholder = document.createElement("option");
+    placeholder.value = "";
+    placeholder.textContent = availableDevices.length ? "选择一台手机" : "没有已连接手机";
+    dom.experienceDeviceSelect.append(placeholder);
+    for (const item of availableDevices) {
+      if (typeof item.deviceId !== "string" || !item.deviceId.trim()) continue;
+      const option = document.createElement("option");
+      option.value = item.deviceId;
+      option.textContent = item.deviceName || "未命名手机";
+      dom.experienceDeviceSelect.append(option);
+    }
+    if (previous && availableDevices.some((item) => item.deviceId === previous)) dom.experienceDeviceSelect.value = previous;
+    experienceDeviceOptionsSignature = optionsSignature;
   }
-  if (previous && availableDevices.some((item) => item.deviceId === previous)) dom.experienceDeviceSelect.value = previous;
   const selected = selectedExperienceDeviceId();
   dom.bindExperience.disabled = !selected;
   dom.enableExperience.disabled = currentExperienceSnapshot.enabled === true || !selected;
@@ -311,7 +385,7 @@ function renderExperienceDeviceOptions() {
 
 function setExperienceBindingStatus(message, tone = "info") {
   if (!dom.experienceBindingStatus) return;
-  dom.experienceBindingStatus.textContent = message;
+  setTextIfChanged(dom.experienceBindingStatus, message);
   dom.experienceBindingStatus.dataset.tone = tone;
 }
 
@@ -378,6 +452,7 @@ function setExperienceUnavailable(message) {
   dom.experienceList.replaceChildren();
   dom.experienceEmpty.classList.remove("hidden");
   dom.experienceDeviceSelect.replaceChildren();
+  experienceDeviceOptionsSignature = "";
   const option = document.createElement("option");
   option.value = "";
   option.textContent = "本机经验服务不可用";
@@ -397,7 +472,7 @@ async function refreshExperience() {
     renderExperience(result);
     setExperienceStatus("");
   } catch (error) {
-    setExperienceUnavailable(`暂时无法读取本机经验：${error.message || "管理接口不可用"}`);
+    setExperienceUnavailable(`暂时无法读取本机经验：${safeErrorMessage(error)}`);
   } finally {
     experienceRefreshInFlight = false;
     dom.refreshExperience.disabled = false;
@@ -416,7 +491,7 @@ async function bindExperience() {
     renderExperience(result);
     setExperienceStatus("已绑定这台手机；如需开始归纳，请再点击“开启自动归纳”。");
   } catch (error) {
-    setExperienceBindingStatus(`绑定没有完成：${error.message || "当前手机不可用"}`, "warning");
+    setExperienceBindingStatus(`绑定没有完成：${safeErrorMessage(error, "当前手机不可用")}`, "warning");
   } finally {
     renderExperienceDeviceOptions();
   }
@@ -464,7 +539,7 @@ async function updateExperience(action) {
           : "已关闭本机经验并解除设备授权。";
     setExperienceStatus(message, (action === "enable" && !finalEnabled) || (action !== "enable" && finalEnabled) ? "warning" : "info");
   } catch (error) {
-    setExperienceStatus(`操作没有完成：${error.message || "本机经验服务不可用"}`, "error");
+    setExperienceStatus(`操作没有完成：${safeErrorMessage(error, "本机经验服务不可用")}`, "error");
     await refreshExperience();
   } finally {
     if (!experienceRefreshInFlight) dom.refreshExperience.disabled = false;
@@ -475,30 +550,39 @@ function renderDevices(devices) {
   availableDevices = Array.isArray(devices) ? devices.filter((item) => item && typeof item === "object") : [];
   if (dom.experienceDeviceSelect) dom.experienceDeviceSelect.disabled = false;
   renderExperienceDeviceOptions();
-  dom.deviceList.replaceChildren();
-  dom.devicesMessage.textContent = devices.length
-    ? `已有 ${devices.length} 台手机可以控制当前任务；需要结束连接时，请在这里操作。`
-    : "还没有已授权手机。手机获准后会显示在这里。";
-  for (const item of devices) {
-    const row = document.createElement("article");
-    row.className = "request-row device-row";
-    row.dataset.sessionId = item.sessionId;
-    row.dataset.deviceId = item.deviceId || "";
-    const detail = document.createElement("div"); detail.className = "request-detail";
-    const title = document.createElement("strong"); title.className = "device-title"; title.textContent = item.deviceName || "未命名手机";
-    const state = document.createElement("span"); state.className = "device-state"; state.textContent = "已连接";
-    const meta = document.createElement("p"); meta.className = "help-text request-meta"; meta.textContent = `最近连接 ${new Date(item.lastSeenAt).toLocaleTimeString("zh-CN")} · 会话到期 ${new Date(item.expiresAt).toLocaleString("zh-CN")}`;
-    detail.append(title, state, meta);
-    const revoke = document.createElement("button"); revoke.className = "button button-danger"; revoke.type = "button"; revoke.textContent = "结束连接";
-    revoke.setAttribute("aria-label", `结束${item.deviceName || "这台手机"}的控制权`);
-    revoke.addEventListener("click", () => void revokeDevice(item, revoke));
-    row.append(detail, revoke);
-    dom.deviceList.append(row);
+  const deviceSignature = JSON.stringify(devices.map((item) => ({ sessionId: item.sessionId, deviceId: item.deviceId, deviceName: item.deviceName })));
+  if (deviceSignature !== deviceRenderSignature) {
+    dom.deviceList.replaceChildren();
+    for (const item of devices) renderDevice(item);
+    deviceRenderSignature = deviceSignature;
   }
+  setTextIfChanged(dom.devicesMessage, devices.length
+    ? `已有 ${devices.length} 台手机可以控制当前任务；需要结束连接时，请在这里操作。`
+    : "还没有已授权手机。手机获准后会显示在这里。");
+}
+
+function renderDevice(item) {
+  const row = document.createElement("article");
+  row.className = "request-row device-row";
+  row.dataset.sessionId = item.sessionId;
+  row.dataset.deviceId = item.deviceId || "";
+  const detail = document.createElement("div"); detail.className = "request-detail";
+  const title = document.createElement("strong"); title.className = "device-title"; title.textContent = item.deviceName || "未命名手机";
+  const state = document.createElement("span"); state.className = "device-state"; state.textContent = "已连接";
+  const meta = document.createElement("p"); meta.className = "help-text request-meta"; meta.textContent = `最近连接 ${new Date(item.lastSeenAt).toLocaleTimeString("zh-CN")} · 会话到期 ${new Date(item.expiresAt).toLocaleString("zh-CN")}`;
+  detail.append(title, state, meta);
+  const revoke = document.createElement("button"); revoke.className = "button button-danger"; revoke.type = "button"; revoke.textContent = "结束连接";
+  revoke.dataset.manageFocusKey = `device:${item.sessionId}:revoke`;
+  revoke.setAttribute("aria-label", `结束连接：${item.deviceName || "这台手机"}的控制权`);
+  revoke.addEventListener("click", () => void revokeDevice(item, revoke));
+  row.append(detail, revoke);
+  dom.deviceList.append(row);
 }
 
 async function revokeDevice(item, button) {
   if (!window.confirm(`确定撤销“${item.deviceName || "这台手机"}”的控制权吗？当前任务会暂停，手机需要重新配对。`)) return;
+  const shouldFocusStatus = document.activeElement === button;
+  let outcome = "";
   button.disabled = true;
   try {
     await request(`/api/pairing/sessions/${encodeURIComponent(item.sessionId)}`, { method: "POST", body: JSON.stringify({ action: "revoke" }) });
@@ -506,12 +590,15 @@ async function revokeDevice(item, button) {
       dom.experienceDeviceSelect.value = "";
       renderExperienceDeviceOptions();
     }
+    outcome = `已撤销${item.deviceName || "这台手机"}的控制权；它需要重新配对。`;
+  } catch (error) {
+    outcome = `撤权没有完成：${safeErrorMessage(error)}`;
+  } finally {
+    button.disabled = false;
     await refreshRequests();
     await refreshExperience();
-    dom.devicesMessage.textContent = `已撤销${item.deviceName || "这台手机"}的控制权；它需要重新配对。`;
-  } catch (error) {
-    button.disabled = false;
-    dom.devicesMessage.textContent = `撤权没有完成：${error.message}`;
+    setTextIfChanged(dom.devicesMessage, outcome);
+    if (shouldFocusStatus) focusStatus(dom.devicesMessage);
   }
 }
 
@@ -528,8 +615,10 @@ function renderRequest(item) {
   const actions = document.createElement("div"); actions.className = "request-actions";
   const reject = document.createElement("button"); reject.className = "button button-danger"; reject.type = "button"; reject.textContent = "拒绝";
   const approve = document.createElement("button"); approve.className = "button button-primary"; approve.type = "button"; approve.textContent = "允许这台手机";
-  reject.setAttribute("aria-label", `拒绝${item.deviceName || "这台手机"}的配对请求`);
-  approve.setAttribute("aria-label", `允许${item.deviceName || "这台手机"}进行配对`);
+  reject.dataset.manageFocusKey = `request:${item.requestId}:reject`;
+  approve.dataset.manageFocusKey = `request:${item.requestId}:approve`;
+  reject.setAttribute("aria-label", `拒绝：${item.deviceName || "这台手机"}的配对请求`);
+  approve.setAttribute("aria-label", `允许这台手机：${item.deviceName || "这台手机"}进行配对`);
   const deciding = decisionsInFlight.has(item.requestId);
   reject.disabled = deciding;
   approve.disabled = deciding;
@@ -543,17 +632,23 @@ function renderRequest(item) {
 async function decide(requestId, action) {
   if (decisionsInFlight.has(requestId)) return;
   decisionsInFlight.add(requestId);
+  const shouldFocusStatus = document.activeElement?.dataset?.manageFocusKey === `request:${requestId}:${action}`;
+  let outcome = "";
   try {
     await request(`/api/pairing/requests/${encodeURIComponent(requestId)}`, { method: "POST", body: JSON.stringify({ action }) });
     if (currentChallengeRequestId === requestId) {
-      consumeChallenge(action === "approve" ? "手机已获准；这组连接码已失效。" : "连接请求已拒绝；这组连接码已失效。", "info");
+      consumeChallenge(action === "approve" ? "手机已获准；这条一次性地址已失效。" : "连接请求已拒绝；这条一次性地址已失效。", "info");
     }
-    await refreshRequests();
+    outcome = action === "approve" ? "已允许这台手机；它现在可以连接当前任务。" : "已拒绝这台手机的配对请求。";
   } catch (error) {
-    dom.requestsMessage.textContent = `操作没有完成：${error.message}`;
-    await refreshRequests();
+    outcome = `操作没有完成：${safeErrorMessage(error)}`;
   } finally {
     decisionsInFlight.delete(requestId);
+    await refreshRequests();
+    if (shouldFocusStatus) {
+      setTextIfChanged(dom.requestsMessage, outcome);
+      focusStatus(dom.requestsMessage);
+    }
   }
 }
 
@@ -568,10 +663,18 @@ dom.copyChallenge.addEventListener("click", async () => {
     setChallengeStatus("完整配对地址已复制；不要把它发给不受信任的人。", "info");
     window.setTimeout(() => { dom.copyChallenge.textContent = "复制"; }, 1_500);
   } catch {
+    setChallengeUrlVisibility(true);
     dom.challengeUrl.select();
-    document.execCommand("copy");
-    setChallengeStatus("已选中完整配对地址；请用电脑或手机的安全方式复制。", "info");
+    let copied = false;
+    try { copied = document.execCommand("copy"); } catch { /* selection remains for Ctrl+C */ }
+    if (copied) setChallengeStatus("完整配对地址已复制；不要把它发给不受信任的人。", "info");
+    else setChallengeStatus("完整配对地址已显示并选中；请按 Ctrl+C 复制，不会自动播报地址。", "info");
   }
+});
+dom.showChallengeUrl.addEventListener("click", () => {
+  const visible = dom.showChallengeUrl.getAttribute("aria-expanded") !== "true";
+  setChallengeUrlVisibility(visible, visible);
+  if (visible) setChallengeStatus("地址已显示；请仅在受信电脑上复制，不会自动播报地址。", "info");
 });
 dom.openPhone.addEventListener("click", () => {
   if (!currentChallenge?.pairingUrl) return;
