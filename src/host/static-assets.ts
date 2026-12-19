@@ -6,6 +6,7 @@ export const HOST_STATIC_ASSET_NAMES = [
   "mobile-feedback-presenter.js",
   "mobile-recap.js",
   "result-handoff.js",
+  "saved-methods.js",
   "manage.html",
   "manage.js",
 ] as const;
@@ -20,6 +21,7 @@ export const PHONE_MODULE_ASSET_NAMES = [
   "mobile-feedback-presenter.js",
   "mobile-recap.js",
   "result-handoff.js",
+  "saved-methods.js",
 ] as const;
 
 export type PhoneModuleAssetName = (typeof PHONE_MODULE_ASSET_NAMES)[number];

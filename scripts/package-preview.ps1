@@ -46,7 +46,16 @@ Get-ChildItem -LiteralPath $runtimeDistSource -Recurse -File -Filter '*.js' |
   New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destination) | Out-Null
   Copy-Item -LiteralPath $_.FullName -Destination $destination
 }
-Copy-Item -LiteralPath (Join-Path $repoRoot 'web') -Destination (Join-Path $target 'web') -Recurse
+$webSource = Join-Path $repoRoot 'web'
+$webTestFiles = @(Get-ChildItem -LiteralPath $webSource -Recurse -File |
+  Where-Object {
+    $_.FullName -match '[\\/](?:__tests__|tests?)[\\/]' -or
+    $_.Name -match '(^|[._-])(test|spec)(\.[^.]+)?\.(?:js|mjs|cjs|ts)$'
+  })
+if ($webTestFiles.Count -gt 0) {
+  throw "Portable package contains web test files; refusing to include: $($webTestFiles.FullName -join ', ')"
+}
+Copy-Item -LiteralPath $webSource -Destination (Join-Path $target 'web') -Recurse
 Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts/portable-launch.cjs') -Destination (Join-Path $target 'scripts/portable-launch.cjs')
 Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts/run-host.cjs') -Destination (Join-Path $target 'scripts/run-host.cjs')
 Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts/portable-stop-policy.cjs') -Destination (Join-Path $target 'scripts/portable-stop-policy.cjs')
@@ -184,6 +193,7 @@ $requiredFiles = @(
   'web/mobile-feedback.js',
   'web/mobile-feedback-presenter.js',
   'web/mobile-recap.js',
+  'web/saved-methods.js',
   'web/result-handoff.js',
   'setup.cmd',
   'start.cmd',
@@ -268,7 +278,7 @@ $manifest = [ordered]@{
   restart = 'restart.cmd'
   check = 'check.cmd'
   chineseEntrypoints = @('启动光语者.cmd', '首次设置光语者.cmd', '检查光语者.cmd', '核心自检光语者.cmd', '停止光语者.cmd', '重开光语者.cmd')
-  webAssets = @('index.html', 'app.js', 'manage.html', 'manage.js', 'styles.css', 'mobile-feedback.js', 'mobile-feedback-presenter.js', 'mobile-recap.js', 'result-handoff.js')
+  webAssets = @('index.html', 'app.js', 'manage.html', 'manage.js', 'styles.css', 'mobile-feedback.js', 'mobile-feedback-presenter.js', 'mobile-recap.js', 'saved-methods.js', 'result-handoff.js')
   compiledEntries = @('dist/src/host/main.js', 'dist/src/task/standalone.js')
   mailEntrypoints = @('启动隔离邮箱.cmd', '启动智能隔离邮箱.cmd', '检查隔离邮箱.cmd', '停止隔离邮箱.cmd')
   mailLabRequiresExternalAssets = $true
