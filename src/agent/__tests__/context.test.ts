@@ -237,6 +237,44 @@ test("task memory is compact, source-bound, and available for a revised follow-u
   assert.equal(envelope.memory?.latestAnswer?.summary, "最近三个会议是 A、B、C。");
 });
 
+test("source follow-ups prioritize the current same-session source before navigation", () => {
+  const request = buildProviderRequest({
+    taskId: "task-source-follow-up",
+    revision: 0,
+    controlGeneration: 0,
+    userRequest: "刚才的答案来源是哪一个页面？",
+    facts: [],
+    observations: [{
+      id: "obs-source-follow-up",
+      summary: "开放时间 · https://example.test/guide/hours",
+      complete: true,
+      fields: { "page:text": { value: "周一 10:00 开放。" } },
+    }],
+    capabilities,
+    memory: {
+      latestAnswer: {
+        status: "success",
+        summary: "周一 10:00 开放。",
+        revision: 0,
+        sourceKind: "body",
+        sourceUrl: "https://example.test",
+      },
+    },
+  }, [], "request-source-follow-up");
+
+  assert.match(request.instructions, /source\/provenance follow-ups/u);
+  assert.match(request.instructions, /current same-session observation/u);
+  assert.match(request.instructions, /without back-and-forth navigation/u);
+  const content = request.input.at(-1)?.content?.[0];
+  const envelope = JSON.parse(content?.type === "text" ? content.text : "") as {
+    memory?: { latestAnswer?: { sourceUrl?: string; summary?: string } };
+    observations?: readonly { summary?: string }[];
+  };
+  assert.equal(envelope.memory?.latestAnswer?.sourceUrl, "https://example.test");
+  assert.equal(envelope.memory?.latestAnswer?.summary, "周一 10:00 开放。");
+  assert.match(envelope.observations?.[0]?.summary ?? "", /https:\/\/example\.test\/guide\/hours/u);
+});
+
 test("task memory projects step outcomes without targets, receipts, or permission", () => {
   const memory = projectTaskMemory({
     originalRequest: "整理页面上的两项信息",
