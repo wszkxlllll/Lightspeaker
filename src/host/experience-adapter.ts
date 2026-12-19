@@ -116,8 +116,8 @@ export function deriveIntent(request: string | undefined): ExperienceIntent {
   const raw = collectIntentFeatures(request);
   const features = toIntentTokens(raw);
   const facets = features.length ? features : [featureToken("empty")];
-  const familySeed = raw.phrases[0] ?? raw.words[0] ?? "query";
-  return { family: featureToken(familySeed), facets };
+  const familySeed = raw.words.length > 0 ? [...raw.words].sort((left, right) => right.length - left.length || left.localeCompare(right))[0] : "query";
+  return { family: raw.words.length > 0 ? featureToken(familySeed) : "intent-query", facets };
 }
 
 function hintFromSuggestion(suggestion: ExperienceSuggestion, scope: ExperienceScopeKey, intent: ExperienceIntent): ExperienceHint {
@@ -181,15 +181,17 @@ function intentFeatures(request: string | undefined): string[] {
   return toIntentTokens(collectIntentFeatures(request));
 }
 
-function toIntentTokens(raw: { readonly words: readonly string[]; readonly phrases: readonly string[] }): string[] {
-  const rawFeatures = [...new Set([...raw.words, ...raw.phrases])].slice(0, MAX_INTENT_FEATURES);
+function toIntentTokens(raw: { readonly words: readonly string[]; readonly phrases: readonly string[]; readonly chars: readonly string[] }): string[] {
+  const ordered = raw.words.length > 0 ? [...raw.words, ...raw.phrases, ...raw.chars] : [...raw.chars, ...raw.phrases];
+  const rawFeatures = [...new Set(ordered)].slice(0, MAX_INTENT_FEATURES);
   return rawFeatures.map(featureToken).sort();
 }
 
-function collectIntentFeatures(request: string | undefined): { readonly words: string[]; readonly phrases: string[] } {
+function collectIntentFeatures(request: string | undefined): { readonly words: string[]; readonly phrases: string[]; readonly chars: string[] } {
   const text = typeof request === "string" ? request.toLowerCase() : "";
   const wordFeatures: string[] = [];
   const phraseFeatures: string[] = [];
+  const charFeatures: string[] = [];
   for (const match of text.matchAll(/[a-z]{2,}/gu)) {
     const token = stemGenericWord(match[0]);
     if (token && !GENERIC_WORDS.has(token)) wordFeatures.push(token);
@@ -200,8 +202,9 @@ function collectIntentFeatures(request: string | undefined): { readonly words: s
     for (const phrase of GENERIC_CJK_PHRASES) clean = clean.replaceAll(phrase, "");
     if (clean.length === 0) continue;
     for (let index = 0; index + 1 < clean.length; index += 1) phraseFeatures.push(clean.slice(index, index + 2));
+    for (const char of clean) charFeatures.push(char);
   }
-  return { words: wordFeatures.sort(), phrases: phraseFeatures.sort() };
+  return { words: wordFeatures.sort(), phrases: phraseFeatures.sort(), chars: [...new Set(charFeatures)] };
 }
 
 function stemGenericWord(value: string): string {
