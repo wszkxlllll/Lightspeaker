@@ -27,6 +27,39 @@ test("decision instructions route write approval through commit act and Review",
   assert.match(act?.description ?? "", /Review owns the approval card/u);
 });
 
+test("real query continuation uses returned count and survives the compact model envelope", () => {
+  const request = buildProviderRequest({
+    taskId: "task-query-continuation",
+    revision: 1,
+    controlGeneration: 1,
+    userRequest: "find the next result",
+    facts: [],
+    observations: [{
+      id: "obs-query-continuation",
+      summary: "Results · https://example.test · query item",
+      complete: true,
+      fields: {
+        "page:viewport": {
+          query: "item",
+          resultOffset: 0,
+          resultLimit: 160,
+          returnedCandidateCount: 17,
+          hasMore: true,
+          nextOffset: 17,
+          canContinue: true,
+        },
+      },
+    }],
+    capabilities,
+  }, [], "request-query-continuation");
+  assert.match(request.instructions, /continue that exact query with offset=nextOffset/u);
+  assert.match(request.instructions, /never the page capacity or resultLimit/u);
+  const content = request.input.at(-1)?.content?.[0];
+  const envelope = JSON.parse(content?.type === "text" ? content.text : "") as { observations?: readonly { fields?: { [key: string]: { nextOffset?: number; resultLimit?: number } } }[] };
+  assert.equal(envelope.observations?.[0]?.fields?.["page:viewport"]?.nextOffset, 17);
+  assert.equal(envelope.observations?.[0]?.fields?.["page:viewport"]?.resultLimit, 160);
+});
+
 test("model fact projection keeps bounded source proof and drops raw/private Task payloads", () => {
   const input: AgentTaskInput = {
     taskId: "task-fact-projection",

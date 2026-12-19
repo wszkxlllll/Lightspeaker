@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildGuiToolDefinitions } from "../../agent/tool-schema.js";
+import { buildGuiToolDefinitions, validateActProposal } from "../../agent/tool-schema.js";
 import { ProviderError, type GuiBackendCapabilities } from "../contracts.js";
 import { OpenAiResponsesProvider, normalizeResponsesEndpoint } from "../openai-responses.js";
 
@@ -97,6 +97,25 @@ test("provider preserves a real observe query offset instead of dropping it duri
   });
   const result = await new OpenAiResponsesProvider({ apiKey: "fixture-key", httpClient: http }).decide(request(), { signal: new AbortController().signal });
   assert.deepEqual(result.decision, { kind: "observe", request: { query: "results", scope: "page", offset: 160 } });
+});
+
+test("Responses parser preserves one legal dual target and Agent validation consumes both endpoints", async () => {
+  const dragCapabilities: GuiBackendCapabilities = {
+    ...capabilities,
+    actions: [{ name: "drag", description: "Drag between two observed endpoints", inputSchema: { type: "object" }, effects: ["draft"], target: "dual" }],
+  };
+  const http = new FakeHttp({
+    id: "resp-drag",
+    status: "completed",
+    output: [{ type: "function_call", status: "completed", call_id: "call-drag", name: "act", arguments: JSON.stringify({
+      steps: [{ id: "drag-1", action: "drag", arguments: {}, effect: "draft", target: { from: { reference: "control:1" }, to: { coordinates: [20, 30] } } }],
+    }) }],
+  });
+  const result = await new OpenAiResponsesProvider({ apiKey: "fixture-key", httpClient: http }).decide({ ...request(), tools: buildGuiToolDefinitions(dragCapabilities) }, { signal: new AbortController().signal });
+  assert.equal(result.decision.kind, "act");
+  if (result.decision.kind !== "act") return;
+  assert.deepEqual(result.decision.steps[0]?.target, { from: { reference: "control:1" }, to: { coordinates: [20, 30] } });
+  assert.deepEqual(validateActProposal(result.decision, dragCapabilities), { ok: true });
 });
 
 test("parses a complete Terra Responses stream only after ordered arguments and completed", async () => {

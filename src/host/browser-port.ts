@@ -54,6 +54,7 @@ export class HostBrowserFacade {
     // 160-control bound; dispatch still requires a live visible target.
     const modelElements = dedupeElements([...queryMatches, ...ordinaryElements]).slice(0, 160);
     const queryMeta = observation.queryMeta;
+    const nextOffset = queryNextOffset(queryMeta);
     const omittedControlCount = queryMeta?.omittedCandidateCount ?? Math.max(0, observation.elements.length - modelElements.length);
     const textTruncated = observation.textComplete === false || observation.textLength !== undefined && observation.textLength > pageText.length;
     const matchedControlCount = queryMeta?.matchingCandidateCount ?? queryMatches.length;
@@ -82,6 +83,7 @@ export class HostBrowserFacade {
         returnedCandidateCount: queryMeta.returnedCandidateCount,
         omittedCandidateCount: queryMeta.omittedCandidateCount,
         hasMore: queryMeta.hasMore,
+        ...(nextOffset === undefined ? {} : { nextOffset }),
         converged: queryMeta.converged,
         textComplete: queryMeta.textComplete,
         projectedTextLength: queryMeta.projectedTextLength,
@@ -242,6 +244,12 @@ function isInViewport(element: BrowserElementSnapshot): boolean {
   // their CSS-visible behavior as a compatibility fallback, while all live
   // browser observations use the explicit viewport result.
   return element.inViewport ?? element.visible;
+}
+
+function queryNextOffset(queryMeta: BrowserObservation["queryMeta"]): number | undefined {
+  if (queryMeta?.hasMore !== true || !Number.isSafeInteger(queryMeta.resultOffset) || queryMeta.resultOffset < 0 || !Number.isSafeInteger(queryMeta.returnedCandidateCount) || queryMeta.returnedCandidateCount <= 0) return undefined;
+  const next = queryMeta.resultOffset + queryMeta.returnedCandidateCount;
+  return Number.isSafeInteger(next) ? next : undefined;
 }
 
 function selectProposal(args: unknown): { readonly kind: "label" | "value"; readonly value: string } | undefined {

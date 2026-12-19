@@ -16,6 +16,7 @@ import {
   type ProviderToolCall,
   type ProviderToolDefinition,
   type ProviderUsage,
+  type TargetReference,
   type FinishProposal,
   type ClarifyProposal,
   type ModelProvider,
@@ -716,7 +717,8 @@ function parseActStep(value: unknown, index: number): ActStepProposal {
   return { id, action, arguments: args, effect, target, ...(expected ? { expected } : {}) };
 }
 
-function parseTarget(value: JsonObject, index: number): { readonly description?: string; readonly reference?: string; readonly coordinates?: readonly [number, number] } {
+function parseTarget(value: JsonObject, index: number, depth = 0): TargetReference {
+  if (depth > 1) throw invalidResponse(`act.steps[${index}].target endpoints may not nest.`);
   const description = optionalString(value.description, `act.steps[${index}].target.description`);
   const reference = optionalString(value.reference, `act.steps[${index}].target.reference`);
   const coordinatesValue = value.coordinates;
@@ -727,10 +729,27 @@ function parseTarget(value: JsonObject, index: number): { readonly description?:
     }
     coordinates = [coordinatesValue[0] as number, coordinatesValue[1] as number];
   }
+  let from: TargetReference | undefined;
+  let to: TargetReference | undefined;
+  if (depth === 0) {
+    if (value.from !== undefined) {
+      if (!isJsonObject(value.from)) throw invalidResponse(`act.steps[${index}].target.from must be an object.`);
+      from = parseTarget(value.from, index, 1);
+    }
+    if (value.to !== undefined) {
+      if (!isJsonObject(value.to)) throw invalidResponse(`act.steps[${index}].target.to must be an object.`);
+      to = parseTarget(value.to, index, 1);
+    }
+  } else if (value.from !== undefined || value.to !== undefined) {
+    throw invalidResponse(`act.steps[${index}].target endpoints may not nest.`);
+  }
+  if ((from !== undefined || to !== undefined) && (reference !== undefined || coordinates !== undefined)) {
+    throw invalidResponse(`act.steps[${index}].target cannot mix endpoints with reference or coordinates.`);
+  }
   // Target-less capabilities (for example a bounded wait) legitimately use
   // an empty target object. Capability validation in Agent enforces whether a
   // reference or coordinates are required for the selected action.
-  return { ...(description ? { description } : {}), ...(reference ? { reference } : {}), ...(coordinates ? { coordinates } : {}) };
+  return { ...(description ? { description } : {}), ...(reference ? { reference } : {}), ...(coordinates ? { coordinates } : {}), ...(from === undefined ? {} : { from }), ...(to === undefined ? {} : { to }) };
 }
 
 function parseStructuredDecision(text: string): ModelDecision {

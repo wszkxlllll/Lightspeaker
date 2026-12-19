@@ -218,6 +218,7 @@ test("model projection removes hidden tokens/options and avoids repeating visibl
   assert.equal(projected.fields?.["control:3"], undefined);
   assert.equal(fieldValue("control:4"), "lin@exhibit.test");
   assert.equal(projected.fields?.["control:5"], undefined);
+  assert.equal((projected.fields?.["page:viewport"] as { nextOffset?: unknown } | undefined)?.nextOffset, undefined);
   assert.equal(projected.summary.includes(richBody), false);
   const projectedText = fieldValue("page:text");
   assert.equal(typeof projectedText === "string" && projectedText.includes(richBody), true);
@@ -251,12 +252,12 @@ test("query projection prioritizes an off-screen match and reports viewport/trun
       terms: ["results", "next"],
       matchedTerms: ["results", "next"],
       unmatchedTerms: [],
-      resultOffset: 160,
+      resultOffset: 0,
       resultLimit: 160,
       totalCandidateCount: 500,
       matchingCandidateCount: 341,
-      returnedCandidateCount: 160,
-      omittedCandidateCount: 341,
+      returnedCandidateCount: 17,
+      omittedCandidateCount: 324,
       hasMore: true,
       complete: false,
       converged: false,
@@ -285,8 +286,9 @@ test("query projection prioritizes an off-screen match and reports viewport/trun
   assert.equal((viewport as { scrollY?: number }).scrollY, 600);
   assert.equal((viewport as { textTruncated?: boolean }).textTruncated, true);
   assert.equal((viewport as { matchedControlCount?: number }).matchedControlCount, 341);
-  assert.equal((viewport as { omittedCandidateCount?: number }).omittedCandidateCount, 341);
-  assert.equal((viewport as { resultOffset?: number }).resultOffset, 160);
+  assert.equal((viewport as { omittedCandidateCount?: number }).omittedCandidateCount, 324);
+  assert.equal((viewport as { resultOffset?: number }).resultOffset, 0);
+  assert.equal((viewport as { nextOffset?: number }).nextOffset, 17);
   assert.equal((viewport as { hasMore?: boolean }).hasMore, true);
   assert.equal((viewport as { canContinue?: boolean }).canContinue, true);
   assert.match(projected.summary, /viewport 800x600 at 0,600/u);
