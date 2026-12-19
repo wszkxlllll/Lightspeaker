@@ -1,6 +1,9 @@
 const dom = {
   connection: document.querySelector("#manageConnection"),
   connectionText: document.querySelector("#manageConnectionText"),
+  navItems: [...document.querySelectorAll(".manage-nav-item[data-view]")],
+  views: [...document.querySelectorAll("[data-view-panel]")],
+  pairingPrimary: document.querySelector("#pairingPrimary"),
   newChallenge: document.querySelector("#newChallengeButton"),
   challengeResult: document.querySelector("#challengeResult"),
   challengeCode: document.querySelector("#challengeCode"),
@@ -14,17 +17,35 @@ const dom = {
   phoneEntryMode: document.querySelector("#phoneEntryMode"),
   phoneEntryHint: document.querySelector("#phoneEntryHint"),
   refresh: document.querySelector("#refreshRequestsButton"),
+  requestsSection: document.querySelector("#requestsSection"),
   requestsMessage: document.querySelector("#requestsMessage"),
   requestList: document.querySelector("#requestList"),
   devicesMessage: document.querySelector("#devicesMessage"),
   deviceList: document.querySelector("#deviceList"),
-  refreshDevices: document.querySelector("#refreshDevicesButton"),
+  experienceState: document.querySelector("#experienceState"),
+  refreshExperience: document.querySelector("#refreshExperienceButton"),
+  experienceStatus: document.querySelector("#experienceStatus"),
+  experienceModeTitle: document.querySelector("#experienceModeTitle"),
+  experienceModeHint: document.querySelector("#experienceModeHint"),
+  enableExperience: document.querySelector("#enableExperienceButton"),
+  pauseExperience: document.querySelector("#pauseExperienceButton"),
+  clearExperience: document.querySelector("#clearExperienceButton"),
+  experienceUpdatedAt: document.querySelector("#experienceUpdatedAt"),
+  experienceEmpty: document.querySelector("#experienceEmpty"),
+  experienceList: document.querySelector("#experienceList"),
+  experienceDeviceSelect: document.querySelector("#experienceDeviceSelect"),
+  bindExperience: document.querySelector("#bindExperienceButton"),
+  experienceBindingStatus: document.querySelector("#experienceBindingStatus"),
 };
 
 let currentChallenge;
 let challengeTimer;
 let currentChallengeRequestId;
 let refreshInFlight = false;
+let experienceRefreshInFlight = false;
+let availableDevices = [];
+let currentExperienceSnapshot = {};
+let experienceServiceAvailable = true;
 const decisionsInFlight = new Set();
 
 async function request(path, options = {}) {
@@ -32,6 +53,36 @@ async function request(path, options = {}) {
   const body = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(body?.error?.message || body?.message || body?.error || `HTTP ${response.status}`);
   return body;
+}
+
+function setView(viewId, focus = false) {
+  const view = dom.views.find((item) => item.id === viewId);
+  if (!view) return;
+  for (const item of dom.views) item.hidden = item !== view;
+  for (const item of dom.navItems) {
+    const selected = item.dataset.view === viewId;
+    item.setAttribute("aria-selected", selected ? "true" : "false");
+    item.tabIndex = selected ? 0 : -1;
+    if (selected && focus) item.focus();
+  }
+}
+
+function wireViewNavigation() {
+  if (dom.navItems.length === 0) return;
+  for (const [index, item] of dom.navItems.entries()) {
+    item.addEventListener("click", () => setView(item.dataset.view));
+    item.addEventListener("keydown", (event) => {
+      if (!["ArrowDown", "ArrowRight", "ArrowUp", "ArrowLeft", "Home", "End"].includes(event.key)) return;
+      event.preventDefault();
+      const next = event.key === "Home"
+        ? 0
+        : event.key === "End"
+          ? dom.navItems.length - 1
+          : (index + (event.key === "ArrowDown" || event.key === "ArrowRight" ? 1 : -1) + dom.navItems.length) % dom.navItems.length;
+      setView(dom.navItems[next].dataset.view, true);
+    });
+  }
+  setView(dom.navItems.find((item) => item.getAttribute("aria-selected") === "true")?.dataset.view || dom.navItems[0].dataset.view);
 }
 
 function setConnection(connected, message) {
@@ -46,7 +97,7 @@ function setChallengeStatus(message, tone = "info") {
 }
 
 function formatExpiry(value) {
-  return value ? `有效期至 ${new Date(value).toLocaleString("zh-CN")}；只可使用一次，批准或拒绝后立即失效。` : "";
+  return value ? `有效期至 ${new Date(value).toLocaleString("zh-CN")}；连接码只可使用一次，允许或拒绝后立即失效。` : "";
 }
 
 function isLoopbackHostname(hostname) {
@@ -105,11 +156,11 @@ function updatePhoneEntry(url) {
     const parsed = new URL(url);
     const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(parsed.hostname);
     if (parsed.protocol === "https:" && !loopback) {
-      dom.phoneEntryMode.textContent = "局域网 HTTPS 手机入口";
+      dom.phoneEntryMode.textContent = "局域网 HTTPS 连接地址";
       dom.phoneEntryHint.textContent = "让手机与电脑接入同一受控网络，再打开这条完整 HTTPS 地址；证书必须覆盖这个地址。";
     } else if (loopback) {
       dom.phoneEntryMode.textContent = "当前仅电脑本机体验";
-      dom.phoneEntryHint.textContent = "这是回环地址，手机不能访问。请点“在此电脑打开手机体验”，或先按安全提示配置局域网 HTTPS。";
+      dom.phoneEntryHint.textContent = "这是回环地址，手机不能访问。请点“在这台电脑打开手机体验”，或先按安全提示配置局域网 HTTPS。";
     } else {
       dom.phoneEntryMode.textContent = "手机入口需要 HTTPS";
       dom.phoneEntryHint.textContent = "当前地址不是受支持的局域网 HTTPS 入口；不要把它发给手机。";
@@ -130,7 +181,7 @@ function scheduleChallengeExpiry(challenge) {
   const expiresAt = new Date(challenge.expiresAt).getTime();
   if (!Number.isFinite(expiresAt)) return;
   challengeTimer = window.setTimeout(() => {
-    if (currentChallenge !== undefined) consumeChallenge("这条一次性链接已到期，请重新生成；旧链接不会再接受手机请求。", "warning");
+    if (currentChallenge !== undefined) consumeChallenge("连接码已到期，请重新生成；旧地址不会再接受手机请求。", "warning");
   }, Math.max(0, expiresAt - Date.now()) + 50);
 }
 
@@ -138,6 +189,7 @@ function consumeChallenge(message, tone = "info") {
   clearChallengeTimer();
   currentChallenge = undefined;
   currentChallengeRequestId = undefined;
+  dom.pairingPrimary.classList.remove("hidden");
   dom.challengeResult.classList.add("hidden");
   dom.challengeCode.textContent = "——";
   dom.challengeUrl.value = "";
@@ -155,6 +207,7 @@ async function createChallenge() {
   setChallengeStatus("");
   try {
     currentChallenge = await request("/api/pairing/challenge");
+    dom.pairingPrimary.classList.add("hidden");
     dom.challengeResult.classList.remove("hidden");
     dom.challengeCode.textContent = currentChallenge.code || "——";
     dom.challengeUrl.value = currentChallenge.pairingUrl || "";
@@ -163,10 +216,9 @@ async function createChallenge() {
     updatePhoneEntry(currentChallenge.pairingUrl);
     const qrState = renderChallengeQr(currentChallenge.pairingUrl);
     scheduleChallengeExpiry(currentChallenge);
-    setChallengeStatus(qrState === true
-      ? "二维码已在本机生成。手机扫描后只会提出请求，请回到下方点“允许这台手机”。"
-      : "链接已生成。手机提出请求后，请回到下方“等待中的手机”点“允许这台手机”。", qrState === false ? "warning" : "info");
-    setConnection(true, "Host 已连接");
+    if (qrState === false) setChallengeStatus("二维码生成失败，请复制连接地址；这组连接码仍可正常使用。", "warning");
+    else setChallengeStatus("");
+    setConnection(true, "本机已就绪");
     await refreshRequests();
   } catch (error) {
     consumeChallenge(`没有生成链接：${error.message}。请确认在电脑 Host 上打开本页。`, "warning");
@@ -184,6 +236,7 @@ async function refreshRequests() {
     ]);
     const pending = result.pending || [];
     dom.requestList.replaceChildren();
+    dom.requestsSection.classList.toggle("is-empty", pending.length === 0);
     dom.requestsMessage.textContent = pending.length ? `有 ${pending.length} 台手机等待确认。` : "还没有新的配对请求。";
     for (const item of pending) renderRequest(item);
     renderDevices(result.devices || []);
@@ -191,7 +244,7 @@ async function refreshRequests() {
     if (matching !== undefined) currentChallengeRequestId = matching.requestId;
     else if (currentChallengeRequestId !== undefined) consumeChallenge("这次配对请求已处理；一次性链接已失效。请重新生成后再配对。", "info");
     const phoneHttps = health?.capabilities?.phoneHttps === true;
-    setConnection(true, phoneHttps ? "已连接 · 手机 HTTPS" : "已连接 · 仅电脑");
+    setConnection(true, phoneHttps ? "本机已就绪 · 手机 HTTPS" : "本机已就绪 · 仅电脑");
   } catch (error) {
     setConnection(false, "配对接口不可用");
     dom.requestsMessage.textContent = `无法读取请求：${error.message}`;
@@ -200,7 +253,224 @@ async function refreshRequests() {
   }
 }
 
+function setExperienceStatus(message, tone = "info") {
+  dom.experienceStatus.textContent = message;
+  dom.experienceStatus.dataset.tone = tone;
+}
+
+function experienceSnapshot(body) {
+  if (body && typeof body === "object") {
+    if (body.snapshot && typeof body.snapshot === "object") return body.snapshot;
+    if (body.experience && typeof body.experience === "object") return body.experience;
+    return body;
+  }
+  return {};
+}
+
+function formatExperienceDate(value) {
+  if (!value) return "";
+  const date = new Date(value);
+  return Number.isFinite(date.getTime()) ? date.toLocaleString("zh-CN") : "";
+}
+
+function selectedExperienceDeviceId() {
+  const value = dom.experienceDeviceSelect?.value;
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function renderExperienceDeviceOptions() {
+  if (!dom.experienceDeviceSelect) return;
+  if (!experienceServiceAvailable) {
+    dom.experienceDeviceSelect.disabled = true;
+    dom.bindExperience.disabled = true;
+    dom.enableExperience.disabled = true;
+    return;
+  }
+  const previous = selectedExperienceDeviceId();
+  dom.experienceDeviceSelect.replaceChildren();
+  const placeholder = document.createElement("option");
+  placeholder.value = "";
+  placeholder.textContent = availableDevices.length ? "选择一台手机" : "没有已连接手机";
+  dom.experienceDeviceSelect.append(placeholder);
+  for (const item of availableDevices) {
+    if (typeof item.deviceId !== "string" || !item.deviceId.trim()) continue;
+    const option = document.createElement("option");
+    option.value = item.deviceId;
+    option.textContent = item.deviceName || "未命名手机";
+    dom.experienceDeviceSelect.append(option);
+  }
+  if (previous && availableDevices.some((item) => item.deviceId === previous)) dom.experienceDeviceSelect.value = previous;
+  const selected = selectedExperienceDeviceId();
+  dom.bindExperience.disabled = !selected;
+  dom.enableExperience.disabled = currentExperienceSnapshot.enabled === true || !selected;
+}
+
+function setExperienceBindingStatus(message, tone = "info") {
+  if (!dom.experienceBindingStatus) return;
+  dom.experienceBindingStatus.textContent = message;
+  dom.experienceBindingStatus.dataset.tone = tone;
+}
+
+function renderExperience(body) {
+  const snapshot = experienceSnapshot(body);
+  experienceServiceAvailable = true;
+  currentExperienceSnapshot = snapshot;
+  const enabled = snapshot.enabled === true;
+  const items = Array.isArray(snapshot.items)
+    ? snapshot.items
+    : Array.isArray(snapshot.learned)
+      ? snapshot.learned
+      : Array.isArray(snapshot.entries) ? snapshot.entries : [];
+  dom.experienceState.dataset.state = enabled ? "on" : (items.length ? "paused" : "off");
+  dom.experienceState.textContent = enabled ? "自动归纳已开启" : (items.length ? "已暂停" : "默认关闭");
+  dom.experienceModeTitle.textContent = enabled ? "自动归纳已开启" : "自动归纳已关闭";
+  dom.experienceModeHint.textContent = enabled
+    ? "系统只会从成功的只读任务归纳可复用做法；当前任务仍以实时观察、审批和核验为准。"
+    : "开启后，只有成功的只读任务才会进入本机经验；暂停不会删除已经学到的内容。";
+  dom.pauseExperience.disabled = !enabled;
+  const binding = snapshot.binding && typeof snapshot.binding === "object" ? snapshot.binding : undefined;
+  const hasBinding = binding?.authorized === true;
+  const canClear = hasBinding || enabled || items.length > 0;
+  dom.clearExperience.disabled = !canClear;
+  dom.clearExperience.textContent = items.length === 0 && canClear
+    ? "关闭并解除设备授权"
+    : (hasBinding || enabled ? "删除经验并解除授权" : "删除已学经验");
+  setExperienceBindingStatus(
+    typeof binding?.message === "string" && binding.message.trim()
+      ? binding.message.trim()
+      : "开启本机经验前，请明确选择一台当前已连接的手机。",
+    binding?.ready === false || binding?.authorized !== true ? "warning" : "info",
+  );
+  renderExperienceDeviceOptions();
+  dom.experienceUpdatedAt.textContent = snapshot.updatedAt ? `最近更新 ${formatExperienceDate(snapshot.updatedAt)}` : "";
+  dom.experienceList.replaceChildren();
+  for (const [index, item] of items.entries()) {
+    if (!item || typeof item !== "object") continue;
+    const title = typeof item.title === "string" && item.title.trim() ? item.title.trim() : typeof item.name === "string" ? item.name.trim() : "未命名经验";
+    const summary = typeof item.summary === "string" ? item.summary.trim() : typeof item.description === "string" ? item.description.trim() : "";
+    const li = document.createElement("li");
+    const heading = document.createElement("strong"); heading.textContent = title || `经验 ${index + 1}`;
+    li.append(heading);
+    if (summary) { const detail = document.createElement("p"); detail.textContent = summary; li.append(detail); }
+    const learnedAt = formatExperienceDate(item.learnedAt || item.createdAt || item.updatedAt);
+    const count = Number.isSafeInteger(item.readOnlyTaskCount) && item.readOnlyTaskCount >= 0 ? `来自 ${item.readOnlyTaskCount} 项成功只读任务` : "来自成功只读任务";
+    if (learnedAt || count) { const meta = document.createElement("small"); meta.textContent = learnedAt ? `${count} · ${learnedAt}` : count; li.append(meta); }
+    dom.experienceList.append(li);
+  }
+  dom.experienceEmpty.classList.toggle("hidden", dom.experienceList.childElementCount > 0);
+}
+
+function setExperienceUnavailable(message) {
+  experienceServiceAvailable = false;
+  currentExperienceSnapshot = {};
+  dom.experienceState.dataset.state = "off";
+  dom.experienceState.textContent = "暂不可用";
+  dom.experienceModeTitle.textContent = "本机经验服务不可用";
+  dom.experienceModeHint.textContent = "当前不会读取或写入本机经验；请确认 Host 已接入本机学习服务后刷新。";
+  dom.enableExperience.disabled = true;
+  dom.pauseExperience.disabled = true;
+  dom.clearExperience.disabled = true;
+  dom.experienceUpdatedAt.textContent = "";
+  dom.experienceList.replaceChildren();
+  dom.experienceEmpty.classList.remove("hidden");
+  dom.experienceDeviceSelect.replaceChildren();
+  const option = document.createElement("option");
+  option.value = "";
+  option.textContent = "本机经验服务不可用";
+  dom.experienceDeviceSelect.append(option);
+  dom.experienceDeviceSelect.disabled = true;
+  dom.bindExperience.disabled = true;
+  setExperienceBindingStatus("本机经验服务不可用；当前不会读取或写入任何经验。", "warning");
+  setExperienceStatus(message, "warning");
+}
+
+async function refreshExperience() {
+  if (experienceRefreshInFlight) return;
+  experienceRefreshInFlight = true;
+  dom.refreshExperience.disabled = true;
+  try {
+    const result = await request("/api/management/experience");
+    renderExperience(result);
+    setExperienceStatus("");
+  } catch (error) {
+    setExperienceUnavailable(`暂时无法读取本机经验：${error.message || "管理接口不可用"}`);
+  } finally {
+    experienceRefreshInFlight = false;
+    dom.refreshExperience.disabled = false;
+  }
+}
+
+async function bindExperience() {
+  const pairingId = selectedExperienceDeviceId();
+  if (!pairingId) {
+    setExperienceBindingStatus("请先选择一台当前已连接的手机。", "warning");
+    return;
+  }
+  dom.bindExperience.disabled = true;
+  try {
+    const result = await request("/api/management/experience", { method: "POST", body: JSON.stringify({ action: "bind", pairingId }) });
+    renderExperience(result);
+    setExperienceStatus("已绑定这台手机；如需开始归纳，请再点击“开启自动归纳”。");
+  } catch (error) {
+    setExperienceBindingStatus(`绑定没有完成：${error.message || "当前手机不可用"}`, "warning");
+  } finally {
+    renderExperienceDeviceOptions();
+  }
+}
+
+async function updateExperience(action) {
+  if (action === "clear") {
+    const currentItems = Array.isArray(currentExperienceSnapshot.items)
+      ? currentExperienceSnapshot.items
+      : Array.isArray(currentExperienceSnapshot.learned)
+        ? currentExperienceSnapshot.learned
+        : Array.isArray(currentExperienceSnapshot.entries) ? currentExperienceSnapshot.entries : [];
+    const clearMessage = currentItems.length > 0
+      ? "确定删除本机已学经验并解除设备授权吗？删除后无法恢复；自动归纳会保持关闭。"
+      : "确定关闭本机经验并解除设备授权吗？当前没有已学经验；手机连接不会结束。";
+    if (!window.confirm(clearMessage)) return;
+  }
+  const pairingId = action === "enable" ? selectedExperienceDeviceId() : "";
+  if (action === "enable" && !pairingId) {
+    setExperienceStatus("请先在“绑定到已连接手机”中选择一台手机，再开启本机经验。", "warning");
+    dom.experienceDeviceSelect?.focus();
+    return;
+  }
+  const buttons = [dom.enableExperience, dom.pauseExperience, dom.clearExperience, dom.refreshExperience, dom.bindExperience];
+  buttons.forEach((item) => { item.disabled = true; });
+  try {
+    const result = await request("/api/management/experience", {
+      method: "POST",
+      body: JSON.stringify({ action, ...(pairingId ? { pairingId } : {}) }),
+    });
+    renderExperience(result);
+    const finalSnapshot = experienceSnapshot(result);
+    const finalEnabled = finalSnapshot.enabled === true;
+    const finalItems = Array.isArray(finalSnapshot.items)
+      ? finalSnapshot.items
+      : Array.isArray(finalSnapshot.learned)
+        ? finalSnapshot.learned
+        : Array.isArray(finalSnapshot.entries) ? finalSnapshot.entries : [];
+    const message = action === "enable"
+      ? (finalEnabled ? "已开启本机自动归纳。" : "请求已返回，但本机自动归纳仍是关闭状态。")
+      : action === "pause"
+        ? (finalEnabled ? "请求已返回，但本机自动归纳仍是开启状态。" : "已暂停本机自动归纳；已有经验保留。")
+        : finalItems.length > 0
+          ? `已删除本机长期经验；自动归纳${finalEnabled ? "仍是开启状态" : "已关闭"}。`
+          : "已关闭本机经验并解除设备授权。";
+    setExperienceStatus(message, (action === "enable" && !finalEnabled) || (action !== "enable" && finalEnabled) ? "warning" : "info");
+  } catch (error) {
+    setExperienceStatus(`操作没有完成：${error.message || "本机经验服务不可用"}`, "error");
+    await refreshExperience();
+  } finally {
+    if (!experienceRefreshInFlight) dom.refreshExperience.disabled = false;
+  }
+}
+
 function renderDevices(devices) {
+  availableDevices = Array.isArray(devices) ? devices.filter((item) => item && typeof item === "object") : [];
+  if (dom.experienceDeviceSelect) dom.experienceDeviceSelect.disabled = false;
+  renderExperienceDeviceOptions();
   dom.deviceList.replaceChildren();
   dom.devicesMessage.textContent = devices.length
     ? `已有 ${devices.length} 台手机可以控制当前任务；需要结束连接时，请在这里操作。`
@@ -209,6 +479,7 @@ function renderDevices(devices) {
     const row = document.createElement("article");
     row.className = "request-row device-row";
     row.dataset.sessionId = item.sessionId;
+    row.dataset.deviceId = item.deviceId || "";
     const detail = document.createElement("div"); detail.className = "request-detail";
     const title = document.createElement("strong"); title.className = "device-title"; title.textContent = item.deviceName || "未命名手机";
     const state = document.createElement("span"); state.className = "device-state"; state.textContent = "已连接";
@@ -227,7 +498,12 @@ async function revokeDevice(item, button) {
   button.disabled = true;
   try {
     await request(`/api/pairing/sessions/${encodeURIComponent(item.sessionId)}`, { method: "POST", body: JSON.stringify({ action: "revoke" }) });
+    if (selectedExperienceDeviceId() === item.deviceId) {
+      dom.experienceDeviceSelect.value = "";
+      renderExperienceDeviceOptions();
+    }
     await refreshRequests();
+    await refreshExperience();
     dom.devicesMessage.textContent = `已撤销${item.deviceName || "这台手机"}的控制权；它需要重新配对。`;
   } catch (error) {
     button.disabled = false;
@@ -266,7 +542,7 @@ async function decide(requestId, action) {
   try {
     await request(`/api/pairing/requests/${encodeURIComponent(requestId)}`, { method: "POST", body: JSON.stringify({ action }) });
     if (currentChallengeRequestId === requestId) {
-      consumeChallenge(action === "approve" ? "手机已获准；这条一次性链接已失效。" : "配对请求已拒绝；这条一次性链接已失效。", "info");
+      consumeChallenge(action === "approve" ? "手机已获准；这组连接码已失效。" : "连接请求已拒绝；这组连接码已失效。", "info");
     }
     await refreshRequests();
   } catch (error) {
@@ -277,9 +553,9 @@ async function decide(requestId, action) {
   }
 }
 
+wireViewNavigation();
 dom.newChallenge.addEventListener("click", () => void createChallenge());
 dom.refresh.addEventListener("click", () => void refreshRequests());
-dom.refreshDevices.addEventListener("click", () => void refreshRequests());
 dom.copyChallenge.addEventListener("click", async () => {
   if (!dom.challengeUrl.value) return;
   try {
@@ -298,8 +574,22 @@ dom.openPhone.addEventListener("click", () => {
   const opened = window.open(currentChallenge.pairingUrl, "_blank", "noopener,noreferrer");
   setChallengeStatus(opened === null ? "浏览器拦截了新窗口；请复制完整地址，在此电脑新标签页打开。" : "已在此电脑打开手机体验；请回到本页允许这台手机。", opened === null ? "warning" : "info");
 });
+dom.refreshExperience.addEventListener("click", () => void refreshExperience());
+dom.enableExperience.addEventListener("click", () => void updateExperience("enable"));
+dom.pauseExperience.addEventListener("click", () => void updateExperience("pause"));
+dom.clearExperience.addEventListener("click", () => void updateExperience("clear"));
+dom.bindExperience.addEventListener("click", () => void bindExperience());
+dom.experienceDeviceSelect.addEventListener("change", () => {
+  renderExperienceDeviceOptions();
+  setExperienceBindingStatus(selectedExperienceDeviceId()
+    ? (currentExperienceSnapshot.binding?.authorized === true
+      ? "切换选择会替换当前授权设备；点击“绑定”后以服务回读的状态为准。"
+      : "已选择这台手机；点击“绑定”记录授权，或直接开启本机经验。")
+    : "请先选择一台当前已连接的手机。", selectedExperienceDeviceId() ? "info" : "warning");
+});
 
 void refreshRequests();
+void refreshExperience();
 window.setInterval(() => void refreshRequests(), 1_500);
 /* Bundled qrcode-generator 2.0.4 (MIT). See qrcode-generator.LICENSE.txt for source, attribution, and hash. */
 const lightspeakerQrCode = (() => {

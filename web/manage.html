@@ -3,105 +3,182 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta name="theme-color" content="#f7f4ef">
-    <title>光语者 · 电脑配对管理</title>
+    <meta name="theme-color" content="#ffffff">
+    <title>光语者 · 电脑管理</title>
     <link rel="stylesheet" href="./styles.css">
   </head>
-  <body>
-    <main class="app-shell manage-shell">
-      <header class="app-header manage-header">
-        <div class="brand-lockup">
+  <body class="manage-page">
+    <main class="manage-app" aria-label="光语者电脑管理">
+      <header class="manage-topbar">
+        <div class="manage-brand">
           <span class="brand-mark" aria-hidden="true">
             <svg viewBox="0 0 44 44" focusable="false">
-              <path d="M12 29V17.5C12 12.3 16.2 8 21.4 8c3.9 0 7.1 2.8 7.1 6.4v1.2c0 1.5-.8 2.9-2.2 3.8l-2.5 1.5v-4.3c0-1.9-1.5-3.4-3.4-3.4-2.3 0-4.2 1.9-4.2 4.2V29H12Z" fill="currentColor"/>
-              <path d="M31 13.5c2 1.2 3.4 3.5 3.4 6.1M34 9.4c3.2 1.9 5.4 5.5 5.4 9.6" fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="1.7"/>
-              <circle cx="8.5" cy="9.5" r="2" fill="#b9853d"/>
+              <path d="M7 20v4M13 15v14M20 9v26M27 14v16M34 18v8M40 20.5v3" fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="2.25"/>
             </svg>
           </span>
-          <div>
-            <h1>光语者</h1>
+          <div class="manage-brand-text">
+            <strong>光语者</strong>
+            <span>电脑管理</span>
           </div>
         </div>
-        <div class="connection-pill" id="manageConnection" data-state="reconnecting" role="status" aria-live="polite">
+        <div class="manage-connection" id="manageConnection" data-state="reconnecting" role="status" aria-live="polite">
           <span class="connection-dot" aria-hidden="true"></span>
           <span id="manageConnectionText">检查连接</span>
         </div>
       </header>
 
-      <nav class="manage-nav" aria-label="手机管理">
-        <strong>手机管理</strong>
-        <span>手机只提出请求；允许和结束连接都在这里决定。</span>
-      </nav>
+      <div class="manage-layout">
+        <aside class="manage-sidebar" aria-label="管理设置">
+          <p class="sidebar-eyebrow">设置</p>
+          <nav class="manage-nav" role="tablist" aria-label="电脑管理设置">
+            <button class="manage-nav-item" id="devicesTab" type="button" role="tab" aria-selected="true" aria-controls="devicesPanel" data-view="devicesPanel">
+              <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="3.5" y="4" width="17" height="12" rx="1.5"></rect><path d="M8 20h8M12 16v4"></path></svg>
+              <span>设备</span>
+            </button>
+            <button class="manage-nav-item" id="experienceTab" type="button" role="tab" aria-selected="false" aria-controls="experiencePanel" data-view="experiencePanel" tabindex="-1">
+              <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M5 7.5h14M5 12h14M5 16.5h9"></path><circle cx="3.5" cy="7.5" r=".8" fill="currentColor" stroke="none"></circle><circle cx="3.5" cy="12" r=".8" fill="currentColor" stroke="none"></circle><circle cx="3.5" cy="16.5" r=".8" fill="currentColor" stroke="none"></circle></svg>
+              <span>本机经验</span>
+            </button>
+          </nav>
+          <div class="sidebar-rule" aria-hidden="true"></div>
+          <p class="sidebar-note">手机只能在获得许可后连接。允许、撤销和结束体验，都从设备列表操作。</p>
+          <details class="manage-safety">
+            <summary>连接安全</summary>
+            <p>配对入口只在当前电脑生效。不要把链接或会话令牌发给别人。</p>
+            <ul>
+              <li>手机和电脑接入同一受控网络。</li>
+              <li>局域网入口必须是受支持的 HTTPS 地址。</li>
+              <li>显示“仅本机”时，手机不能访问回环地址。</li>
+            </ul>
+          </details>
+        </aside>
 
-      <div class="manage-grid">
-        <section class="card manage-pairing" aria-labelledby="challengeTitle">
-          <div class="section-heading">
-            <div>
-              <h2 id="challengeTitle">连接手机</h2>
-            </div>
-          </div>
-          <p class="body-copy">生成一次性入口，扫描二维码或复制地址到手机。手机提出请求后，在右侧点“允许”。</p>
-          <button class="button button-primary" id="newChallengeButton" type="button">生成新链接</button>
-          <p class="pairing-progress challenge-status hidden" id="challengeStatus" role="status" aria-live="polite"></p>
-          <div class="challenge-result hidden" id="challengeResult" role="region" aria-labelledby="challengeResultTitle">
-            <div class="challenge-content">
-              <div class="challenge-copy">
-                <h3 class="sr-only" id="challengeResultTitle">当前一次性配对入口</h3>
-                <p class="mini-label">一次性核对码</p>
-                <div class="code-display" id="challengeCode" aria-label="本次配对核对码">——</div>
-                <p class="help-text pairing-code-help">只用于确认两端是同一次配对，不能单独登录。</p>
-                <label class="sr-only" for="challengeUrl">手机配对链接</label>
-                <div class="copy-row"><input id="challengeUrl" type="text" readonly aria-label="手机配对链接"><button class="button button-secondary" id="copyChallengeButton" type="button">复制地址</button></div>
-                <button class="button button-secondary full-width" id="openPhoneButton" type="button" disabled>在此电脑打开手机体验</button>
-                <p class="help-text" id="challengeExpiry"></p>
+        <section class="manage-content">
+          <section class="manage-view" id="devicesPanel" data-view-panel role="tabpanel" aria-labelledby="devicesTab">
+            <div class="manage-heading">
+              <div>
+                <h1>连接手机</h1>
+                <p class="manage-lede">手机体验从这里开始；连接实体手机前，请先查看“连接安全”。</p>
               </div>
-              <div class="challenge-qr-wrap">
-                <div class="challenge-qr hidden" id="challengeQr" aria-label="局域网手机配对二维码"></div>
-                <p class="help-text challenge-qr-help hidden" id="challengeQrHelp">扫描后打开这次短时 HTTPS 地址。</p>
+              <button class="button button-quiet" id="refreshRequestsButton" type="button">刷新</button>
+            </div>
+
+            <section class="pairing-primary" id="pairingPrimary" aria-labelledby="pairingTitle">
+              <div class="pairing-primary-copy">
+                <h2 id="pairingTitle">生成连接码</h2>
+                <p>生成连接码后，可在这台电脑上打开手机体验。实体手机需先配置局域网 HTTPS。</p>
+                <button class="button button-primary" id="newChallengeButton" type="button">生成连接码</button>
+              </div>
+              <div class="computer-illustration" aria-hidden="true">
+                <svg viewBox="0 0 190 132" focusable="false">
+                  <rect x="20" y="13" width="150" height="91" rx="5"></rect>
+                  <path d="M12 116h166M70 116l5-12h40l5 12"></path>
+                  <path class="computer-accent" d="M45 38h52M45 52h82M45 66h63"></path>
+                </svg>
+              </div>
+            </section>
+
+            <p class="manage-status hidden" id="challengeStatus" role="status" aria-live="polite"></p>
+
+            <section class="challenge-result hidden" id="challengeResult" aria-labelledby="challengeResultTitle">
+              <div class="challenge-result-heading">
+                <div>
+                  <p class="manage-kicker">连接码已生成</p>
+                  <h2 id="challengeResultTitle">等待手机连接</h2>
+                </div>
+                <span class="challenge-state">仅本次有效</span>
+              </div>
+              <div class="challenge-content">
+                <div class="challenge-copy">
+                  <p class="mini-label">核对码</p>
+                  <div class="code-display" id="challengeCode" aria-label="本次配对核对码">——</div>
+                  <p class="help-text pairing-code-help">只用于确认两端是同一次配对，不能单独登录。</p>
+                  <label class="sr-only" for="challengeUrl">手机配对链接</label>
+                  <div class="copy-row">
+                    <input id="challengeUrl" type="text" readonly aria-label="手机配对链接">
+                    <button class="button button-secondary" id="copyChallengeButton" type="button">复制地址</button>
+                  </div>
+                  <button class="button button-secondary open-phone-button" id="openPhoneButton" type="button" disabled>在这台电脑打开手机体验</button>
+                  <p class="help-text" id="challengeExpiry"></p>
+                </div>
+                <div class="challenge-qr-wrap">
+                  <div class="challenge-qr hidden" id="challengeQr" aria-label="局域网手机配对二维码"></div>
+                  <p class="help-text challenge-qr-help hidden" id="challengeQrHelp">仅当局域网 HTTPS 可用时显示二维码。</p>
+                </div>
+              </div>
+              <div class="entry-summary" id="phoneEntrySummary" aria-live="polite">
+                <span class="entry-summary-label">手机入口</span>
+                <strong id="phoneEntryMode">等待生成链接</strong>
+                <span class="help-text" id="phoneEntryHint">没有局域网 HTTPS 时，只能在这台电脑上体验。</span>
+              </div>
+            </section>
+
+            <section class="manage-list-section" id="requestsSection" aria-labelledby="requestsTitle">
+              <div class="list-heading">
+                <h2 id="requestsTitle">等待允许</h2>
+              </div>
+              <p class="manage-list-message" id="requestsMessage" role="status" aria-live="polite">还没有新的配对请求。</p>
+              <div class="request-list" id="requestList"></div>
+            </section>
+
+            <section class="manage-list-section connected-section" aria-labelledby="devicesTitle">
+              <div class="list-heading">
+                <h2 id="devicesTitle">已连接的手机</h2>
+              </div>
+              <p class="manage-list-message" id="devicesMessage" role="status" aria-live="polite">还没有已授权手机。</p>
+              <div class="request-list" id="deviceList"></div>
+            </section>
+          </section>
+
+          <section class="manage-view" id="experiencePanel" data-view-panel role="tabpanel" aria-labelledby="experienceTab" hidden>
+            <div class="manage-heading">
+              <div>
+                <h1>让这台电脑记住做法</h1>
+                <p class="manage-lede">只从成功的只读任务归纳可复用做法，保存在这台电脑；不会替代当前任务的观察、审批和核验。</p>
+              </div>
+              <div class="experience-heading-actions">
+                <span class="experience-state" id="experienceState" data-state="off">默认关闭</span>
+                <button class="button button-quiet" id="refreshExperienceButton" type="button">刷新</button>
               </div>
             </div>
-            <div class="entry-summary" id="phoneEntrySummary" aria-live="polite">
-              <p class="mini-label">手机入口</p>
-              <strong id="phoneEntryMode">等待生成链接</strong>
-              <p class="help-text" id="phoneEntryHint">没有局域网 HTTPS 时，只能在这台电脑上体验。</p>
-            </div>
-          </div>
-        </section>
-
-        <section class="card manage-requests" aria-labelledby="requestsTitle">
-          <div class="section-heading compact">
-            <div>
-              <h2 id="requestsTitle">等待中的手机</h2>
-            </div>
-            <button class="text-button" id="refreshRequestsButton" type="button">刷新</button>
-          </div>
-          <p class="help-text" id="requestsMessage" role="status" aria-live="polite">还没有新的配对请求。</p>
-          <div class="request-list" id="requestList"></div>
-        </section>
-
-        <section class="card manage-devices" aria-labelledby="devicesTitle">
-          <div class="section-heading compact">
-            <div>
-              <h2 id="devicesTitle">已连接的手机</h2>
-            </div>
-            <button class="text-button" id="refreshDevicesButton" type="button">刷新</button>
-          </div>
-          <p class="help-text" id="devicesMessage" role="status" aria-live="polite">还没有已授权手机。</p>
-          <div class="request-list" id="deviceList"></div>
+            <p class="manage-status" id="experienceStatus" role="status" aria-live="polite"></p>
+            <section class="experience-controls" aria-labelledby="experienceModeTitle">
+              <div>
+                <h2 id="experienceModeTitle">自动归纳已关闭</h2>
+                <p class="help-text" id="experienceModeHint">开启后，只有成功的只读任务才会进入本机经验；暂停不会删除已经学到的内容。</p>
+                <div class="experience-binding">
+                  <label for="experienceDeviceSelect">绑定到已连接手机</label>
+                  <div class="experience-binding-row">
+                    <select id="experienceDeviceSelect" aria-describedby="experienceBindingStatus">
+                      <option value="">请先连接手机</option>
+                    </select>
+                    <button class="button button-secondary" id="bindExperienceButton" type="button" disabled>绑定</button>
+                  </div>
+                  <p class="help-text" id="experienceBindingStatus" role="status" aria-live="polite">开启本机经验前，请明确选择一台当前已连接的手机。</p>
+                </div>
+              </div>
+              <div class="experience-actions" aria-label="本机长期经验设置">
+                <button class="button button-primary" id="enableExperienceButton" type="button">开启自动归纳</button>
+                <button class="button button-secondary" id="pauseExperienceButton" type="button">暂停自动归纳</button>
+                <button class="button button-danger" id="clearExperienceButton" type="button" disabled>删除已学经验</button>
+              </div>
+            </section>
+            <section class="experience-learned" aria-labelledby="experienceLearnedTitle">
+              <div class="list-heading">
+                <h2 id="experienceLearnedTitle">系统已学到的内容</h2>
+                <span class="help-text" id="experienceUpdatedAt"></span>
+              </div>
+              <p class="manage-list-message" id="experienceEmpty">还没有本机经验。完成成功的只读任务后，符合条件的归纳会显示在这里。</p>
+              <ul class="experience-list" id="experienceList"></ul>
+            </section>
+          </section>
         </section>
       </div>
 
-      <details class="card manage-safety">
-        <summary>
-          <span>安全边界：配对只在当前电脑生效</span>
-        </summary>
-        <p class="body-copy">不要把链接或会话令牌发给别人。没有 HTTPS 时，手机麦克风会被浏览器拒绝；本页面不会自动安装证书，也不会打开公网入口。</p>
-        <ol class="network-help-list">
-          <li>手机和电脑接入同一受控网络。</li>
-          <li>证书必须覆盖手机打开的 HTTPS 地址。</li>
-          <li>如果显示“仅电脑本机”，不要让手机尝试 127.0.0.1 或 localhost。</li>
-        </ol>
-      </details>
+      <footer class="manage-footer">
+        <span>光语者只在你允许后连接手机。</span>
+        <span>本机管理页</span>
+      </footer>
     </main>
     <script type="module" src="./manage.js"></script>
   </body>

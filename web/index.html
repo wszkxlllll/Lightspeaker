@@ -3,20 +3,18 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-    <meta name="theme-color" content="#f7f4ef">
+    <meta name="theme-color" content="#ffffff">
     <meta name="description" content="光语者手机控制端：听取进度、改变要求，并在确认后决定是否执行">
     <title>光语者 · 手机控制端</title>
     <link rel="stylesheet" href="./styles.css">
   </head>
   <body>
-    <main class="app-shell phone-shell">
+    <main class="app-shell phone-shell" id="phoneApp" data-view="pairing">
       <header class="app-header">
         <div class="brand-lockup">
           <span class="brand-mark" aria-hidden="true">
             <svg viewBox="0 0 44 44" focusable="false">
-              <path d="M12 29V17.5C12 12.3 16.2 8 21.4 8c3.9 0 7.1 2.8 7.1 6.4v1.2c0 1.5-.8 2.9-2.2 3.8l-2.5 1.5v-4.3c0-1.9-1.5-3.4-3.4-3.4-2.3 0-4.2 1.9-4.2 4.2V29H12Z" fill="currentColor"/>
-              <path d="M31 13.5c2 1.2 3.4 3.5 3.4 6.1M34 9.4c3.2 1.9 5.4 5.5 5.4 9.6" fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="1.7"/>
-              <circle cx="8.5" cy="9.5" r="2" fill="#b9853d"/>
+              <path d="M7 20v4M13 15v14M20 9v26M27 14v16M34 18v8M40 20.5v3" fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="2.25"/>
             </svg>
           </span>
           <div>
@@ -34,23 +32,17 @@
       <section class="card pairing-card" id="pairingCard" aria-labelledby="pairingTitle">
         <div class="section-heading">
           <div>
-            <h2 id="pairingTitle">先连接到这台电脑</h2>
+            <h2 id="pairingTitle">连接到电脑</h2>
           </div>
         </div>
-        <p class="body-copy">在电脑的光语者管理页生成一次性链接，用手机打开。电脑允许后，这台手机才可以发送暂停、改口和决定。</p>
-        <ol class="instruction-list">
-          <li>电脑生成配对链接。</li>
-          <li>手机打开链接并命名。</li>
-          <li>电脑点“允许这台手机”。</li>
-        </ol>
+        <p class="body-copy">请在电脑的光语者管理页生成一次性链接，用手机打开，然后让电脑允许这台手机。</p>
         <div class="pairing-progress hidden" id="pairingProgress" role="status" aria-live="polite"></div>
         <div class="pairing-manual">
           <label for="pairDeviceName">手机名称 <span class="optional">可选</span></label>
           <div class="inline-form">
             <input id="pairDeviceName" type="text" maxlength="40" placeholder="例如：小林的手机" autocomplete="off">
-            <button class="button button-secondary" id="pairRetryButton" type="button">重新检查</button>
+            <button class="button button-primary" id="pairRetryButton" type="button">继续配对</button>
           </div>
-          <p class="help-text">请使用完整 HTTPS 地址；不要把 127.0.0.1 发给手机。</p>
         </div>
       </section>
 
@@ -71,26 +63,25 @@
           <button class="text-button hidden" id="replayPreviousButton" type="button">重听上次结果</button>
         </div>
 
-        <div class="voice-action">
+        <div class="followup-toolbar hidden" id="followupToolbar" role="group" aria-label="继续追问">
+          <button class="followup-mic" id="followupMicButton" type="button" aria-pressed="false">
+            <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 4a3 3 0 0 0-3 3v5a3 3 0 0 0 6 0V7a3 3 0 0 0-3-3Zm6 8a6 6 0 0 1-12 0M12 18v3m-3 0h6"/></svg>
+            <span id="followupMicButtonLabel">说话</span>
+          </button>
+          <button class="text-button followup-text-button" id="followupTextButton" type="button" aria-expanded="false" aria-controls="taskForm">键盘输入</button>
+        </div>
+
+        <div class="voice-action" id="voiceAction" data-state="idle">
+          <span class="voice-signature" aria-hidden="true">
+            <i></i><i></i><i></i><i></i><i></i><i></i><i></i>
+          </span>
           <button class="voice-button button-speak" id="micButton" type="button" aria-pressed="false">
             <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 4a3 3 0 0 0-3 3v5a3 3 0 0 0 6 0V7a3 3 0 0 0-3-3Zm6 8a6 6 0 0 1-12 0M12 18v3m-3 0h6"/></svg>
-            <span>点按说话</span>
+            <span id="micButtonLabel">点按说话</span>
           </button>
           <p class="voice-guidance">说出要求，播报时也可以改口。</p>
         </div>
 
-        <form id="taskForm" class="task-form">
-          <label class="sr-only" for="taskInput">任务或修改要求</label>
-          <textarea id="taskInput" rows="2" maxlength="2000" placeholder="也可以在这里输入要求"></textarea>
-          <div class="composer-actions">
-            <button class="button button-primary" id="sendTaskButton" type="submit">发送文字</button>
-            <button class="button button-stop" id="stopButton" type="button">
-              <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M7 7h10v10H7z"/></svg>
-              <span>暂停</span>
-            </button>
-            <button class="button button-secondary hidden" id="resumeButton" type="button">继续任务</button>
-          </div>
-        </form>
         <div class="common-practice-mount hidden" id="commonPracticeMount" aria-live="polite"></div>
 
         <div class="voice-strip" id="voiceStrip" role="status" aria-live="polite">
@@ -126,6 +117,10 @@
               </select>
             </div>
             <p class="help-text setting-help" id="feedbackModeHelp">关键确认始终保留按钮。</p>
+            <div class="setting-actions">
+              <button class="text-button" id="connectionHelpButton" type="button">连接遇到问题？</button>
+              <button class="text-button hidden" id="disconnectButton" type="button">退出这台手机</button>
+            </div>
           </div>
         </details>
 
@@ -135,6 +130,26 @@
         </div>
         <button class="text-button cancel-button hidden" id="cancelButton" type="button">结束当前任务</button>
       </section>
+
+      <form id="taskForm" class="task-form hidden">
+        <details class="text-entry" id="textEntry" open>
+          <summary><span>文字输入</span><span class="text-entry-hint">不方便说话时使用</span></summary>
+          <div class="text-entry-body">
+            <label class="sr-only" for="taskInput">任务或修改要求</label>
+            <textarea id="taskInput" rows="2" maxlength="2000" placeholder="也可以在这里输入要求"></textarea>
+            <div class="composer-actions">
+              <button class="button button-primary" id="sendTaskButton" type="submit">发送文字</button>
+            </div>
+          </div>
+        </details>
+        <div class="task-control-actions" role="group" aria-label="任务控制">
+          <button class="button button-stop" id="stopButton" type="button">
+            <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M7 7h10v10H7z"/></svg>
+            <span>暂停</span>
+          </button>
+          <button class="button button-secondary hidden" id="resumeButton" type="button">继续任务</button>
+        </div>
+      </form>
 
       <section class="card approval-card hidden" id="approvalCard" role="region" aria-labelledby="approvalTitle" aria-describedby="approvalConsequence approvalAvailability playbackText">
         <div class="approval-header">
@@ -157,11 +172,10 @@
           <button class="text-button" id="stopPlaybackButton" type="button">只停播报</button>
         </div>
         <div class="decision-actions">
-          <button class="button button-danger" id="rejectButton" type="button">拒绝，不执行</button>
-          <button class="button button-primary" id="approveButton" type="button">批准这一步</button>
+          <button class="button button-danger" id="rejectButton" type="button">不发送</button>
+          <button class="button button-primary" id="approveButton" type="button">确认发送</button>
         </div>
-        <button class="text-button approval-revise-button" id="approvalReviseButton" type="button" aria-controls="taskInput">改口或补充要求</button>
-        <p class="approval-note">改口会使这张确认单失效并重新核对；当前语音批准未开放时，请用上方按钮决定。</p>
+        <button class="text-button approval-revise-button" id="approvalReviseButton" type="button" aria-controls="taskForm">修改内容</button>
       </section>
 
       <section class="card result-card hidden" id="resultCard" aria-labelledby="resultTitle" aria-describedby="resultText resultSource">
@@ -175,11 +189,14 @@
         </div>
         <div class="result-answer"><p id="resultText" class="result-text"></p></div>
         <p id="resultSource" class="result-source hidden"><span class="source-label">来源</span><a id="resultSourceLink" target="_blank" rel="noopener noreferrer"></a></p>
+        <div class="result-actions" role="group" aria-label="结果操作">
+          <button class="text-button" id="resultReplayButton" type="button">重听结果</button>
+        </div>
         <div id="resultHandoff"></div>
         <details id="savedMethods" class="saved-methods-slot hidden">
           <summary>常用做法</summary>
         </details>
-        <button class="button button-secondary full-width" id="nextTaskButton" type="button">开始下一项任务</button>
+        <button class="button button-secondary result-new-task" id="nextTaskButton" type="button">开始新任务</button>
       </section>
 
       <details class="card timeline-card">
@@ -192,11 +209,6 @@
         <ol class="timeline" id="timeline" aria-live="off" aria-relevant="additions"></ol>
       </details>
 
-      <footer class="app-footer">
-        <button class="text-button" id="connectionHelpButton" type="button">连接遇到问题？</button>
-        <button class="text-button" id="disconnectButton" type="button">退出这台手机</button>
-        <span>暂停优先，决定由你确认。</span>
-      </footer>
       <div class="sr-only" id="feedbackLiveRegion" role="status" aria-live="off" aria-atomic="true"></div>
       <div class="sr-only" id="feedbackUrgentRegion" role="alert" aria-live="off" aria-atomic="true"></div>
     </main>

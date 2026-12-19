@@ -33,6 +33,7 @@ registerProcessor("lightspeaker-capture", LightspeakerCaptureProcessor);
 `;
 
 const dom = {
+  phoneApp: document.querySelector("#phoneApp"),
   pairingCard: document.querySelector("#pairingCard"),
   pairingProgress: document.querySelector("#pairingProgress"),
   pairDeviceName: document.querySelector("#pairDeviceName"),
@@ -40,8 +41,15 @@ const dom = {
   taskCard: document.querySelector("#taskCard"),
   taskInput: document.querySelector("#taskInput"),
   taskForm: document.querySelector("#taskForm"),
+  textEntry: document.querySelector("#textEntry"),
+  followupToolbar: document.querySelector("#followupToolbar"),
+  followupMicButton: document.querySelector("#followupMicButton"),
+  followupMicButtonLabel: document.querySelector("#followupMicButtonLabel"),
+  followupTextButton: document.querySelector("#followupTextButton"),
   sendTaskButton: document.querySelector("#sendTaskButton"),
   micButton: document.querySelector("#micButton"),
+  micButtonLabel: document.querySelector("#micButtonLabel"),
+  voiceAction: document.querySelector("#voiceAction"),
   stopButton: document.querySelector("#stopButton"),
   resumeButton: document.querySelector("#resumeButton"),
   cancelButton: document.querySelector("#cancelButton"),
@@ -79,6 +87,7 @@ const dom = {
   resultText: document.querySelector("#resultText"),
   resultSource: document.querySelector("#resultSource"),
   resultSourceLink: document.querySelector("#resultSourceLink"),
+  resultReplayButton: document.querySelector("#resultReplayButton"),
   resultHandoff: document.querySelector("#resultHandoff"),
   savedMethods: document.querySelector("#savedMethods"),
   timeline: document.querySelector("#timeline"),
@@ -136,6 +145,7 @@ const state = {
   scopeMode: "read",
   scopeLocked: false,
   scopeMaxEffect: "read",
+  followupComposerOpen: false,
   voiceMetrics: {
     source: new URLSearchParams(location.search).get("voiceSource") === "synthetic" ? "synthetic" : "microphone",
     latencyBoundary: "同一页面 performance.now 的检测回调到本机停播调用间隔；不是用户感知延迟，也不与 Host 时钟相减",
@@ -234,6 +244,31 @@ async function requestJson(path, options = {}) {
 function setConnection(mode, text) {
   dom.connectionPill.dataset.state = mode;
   dom.connectionText.textContent = text;
+  if (dom.phoneApp) dom.phoneApp.dataset.connection = mode;
+}
+
+function applyPhoneView(view) {
+  const normalized = view === "approval" || view === "result" || view === "task" ? view : "pairing";
+  if (dom.phoneApp) dom.phoneApp.dataset.view = normalized;
+  const pairing = normalized === "pairing";
+  const approval = normalized === "approval";
+  const result = normalized === "result";
+  dom.pairingCard.classList.toggle("hidden", !pairing);
+  dom.taskCard.classList.toggle("hidden", pairing || approval);
+  dom.voiceAction.classList.toggle("hidden", !(!pairing && !approval && !result));
+  dom.voiceDisclosure.classList.toggle("hidden", !(!pairing && !approval && !result));
+  dom.followupToolbar.classList.toggle("hidden", !result);
+  dom.voiceStrip.classList.toggle("hidden", pairing || approval || (result && !state.voiceActive));
+  if (normalized !== "result") state.followupComposerOpen = false;
+  const revisionOpen = approval && dom.phoneApp?.dataset.revising === "true";
+  const formOpen = !pairing && (!approval || revisionOpen) && (!result || state.followupComposerOpen);
+  dom.taskForm.classList.toggle("hidden", !formOpen);
+  dom.taskForm.dataset.revision = String(revisionOpen);
+  if (!result) {
+    dom.followupTextButton.setAttribute("aria-expanded", "false");
+    dom.followupTextButton.textContent = "键盘输入";
+  }
+  dom.disconnectButton.classList.toggle("hidden", pairing || !state.session);
 }
 
 function showNotice(message, tone = "warning") {
@@ -592,6 +627,8 @@ function addTimeline(event) {
 
 function renderApproval(approval) {
   if (!approval) {
+    if (dom.phoneApp) dom.phoneApp.dataset.revising = "false";
+    if (dom.textEntry) dom.textEntry.open = true;
     dom.approvalCard.classList.add("hidden");
     if (dom.approvalAvailability) dom.approvalAvailability.textContent = "";
     dom.approvalCard.removeAttribute("data-speech-complete");
@@ -622,9 +659,9 @@ function renderApproval(approval) {
       ? "这张确认单已过期，不能再批准；请等待电脑生成最新内容。"
       : buttonAvailable
         ? voiceAvailable
-          ? "确认单完整；听完本次播报后可用明确按钮，语音通道仍只在已验证部署中开放。"
-          : "确认单文字内容完整；请阅读或重听后使用下方按钮决定。当前不凭转写批准。"
-        : "确认单有内容未完整显示或仍待核实；批准按钮已关闭，请让电脑补齐内容，或先退出/修改。";
+          ? "内容已准备好；请重听后选择拒绝或批准。"
+          : "内容已准备好；请阅读或重听后选择拒绝或批准。"
+        : "内容还不完整，暂时不能批准；请等待电脑补齐后再决定。";
     if (decisionPending) dom.approvalAvailability.textContent = "正在处理刚才的决定；批准和拒绝暂时锁定，仍可改口或等待回执。";
   }
   dom.approvalFields.replaceChildren();
@@ -660,6 +697,11 @@ function renderApproval(approval) {
     const value = document.createElement("dd"); value.textContent = `${consequence.value}${consequence.requiresSeparateDecision ? "（需要另行确认）" : ""}`;
     row.append(label, value); dom.approvalFields.append(row);
   }
+  // Only the structured review target can identify a send operation. Field
+  // labels such as "主题" or "正文" also occur in records and calendars.
+  const isSendAction = String(approval.target?.kind || "").toLocaleLowerCase() === "mail-compose";
+  dom.rejectButton.textContent = isSendAction ? "不发送" : "不执行";
+  dom.approveButton.textContent = isSendAction ? "确认发送" : "确认执行";
   dom.approveButton.disabled = decisionButtons.approve;
   dom.rejectButton.disabled = decisionButtons.reject;
   dom.replayButton.disabled = state.snapshot?.connection !== "connected" || pendingCommandKind("replay");
@@ -700,6 +742,13 @@ function renderSnapshot(snapshot) {
   const priorSnapshot = state.snapshot;
   const priorApprovalId = state.snapshot?.approval?.approvalId;
   state.snapshot = snapshot;
+  const view = snapshot.approval ? "approval" : snapshot.result ? "result" : "task";
+  if (dom.phoneApp) dom.phoneApp.dataset.taskState = snapshot.status || "idle";
+  if (view === "approval" && priorApprovalId !== snapshot.approval?.approvalId) {
+    if (dom.phoneApp) dom.phoneApp.dataset.revising = "false";
+    if (dom.textEntry) dom.textEntry.open = false;
+  }
+  applyPhoneView(view);
   if (priorSnapshot?.playback?.playbackId && priorSnapshot.playback.playbackId !== snapshot.playback?.playbackId) {
     feedback.cancelByPrefix(`playback:${priorSnapshot.playback.playbackId}`, { drain: false });
   }
@@ -730,10 +779,12 @@ function renderSnapshot(snapshot) {
     dom.transcriptText.textContent = snapshot.transcript.text;
   }
   renderApproval(snapshot.approval);
+  applyPhoneView(view);
   if (snapshot.approval && snapshot.approval.approvalId !== priorApprovalId
     && (document.activeElement === document.body || state.sending || !dom.taskInput.value.trim())) focusApprovalCard();
   if (snapshot.result) {
     dom.resultCard.classList.remove("hidden");
+    dom.resultReplayButton.disabled = snapshot.connection !== "connected";
     const source = publicSourceUrl(snapshot.result.sourceUrl);
     dom.resultText.textContent = `${snapshot.result.verified === true ? "已核验结果：" : "任务结果："}${resultBodyText(snapshot.result, source)}`;
     if (source) {
@@ -749,6 +800,7 @@ function renderSnapshot(snapshot) {
     }
   } else {
     dom.resultCard.classList.add("hidden");
+    dom.resultReplayButton.disabled = true;
     dom.resultSource.classList.add("hidden");
     dom.resultSourceLink.removeAttribute("href");
   }
@@ -1092,6 +1144,9 @@ function stopPlaybackOnly() {
 
 function reviseFromApproval() {
   if (state.snapshot?.approval) {
+    if (dom.phoneApp) dom.phoneApp.dataset.revising = "true";
+    if (dom.textEntry) dom.textEntry.open = true;
+    applyPhoneView("approval");
     setTaskStatus("请输入新的要求；发送后这张确认单会失效，电脑重新核对。");
     dom.taskInput.focus();
     dom.taskInput.scrollIntoView?.({ block: "center" });
@@ -1134,6 +1189,20 @@ async function cancelTask() {
 function setVoiceStatus(text, mode = "idle") {
   dom.voiceStatus.textContent = text;
   dom.voiceStrip.dataset.state = mode;
+  if (dom.voiceAction) dom.voiceAction.dataset.state = mode;
+  if (dom.phoneApp?.dataset.view === "result") dom.voiceStrip.classList.toggle("hidden", mode === "idle");
+}
+
+function setVoiceButtonLabel(text) {
+  if (dom.micButtonLabel) dom.micButtonLabel.textContent = text;
+  else dom.micButton.setAttribute("aria-label", text);
+  if (dom.followupMicButtonLabel) dom.followupMicButtonLabel.textContent = text === "点按说话" ? "说话" : text;
+}
+
+function setVoiceButtonPressed(pressed) {
+  const value = String(Boolean(pressed));
+  dom.micButton.setAttribute("aria-pressed", value);
+  dom.followupMicButton?.setAttribute("aria-pressed", value);
 }
 
 function updateVoiceDisclosure(capabilities) {
@@ -1514,7 +1583,7 @@ function startRecognition() {
   recognition.continuous = true;
   recognition.interimResults = true;
   recognition.maxAlternatives = 1;
-  recognition.onstart = () => { state.voiceActive = true; dom.micButton.textContent = "关闭边播边听"; dom.micButton.setAttribute("aria-pressed", "true"); setVoiceStatus("正在收音；播报期间也可以开口。", "listening"); };
+  recognition.onstart = () => { state.voiceActive = true; setVoiceButtonLabel("关闭边播边听"); setVoiceButtonPressed(true); setVoiceStatus("正在收音；播报期间也可以开口。", "listening"); };
   recognition.onspeechstart = onSpeechOnset;
   recognition.onresult = (event) => {
     let interim = "";
@@ -1549,8 +1618,8 @@ function startRecognition() {
       return;
     }
     state.voiceActive = false;
-    dom.micButton.textContent = "开启边播边听";
-    dom.micButton.setAttribute("aria-pressed", "false");
+    setVoiceButtonLabel("开启边播边听");
+    setVoiceButtonPressed(false);
     setVoiceStatus("麦克风已关闭。你也可以直接输入文字。", "idle");
   };
   try { recognition.start(); return true; } catch { setVoiceStatus("无法启动语音识别，请改用文字。", "error"); return false; }
@@ -1563,8 +1632,8 @@ function stopRecognition() {
   if (recognition) { try { recognition.stop(); } catch { try { recognition.abort(); } catch { /* no-op */ } } }
   state.voiceActive = false;
   clearVoiceOnset();
-  dom.micButton.textContent = "开启边播边听";
-  dom.micButton.setAttribute("aria-pressed", "false");
+  setVoiceButtonLabel("开启边播边听");
+  setVoiceButtonPressed(false);
   setVoiceStatus("麦克风已关闭。你也可以直接输入文字。", "idle");
 }
 
@@ -1698,8 +1767,8 @@ async function startServerVoice() {
     publishVoiceMetrics();
     await context.resume();
     state.voiceActive = true;
-    dom.micButton.textContent = "结束语音委托";
-    dom.micButton.setAttribute("aria-pressed", "true");
+    setVoiceButtonLabel("结束语音委托");
+    setVoiceButtonPressed(true);
     setVoiceStatus(`${mode === "audio-worklet" ? "正在收音" : "正在收音（兼容采集）"}；每个音频分包发送前都会先检查插话。`, "listening");
     return true;
   } catch (error) {
@@ -1796,10 +1865,11 @@ async function enterPairing(message) {
   state.scopeMaxEffect = "read";
   if (state.voiceMode === "server") void cancelServerVoice();
   else stopRecognition();
-  dom.taskCard.classList.add("hidden");
+  state.followupComposerOpen = false;
+  if (dom.phoneApp) dom.phoneApp.dataset.revising = "false";
+  applyPhoneView("pairing");
   dom.approvalCard.classList.add("hidden");
   dom.resultCard.classList.add("hidden");
-  dom.pairingCard.classList.remove("hidden");
   setConnection("offline", "需要配对");
   if (message) setPairingProgress(message);
   if (state.pairToken) await beginPairing(state.pairToken);
@@ -1855,8 +1925,7 @@ async function enterTaskView() {
   try {
     const bootstrap = await requestJson("/api/phone/bootstrap");
     if (bootstrap.pairingRequired) return enterPairing("手机授权已失效，请重新配对。");
-    dom.pairingCard.classList.add("hidden");
-    dom.taskCard.classList.remove("hidden");
+    applyPhoneView("task");
     state.pendingTask = false;
     setConnection("connected", "已连接");
     state.voiceCapabilities = bootstrap.voice;
@@ -1934,14 +2003,26 @@ dom.stopButton.addEventListener("click", () => void urgentStop());
 dom.resumeButton.addEventListener("click", () => void resumeTask());
 dom.cancelButton.addEventListener("click", () => void cancelTask());
 dom.micButton.addEventListener("click", toggleVoice);
+dom.followupMicButton?.addEventListener("click", toggleVoice);
+dom.followupTextButton?.addEventListener("click", () => {
+  state.followupComposerOpen = !state.followupComposerOpen;
+  dom.followupTextButton.setAttribute("aria-expanded", String(state.followupComposerOpen));
+  dom.followupTextButton.textContent = state.followupComposerOpen ? "收起键盘" : "键盘输入";
+  applyPhoneView("result");
+  if (state.followupComposerOpen) {
+    dom.textEntry.open = true;
+    dom.taskInput.focus();
+  }
+});
 dom.feedbackMode?.addEventListener("change", () => feedback.setMode(normalizeFeedbackMode(dom.feedbackMode.value)));
 dom.newTaskButton.addEventListener("click", () => void startNextTask());
 dom.nextTaskButton.addEventListener("click", () => void startNextTask());
+dom.resultReplayButton?.addEventListener("click", () => void replayCurrentPublicContent());
 dom.pairRetryButton.addEventListener("click", () => state.pairToken ? void beginPairing(state.pairToken) : setPairingProgress("请从电脑生成的配对链接进入此页面。"));
 dom.connectionHelpButton.addEventListener("click", () => showNotice("请确认电脑端仍在运行、手机仍打开配对链接，并检查当前网络是否允许手机访问电脑。连接恢复后，手机会先同步状态；旧批准不会自动恢复。", "warning"));
 dom.disconnectButton.addEventListener("click", () => void disconnectPhone());
 
-if (!state.pairToken && !state.session) setPairingProgress("请从电脑上的一次性 HTTPS 配对链接进入此页。没有链接时，手机不能自行发现电脑。");
+applyPhoneView(state.session ? "task" : "pairing");
 if (state.pairToken) void beginPairing(state.pairToken);
 else if (state.session) void enterTaskView();
 else setConnection("offline", "需要配对");
