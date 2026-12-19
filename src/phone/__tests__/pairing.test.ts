@@ -35,3 +35,10 @@ test("pairing request is idempotent for the same pending device and local origin
   assert.equal(first.requestId, second.requestId);
   assert.throws(() => service.createChallenge("http://192.168.1.2:4123"), /HTTPS/u);
 });
+
+test("phone pairing preserves a fixed public path prefix without accepting traversal", () => {
+  const service = new PairingService({ randomToken: () => "prefix-token-abcdefghijklmnopqrstuvwxyz" });
+  const challenge = service.createChallenge("https://phone.example.test/lightspeaker-phone/");
+  assert.match(challenge.pairingUrl, /^https:\/\/phone\.example\.test\/lightspeaker-phone\/\?pair=/u);
+  assert.throws(() => service.createChallenge("https://phone.example.test/lightspeaker-phone/%2e%2e"), /origin|path|encoded/u);
+});

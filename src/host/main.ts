@@ -70,15 +70,15 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     return sessions.some((session) => isPairingSession(session) && session.deviceId === pairingId);
   });
   const host = await startHostServer(runtime, config, bridge.interaction, (pathname) => bridge.staticAsset(pathname), experience.management);
-  const phoneUrl = `${config.secureEntry!.origin}${host.pairingUrlPath}`;
   // In LAN mode the phone listener is intentionally isolated from the local
   // management surface.  Keep the two addresses explicit so an operator does
   // not accidentally open a phone origin for computer-only controls.
   const managementUrl = `${host.managementOrigin ?? config.secureEntry!.origin}/manage`;
+  const pairingPage = config.secureEntry!.pairingOrigin().replace(/\/$/u, "") + "/";
   process.stdout.write("Lightspeaker Host ready\n");
-  process.stdout.write(`Phone pairing: ${phoneUrl}\n`);
+  process.stdout.write(`Phone pairing page: ${pairingPage}\n`);
   process.stdout.write(`Computer management: ${managementUrl}\n`);
-  process.stdout.write(`Pairing code: ${host.pairingCode}\n`);
+  process.stdout.write("Pairing token and code are shown only in the local computer management page.\n");
   process.stdout.write(`Browser: ${config.browserMode}; model: ${config.model} (${config.apiKey ? "configured" : "not configured"})\n`);
   process.stdout.write(`Browser profile: ${config.browserProfileRoot ?? "ephemeral isolated profile"}\n`);
   process.stdout.write(`Sensitive isolated-login fields: ${config.allowSensitiveFields === true ? "enabled by explicit opt-in" : "disabled"}\n`);

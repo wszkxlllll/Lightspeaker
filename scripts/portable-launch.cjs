@@ -9,7 +9,7 @@ const { spawn, spawnSync } = require("node:child_process");
 const { createConnection, createServer } = require("node:net");
 const { browserEndpointMatches, browserIdentityMatches, hostIdentityMatches } = require("./portable-stop-policy.cjs");
 const { acquireLifecycleLock } = require("./portable-lifecycle-lock.cjs");
-const { applyLaunchOptions, parseLaunchOptions } = require("./portable-launch-options.cjs");
+const { applyLaunchOptions, chooseBrowserMode, parseLaunchOptions } = require("./portable-launch-options.cjs");
 
 const root = path.resolve(__dirname, "..");
 const runtimePath = path.join(root, "runtime", "node", "node.exe");
@@ -56,16 +56,21 @@ async function setup() {
     const envAnswer = await input.question(`.env 文件（直接 Enter 保留当前；首次设置输入 b 点选，或粘贴路径；当前 ${current.envFile ?? "未设置"}）：`);
     const envFile = chooseEnvFile(envAnswer, current.envFile);
     if (envFile && !fs.existsSync(path.resolve(envFile))) throw new Error(`找不到 .env 文件: ${path.resolve(envFile)}`);
+    const backendAnswer = await input.question(`执行后端 edge/cua/e2b（默认 edge，当前 ${current.backend ?? "edge"}）：`);
+    const backend = validateBackend(backendAnswer.trim() || current.backend || "edge");
+    const e2bSettings = backend === "e2b" ? chooseE2bSettings(input, current) : {};
     const targetAnswer = await input.question(`目标页面 URL（可留空使用 about:blank，当前 ${current.browserUrl ?? "未设置"}）：`);
     const browserUrl = validateTarget(targetAnswer.trim() || current.browserUrl || "about:blank");
     const modelAnswer = await input.question(`模型标识（可留空沿用 .env/Host 默认，当前 ${current.model ?? "未选择"}）：`);
     const model = modelAnswer.trim() ? validateModel(modelAnswer.trim()) : undefined;
     const portAnswer = await input.question(`本机端口（默认 4780，当前 ${current.port ?? 4780}）：`);
     const port = parsePort(portAnswer.trim() || String(current.port ?? 4780));
-    const browserModeAnswer = await input.question("浏览器模式 headless/visible（默认 headless）：");
-    const browserMode = browserModeAnswer.trim().toLowerCase() === "visible" ? "visible" : "headless";
+    const browserModeAnswer = await input.question("浏览器模式 visible/headless（默认 visible；只有明确输入 headless 才无窗口）：");
+    const browserMode = chooseBrowserMode(browserModeAnswer);
     const approvedOrigins = browserUrl.startsWith("http://") || browserUrl.startsWith("https://") ? [new URL(browserUrl).origin] : [];
+    const optionalBackend = backendRuntimeDefaults(backend);
     writeConfig({
+      backend,
       envFile: envFile ? path.resolve(envFile) : undefined,
       browserUrl,
       model,
@@ -76,8 +81,11 @@ async function setup() {
       allowCommit: false,
       dataDir: "data",
       phoneOrigin: `http://127.0.0.1:${port}`,
+      ...optionalBackend,
+      ...e2bSettings,
     });
     console.log(`已保存首次设置: ${configPath}`);
+    console.log(`已选择执行后端：${backend}。CUA 窗口和坐标授权将在每次启动时选择，不会自动沿用上一轮窗口。`);
     console.log("安全默认值：仅监听本机、不开启 commit；手机可信 HTTPS 入口需单独配置 secure-entry。");
   } finally {
     input.close();
@@ -118,6 +126,9 @@ async function check() {
   if (storedConfig?.model) {
     try { validateModel(storedConfig.model); } catch (error) { problems.push(error.message); }
   }
+  if (storedConfig?.backend) {
+    try { validateBackend(storedConfig.backend); } catch (error) { problems.push(error.message); }
+  }
   if (containsSecretFile(root)) problems.push("包目录发现 .env 或密钥文件；请移出后再分发");
   const edge = findEdge();
   if (!edge) warnings.push("未找到 Microsoft Edge；Host 的浏览器执行和本机管理页自动打开不可用，可设置 LIGHTSPEAKER_EDGE_PATH 后重试");
@@ -133,6 +144,7 @@ async function check() {
     configPath,
     envFileConfigured: Boolean(config?.envFile),
     modelSelection: storedConfig?.model ?? "env-file-or-host-default",
+    backendSelection: storedConfig?.backend ?? "edge",
     targetUrl: config?.browserUrl ?? null,
     managementUrl: config ? managementUrl(config) : null,
     host,
@@ -156,7 +168,18 @@ async function start(coreOnly, options = {}) {
   if (existing.metadata) fs.rmSync(pidPath, { force: true });
   if (!readConfig() && !coreOnly) await setup();
   const storedConfig = readConfig() ?? { dataDir: "data" };
-  const config = applyLaunchOptions(resolveRuntimeConfig(storedConfig), options);
+  const effectiveStoredConfig = applyLaunchOptions(storedConfig, options);
+  let config = resolveRuntimeConfig(effectiveStoredConfig);
+  if (!coreOnly && config.backend === "cua") {
+    const cuaTarget = chooseCuaTarget();
+    config = {
+      ...config,
+      cuaTargetPid: cuaTarget.pid,
+      cuaTargetWindowId: cuaTarget.windowId,
+      cuaTargetDisplayName: cuaTarget.displayName,
+      cuaAllowCoordinateInput: cuaTarget.allowCoordinateInput,
+    };
+  }
   if (coreOnly) {
     const standalone = path.join(root, "dist", "src", "task", "standalone.js");
     if (!fs.existsSync(standalone)) throw new Error("缺少无驱动核心入口 dist/src/task/standalone.js");
@@ -182,13 +205,22 @@ async function start(coreOnly, options = {}) {
   const args = [path.join(root, "scripts", "run-host.cjs"), entry, "--host", config.host ?? "127.0.0.1", "--port", String(config.port ?? 4780), "--data-dir", dataDirectory];
   if (config.envFile) args.push("--env-file", config.envFile);
   if (config.model) args.push("--model", config.model);
+  if (config.backend) args.push("--backend", config.backend);
+  if (config.cuaDriverPath) args.push("--cua-driver-path", config.cuaDriverPath);
+  if (config.cuaSdkEntryPath) args.push("--cua-sdk-entry", config.cuaSdkEntryPath);
+  if (config.cuaTargetPid !== undefined) args.push("--cua-pid", String(config.cuaTargetPid));
+  if (config.cuaTargetWindowId !== undefined) args.push("--cua-window-id", String(config.cuaTargetWindowId));
+  if (config.cuaTargetDisplayName) args.push("--cua-target-name", config.cuaTargetDisplayName);
+  if (config.cuaAllowCoordinateInput !== undefined) args.push("--cua-allow-coordinate", String(config.cuaAllowCoordinateInput));
+  if (config.e2bTemplate) args.push("--e2b-template", config.e2bTemplate);
+  if (config.e2bInitialApplication) args.push("--e2b-initial-application", config.e2bInitialApplication);
+  if (config.e2bModulePath) args.push("--e2b-module", config.e2bModulePath);
   if (config.browserUrl) args.push("--browser-url", config.browserUrl);
   for (const origin of config.approvedOrigins ?? []) args.push("--approved-origin", origin);
-  const transportEnv = readPortableTransportEnv(storedConfig);
-  if (storedConfig.phoneOrigin && transportEnv.LIGHTSPEAKER_PHONE_ORIGIN === undefined && transportEnv.LIGHTSPEAKER_PHONE_MODE !== "lan-https") {
-    args.push("--phone-origin", storedConfig.phoneOrigin);
-  }
   if (config.browserMode === "visible") args.push("--visible");
+  if (config.phoneMode) args.push("--phone-mode", config.phoneMode);
+  if (config.phoneOrigin) args.push("--phone-origin", config.phoneOrigin);
+  if (config.host) args.push("--bind-host", config.host);
   if (config.allowCommit === true) args.push("--allow-commit");
   const logFd = fs.openSync(logPath, "a");
   const childEnv = { ...process.env, NODE_USE_ENV_PROXY: process.env.NODE_USE_ENV_PROXY ?? "1", LIGHTSPEAKER_HOST_CONTROL_PIPE: controlPipe, LIGHTSPEAKER_HOST_CONTROL_ID: controlId };
@@ -300,6 +332,82 @@ function validateModel(value) {
   return value;
 }
 
+function validateBackend(value) {
+  const normalized = String(value).trim().toLowerCase();
+  if (normalized !== "edge" && normalized !== "cua" && normalized !== "e2b") {
+    throw new Error("执行后端只能选择 edge、cua 或 e2b");
+  }
+  return normalized;
+}
+
+async function chooseE2bSettings(input, current) {
+  const templateAnswer = await input.question(`E2B 私有 prepared template（留空保留当前；当前 ${current.e2bTemplate ?? "未设置"}）：`);
+  const templateValue = templateAnswer.trim() || current.e2bTemplate;
+  const e2bTemplate = templateValue === undefined ? undefined : validateE2bTemplate(templateValue);
+  const applicationAnswer = await input.question(`E2B 初始应用（默认 libreoffice-writer；输入 desktop 不初始化；当前 ${current.e2bInitialApplication ?? "默认 Writer"}）：`);
+  const applicationValue = applicationAnswer.trim() || current.e2bInitialApplication || "libreoffice-writer";
+  const e2bInitialApplication = /^(?:desktop|none)$/iu.test(applicationValue) ? undefined : validateE2bInitialApplication(applicationValue);
+  return { ...(e2bTemplate === undefined ? {} : { e2bTemplate }), ...(e2bInitialApplication === undefined ? {} : { e2bInitialApplication }) };
+}
+
+function validateE2bTemplate(value) {
+  if (!/^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/u.test(value)) throw new Error("E2B template 只能包含有限的模板标识字符");
+  return value;
+}
+
+function validateE2bInitialApplication(value) {
+  const normalized = String(value).trim().toLowerCase();
+  if (!/^(?:google-chrome|firefox|libreoffice|libreoffice-writer|libreoffice-calc|libreoffice-impress)$/u.test(normalized)) throw new Error("E2B 初始应用必须是白名单中的 Writer/浏览器/LibreOffice 应用");
+  return normalized;
+}
+
+function backendRuntimeDefaults(backend) {
+  if (backend === "cua") {
+    const driver = firstExisting([
+      path.join(root, "runtime", "optional", "cua", "cua-driver.exe"),
+      path.join(root, "runtime", "optional", "cua", "bin", "cua-driver.exe"),
+    ]);
+    const sdk = firstExisting([
+      path.join(root, "runtime", "optional", "cua", "dist", "index.js"),
+      path.join(root, "runtime", "optional", "cua", "node_modules", "@trycua", "cua-driver", "dist", "index.js"),
+    ]);
+    return { ...(driver === undefined ? {} : { cuaDriverPath: driver }), ...(sdk === undefined ? {} : { cuaSdkEntryPath: sdk }) };
+  }
+  if (backend === "e2b") {
+    const modulePath = firstExisting([
+      path.join(root, "runtime", "optional", "e2b", "dist", "index.js"),
+      path.join(root, "runtime", "optional", "e2b", "index.js"),
+      path.join(root, "runtime", "optional", "e2b", "@e2b", "desktop", "dist", "index.js"),
+      path.join(root, "runtime", "optional", "e2b", "node_modules", "@e2b", "desktop", "dist", "index.js"),
+    ]);
+    return modulePath === undefined ? {} : { e2bModulePath: modulePath };
+  }
+  return {};
+}
+
+function chooseCuaTarget() {
+  const picker = path.join(root, "scripts", "portable-cua-picker.ps1");
+  if (!fs.existsSync(picker)) throw new Error("缺少本机 CUA 窗口选择器；未启动 Host。");
+  const shell = process.env.SystemRoot ? path.join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe") : "powershell.exe";
+  const result = spawnSync(shell, ["-NoLogo", "-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-File", picker], {
+    encoding: "utf8",
+    windowsHide: false,
+    env: { ...process.env, PYTHONIOENCODING: "utf-8" },
+  });
+  if (result.status === 3) throw new Error("CUA 窗口授权已取消；未启动 Host，也未沿用旧窗口。");
+  if (result.status !== 0) throw new Error(`CUA 窗口选择器失败（代码 ${result.status ?? "unknown"}）；未启动 Host。`);
+  let value;
+  try { value = JSON.parse(String(result.stdout ?? "").replace(/^\uFEFF/u, "").trim()); } catch { throw new Error("CUA 窗口选择器返回了无效结果；未启动 Host。"); }
+  if (!value || value.ok !== true || !Number.isSafeInteger(value.pid) || value.pid < 1 || typeof value.windowId !== "string" || !/^\d+$/u.test(value.windowId) || typeof value.displayName !== "string" || !value.displayName.trim() || typeof value.allowCoordinateInput !== "boolean" || value.foregroundVerified !== true) {
+    throw new Error("CUA 窗口授权结果不完整或未验证前台；未启动 Host。");
+  }
+  return { pid: value.pid, windowId: value.windowId, displayName: value.displayName.trim().slice(0, 512), allowCoordinateInput: value.allowCoordinateInput };
+}
+
+function firstExisting(candidates) {
+  return candidates.find((candidate) => fs.existsSync(candidate));
+}
+
 function chooseEnvFile(answer, current) {
   const trimmed = answer.trim();
   if (trimmed.toLowerCase() === "b" || trimmed.toLowerCase() === "browse") {
@@ -334,7 +442,7 @@ function browseEnvFile(initialPath) {
 
 function resolveRuntimeConfig(config) {
   const transport = readPortableTransportEnv(config);
-  const mode = transport.LIGHTSPEAKER_PHONE_MODE;
+  const mode = transport.LIGHTSPEAKER_PHONE_MODE ?? config.phoneMode;
   const port = Number(transport.LIGHTSPEAKER_PORT ?? config.port ?? 4780);
   const bindHost = transport.LIGHTSPEAKER_BIND_HOST ?? config.host ?? "127.0.0.1";
   const phoneOrigin = transport.LIGHTSPEAKER_PHONE_ORIGIN

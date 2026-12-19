@@ -350,6 +350,10 @@ export class OpenAiResponsesProvider implements ModelProvider {
     if (tools.some((tool) => tool.name !== "observe" && tool.name !== "act")) {
       throw new ProviderError("Only observe and act are valid GUI tools.", "OPENAI_INVALID_TOOL_CATALOG");
     }
+    const toolNames = tools.map((tool) => tool.name);
+    if (tools.length !== 2 || new Set(toolNames).size !== 2 || !toolNames.includes("observe") || !toolNames.includes("act")) {
+      throw new ProviderError("The GUI model contract must expose exactly one observe tool and one act tool.", "OPENAI_INVALID_TOOL_CATALOG");
+    }
     const body: Record<string, unknown> = {
       model: this.id,
       store: false,
@@ -832,8 +836,8 @@ function requireBoolean(value: unknown, label: string): boolean {
   return value;
 }
 
-function readScope(value: unknown): "focused" | "page" | "workspace" {
-  if (value !== "focused" && value !== "page" && value !== "workspace") throw invalidResponse("observe.scope is invalid.");
+function readScope(value: unknown): "focused" | "page" | "window" | "workspace" {
+  if (value !== "focused" && value !== "page" && value !== "window" && value !== "workspace") throw invalidResponse("observe.scope is invalid.");
   return value;
 }
 

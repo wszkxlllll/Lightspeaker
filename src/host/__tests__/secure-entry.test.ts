@@ -38,6 +38,50 @@ test("the default entry stays loopback-only and keeps a local pairing origin", (
   assert.equal(JSON.stringify(entry).includes("private"), false);
 });
 
+test("public reverse mode keeps the Host listener on loopback while validating the configured HTTPS origin", () => {
+  const entry = createSecureEntry({
+    mode: "public-reverse",
+    bindHost: "127.0.0.1",
+    port: 4780,
+    publicOrigin: "https://phone.example.invalid",
+  });
+  assert.equal(entry.https, false);
+  assert.equal(entry.origin, "https://phone.example.invalid");
+  assert.equal(entry.publicPathPrefix, "/");
+  assert.deepEqual(entry.checkRequest({
+    remoteAddress: "127.0.0.1",
+    hostHeader: "phone.example.invalid",
+    originHeader: "https://phone.example.invalid",
+    method: "POST",
+    path: "/api/phone/commands",
+  }), { allowed: true });
+  assert.equal(entry.checkRequest({
+    remoteAddress: "127.0.0.1",
+    hostHeader: "phone.example.invalid",
+    originHeader: "https://phone.example.invalid",
+    method: "POST",
+    path: "/api/pairing/requests/request-1",
+  }).code, "LOCAL_MANAGEMENT_ONLY");
+  assert.equal(entry.checkRequest({
+    remoteAddress: "192.168.1.20",
+    hostHeader: "phone.example.invalid",
+    originHeader: "https://phone.example.invalid",
+    method: "GET",
+    path: "/phone",
+  }).code, "LOOPBACK_ONLY");
+  assert.equal(entry.withPort(4781).origin, "https://phone.example.invalid");
+  assert.equal(entry.pairingUrl("abcdefghijklmnopqrstuvwxyz0123456789"), "https://phone.example.invalid/?pair=abcdefghijklmnopqrstuvwxyz0123456789");
+});
+
+test("public reverse mode accepts one fixed decoded path prefix and keeps it in pairing URLs", () => {
+  const entry = createSecureEntry({ mode: "public-reverse", bindHost: "127.0.0.1", port: 4780, publicOrigin: "https://phone.example.invalid/lightspeaker-phone/" });
+  assert.equal(entry.origin, "https://phone.example.invalid");
+  assert.equal(entry.publicPathPrefix, "/lightspeaker-phone");
+  assert.equal(entry.pairingOrigin(), "https://phone.example.invalid/lightspeaker-phone");
+  assert.equal(entry.pairingUrl("abcdefghijklmnopqrstuvwxyz0123456789"), "https://phone.example.invalid/lightspeaker-phone/?pair=abcdefghijklmnopqrstuvwxyz0123456789");
+  assert.throws(() => createSecureEntry({ mode: "public-reverse", bindHost: "127.0.0.1", port: 4780, publicOrigin: "https://phone.example.invalid/a/%2e%2e" }), /path|origin/u);
+});
+
 test("loopback management routes reject a remote request even when Host and Origin are forged", () => {
   const entry = createSecureEntry({ port: 4780 });
   const decision = entry.checkRequest({

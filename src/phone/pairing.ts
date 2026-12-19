@@ -265,11 +265,17 @@ function cleanDeviceName(value: string): string {
 }
 
 function normalizeOrigin(origin: string): string {
+  if (origin.includes("%")) throw new Error("pairing origin must not contain encoded path characters");
   const url = new URL(origin);
   if (url.protocol !== "https:" && !(url.protocol === "http:" && (url.hostname === "localhost" || url.hostname === "127.0.0.1" || url.hostname === "[::1]"))) {
     throw new Error("pairing origin must be HTTPS, or localhost for development");
   }
-  return url.origin;
+  if (url.username || url.password || url.search || url.hash || url.pathname.includes("\\") || url.pathname.includes("%") || url.pathname.includes("//") || /[\u0000-\u0020]/u.test(url.pathname) || url.pathname.split("/").some((part) => part === "." || part === "..")) {
+    throw new Error("pairing origin must not contain credentials, queries, fragments, encoded or traversing paths");
+  }
+  const prefix = url.pathname === "/" ? "" : url.pathname.endsWith("/") ? url.pathname.slice(0, -1) : url.pathname;
+  if (prefix.endsWith("/") || prefix === "") return url.origin;
+  return `${url.origin}${prefix}`;
 }
 
 function positive(value: number | undefined, fallback: number): number {

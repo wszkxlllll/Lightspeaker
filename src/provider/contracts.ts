@@ -29,7 +29,7 @@ export interface GuiActionCapability {
 
 export interface ObserveCapability {
   readonly description?: string;
-  readonly scopes: readonly ("focused" | "page" | "workspace")[];
+  readonly scopes: readonly ("focused" | "page" | "window" | "workspace")[];
   readonly supportsText: boolean;
   readonly supportsStructured: boolean;
   readonly supportsScreenshot: boolean;
@@ -51,7 +51,7 @@ export interface ObserveProposal {
 export interface ObserveRequest {
   /** A narrow, user-relevant query. Empty means the focused context. */
   readonly query?: string;
-  readonly scope?: "focused" | "page" | "workspace";
+  readonly scope?: "focused" | "page" | "window" | "workspace";
   /** Zero-based offset into the backend's ranked query result window. */
   readonly offset?: number;
   /** Screenshots are opt-in and should be requested only when useful. */

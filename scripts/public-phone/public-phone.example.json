@@ -1,0 +1,10 @@
+{
+  "server": "phone.example.invalid",
+  "user": "lightspeaker-phone",
+  "remotePort": 18793,
+  "localPort": 4780,
+  "publicOrigin": "https://phone.example.invalid/lightspeaker-phone/",
+  "identityFile": "config/public-phone-id_ed25519",
+  "knownHostsFile": "config/public-phone-known-hosts",
+  "envFile": "config/host.env"
+}

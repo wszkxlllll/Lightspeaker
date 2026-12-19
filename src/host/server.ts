@@ -12,7 +12,7 @@ import type { TrustedExperienceManagement } from "./experience-management.js";
 
 export interface HostServer {
   server: Server;
-  /** Separate only when the phone listener is LAN HTTPS. */
+  /** Separate for LAN HTTPS and public reverse phone listeners. */
   managementServer?: Server;
   managementOrigin?: string;
   pairingCode: string;
@@ -36,7 +36,7 @@ export async function startHostServer(runtime: HostRuntime, config: HostConfig, 
 
   let managementServer: Server | undefined;
   let managementOrigin: string | undefined;
-  if (secureEntry.https) {
+  if (secureEntry.https || secureEntry.mode === "public-reverse") {
     try {
       const requestedManagementPort = phonePortWasEphemeral ? 0 : managementPortFor(secureEntry.port);
       let managementEntry = createSecureEntry({
@@ -46,7 +46,20 @@ export async function startHostServer(runtime: HostRuntime, config: HostConfig, 
         publicOrigin: `http://127.0.0.1:${requestedManagementPort}`,
       });
       managementServer = createListener(managementEntry, createHandler(() => managementEntry, () => secureEntry.pairingOrigin(), runtime, config, interaction, staticAsset, trustedExperience));
-      const actualManagementPort = await listen(managementServer, managementEntry.port, "127.0.0.1", "local management");
+      let actualManagementPort: number;
+      try {
+        actualManagementPort = await listen(managementServer, managementEntry.port, "127.0.0.1", "local management");
+      } catch (error) {
+        if (requestedManagementPort === 0 || !isAddressInUse(error)) throw error;
+        // The phone listener stays on the operator-selected port.  If its
+        // conventional +1 management port is occupied, use an OS-selected
+        // loopback port instead of exposing management on the phone listener or
+        // silently replacing another process.
+        await closeServer(managementServer).catch(() => undefined);
+        managementEntry = createSecureEntry({ mode: "loopback", bindHost: "127.0.0.1", port: 0, publicOrigin: "http://127.0.0.1:0" });
+        managementServer = createListener(managementEntry, createHandler(() => managementEntry, () => secureEntry.pairingOrigin(), runtime, config, interaction, staticAsset, trustedExperience));
+        actualManagementPort = await listen(managementServer, 0, "127.0.0.1", "local management");
+      }
       if (managementEntry.port === 0) managementEntry = managementEntry.withPort(actualManagementPort);
       managementOrigin = managementEntry.origin;
     } catch (error) {
@@ -97,11 +110,21 @@ function createHandler(
       response.end(decision.code);
       return;
     }
+    if (entry.mode === "public-reverse" && !isPublicPhoneRequest(request.method, request.url)) {
+      response.writeHead(404, { ...entry.responseHeaders(origin), "content-type": "text/plain; charset=utf-8" });
+      response.end("PHONE_ROUTE_NOT_FOUND");
+      return;
+    }
     for (const [key, value] of Object.entries(entry.responseHeaders(origin))) response.setHeader(key, value);
     void route(request, response, runtime, config, interaction, staticAsset, entry, phoneOrigin(), trustedExperience).catch((error: unknown) => {
-      writeJson(response, 500, { error: "HOST_INTERNAL_ERROR", message: safeError(error) });
+      writeJson(response, 500, hostErrorPayload(entry.mode, error));
     });
   };
+}
+
+export function hostErrorPayload(mode: SecureEntry["mode"], error: unknown): Readonly<Record<string, string>> {
+  if (mode === "public-reverse") return { error: "HOST_INTERNAL_ERROR" };
+  return { error: "HOST_INTERNAL_ERROR", message: safeError(error) };
 }
 
 function managementPortFor(phonePort: number): number {
@@ -130,6 +153,10 @@ function normalizeListenError(listenerName: "phone" | "local management", host: 
   return new Error(`Lightspeaker ${listenerName} listener could not bind ${requested}: the port is ${cause}. Choose another explicit --port after checking the owning process; no firewall or TLS verification changes were made.`);
 }
 
+function isAddressInUse(error: unknown): boolean {
+  return error instanceof Error && /already in use|EADDRINUSE/iu.test(error.message);
+}
+
 async function closeServer(server: Server | undefined): Promise<void> {
   if (server === undefined) return;
   if (!server.listening) return;
@@ -156,6 +183,69 @@ function isExperienceManagementPath(path: string | undefined): boolean {
   }
 }
 
+/**
+ * The reverse SSH target is a phone-only listener.  It must not rely on the
+ * source socket address (the SSH server presents as loopback) to distinguish
+ * the public phone from the local management browser.  Keep this allowlist in
+ * the Host as a second boundary even when the public TLS proxy has one too.
+ */
+function isPublicPhoneRequest(methodValue: string | undefined, rawPath: string | undefined): boolean {
+  const method = (methodValue ?? "GET").toUpperCase();
+  if (!["GET", "POST", "OPTIONS"].includes(method)) return false;
+  if (rawPath === undefined || rawPath.length > 4_096 || rawPath.includes("\\") || rawPath.includes("#")) return false;
+  let url: URL;
+  try { url = new URL(rawPath, "https://lightspeaker-public.invalid"); } catch { return false; }
+  if (url.origin !== "https://lightspeaker-public.invalid" || url.pathname.includes("//") || url.pathname.split("/").some((part) => part === "." || part === "..")) return false;
+  const path = url.pathname.replace(/\/{2,}/gu, "/").replace(/\/$/u, "") || "/";
+  if (method === "OPTIONS") return isPublicPhonePath(path, url.searchParams, true) && publicQueryIsAllowed(method, path, url.searchParams);
+  if (!isPublicPhonePath(path, url.searchParams, false)) return false;
+  if (!publicMethodAllowed(method, path)) return false;
+  return publicQueryIsAllowed(method, path, url.searchParams);
+}
+
+function publicMethodAllowed(method: string, path: string): boolean {
+  if (path === "/" || path === "/phone" || isPhoneModuleAssetName(path.replace(/^\/phone\//u, "").replace(/^\//u, ""))) return method === "GET";
+  if (path === "/api/phone/bootstrap" || path === "/api/phone/state" || path === "/api/phone/events" || /^\/api\/phone\/commands\/[A-Za-z0-9_-]{1,256}$/u.test(path)) return method === "GET";
+  if (path === "/api/voice/capabilities" || /^\/api\/voice\/sessions\/[A-Za-z0-9_-]{1,256}\/events$/u.test(path)) return method === "GET";
+  if (/^\/api\/pairing\/requests\/[A-Za-z0-9_-]{1,256}$/u.test(path)) return method === "GET";
+  if (path === "/api/pairing/request" || path === "/api/phone/commands" || path === "/api/phone/playback" || path === "/api/phone/tasks/new" || path === "/api/phone/disconnect" || path === "/api/voice/sessions" || /^\/api\/voice\/sessions\/[A-Za-z0-9_-]{1,256}\/(chunks|finish|cancel)$/u.test(path)) return method === "POST";
+  return false;
+}
+
+function isPublicPhonePath(path: string, query: URLSearchParams, preflight: boolean): boolean {
+  if (path === "/" || path === "/phone") return true;
+  const assetName = path.replace(/^\/phone\//u, "").replace(/^\//u, "");
+  if (isPhoneModuleAssetName(assetName)) return true;
+  if (path === "/api/phone/bootstrap" || path === "/api/phone/state" || path === "/api/phone/events") return true;
+  if (/^\/api\/phone\/commands\/[A-Za-z0-9_-]{1,256}$/u.test(path)) return true;
+  if (path === "/api/phone/commands" || path === "/api/phone/playback" || path === "/api/phone/tasks/new" || path === "/api/phone/disconnect") return true;
+  if (path === "/api/pairing/request") return true;
+  if (/^\/api\/pairing\/requests\/[A-Za-z0-9_-]{1,256}$/u.test(path)) return true;
+  if (path === "/api/voice/capabilities" || path === "/api/voice/sessions") return true;
+  if (/^\/api\/voice\/sessions\/[A-Za-z0-9_-]{1,256}\/(chunks|finish|cancel|events)$/u.test(path)) return true;
+  // Keep the local pairing token and optional synthetic-voice selector on the
+  // page only.  API query parameters are checked separately below.
+  return preflight && (query.has("pair") || query.has("voiceSource")) && (path === "/" || path === "/phone");
+}
+
+function publicQueryIsAllowed(method: string, path: string, query: URLSearchParams): boolean {
+  const allowed = path === "/" || path === "/phone"
+    ? new Set(["pair", "voiceSource"])
+    : /^\/api\/pairing\/requests\/[A-Za-z0-9_-]{1,256}$/u.test(path) ? new Set(["token"]) : path === "/api/phone/state" || path === "/api/phone/events" ? new Set(["taskId", "after"]) : /^\/api\/phone\/commands\//u.test(path) ? new Set(["taskId"]) : /^\/api\/voice\/sessions\/.+\/events$/u.test(path) ? new Set(["after"]) : new Set<string>();
+  const entries = [...query.keys()];
+  if (entries.some((key) => !allowed.has(key)) || new Set(entries).size !== entries.length) return false;
+  for (const [key, value] of query) {
+    if (value.length > 512) return false;
+    if (key === "after" && !/^(?:0|[1-9]\d{0,18})$/u.test(value)) return false;
+    if (key === "taskId" && !/^[A-Za-z0-9_-]{1,256}$/u.test(value)) return false;
+    if (key === "token" && !/^[A-Za-z0-9_-]{16,256}$/u.test(value)) return false;
+    if (key === "voiceSource" && value !== "synthetic" && value !== "microphone") return false;
+  }
+  // `method` is intentionally present so a future route cannot accidentally
+  // broaden a query-only GET check to a state-changing request.
+  return method === "GET" || method === "OPTIONS" || (method === "POST" && entries.length === 0);
+}
+
 async function route(
   request: IncomingMessage,
   response: ServerResponse,
@@ -169,12 +259,17 @@ async function route(
 ): Promise<void> {
   const url = new URL(request.url ?? "/", `http://${request.headers.host ?? "127.0.0.1"}`);
   if (request.method === "OPTIONS") {
+    if (entry?.mode === "public-reverse" && !isPublicPhoneRequest(request.method, request.url)) {
+      response.writeHead(404, { ...corsHeaders(), "content-type": "text/plain; charset=utf-8" });
+      response.end("PHONE_ROUTE_NOT_FOUND");
+      return;
+    }
     response.writeHead(204, corsHeaders());
     response.end();
     return;
   }
   if (request.method === "GET" && (url.pathname === "/" || url.pathname === "/phone")) {
-    writeHtml(response, formalPhoneHtml());
+    writeHtml(response, formalPhoneHtml(entry?.mode === "public-reverse" ? entry.publicPathPrefix : ""));
     return;
   }
   if (request.method === "GET" && staticAsset && (url.pathname === "/manage" || url.pathname === "/manage.js" || url.pathname === "/phone/manage" || url.pathname === "/phone/manage.js")) {
@@ -202,7 +297,7 @@ async function route(
   }
   if (interaction?.phoneApi && (url.pathname.startsWith("/api/phone") || url.pathname.startsWith("/api/pairing") || url.pathname.startsWith("/api/voice"))) {
     const body = request.method === "GET" || request.method === "HEAD" ? undefined : await readJson(request);
-    const result = await interaction.phoneApi.handle({ method: request.method ?? "GET", path: `${url.pathname}${url.search}`, headers: normalizeHeaders(request.headers), body, local: isLoopbackAddress(request.socket.remoteAddress), origin: phoneOrigin ?? config.phoneOrigin });
+    const result = await interaction.phoneApi.handle({ method: request.method ?? "GET", path: `${url.pathname}${url.search}`, headers: normalizeHeaders(request.headers), body, local: entry?.mode !== "public-reverse" && isLoopbackAddress(request.socket.remoteAddress), origin: phoneOrigin ?? config.phoneOrigin });
     writeJson(response, result.status, result.body, result.headers);
     return;
   }
@@ -215,6 +310,7 @@ async function route(
       capabilities: {
         phone: true,
         phoneHttps: entry?.https ?? false,
+        phonePublic: config.secureEntry?.mode === "public-reverse",
         execution: execution.ready,
         modelConfigured: Boolean(config.apiKey),
         mailboxVerification: config.mailbox !== undefined,
@@ -273,11 +369,13 @@ function safeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function formalPhoneHtml(): string {
+function formalPhoneHtml(apiBase = ""): string {
   const asset = webAsset("index.html");
   if (asset === undefined) return "<!doctype html><meta charset=\"utf-8\"><title>光语者</title><h1>光语者手机入口暂不可用</h1><p>请确认产品包包含 web/，并从 Host 启动器重新打开。</p>";
   const source = asset.body;
-  return source.replace("</head>", '<script>window.LIGHTSPEAKER_CONFIG={apiBase:""};</script></head>');
+  const cleanBase = apiBase === "/" ? "" : apiBase.replace(/\/$/u, "");
+  const config = JSON.stringify({ apiBase: cleanBase, storageNamespace: cleanBase || "loopback" }).replace(/</gu, "\\u003c");
+  return source.replace("</head>", `<script>window.LIGHTSPEAKER_CONFIG=${config};</script></head>`);
 }
 
 function webAsset(relative: HostStaticAssetName): { body: string; contentType: string } | undefined {

@@ -55,6 +55,8 @@ export interface DefaultBackendRegistryOptions {
   readonly extraFactories?: readonly HostBackendFactory[];
   /** Native is registered only when a live user-grant resolver is supplied. */
   readonly native?: NativeProductionBinding;
+  /** Desktop factories are opt-in so an absent optional driver cannot change the Edge baseline. */
+  readonly desktopFactories?: readonly HostBackendFactory[];
 }
 
 /** Production registry: only explicitly implemented, safely bound adapters are built in. */
@@ -67,6 +69,7 @@ export function createDefaultHostBackendRegistry(input: readonly HostBackendFact
     createEdgeBackendFactory(),
     createRemoteCdpBackendFactory(),
     ...native,
+    ...(options.desktopFactories ?? []),
     ...(options.extraFactories ?? []),
   ]);
 }

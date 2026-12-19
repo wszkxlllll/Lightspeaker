@@ -1,4 +1,4 @@
-$scriptDirectory = Split-Path -Parent $MyInvocation.MyCommand.Path
+﻿$scriptDirectory = Split-Path -Parent $MyInvocation.MyCommand.Path
 $productDirectory = Split-Path -Parent $scriptDirectory
 $candidateRuntimes = @(
   (Join-Path $productDirectory 'runtime\node\node.exe'),

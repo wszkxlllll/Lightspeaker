@@ -4,6 +4,8 @@ param(
   [Parameter(Mandatory = $true)][string]$NodeRuntime,
   [string]$SourceCommit = '',
   [string]$DistRoot = '',
+  [string]$CuaRuntimeRoot = '',
+  [string]$E2bRuntimeRoot = '',
   [switch]$SkipBuild
 )
 
@@ -32,8 +34,63 @@ try {
   if ($null -eq $oldProxy) { Remove-Item Env:NODE_USE_ENV_PROXY -ErrorAction SilentlyContinue } else { $env:NODE_USE_ENV_PROXY = $oldProxy }
 }
 
-New-Item -ItemType Directory -Force -Path $target, (Join-Path $target 'runtime/node'), (Join-Path $target 'scripts'), (Join-Path $target 'config'), (Join-Path $target 'data'), (Join-Path $target 'run') | Out-Null
+New-Item -ItemType Directory -Force -Path $target, (Join-Path $target 'runtime/node'), (Join-Path $target 'runtime/optional'), (Join-Path $target 'scripts'), (Join-Path $target 'config'), (Join-Path $target 'data'), (Join-Path $target 'run') | Out-Null
 Copy-Item -LiteralPath $nodePath -Destination (Join-Path $target 'runtime/node/node.exe')
+
+function Copy-OptionalRuntime([string]$source, [string]$name) {
+  if (-not $source) { return $false }
+  $resolved = (Resolve-Path -LiteralPath $source -ErrorAction Stop).Path
+  if (-not (Test-Path -LiteralPath $resolved -PathType Container)) { throw "Optional $name runtime root is not a directory: $source" }
+  $secretFiles = @(Get-ChildItem -LiteralPath $resolved -Recurse -Force -File -ErrorAction Stop |
+    Where-Object { $_.Name -match '^(?:\.env(?:\..*)?|.*\.(?:pem|key|p12|pfx|secret))$' })
+  if ($secretFiles.Count -gt 0) { throw "Optional $name runtime root contains a secret/config file; refusing to package: $($secretFiles[0].FullName)" }
+  $destination = Join-Path $target (Join-Path 'runtime/optional' $name)
+  New-Item -ItemType Directory -Force -Path $destination | Out-Null
+  # LiteralPath does not expand wildcards. Enumerate exact children first so
+  # package roots with spaces and native driver files are copied completely.
+  $children = @(Get-ChildItem -LiteralPath $resolved -Force)
+  $copyRoot = $destination
+  if ([IO.Path]::GetFileName($resolved).ToLowerInvariant() -eq 'node_modules') {
+    $copyRoot = Join-Path $destination 'node_modules'
+    New-Item -ItemType Directory -Force -Path $copyRoot | Out-Null
+  }
+  foreach ($child in $children) {
+    Copy-Item -LiteralPath $child.FullName -Destination $copyRoot -Recurse -Force
+  }
+  return $true
+}
+$cuaRuntimeCopied = Copy-OptionalRuntime $CuaRuntimeRoot 'cua'
+$e2bRuntimeCopied = Copy-OptionalRuntime $E2bRuntimeRoot 'e2b'
+
+if ($cuaRuntimeCopied) {
+  $cuaDriverCandidates = @(
+    (Join-Path $target 'runtime/optional/cua/cua-driver.exe'),
+    (Join-Path $target 'runtime/optional/cua/bin/cua-driver.exe')
+  )
+  $cuaSdkCandidates = @(
+    (Join-Path $target 'runtime/optional/cua/dist/index.js'),
+    (Join-Path $target 'runtime/optional/cua/node_modules/@trycua/cua-driver/dist/index.js')
+  )
+  if (-not ($cuaDriverCandidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf })) {
+    throw 'CUA runtime must include the matching Windows bin/cua-driver.exe; refusing to publish an incomplete optional backend'
+  }
+  if (-not ($cuaSdkCandidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf })) {
+    throw 'CUA runtime must include the matching @trycua/cua-driver SDK entrypoint; refusing to publish an incomplete optional backend'
+  }
+}
+if ($e2bRuntimeCopied) {
+  # @e2b/desktop imports the e2b client at runtime.  A single package folder
+  # is not enough; require the complete node_modules closure so a portable
+  # package cannot claim E2B support and fail only after the first request.
+  $e2bDesktopPackage = Join-Path $target 'runtime/optional/e2b/node_modules/@e2b/desktop/package.json'
+  $e2bClientPackage = Join-Path $target 'runtime/optional/e2b/node_modules/e2b/package.json'
+  $e2bDesktopEntry = Join-Path $target 'runtime/optional/e2b/node_modules/@e2b/desktop/dist/index.js'
+  if (-not (Test-Path -LiteralPath $e2bDesktopPackage -PathType Leaf) -or
+      -not (Test-Path -LiteralPath $e2bClientPackage -PathType Leaf) -or
+      -not (Test-Path -LiteralPath $e2bDesktopEntry -PathType Leaf)) {
+    throw 'E2B runtime must be a complete node_modules root containing @e2b/desktop and its e2b dependency; refusing to publish an incomplete optional backend'
+  }
+}
 
 if (-not (Test-Path -LiteralPath $distSource)) { throw 'dist directory is missing' }
 $runtimeDistSource = Join-Path $distSource 'src'
@@ -61,6 +118,7 @@ Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts/run-host.cjs') -Destination
 Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts/portable-stop-policy.cjs') -Destination (Join-Path $target 'scripts/portable-stop-policy.cjs')
 Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts/portable-lifecycle-lock.cjs') -Destination (Join-Path $target 'scripts/portable-lifecycle-lock.cjs')
 Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts/portable-launch-options.cjs') -Destination (Join-Path $target 'scripts/portable-launch-options.cjs')
+Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts/portable-cua-picker.ps1') -Destination (Join-Path $target 'scripts/portable-cua-picker.ps1')
 $phoneAccessSource = Join-Path $repoRoot 'scripts/phone-access'
 if (Test-Path -LiteralPath $phoneAccessSource) {
   $phoneAccessTarget = Join-Path $target 'scripts/phone-access'
@@ -68,6 +126,15 @@ if (Test-Path -LiteralPath $phoneAccessSource) {
   foreach ($phoneFile in @('README.md', 'check.mjs', 'open-loopback.cmd', 'phone-wizard.cmd', 'phone-wizard.ps1')) {
     $source = Join-Path $phoneAccessSource $phoneFile
     if (Test-Path -LiteralPath $source) { Copy-Item -LiteralPath $source -Destination (Join-Path $phoneAccessTarget $phoneFile) }
+  }
+}
+$publicPhoneSource = Join-Path $repoRoot 'scripts/public-phone'
+if (Test-Path -LiteralPath $publicPhoneSource) {
+  $publicPhoneTarget = Join-Path $target 'scripts/public-phone'
+  New-Item -ItemType Directory -Force -Path $publicPhoneTarget | Out-Null
+  foreach ($publicPhoneFile in @('README.md', 'public-phone.cmd', 'public-phone.ps1', 'public-phone.example.json')) {
+    $source = Join-Path $publicPhoneSource $publicPhoneFile
+    if (Test-Path -LiteralPath $source) { Copy-Item -LiteralPath $source -Destination (Join-Path $publicPhoneTarget $publicPhoneFile) }
   }
 }
 $mailPortableFiles = @(
@@ -185,6 +252,10 @@ $requiredFiles = @(
   'scripts/portable-stop-policy.cjs',
   'scripts/portable-lifecycle-lock.cjs',
   'scripts/portable-launch-options.cjs',
+  'scripts/portable-cua-picker.ps1',
+  'scripts/public-phone/public-phone.cmd',
+  'scripts/public-phone/public-phone.ps1',
+  'scripts/public-phone/public-phone.example.json',
   'web/index.html',
   'web/app.js',
   'web/manage.html',
@@ -222,10 +293,10 @@ if (Get-ChildItem -LiteralPath (Join-Path $target 'dist') -Recurse -File -ErrorA
   throw 'Portable package contains test JavaScript; refusing to include test fixtures or placeholder credentials'
 }
 
-$guide = @"
+$guide = @'
 光语者 V2 电脑端便携包
 
-直接使用：双击“启动光语者.cmd”。首次运行会进入设置：用文件选择框选择已有的 .env（输入 b），填写允许打开的起始网页和可选模型。设置只保存 .env 的路径，不复制、打印或写出 .env 内容和密钥。
+直接使用：双击“启动光语者.cmd”。首次运行会进入设置：用文件选择框选择已有的 .env（输入 b），填写允许打开的起始网页和可选模型。浏览器模式默认 visible；只有在设置中明确输入 `headless` 或启动时使用 `start.cmd --headless` 才无窗口。设置只保存 .env 的路径，不复制、打印或写出 .env 内容和密钥。
 
 常用入口：
 1. “启动光语者.cmd”：用包内 Node 24 启动本机 Host；健康检查通过后用独立 Edge 用户资料打开电脑管理页。
@@ -240,6 +311,8 @@ $guide = @"
 
 包内只包含 Node 24、编译后的 Host、web 页面和必要启动脚本，不需要 npm、源码仓库或全局 Node。页面的 app.js、manage.js、styles.css 以及 mobile-feedback.js、mobile-feedback-presenter.js 都随包提供；包内 Host 会按正式路由加载它们。
 
+本机 CUA 与 E2B 是可选后端。打包时可用 `-CuaRuntimeRoot` 复制包含匹配 `bin/cua-driver.exe`、SDK 和原生依赖的 CUA 运行树；`-E2bRuntimeRoot` 必须指向完整 `node_modules` 根（同时包含 `@e2b/desktop` 和它的 `e2b` 传递依赖），不能只传一个包目录。脚本会检查两者的入口和依赖，缺失时拒绝生成声称可用的包。参数留空不会伪造后端可用。E2B_API_KEY 只从操作者已有 .env 读取，不写入包、manifest、页面或日志。缺少对应运行树、目标授权或 E2B key 时，选择该后端会明确失败，绝不静默改回 Edge。
+
 隔离邮箱不是电脑端默认依赖。包内只提供可选的 loopback mail-lab 控制脚本，不包含 Java、PHP、Roundcube、GreenMail、密码、邮箱状态或测试日志。请另行准备隔离目录；不要使用真实收件人。
 
 隔离邮箱电脑入口（可选）：先把可信来源的 runtime/assets 复制到独立的 E:\Lightspeaker-Portable-MailLab\runtime\assets；不要使用正在运行的 E:\Lightspeaker-Acceptance-20261219\mail-lab，也不要复制它的 state、logs、evidence、密码或 .env。然后双击“启动隔离邮箱.cmd”，选择独立目录并输入本轮临时密码；它使用 Host 16890、SMTP 16725、IMAP 16743、Roundcube 16780，端口必须空闲且不会自动停止别的服务。浏览器手动打开输出的 Roundcube 地址，使用本轮合成账号；该入口默认不读模型、不提交任务、不填写表单、不发送邮件、不批准。
@@ -247,7 +320,7 @@ $guide = @"
 需要模型时才双击“启动智能隔离邮箱.cmd”，按提示选择获准的外部 .env。它只读取模型/可选语音字段，邮箱密码仍只在当前进程内；Review、Execution、Verifier 和用户按键确认仍是必要条件。任何时候可用“检查隔离邮箱.cmd”或“停止隔离邮箱.cmd”；没有本包 ownership 记录或路径/端口不匹配时，脚本会拒绝接管。
 
 如启动失败，先双击“检查光语者.cmd”并保留窗口中的诊断，再检查 Edge 是否可用、端口是否被其他程序占用以及已保存的 .env 路径是否仍存在。不要把 .env 内容、配对码、会话令牌或证书私钥粘贴到聊天或日志中。
-"@
+'@
 [IO.File]::WriteAllText((Join-Path $target 'FIRST-USE.txt'), $guide, [Text.UTF8Encoding]::new($false))
 [IO.File]::WriteAllText((Join-Path $target '本机体验说明.txt'), $guide, [Text.UTF8Encoding]::new($false))
 
@@ -272,6 +345,7 @@ $manifest = [ordered]@{
   secretsCopied = $false
   npmRequiredAtRuntime = $false
   runtimePath = 'runtime/node/node.exe'
+  optionalRuntime = [ordered]@{ cua = $cuaRuntimeCopied; e2b = $e2bRuntimeCopied }
   firstUse = 'setup.cmd'
   start = 'start.cmd'
   stop = 'stop.cmd'
@@ -282,6 +356,7 @@ $manifest = [ordered]@{
   compiledEntries = @('dist/src/host/main.js', 'dist/src/task/standalone.js')
   mailEntrypoints = @('启动隔离邮箱.cmd', '启动智能隔离邮箱.cmd', '检查隔离邮箱.cmd', '停止隔离邮箱.cmd')
   mailLabRequiresExternalAssets = $true
+  optionalBackendsRequireOperatorSetup = $true
   generatedAt = (Get-Date).ToUniversalTime().ToString('o')
 }
 [IO.File]::WriteAllText((Join-Path $target 'PACKAGE-MANIFEST.json'), ($manifest | ConvertTo-Json -Depth 4), [Text.UTF8Encoding]::new($false))

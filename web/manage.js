@@ -130,7 +130,7 @@ function renderChallengeQr(value) {
       cellSize: 5,
       margin: 4,
       scalable: true,
-      title: { text: "光语者局域网配对码" },
+      title: { text: "光语者手机配对码" },
       alt: { text: "扫描后打开这次短时 HTTPS 配对地址" },
     });
     const parsed = new DOMParser().parseFromString(svg, "image/svg+xml");
@@ -155,7 +155,10 @@ function updatePhoneEntry(url) {
   try {
     const parsed = new URL(url);
     const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(parsed.hostname);
-    if (parsed.protocol === "https:" && !loopback) {
+    if (parsed.protocol === "https:" && !loopback && parsed.pathname !== "/") {
+      dom.phoneEntryMode.textContent = "公网 HTTPS 手机入口";
+      dom.phoneEntryHint.textContent = "服务器会把这条固定 HTTPS 前缀转到展机手机 listener；保持公网隧道开启，再把完整地址交给手机。";
+    } else if (parsed.protocol === "https:" && !loopback) {
       dom.phoneEntryMode.textContent = "局域网 HTTPS 连接地址";
       dom.phoneEntryHint.textContent = "让手机与电脑接入同一受控网络，再打开这条完整 HTTPS 地址；证书必须覆盖这个地址。";
     } else if (loopback) {
@@ -243,8 +246,9 @@ async function refreshRequests() {
     const matching = currentChallenge === undefined ? undefined : pending.find((item) => item.challengeId === currentChallenge.challengeId);
     if (matching !== undefined) currentChallengeRequestId = matching.requestId;
     else if (currentChallengeRequestId !== undefined) consumeChallenge("这次配对请求已处理；一次性链接已失效。请重新生成后再配对。", "info");
+    const phonePublic = health?.capabilities?.phonePublic === true;
     const phoneHttps = health?.capabilities?.phoneHttps === true;
-    setConnection(true, phoneHttps ? "本机已就绪 · 手机 HTTPS" : "本机已就绪 · 仅电脑");
+    setConnection(true, phonePublic ? "本机已就绪 · 公网手机 HTTPS" : phoneHttps ? "本机已就绪 · 手机 HTTPS" : "本机已就绪 · 仅电脑");
   } catch (error) {
     setConnection(false, "配对接口不可用");
     dom.requestsMessage.textContent = `无法读取请求：${error.message}`;

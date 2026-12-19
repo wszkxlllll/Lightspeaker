@@ -2,6 +2,8 @@ import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { createSecureEntry, type SecureEntry } from "./secure-entry.js";
 
+export type HostE2bInitialApplication = "google-chrome" | "firefox" | "libreoffice" | "libreoffice-writer" | "libreoffice-calc" | "libreoffice-impress";
+
 export interface HostConfig {
   /** Host backend registry key. Defaults to the explicitly built-in Edge path. */
   backend?: string;
@@ -29,6 +31,27 @@ export interface HostConfig {
   browserUrl?: string;
   /** Explicit loopback browser-level CDP websocket for remote-cdp. */
   browserCdpEndpoint?: string;
+  /** Optional local CUA driver socket.  The driver owns the actual process. */
+  cuaSocket?: string;
+  /** Optional local CUA driver executable selected by the operator. */
+  cuaDriverPath?: string;
+  /** Absolute path to the matching CUA SDK entry point. */
+  cuaSdkEntryPath?: string;
+  cuaTargetPid?: number;
+  cuaTargetWindowId?: number;
+  cuaTargetDisplayName?: string;
+  /** One explicit user grant for coordinate-only CUA input in this run. */
+  cuaAllowCoordinateInput?: boolean;
+  /** E2B credentials are read-only configuration and are never logged or sent to the phone. */
+  e2bApiKey?: string;
+  e2bTemplate?: string;
+  e2bSandboxTimeoutMs?: number;
+  e2bOperationTimeoutMs?: number;
+  e2bResolution?: readonly [number, number];
+  /** Optional Host-only allowlisted application initialized before first observe. */
+  e2bInitialApplication?: HostE2bInitialApplication;
+  /** Optional package/module override, normally `@e2b/desktop`. */
+  e2bModulePath?: string;
   phoneOrigin: string;
   allowCommit: boolean;
   secureEntry?: SecureEntry;
@@ -50,6 +73,20 @@ const allowedEnvKeys = new Set([
   "LIGHTSPEAKER_BROWSER_URL",
   "LIGHTSPEAKER_BROWSER_CDP_ENDPOINT",
   "LIGHTSPEAKER_BROWSER_PROFILE_ROOT",
+  "LIGHTSPEAKER_CUA_SOCKET",
+  "LIGHTSPEAKER_CUA_DRIVER_PATH",
+  "LIGHTSPEAKER_CUA_SDK_ENTRY",
+  "LIGHTSPEAKER_CUA_TARGET_PID",
+  "LIGHTSPEAKER_CUA_TARGET_WINDOW_ID",
+  "LIGHTSPEAKER_CUA_TARGET_NAME",
+  "LIGHTSPEAKER_CUA_ALLOW_COORDINATE_INPUT",
+  "E2B_API_KEY",
+  "LIGHTSPEAKER_E2B_TEMPLATE",
+  "LIGHTSPEAKER_E2B_SANDBOX_TIMEOUT_MS",
+  "LIGHTSPEAKER_E2B_OPERATION_TIMEOUT_MS",
+  "LIGHTSPEAKER_E2B_RESOLUTION",
+  "LIGHTSPEAKER_E2B_INITIAL_APPLICATION",
+  "LIGHTSPEAKER_E2B_MODULE",
   "LIGHTSPEAKER_ALLOW_SENSITIVE_FIELDS",
   "LIGHTSPEAKER_PHONE_ORIGIN",
   "LIGHTSPEAKER_PHONE_MODE",
@@ -93,12 +130,12 @@ export function loadHostConfig(args: readonly string[], cwd = process.cwd()): Ho
     .map((value) => value.trim())
     .filter(Boolean);
   const bindHost = env("LIGHTSPEAKER_BIND_HOST") ?? env("LIGHTSPEAKER_HOST") ?? "127.0.0.1";
-  const phoneMode = (env("LIGHTSPEAKER_PHONE_MODE") ?? "loopback") as "loopback" | "lan-https";
+  const phoneMode = (env("LIGHTSPEAKER_PHONE_MODE") ?? "loopback") as "loopback" | "lan-https" | "public-reverse";
   const secureEntry = createSecureEntry({
     mode: phoneMode,
     port,
     bindHost,
-    publicOrigin: env("LIGHTSPEAKER_PHONE_ORIGIN") ?? `${phoneMode === "lan-https" ? "https" : "http"}://${bindHost}:${port}`,
+    publicOrigin: env("LIGHTSPEAKER_PHONE_ORIGIN") ?? `${phoneMode === "lan-https" || phoneMode === "public-reverse" ? "https" : "http"}://${bindHost}:${port}`,
     allowedOrigins: phoneAllowedOrigins,
     ...((env("LIGHTSPEAKER_TLS_CERT") && env("LIGHTSPEAKER_TLS_KEY")) ? { tls: { certPath: env("LIGHTSPEAKER_TLS_CERT")!, keyPath: env("LIGHTSPEAKER_TLS_KEY")!, ...(env("LIGHTSPEAKER_TLS_CA") ? { caPath: env("LIGHTSPEAKER_TLS_CA") } : {}) } } : {}),
   });
@@ -134,7 +171,24 @@ export function loadHostConfig(args: readonly string[], cwd = process.cwd()): Ho
     allowCommit: values["allow-commit"] === "true" || env("LIGHTSPEAKER_ALLOW_COMMIT") === "true",
     browserUrl: env("LIGHTSPEAKER_BROWSER_URL") ?? values["browser-url"],
     ...(env("LIGHTSPEAKER_BROWSER_CDP_ENDPOINT") ? { browserCdpEndpoint: env("LIGHTSPEAKER_BROWSER_CDP_ENDPOINT") } : {}),
-    phoneOrigin: secureEntry.origin,
+    ...(env("LIGHTSPEAKER_CUA_SOCKET") ? { cuaSocket: env("LIGHTSPEAKER_CUA_SOCKET") } : {}),
+    ...(env("LIGHTSPEAKER_CUA_DRIVER_PATH") ? { cuaDriverPath: path.resolve(env("LIGHTSPEAKER_CUA_DRIVER_PATH")!) } : {}),
+    ...(env("LIGHTSPEAKER_CUA_SDK_ENTRY") ? { cuaSdkEntryPath: path.resolve(env("LIGHTSPEAKER_CUA_SDK_ENTRY")!) } : {}),
+    ...(parseOptionalPositiveInteger(env("LIGHTSPEAKER_CUA_TARGET_PID"), "CUA target PID") === undefined ? {} : { cuaTargetPid: parseOptionalPositiveInteger(env("LIGHTSPEAKER_CUA_TARGET_PID"), "CUA target PID") }),
+    ...(parseOptionalPositiveInteger(env("LIGHTSPEAKER_CUA_TARGET_WINDOW_ID"), "CUA target window id") === undefined ? {} : { cuaTargetWindowId: parseOptionalPositiveInteger(env("LIGHTSPEAKER_CUA_TARGET_WINDOW_ID"), "CUA target window id") }),
+    ...(env("LIGHTSPEAKER_CUA_TARGET_NAME") ? { cuaTargetDisplayName: env("LIGHTSPEAKER_CUA_TARGET_NAME") } : {}),
+    ...(env("LIGHTSPEAKER_CUA_ALLOW_COORDINATE_INPUT") === undefined ? {} : { cuaAllowCoordinateInput: env("LIGHTSPEAKER_CUA_ALLOW_COORDINATE_INPUT") === "true" }),
+    ...(env("E2B_API_KEY") ? { e2bApiKey: env("E2B_API_KEY") } : {}),
+    ...(env("LIGHTSPEAKER_E2B_TEMPLATE") ? { e2bTemplate: env("LIGHTSPEAKER_E2B_TEMPLATE") } : {}),
+    ...(parseOptionalBoundedInteger(env("LIGHTSPEAKER_E2B_SANDBOX_TIMEOUT_MS"), 1_000, 3_600_000) === undefined ? {} : { e2bSandboxTimeoutMs: parseOptionalBoundedInteger(env("LIGHTSPEAKER_E2B_SANDBOX_TIMEOUT_MS"), 1_000, 3_600_000) }),
+    ...(parseOptionalBoundedInteger(env("LIGHTSPEAKER_E2B_OPERATION_TIMEOUT_MS"), 100, 600_000) === undefined ? {} : { e2bOperationTimeoutMs: parseOptionalBoundedInteger(env("LIGHTSPEAKER_E2B_OPERATION_TIMEOUT_MS"), 100, 600_000) }),
+    ...(parseResolution(env("LIGHTSPEAKER_E2B_RESOLUTION")) === undefined ? {} : { e2bResolution: parseResolution(env("LIGHTSPEAKER_E2B_RESOLUTION")) }),
+    ...(parseE2bInitialApplication(env("LIGHTSPEAKER_E2B_INITIAL_APPLICATION")) === undefined ? {} : { e2bInitialApplication: parseE2bInitialApplication(env("LIGHTSPEAKER_E2B_INITIAL_APPLICATION")) }),
+    ...(env("LIGHTSPEAKER_E2B_MODULE") ? { e2bModulePath: env("LIGHTSPEAKER_E2B_MODULE") } : {}),
+    // The phone-facing origin includes the fixed public-reverse path prefix;
+    // keeping only URL.origin here would make pairing links lose the mounted
+    // `/lightspeaker-phone/` route even though SecureEntry validates it.
+    phoneOrigin: secureEntry.pairingOrigin(),
     secureEntry,
     mailbox,
   };
@@ -169,6 +223,20 @@ export function parseArgs(args: readonly string[]): Record<string, string> {
   if (values["phone-allowed-origin"] !== undefined) values.LIGHTSPEAKER_PHONE_ALLOWED_ORIGINS = values["phone-allowed-origin"];
   if (values["browser-url"] !== undefined) values["browser-url"] = values["browser-url"];
   if (values["browser-cdp-endpoint"] !== undefined) values.LIGHTSPEAKER_BROWSER_CDP_ENDPOINT = values["browser-cdp-endpoint"];
+  if (values["cua-socket"] !== undefined) values.LIGHTSPEAKER_CUA_SOCKET = values["cua-socket"];
+  if (values["cua-driver-path"] !== undefined) values.LIGHTSPEAKER_CUA_DRIVER_PATH = values["cua-driver-path"];
+  if (values["cua-sdk-entry"] !== undefined) values.LIGHTSPEAKER_CUA_SDK_ENTRY = values["cua-sdk-entry"];
+  if (values["cua-pid"] !== undefined) values.LIGHTSPEAKER_CUA_TARGET_PID = values["cua-pid"];
+  if (values["cua-window-id"] !== undefined) values.LIGHTSPEAKER_CUA_TARGET_WINDOW_ID = values["cua-window-id"];
+  if (values["cua-target-name"] !== undefined) values.LIGHTSPEAKER_CUA_TARGET_NAME = values["cua-target-name"];
+  if (values["cua-allow-coordinate"] !== undefined) values.LIGHTSPEAKER_CUA_ALLOW_COORDINATE_INPUT = values["cua-allow-coordinate"];
+  if (values["e2b-api-key"] !== undefined) values.E2B_API_KEY = values["e2b-api-key"];
+  if (values["e2b-template"] !== undefined) values.LIGHTSPEAKER_E2B_TEMPLATE = values["e2b-template"];
+  if (values["e2b-sandbox-timeout-ms"] !== undefined) values.LIGHTSPEAKER_E2B_SANDBOX_TIMEOUT_MS = values["e2b-sandbox-timeout-ms"];
+  if (values["e2b-operation-timeout-ms"] !== undefined) values.LIGHTSPEAKER_E2B_OPERATION_TIMEOUT_MS = values["e2b-operation-timeout-ms"];
+  if (values["e2b-resolution"] !== undefined) values.LIGHTSPEAKER_E2B_RESOLUTION = values["e2b-resolution"];
+  if (values["e2b-initial-application"] !== undefined) values.LIGHTSPEAKER_E2B_INITIAL_APPLICATION = values["e2b-initial-application"];
+  if (values["e2b-module"] !== undefined) values.LIGHTSPEAKER_E2B_MODULE = values["e2b-module"];
   if (values["browser-profile-root"] !== undefined) values["browser-profile-root"] = values["browser-profile-root"];
   if (values["allow-sensitive-fields"] !== undefined) values["allow-sensitive-fields"] = values["allow-sensitive-fields"];
   if (values["phone-origin"] !== undefined) values.LIGHTSPEAKER_PHONE_ORIGIN = values["phone-origin"];
@@ -204,4 +272,40 @@ function stripQuotes(value: string): string {
     return value.slice(1, -1);
   }
   return value;
+}
+
+function parseOptionalBoundedInteger(value: string | undefined, minimum: number, maximum: number): number | undefined {
+  if (value === undefined || value.trim() === "") return undefined;
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed) || parsed < minimum || parsed > maximum) {
+    throw new Error(`Invalid E2B timeout: expected an integer from ${minimum} to ${maximum}`);
+  }
+  return parsed;
+}
+
+function parseOptionalPositiveInteger(value: string | undefined, label: string): number | undefined {
+  if (value === undefined || value.trim() === "") return undefined;
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed) || parsed < 1) throw new Error(`Invalid ${label}: expected a positive integer`);
+  return parsed;
+}
+
+function parseResolution(value: string | undefined): readonly [number, number] | undefined {
+  if (value === undefined || value.trim() === "") return undefined;
+  const match = /^(\d{2,5})x(\d{2,5})$/iu.exec(value.trim());
+  if (!match) throw new Error("Invalid E2B resolution: expected WIDTHxHEIGHT");
+  const width = Number(match[1]);
+  const height = Number(match[2]);
+  if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width < 320 || height < 240 || width > 8_000 || height > 8_000) {
+    throw new Error("Invalid E2B resolution: expected 320x240 through 8000x8000");
+  }
+  return [width, height];
+}
+
+function parseE2bInitialApplication(value: string | undefined): HostE2bInitialApplication | undefined {
+  if (value === undefined || value.trim() === "") return undefined;
+  const normalized = value.trim().toLocaleLowerCase();
+  const allowed: readonly HostE2bInitialApplication[] = ["google-chrome", "firefox", "libreoffice", "libreoffice-writer", "libreoffice-calc", "libreoffice-impress"];
+  if (!allowed.includes(normalized as HostE2bInitialApplication)) throw new Error("Invalid E2B initial application: expected an allowlisted desktop application");
+  return normalized as HostE2bInitialApplication;
 }

@@ -11,7 +11,12 @@ import { createInteractionPort } from "../../interaction/port.js";
 import type { HostConfig } from "../config.js";
 import type { HostRuntime } from "../runtime.js";
 import { createSecureEntry, isPrivateNetworkAddress } from "../secure-entry.js";
-import { startHostServer } from "../server.js";
+import { hostErrorPayload, startHostServer } from "../server.js";
+
+test("public reverse errors expose a stable generic payload", () => {
+  assert.deepEqual(hostErrorPayload("public-reverse", new Error("private file path")), { error: "HOST_INTERNAL_ERROR" });
+  assert.deepEqual(hostErrorPayload("loopback", new Error("local diagnostic")), { error: "HOST_INTERNAL_ERROR", message: "local diagnostic" });
+});
 
 /**
  * This is a local TLS/client regression, not an entity-phone or microphone
@@ -151,6 +156,66 @@ test("LAN HTTPS phone pairing uses the shared PairingService while /manage stays
     await host?.close().catch(() => undefined);
     interaction.close();
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("public reverse phone listener exposes only the phone surface and keeps pairing management local", async () => {
+  const secureEntry = createSecureEntry({
+    mode: "public-reverse",
+    bindHost: "127.0.0.1",
+    port: 0,
+    publicOrigin: "https://phone.example.invalid/lightspeaker-phone",
+  });
+  const interaction = createInteractionPort({ config: { phoneOrigin: secureEntry.pairingOrigin(), port: 0 } });
+  const runtime = {
+    async health() { return { ready: true, url: "https://private.invalid", pageId: "private" }; },
+    events() { return []; },
+  } as unknown as HostRuntime;
+  const config = {
+    host: "127.0.0.1",
+    port: 0,
+    model: "private-model",
+    dataDir: "test-data",
+    browserMode: "headless" as const,
+    maxTurns: 1,
+    openBrowser: false,
+    checkOnly: false,
+    approvedOrigins: [],
+    phoneAllowedOrigins: [],
+    phoneOrigin: secureEntry.pairingOrigin(),
+    allowCommit: false,
+    secureEntry,
+  } as HostConfig;
+  let host: Awaited<ReturnType<typeof startHostServer>> | undefined;
+  try {
+    host = await startHostServer(runtime, config, interaction, (pathname) => {
+      if (pathname === "/manage") return { contentType: "text/html; charset=utf-8", body: "<title>local manage</title>" };
+      return undefined;
+    });
+    const phonePort = (host.server.address() as AddressInfo).port;
+    const phoneOrigin = `http://127.0.0.1:${phonePort}`;
+    const publicHeaders = { Host: "phone.example.invalid", Origin: "https://phone.example.invalid" };
+    const page = await requestText(`${phoneOrigin}/?pair=abcdefghijklmnopqrstuvwxyz0123456789`, { headers: publicHeaders });
+    assert.equal(page.status, 200);
+    assert.match(page.body, /apiBase.*lightspeaker-phone/u);
+    const management = await requestText(`${phoneOrigin}/manage`, { headers: publicHeaders });
+    assert.equal(management.status, 403);
+    const health = await requestText(`${phoneOrigin}/api/health`, { headers: publicHeaders });
+    assert.equal(health.status, 404);
+    const challenge = await requestText(`${phoneOrigin}/api/pairing/challenge`, { headers: publicHeaders });
+    assert.equal(challenge.status, 403);
+    const invalidPair = await requestText(`${phoneOrigin}/api/pairing/request`, {
+      method: "POST",
+      headers: { ...publicHeaders, "Content-Type": "application/json" },
+      body: { token: "bad" },
+    });
+    assert.equal(invalidPair.status, 400);
+    const localChallenge = await requestJson(`${host.managementOrigin!}/api/pairing/challenge`, { headers: { Origin: host.managementOrigin! } });
+    assert.equal(localChallenge.status, 200);
+    assert.match(String((localChallenge.body as { pairingUrl: string }).pairingUrl), /^https:\/\/phone\.example\.invalid\/lightspeaker-phone\//u);
+  } finally {
+    await host?.close().catch(() => undefined);
+    interaction.close();
   }
 });
 

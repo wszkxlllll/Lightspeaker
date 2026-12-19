@@ -16,7 +16,7 @@ import { createSecureContext } from "node:tls";
 
 export const SECURE_ENTRY_PROTOCOL = "lightspeaker.secure-entry.v1" as const;
 
-export type SecureEntryMode = "loopback" | "lan-https";
+export type SecureEntryMode = "loopback" | "lan-https" | "public-reverse";
 
 export interface CertificateFileOptions {
   /** PEM certificate containing a SAN for the configured public origin. */
@@ -65,6 +65,7 @@ export interface SecureEntryDescription {
   readonly bindHost: string;
   readonly port: number;
   readonly origin: string;
+  readonly publicPathPrefix: string;
   readonly allowedOrigins: readonly string[];
   readonly https: boolean;
   readonly certificate?: SecureEntryCertificateInfo;
@@ -145,6 +146,7 @@ export class SecureEntry {
   public readonly bindHost: string;
   public readonly port: number;
   public readonly origin: string;
+  public readonly publicPathPrefix: string;
   public readonly allowedOrigins: readonly string[];
   public readonly https: boolean;
   public readonly certificate?: SecureEntryCertificateInfo;
@@ -159,6 +161,7 @@ export class SecureEntry {
     bindHost: string,
     port: number,
     origin: string,
+    publicPathPrefix: string,
     allowedOrigins: readonly string[],
     tls: SecureEntryTlsOptions | undefined,
     certificate: SecureEntryCertificateInfo | undefined,
@@ -167,7 +170,11 @@ export class SecureEntry {
     this.bindHost = bindHost;
     this.port = port;
     this.origin = origin;
+    this.publicPathPrefix = publicPathPrefix;
     this.allowedOrigins = Object.freeze([...allowedOrigins]);
+    // `https` describes the listener itself.  A public-reverse entry keeps
+    // the Host listener on loopback HTTP; TLS terminates at the already
+    // trusted public server before traffic reaches the reverse tunnel.
     this.https = mode === "lan-https";
     this.#tls = tls;
     this.certificate = certificate;
@@ -197,6 +204,7 @@ export class SecureEntry {
       bindHost: this.bindHost,
       port: this.port,
       origin: this.origin,
+      publicPathPrefix: this.publicPathPrefix,
       allowedOrigins: this.allowedOrigins,
       https: this.https,
       ...(this.certificate === undefined ? {} : { certificate: this.certificate }),
@@ -214,6 +222,9 @@ export class SecureEntry {
    */
   public withPort(port: number): SecureEntry {
     if (!Number.isSafeInteger(port) || port < 1 || port > 65_535) throw configuration("INVALID_PORT", "Secure entry port must be between 1 and 65535.");
+    if (this.mode === "public-reverse") {
+      return new SecureEntry(this.mode, this.bindHost, port, this.origin, this.publicPathPrefix, this.allowedOrigins, this.#tls, this.certificate);
+    }
     const replacePort = (origin: string): string => {
       const url = new URL(origin);
       url.port = String(port);
@@ -224,6 +235,7 @@ export class SecureEntry {
       this.bindHost,
       port,
       replacePort(this.origin),
+      this.publicPathPrefix,
       this.allowedOrigins.map(replacePort),
       this.#tls,
       this.certificate,
@@ -239,7 +251,7 @@ export class SecureEntry {
     const remoteAddress = normalizeAddress(request.remoteAddress);
     if (remoteAddress === undefined) return reject("REMOTE_ADDRESS_REQUIRED", "The Host could not verify the peer address.");
 
-    if (this.mode === "loopback") {
+    if (this.mode === "loopback" || this.mode === "public-reverse") {
       if (!isLoopbackAddress(remoteAddress)) return reject("LOOPBACK_ONLY", "The loopback entry accepts requests only from this computer.");
     } else if (!isPrivateNetworkAddress(remoteAddress)) {
       return reject("PRIVATE_NETWORK_ONLY", "The LAN entry accepts only private-network peers.");
@@ -252,6 +264,9 @@ export class SecureEntry {
     if (hostOrigin === undefined) return reject("HOST_NOT_ALLOWED", "The request Host is not an allowed entry origin.");
 
     const management = request.management === true || isManagementPath(request.path, request.method);
+    if (this.mode === "public-reverse" && management) {
+      return reject("LOCAL_MANAGEMENT_ONLY", "The reverse phone entry never exposes Host management routes.");
+    }
     if (management && !isLoopbackAddress(remoteAddress)) {
       return reject("LOCAL_MANAGEMENT_ONLY", "Host pairing management is available only on the Host computer.");
     }
@@ -283,7 +298,7 @@ export class SecureEntry {
 
   /** The configured origin, not a value copied from an untrusted Host header. */
   public pairingOrigin(): string {
-    return this.origin;
+    return this.publicPathPrefix === "/" ? this.origin : `${this.origin}${this.publicPathPrefix}`;
   }
 
   /** Build a one-time pairing URL without exposing the incoming Host header to the URL. */
@@ -293,8 +308,9 @@ export class SecureEntry {
       throw new SecureEntryError("INVALID_REQUEST_METADATA", "Pairing path has an unsafe shape.", 500);
     }
     const path = pathname.startsWith("/") ? pathname : `/${pathname}`;
-    const url = new URL(path, this.origin);
-    if (url.origin !== this.origin) throw new SecureEntryError("INVALID_REQUEST_METADATA", "Pairing path changed the configured origin.", 500);
+    const prefix = this.publicPathPrefix === "/" ? "" : this.publicPathPrefix;
+    const url = new URL(`${prefix}${path}`, this.origin);
+    if (url.origin !== this.origin || !isWithinPublicPrefix(url.pathname, this.publicPathPrefix)) throw new SecureEntryError("INVALID_REQUEST_METADATA", "Pairing path changed the configured origin.", 500);
     url.searchParams.set("pair", token);
     return url.toString();
   }
@@ -309,7 +325,7 @@ export class SecureEntry {
       "x-frame-options": "DENY",
       "content-security-policy": "default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; media-src 'self' blob:; worker-src 'self' blob:",
     };
-    if (this.https) headers["strict-transport-security"] = "max-age=31536000";
+    if (this.https || this.mode === "public-reverse") headers["strict-transport-security"] = "max-age=31536000";
     const origin = originHeader === undefined ? undefined : this.parseOrigin(originHeader.trim());
     if (origin !== undefined && this.#allowedOriginSet.has(origin)) {
       headers["access-control-allow-origin"] = origin;
@@ -323,7 +339,7 @@ export class SecureEntry {
   private hostOrigin(value: string | undefined): string | undefined {
     if (value === undefined || value.trim() === "" || /[\u0000-\u0020,\\/]/u.test(value)) return undefined;
     try {
-      const parsed = new URL(`${this.https ? "https" : "http"}://${value.trim()}`);
+      const parsed = new URL(`${new URL(this.origin).protocol}//${value.trim()}`);
       if (parsed.username || parsed.password || parsed.pathname !== "/" || parsed.search || parsed.hash) return undefined;
       const origin = normalizeParsedOrigin(parsed);
       return this.#allowedOriginSet.has(origin) ? origin : undefined;
@@ -345,31 +361,37 @@ export class SecureEntry {
 
 export function createSecureEntry(options: SecureEntryOptions): SecureEntry {
   const mode = options.mode ?? "loopback";
-  if (mode !== "loopback" && mode !== "lan-https") throw configuration("INVALID_MODE", "Unknown secure entry mode.");
+  if (mode !== "loopback" && mode !== "lan-https" && mode !== "public-reverse") throw configuration("INVALID_MODE", "Unknown secure entry mode.");
   if (!Number.isSafeInteger(options.port) || options.port < 0 || options.port > 65_535) {
     throw configuration("INVALID_PORT", "Secure entry port must be 0 (OS-assigned) or between 1 and 65535.");
   }
 
-  const bindHost = options.bindHost ?? (mode === "loopback" ? "127.0.0.1" : undefined);
+  const bindHost = options.bindHost ?? (mode === "loopback" || mode === "public-reverse" ? "127.0.0.1" : undefined);
   if (bindHost === undefined || bindHost.trim() === "") {
-    throw configuration(mode === "loopback" ? "LOOPBACK_BIND_REQUIRED" : "LAN_BIND_REQUIRED", "Secure entry requires an explicit bind address.");
+    throw configuration(mode === "lan-https" ? "LAN_BIND_REQUIRED" : "LOOPBACK_BIND_REQUIRED", "Secure entry requires an explicit bind address.");
   }
   const normalizedBindHost = stripBrackets(bindHost.trim());
 
-  if (mode === "loopback" && !isLoopbackHost(normalizedBindHost)) {
+  if ((mode === "loopback" || mode === "public-reverse") && !isLoopbackHost(normalizedBindHost)) {
     throw configuration("LOOPBACK_BIND_REQUIRED", "Loopback mode can bind only to localhost, 127.0.0.1 or ::1.");
   }
   if (mode === "lan-https" && !isPrivateNetworkAddress(normalizedBindHost)) {
     throw configuration("LAN_BIND_NOT_PRIVATE", "LAN HTTPS requires an explicit private-network bind address; wildcard and public binds are disabled.");
   }
 
-  const scheme = mode === "lan-https" ? "https:" : "http:";
+  const scheme = mode === "lan-https" || mode === "public-reverse" ? "https:" : "http:";
   const defaultOrigin = `${scheme}//${formatHost(normalizedBindHost)}:${options.port}`;
-  const origin = normalizeConfiguredOrigin(options.publicOrigin ?? defaultOrigin, scheme, options.port, mode);
+  if (mode === "public-reverse" && (options.publicOrigin === undefined || options.publicOrigin.trim() === "")) {
+    throw configuration("ORIGIN_HOST_INVALID", "Public reverse mode requires an explicit HTTPS public origin.");
+  }
+  const configuredOrigin = options.publicOrigin ?? defaultOrigin;
+  const configuredPort = mode === "public-reverse" ? originPort(configuredOrigin, scheme) : options.port;
+  const origin = normalizeConfiguredOrigin(configuredOrigin, scheme, configuredPort, mode);
+  const publicPathPrefix = mode === "public-reverse" ? normalizePublicPathPrefix(configuredOrigin) : "/";
   const origins = new Set<string>([origin]);
   if (options.allowedOrigins !== undefined) {
     for (const candidate of options.allowedOrigins) {
-      origins.add(normalizeConfiguredOrigin(candidate, scheme, options.port, mode));
+      origins.add(normalizeConfiguredOrigin(candidate, scheme, configuredPort, mode));
     }
   } else if (mode === "loopback") {
     // Keep the local double-click page usable whether the browser canonicalizes
@@ -381,7 +403,13 @@ export function createSecureEntry(options: SecureEntryOptions): SecureEntry {
 
   if (mode === "loopback") {
     if (options.tls !== undefined) throw configuration("LOOPBACK_TLS_UNEXPECTED", "The default loopback page is plain HTTP; configure LAN HTTPS explicitly for a phone.");
-    return new SecureEntry(mode, normalizedBindHost, options.port, origin, [...origins], undefined, undefined);
+    return new SecureEntry(mode, normalizedBindHost, options.port, origin, publicPathPrefix, [...origins], undefined, undefined);
+  }
+
+  if (mode === "public-reverse") {
+    if (options.tls !== undefined) throw configuration("LOOPBACK_TLS_UNEXPECTED", "Public reverse mode terminates TLS at the configured server; the Host listener must not load a certificate.");
+    if (new URL(origin).protocol !== "https:") throw configuration("ORIGIN_SCHEME_INVALID", "Public reverse phone origin must use HTTPS.");
+    return new SecureEntry(mode, normalizedBindHost, options.port, origin, publicPathPrefix, [...origins], undefined, undefined);
   }
 
   if (options.tls === undefined) throw configuration("LAN_TLS_REQUIRED", "LAN phone access requires an explicit certificate and private key.");
@@ -397,7 +425,7 @@ export function createSecureEntry(options: SecureEntryOptions): SecureEntry {
     minVersion: "TLSv1.2",
     requestCert: false,
   };
-  return new SecureEntry(mode, normalizedBindHost, options.port, origin, [...origins], tls, {
+  return new SecureEntry(mode, normalizedBindHost, options.port, origin, publicPathPrefix, [...origins], tls, {
     fingerprint256: loaded.certificate.fingerprint256,
     validFrom: loaded.certificate.validFrom,
     validTo: loaded.certificate.validTo,
@@ -442,12 +470,37 @@ function normalizeConfiguredOrigin(value: string, scheme: "http:" | "https:", po
   let parsed: URL;
   try { parsed = new URL(value); } catch { throw configuration("ORIGIN_INVALID", "Secure entry origin is not a valid URL."); }
   if (parsed.protocol !== scheme) throw configuration("ORIGIN_SCHEME_INVALID", "Secure entry origin scheme does not match the selected mode.");
-  if (parsed.username || parsed.password || parsed.pathname !== "/" || parsed.search || parsed.hash) throw configuration("ORIGIN_INVALID", "Secure entry origins may not contain credentials, paths or queries.");
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) throw configuration("ORIGIN_INVALID", "Secure entry origins may not contain credentials, queries or fragments.");
+  if (mode !== "public-reverse" && parsed.pathname !== "/") throw configuration("ORIGIN_INVALID", "Secure entry origins may not contain a path.");
+  if (mode === "public-reverse") normalizePublicPathPrefix(value);
   const effectivePort = parsed.port ? Number(parsed.port) : scheme === "https:" ? 443 : 80;
   if (effectivePort !== port) throw configuration("ORIGIN_PORT_INVALID", "Secure entry origin port does not match the listener.");
   if (mode === "loopback" && !isLoopbackHost(parsed.hostname)) throw configuration("ORIGIN_HOST_INVALID", "Loopback mode accepts only loopback origins.");
-  if (mode === "lan-https" && isLoopbackHost(parsed.hostname)) throw configuration("ORIGIN_HOST_INVALID", "LAN HTTPS origins must not be loopback origins.");
+  if ((mode === "lan-https" || mode === "public-reverse") && isLoopbackHost(parsed.hostname)) throw configuration("ORIGIN_HOST_INVALID", "Phone HTTPS origins must not be loopback origins.");
   return normalizeParsedOrigin(parsed);
+}
+
+function originPort(value: string, scheme: "http:" | "https:"): number {
+  let parsed: URL;
+  try { parsed = new URL(value); } catch { throw configuration("ORIGIN_INVALID", "Secure entry origin is not a valid URL."); }
+  return parsed.port ? Number(parsed.port) : scheme === "https:" ? 443 : 80;
+}
+
+function normalizePublicPathPrefix(value: string): string {
+  if (value.includes("%")) throw configuration("ORIGIN_INVALID", "Public reverse origin path must not use encoded characters.");
+  let parsed: URL;
+  try { parsed = new URL(value); } catch { throw configuration("ORIGIN_INVALID", "Secure entry origin is not a valid URL."); }
+  let path = parsed.pathname;
+  if (path === "/") return "/";
+  if (path.endsWith("/")) path = path.slice(0, -1);
+  if (!path.startsWith("/") || path === "" || path.includes("//") || path.includes("\\") || path.includes("%") || /[\u0000-\u0020]/u.test(path) || path.split("/").some((part) => part === "." || part === "..")) {
+    throw configuration("ORIGIN_INVALID", "Public reverse origin path must be one fixed, decoded prefix without traversal or a trailing slash.");
+  }
+  return path;
+}
+
+function isWithinPublicPrefix(pathname: string, prefix: string): boolean {
+  return prefix === "/" || pathname === prefix || pathname.startsWith(`${prefix}/`);
 }
 
 function normalizeParsedOrigin(parsed: URL): string {

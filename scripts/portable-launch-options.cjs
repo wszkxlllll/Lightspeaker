@@ -2,14 +2,53 @@
 
 function parseLaunchOptions(args) {
   const values = Array.from(args ?? []);
-  const unsupported = values.filter((value) => value !== "--headless");
+  const valueOptions = new Set(["--backend", "--env-file", "--phone-mode", "--phone-origin", "--bind-host", "--port", "--e2b-template", "--e2b-initial-application"]);
+  const unsupported = values.filter((value, index) => value !== "--headless" && !valueOptions.has(value) && !valueOptions.has(values[index - 1] ?? ""));
   if (unsupported.length) throw new Error(`未知便携启动选项：${unsupported.join(", ")}`);
-  return Object.freeze({ headless: values.includes("--headless") });
+  const value = (name) => { const index = values.indexOf(name); return index < 0 ? undefined : values[index + 1]; };
+  const backend = value("--backend")?.toLowerCase();
+  if (values.includes("--backend") && (!backend || !/^(?:edge|cua|e2b)$/iu.test(backend))) throw new Error("--backend 需要 edge、cua 或 e2b");
+  const phoneMode = value("--phone-mode")?.toLowerCase();
+  if (phoneMode !== undefined && !/^(?:loopback|lan-https|public-reverse)$/iu.test(phoneMode)) throw new Error("--phone-mode 需要 loopback、lan-https 或 public-reverse");
+  const port = value("--port");
+  if (port !== undefined && (!/^\d+$/u.test(port) || Number(port) < 1 || Number(port) > 65535)) throw new Error("--port 必须是 1 到 65535 的整数");
+  const initialApplication = value("--e2b-initial-application")?.toLowerCase();
+  if (initialApplication !== undefined && !/^(?:google-chrome|firefox|libreoffice|libreoffice-writer|libreoffice-calc|libreoffice-impress)$/u.test(initialApplication)) throw new Error("--e2b-initial-application 需要 E2B 白名单应用");
+  return Object.freeze({
+    headless: values.includes("--headless"),
+    ...(backend === undefined ? {} : { backend }),
+    ...(value("--env-file") === undefined ? {} : { envFile: value("--env-file") }),
+    ...(phoneMode === undefined ? {} : { phoneMode }),
+    ...(value("--phone-origin") === undefined ? {} : { phoneOrigin: value("--phone-origin") }),
+    ...(value("--bind-host") === undefined ? {} : { bindHost: value("--bind-host") }),
+    ...(port === undefined ? {} : { port: Number(port) }),
+    ...(value("--e2b-template") === undefined ? {} : { e2bTemplate: value("--e2b-template") }),
+    ...(initialApplication === undefined ? {} : { e2bInitialApplication: initialApplication }),
+  });
 }
 
 function applyLaunchOptions(config, options) {
-  if (options?.headless !== true) return config;
-  return { ...config, browserMode: "headless", openBrowser: false };
+  const result = options?.headless === true ? { ...config, browserMode: "headless", openBrowser: false } : { ...config };
+  return {
+    ...result,
+    ...(options?.backend === undefined ? {} : { backend: options.backend }),
+    ...(options?.envFile === undefined ? {} : { envFile: options.envFile }),
+    ...(options?.phoneMode === undefined ? {} : { phoneMode: options.phoneMode }),
+    ...(options?.phoneOrigin === undefined ? {} : { phoneOrigin: options.phoneOrigin }),
+    ...(options?.bindHost === undefined ? {} : { host: options.bindHost }),
+    ...(options?.port === undefined ? {} : { port: options.port }),
+    ...(options?.e2bTemplate === undefined ? {} : { e2bTemplate: options.e2bTemplate }),
+    ...(options?.e2bInitialApplication === undefined ? {} : { e2bInitialApplication: options.e2bInitialApplication }),
+  };
 }
 
-module.exports = { parseLaunchOptions, applyLaunchOptions };
+/**
+ * First-use setup is a visible experience by default. Headless is an
+ * explicit choice here; the separate --headless launch option remains a
+ * per-run override for unattended starts.
+ */
+function chooseBrowserMode(answer) {
+  return String(answer ?? "").trim().toLowerCase() === "headless" ? "headless" : "visible";
+}
+
+module.exports = { parseLaunchOptions, applyLaunchOptions, chooseBrowserMode };

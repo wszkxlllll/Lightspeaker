@@ -5,6 +5,7 @@ import type { AgentPort, HostServices, TaskPort } from "./contracts.js";
 import type { HostConfig } from "./config.js";
 import { createMailIntegrationForConfig, createReadOnlyPreparation } from "./edge-backend.js";
 import { createDefaultHostBackendRegistry, normalizeBackendId } from "./backend-registry.js";
+import { createConfiguredDesktopFactories } from "./desktop-factories.js";
 import type { HostBackendAgentBrowser, HostBackendRegistry, HostBackendSession, HostLearningHooks, HostServiceLoadOptions } from "./backend-contracts.js";
 import { UnconfiguredAgentPort } from "./agent-port.js";
 import { recoverOutstandingVerifications } from "./recovery.js";
@@ -24,7 +25,15 @@ export async function createDefaultHostServices(config: HostConfig, options: Hos
     await task.close?.();
     throw new Error("HOST_NATIVE_UIA_GRANT_RESOLVER_REQUIRED");
   }
-  const registry = options.backendRegistry ?? createDefaultHostBackendRegistry(options.native === undefined ? {} : { native: options.native });
+  const configuredDesktopFactories = options.desktopFactories ?? createConfiguredDesktopFactories(config);
+  if (options.backendRegistry === undefined && (backendId === "cua" || backendId === "e2b") && configuredDesktopFactories.length === 0) {
+    await task.close?.();
+    throw new Error(backendId === "cua" ? "HOST_CUA_CONFIGURATION_REQUIRED" : "HOST_E2B_CONFIGURATION_REQUIRED");
+  }
+  const registry = options.backendRegistry ?? createDefaultHostBackendRegistry({
+    ...(options.native === undefined ? {} : { native: options.native }),
+    desktopFactories: configuredDesktopFactories,
+  });
   const mailbox = await createMailIntegrationForConfig(config);
   let session: HostBackendSession | undefined;
   try {

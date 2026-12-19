@@ -90,6 +90,8 @@ export interface HostServiceLoadOptions {
   readonly experience?: ExperiencePort;
   /** Explicit local grant binding for the native UIA backend. */
   readonly native?: NativeProductionBinding;
+  /** Explicitly supplied desktop factories (for example Windows CUA or E2B). */
+  readonly desktopFactories?: readonly HostBackendFactory[];
 }
 
 export interface HostBackendRegistry {

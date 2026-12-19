@@ -1,0 +1,258 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import type { ActStepProposal } from "../../provider/contracts.js";
+import { validateDesktopDriverContract, type DesktopTaskIdentity } from "../contracts.js";
+import { CuaDesktopDriver } from "./driver.js";
+import type { CuaSdkDriver, CuaSdkModule, CuaSdkToolResult } from "./types.js";
+
+const PNG_1X1 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+const PNG_100X80 = (() => {
+  const bytes = Buffer.from(PNG_1X1, "base64");
+  bytes.writeUInt32BE(100, 16);
+  bytes.writeUInt32BE(80, 20);
+  return bytes.toString("base64");
+})();
+
+class FakeCuaDriver implements CuaSdkDriver {
+  readonly calls: { name: string; input: Record<string, unknown> }[] = [];
+  failElementFocus = false;
+  textValue = "before";
+  started = 0;
+  ended = 0;
+  shutdowns = 0;
+  destroyed = 0;
+
+  public async metadata(): Promise<Record<string, unknown>> { return { driverVersion: "0.76.2" }; }
+  public async startSession(input: unknown): Promise<void> { this.started += 1; assert.deepEqual(input, { session: "test-cua" }); }
+  public async endSession(): Promise<void> { this.ended += 1; }
+  public async shutdown(): Promise<void> { this.shutdowns += 1; }
+  public uniffiDestroy(): void { this.destroyed += 1; }
+
+  public async callTool(name: string, argumentsJson: string): Promise<CuaSdkToolResult> {
+    const input = JSON.parse(argumentsJson) as Record<string, unknown>;
+    this.calls.push({ name, input });
+    if (name === "list_windows") return result({ windows: [
+      { pid: 1234, window_id: 5678, app_name: "OwnProbe.exe", title: "Own probe", is_on_screen: true, minimized: false, bounds: { x: 10, y: 20, width: 100, height: 80 } },
+      { pid: 4321, window_id: 8765, app_name: "Other.exe", title: "Other", is_on_screen: true, minimized: false, bounds: { x: 0, y: 0, width: 20, height: 20 } },
+    ] });
+    if (name === "get_window_state") {
+      assert.ok(input.pid === 1234 || input.pid === 4321);
+      assert.equal(input.window_id, input.pid === 1234 ? 5678 : 8765);
+      return result({ pid: input.pid, window_id: input.window_id, is_on_screen: true, minimized: false, complete: true, bounds: { x: 10, y: 20, width: 100, height: 80 }, elements: [
+        { role: "Edit", label: "Probe text", value: this.textValue, enabled: true, frame: { x: 10, y: 10, width: 80, height: 20 } },
+      ] }, input.include_screenshot === true);
+    }
+    if (name === "bring_to_front") return result({ landed_on_target: true });
+    if (name === "type_text" && this.failElementFocus && typeof input.element_token === "string") {
+      return { isError: true, errorCode: "foreground_unavailable", text: "no keyboard input was sent" };
+    }
+    if (name === "type_text" && typeof input.text === "string") this.textValue = input.text;
+    return result({ action: { completed: true } });
+  }
+}
+
+function result(structured: Record<string, unknown>, image = false): CuaSdkToolResult {
+  return { isError: false, degraded: false, structuredJson: JSON.stringify(structured), ...(image ? { images: [{ mimeType: "image/png", dataBase64: PNG_100X80 }] } : {}) };
+}
+
+function rig(allowCoordinateInput = true): { driver: CuaDesktopDriver; fake: FakeCuaDriver } {
+  const fake = new FakeCuaDriver();
+  const sdk: CuaSdkModule = {
+    CuaDriver: { connect: () => fake },
+    StartSessionInput: { new: (value) => value },
+    EndSessionInput: { new: (value) => value },
+  };
+  const driver = new CuaDesktopDriver({
+    driverExecutablePath: "C:\\owned\\cua-driver.exe",
+    sdkEntryPath: "C:\\owned\\sdk.js",
+    target: { pid: 1234, windowId: 5678, displayName: "owned probe" },
+    sessionLabel: "test-cua",
+    allowCoordinateInput,
+    sdkLoader: async () => sdk,
+    driverFactory: () => fake,
+  });
+  return { driver, fake };
+}
+
+const task: DesktopTaskIdentity = { taskId: "task-1", revision: 1, controlGeneration: 1 };
+
+function step(action: string, args: Record<string, unknown>, target: { coordinates?: readonly [number, number]; reference?: string; from?: { coordinates?: readonly [number, number] }; to?: { coordinates?: readonly [number, number] } } = {}): ActStepProposal {
+  return { id: `step-${action}`, action, arguments: args, effect: "read", target } as unknown as ActStepProposal;
+}
+
+test("CUA advertises the native pointer, keyboard, scroll, drag, focus, and switch matrix", () => {
+  const { driver } = rig();
+  validateDesktopDriverContract(driver);
+  assert.deepEqual(driver.capabilities().actions.map((action) => action.name), ["click", "type", "press", "scroll", "drag", "focus", "switch"]);
+  assert.equal(driver.safety.targeting, "explicit-single-target");
+});
+
+test("CUA observes one exact window, dispatches full actions, and reads back independently", async () => {
+  const { driver, fake } = rig();
+  const signal = new AbortController().signal;
+  const observation = await driver.observe({ task, scope: "window", includeScreenshot: true }, signal);
+  assert.equal(observation.mode, "hybrid");
+  assert.equal(observation.screenshot?.mediaType, "image/png");
+  assert.equal(observation.target.identity.startsWith("target:"), true);
+  assert.equal((observation.fields.elements as unknown[]).length, 1);
+
+  const cases = [
+    step("click", { x: 4, y: 5, button: "right", count: 2 }, { coordinates: [4, 5] }),
+    step("type", { text: "owned text" }, { coordinates: [20, 20] }),
+    step("press", { key: "return" }, { coordinates: [4, 5] }),
+    step("press", { key: "c", modifiers: ["ctrl"] }, { coordinates: [4, 5] }),
+    step("scroll", { direction: "down", amount: 2, by: "page" }, { coordinates: [8, 9] }),
+    step("drag", {}, { from: { coordinates: [1, 2] }, to: { coordinates: [30, 40] } }),
+    step("focus", {}, { reference: "owned-window" }),
+  ];
+  for (const proposed of cases) {
+    const inspected = await driver.inspect({ task, step: proposed, observation }, signal);
+    assert.equal(inspected.live, true, `${proposed.action}:${inspected.reason ?? ""}`);
+    const execution = await driver.execute({ task, step: proposed, observation, inspection: inspected }, signal);
+    assert.equal(execution.status, "performed", proposed.action);
+  }
+  const verification = await driver.verify({
+    task,
+    step: step("type", { text: "owned text" }, { coordinates: [20, 20] }),
+    execution: { status: "performed", operationId: "op", observationId: observation.observationId, receipt: {}, before: observation },
+  }, signal);
+  assert.equal(verification.status, "confirmed");
+  assert.ok(fake.calls.some((call) => call.name === "click" && call.input.button === "right" && call.input.count === 2));
+  assert.ok(fake.calls.some((call) => call.name === "type_text" && call.input.text === "owned text"));
+  assert.ok(fake.calls.some((call) => call.name === "hotkey" && JSON.stringify(call.input.keys) === JSON.stringify(["ctrl", "c"])));
+  assert.ok(fake.calls.some((call) => call.name === "scroll" && call.input.by === "page"));
+  assert.ok(fake.calls.some((call) => call.name === "drag" && call.input.to_x === 30));
+  assert.ok(fake.calls.some((call) => call.name === "bring_to_front" && call.input.pid === 1234));
+  assert.equal(fake.calls.some((call) => call.name === "get_desktop_state"), false);
+  await driver.close();
+  assert.equal(fake.ended, 1);
+  assert.equal(fake.shutdowns, 1);
+  assert.equal(fake.destroyed, 1);
+});
+
+test("CUA retries a no-input UIA focus failure through the same visible point", async () => {
+  const { driver, fake } = rig();
+  fake.failElementFocus = true;
+  const signal = new AbortController().signal;
+  const observation = await driver.observe({ task, scope: "window", includeScreenshot: true }, signal);
+  const proposed = step("type", { text: "before", x: 20, y: 20, elementToken: "snapshot:0" }, { coordinates: [20, 20] });
+  const inspected = await driver.inspect({ task, step: proposed, observation }, signal);
+  const execution = await driver.execute({ task, step: proposed, observation, inspection: inspected }, signal);
+  assert.equal(execution.status, "performed");
+  const typeCalls = fake.calls.filter((call) => call.name === "type_text");
+  assert.equal(typeCalls.length, 2);
+  assert.equal(typeCalls[0]?.input.element_token, "snapshot:0");
+  assert.equal(typeCalls[1]?.input.x, 20);
+  assert.equal(typeCalls[1]?.input.y, 20);
+  assert.ok(fake.calls.some((call) => call.name === "click" && call.input.x === 20 && call.input.y === 20));
+  await driver.close();
+});
+
+test("CUA refuses stale observations and denied authorization before dispatch", async () => {
+  const { driver, fake } = rig();
+  const observation = await driver.observe({ task, scope: "window" }, new AbortController().signal);
+  await driver.observe({ task, scope: "window" }, new AbortController().signal);
+  const proposed = step("click", { x: 2, y: 3 }, { coordinates: [2, 3] });
+  const staleInspection = await driver.inspect({ task, step: proposed, observation }, new AbortController().signal);
+  assert.equal(staleInspection.live, false);
+  const staleExecution = await driver.execute({ task, step: proposed, observation, inspection: staleInspection }, new AbortController().signal);
+  assert.equal(staleExecution.status, "not-dispatched");
+  assert.equal(fake.calls.some((call) => call.name === "click"), false);
+  await driver.close();
+
+  const denied = rig();
+  const deniedDriver = new CuaDesktopDriver({
+    driverExecutablePath: "C:\\owned\\cua-driver.exe",
+    sdkEntryPath: "C:\\owned\\sdk.js",
+    target: { pid: 1234, windowId: 5678 },
+    sessionLabel: "test-cua",
+    sdkLoader: async () => ({ CuaDriver: { connect: () => denied.fake } }),
+    driverFactory: () => denied.fake,
+    authorize: async ({ operation }) => operation !== "act",
+  });
+  const deniedObservation = await deniedDriver.observe({ task, scope: "window" }, new AbortController().signal);
+  const deniedInspection = await deniedDriver.inspect({ task, step: proposed, observation: deniedObservation }, new AbortController().signal);
+  const deniedExecution = await deniedDriver.execute({ task, step: proposed, observation: deniedObservation, inspection: deniedInspection }, new AbortController().signal);
+  assert.equal(deniedExecution.status, "not-dispatched");
+  assert.equal(denied.fake.calls.some((call) => call.name === "click"), false);
+  await deniedDriver.close();
+});
+
+test("CUA requires one-session authorization for coordinate-only input", async () => {
+  const { driver, fake } = rig(false);
+  const signal = new AbortController().signal;
+  const observation = await driver.observe({ task, scope: "window", includeScreenshot: true }, signal);
+  const proposed = step("click", { x: 4, y: 5 }, { coordinates: [4, 5] });
+  const inspection = await driver.inspect({ task, step: proposed, observation }, signal);
+  assert.equal(inspection.live, false);
+  assert.equal(inspection.reason, "CUA_COORDINATE_AUTHORIZATION_REQUIRED");
+  const execution = await driver.execute({ task, step: proposed, observation, inspection }, signal);
+  assert.equal(execution.status, "not-dispatched");
+  assert.equal(fake.calls.some((call) => call.name === "click"), false);
+  await driver.close();
+});
+
+test("CUA switch uses only an opaque picker reference and invalidates the previous observation", async () => {
+  const { driver, fake } = rig();
+  const observation = await driver.observe({ task, scope: "window" }, new AbortController().signal);
+  const windows = await driver.listWindowRefs(new AbortController().signal);
+  const other = windows.find((candidate) => candidate.title === "Other");
+  assert.ok(other?.windowRef);
+  const proposed = step("switch", { windowRef: other!.windowRef }, { reference: other!.windowRef });
+  const inspected = await driver.inspect({ task, step: proposed, observation }, new AbortController().signal);
+  const execution = await driver.execute({ task, step: proposed, observation, inspection: inspected }, new AbortController().signal);
+  assert.equal(execution.status, "performed");
+  assert.ok(fake.calls.some((call) => call.name === "bring_to_front" && call.input.pid === 4321));
+  await driver.close();
+});
+
+test("CUA stop aborts an admitted task without closing the target application", async () => {
+  const { driver, fake } = rig();
+  const observation = await driver.observe({ task, scope: "window" }, new AbortController().signal);
+  const proposed = step("click", { x: 2, y: 3 }, { coordinates: [2, 3] });
+  const inspected = await driver.inspect({ task, step: proposed, observation }, new AbortController().signal);
+  const controller = new AbortController();
+  const running = driver.execute({ task, step: proposed, observation, inspection: inspected }, controller.signal);
+  const stopped = await driver.stop(task.taskId, task.controlGeneration);
+  assert.equal(stopped.confirmed, false);
+  await running;
+  await driver.close();
+  assert.equal(fake.calls.some((call) => call.name === "kill_app"), false);
+});
+
+test("CUA option validation fails closed without a target", () => {
+  assert.throws(() => new CuaDesktopDriver({
+    driverExecutablePath: "driver",
+    sdkEntryPath: "sdk",
+    target: { pid: 0, windowId: 1 },
+  }), /CUA_EXPLICIT_WINDOW_TARGET_REQUIRED/u);
+});
+
+test("CUA rejects conflicting coordinate sources and unsafe system key combinations", async () => {
+  const { driver, fake } = rig();
+  const signal = new AbortController().signal;
+  const observation = await driver.observe({ task, scope: "window" }, signal);
+  const inspected = await driver.inspect({ task, step: step("click", { x: 3, y: 4 }, { coordinates: [4, 4] }), observation }, signal);
+  const conflicting = await driver.execute({ task, step: step("click", { x: 3, y: 4 }, { coordinates: [4, 4] }), observation, inspection: inspected }, signal);
+  assert.equal(conflicting.status, "not-dispatched");
+  assert.equal(fake.calls.some((call) => call.name === "click"), false);
+
+  const unsafe = await driver.execute({ task, step: step("press", { key: "f4", modifiers: ["alt"] }, { coordinates: [4, 4] }), observation, inspection: inspected }, signal);
+  assert.equal(unsafe.status, "not-dispatched");
+  const allowed = await driver.execute({ task, step: step("press", { key: "s", modifiers: ["ctrl"] }, { coordinates: [4, 4] }), observation, inspection: inspected }, signal);
+  assert.equal(allowed.status, "performed");
+  await driver.close();
+});
+
+test("CUA leaves ordinary actions partial until an explicit visible readback is requested", async () => {
+  const { driver } = rig();
+  const signal = new AbortController().signal;
+  const observation = await driver.observe({ task, scope: "window", includeScreenshot: true }, signal);
+  const inspected = await driver.inspect({ task, step: step("click", { x: 2, y: 3 }, { coordinates: [2, 3] }), observation }, signal);
+  const execution = await driver.execute({ task, step: step("click", { x: 2, y: 3 }, { coordinates: [2, 3] }), observation, inspection: inspected }, signal);
+  const verification = await driver.verify({ task, step: step("click", { x: 2, y: 3 }, { coordinates: [2, 3] }), execution }, signal);
+  assert.equal(execution.status, "performed");
+  assert.equal(verification.status, "partial");
+  assert.match(verification.reason ?? "", /READBACK_REQUIRED/u);
+  await driver.close();
+});

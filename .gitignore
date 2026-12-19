@@ -9,6 +9,8 @@ dist/
 *.db-wal
 .env
 .env.*
+config/public-phone.json
+acceptance-data/
 *.log
 coverage/
 .tmp-*/
