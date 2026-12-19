@@ -25,6 +25,9 @@ interface StepActResult {
   readonly protected: boolean;
   readonly approvalPending?: boolean;
   readonly stopBatch?: boolean;
+  /** The driver proved the ordinary step was not dispatched; ask Agent for a
+   * fresh observation/proposal instead of replaying this stale step. */
+  readonly recoverWithFreshModel?: boolean;
   readonly agentOutput?: unknown;
 }
 
@@ -419,6 +422,10 @@ export class HostRuntime {
         this.pendingBatches.delete(taskId);
         return stepResult.status;
       }
+      if (stepResult.recoverWithFreshModel) {
+        this.pendingBatches.delete(taskId);
+        return "continue";
+      }
       if (stepResult.status === "wait") {
         if (stepResult.approvalPending) {
           this.pendingBatches.set(taskId, {
@@ -533,9 +540,11 @@ export class HostRuntime {
       });
       const updated = await this.services.task.view(taskId);
       if (updated) await this.publish(updated);
+      const notDispatched = definitelyNotDispatched(result);
       return {
-        status: result.status === "executed" && verification.status === "confirmed" ? "continue" : "wait",
+        status: notDispatched || (result.status === "executed" && verification.status === "confirmed") ? "continue" : "wait",
         protected: false,
+        recoverWithFreshModel: notDispatched,
         agentOutput: { kind: "act", execution: result, verification },
       };
     }
@@ -754,6 +763,18 @@ function stepIdOf(proposal: Extract<AgentProposal, { kind: "act" }>): string | u
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+}
+
+function definitelyNotDispatched(result: { readonly status: string; readonly receipt?: unknown }): boolean {
+  if (result.status !== "blocked") return false;
+  const receipt = asRecord(result.receipt);
+  if (receipt === undefined || receipt.dispatched === true) return false;
+  const nested = Array.isArray(receipt.receipts) ? receipt.receipts : [];
+  const last = asRecord(nested.at(-1));
+  if (last?.dispatched === true) return false;
+  const status = String(last?.status ?? receipt.status ?? "").trim().toLowerCase();
+  if (["possibly-dispatched", "possibly_dispatched", "uncertain", "unknown"].includes(status)) return false;
+  return last?.dispatched === false || ["blocked", "not-dispatched", "not_dispatched", "not-sent", "not_sent", "rejected"].includes(status);
 }
 
 function stale(proposal: AgentProposal, task: TaskView): boolean {

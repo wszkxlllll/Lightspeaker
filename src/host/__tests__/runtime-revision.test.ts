@@ -205,6 +205,136 @@ test("Host consumes two safe batch steps with one model turn and two independent
   await runtime.close();
 });
 
+test("a definite not-dispatched ordinary step asks Agent for a fresh proposal", async () => {
+  let current: TaskView = { taskId: "task-not-dispatched-recover", status: "active", revision: 0, controlGeneration: 0, userRequest: "read the page" };
+  let modelCalls = 0;
+  let reviewCalls = 0;
+  let driverCalls = 0;
+  const services = {
+    task: {
+      async create() { return current; },
+      async view() { return current; },
+      async recordReceipt() {},
+      async recordExecution() { if (driverCalls === 2) current = { ...current, status: "succeeded" }; },
+      async close() {},
+    },
+    agent: {
+      async next(input: { task: TaskView }) {
+        modelCalls += 1;
+        return { requestId: `recover-${modelCalls}`, proposal: { kind: "act" as const, taskId: input.task.taskId, revision: input.task.revision, generation: input.task.controlGeneration, action: { steps: [{ id: modelCalls === 1 ? "old" : "fresh", action: "click", effect: "read", arguments: {}, target: { reference: `css:#${modelCalls === 1 ? "old" : "fresh"}` } }] } } };
+      },
+      cancel() {},
+      async close() {},
+    },
+    review: { async evaluate() { reviewCalls += 1; return { kind: "allow" as const, permit: undefined }; } },
+    execution: {
+      async stop() { return { confirmed: true }; },
+      async execute() {
+        driverCalls += 1;
+        return driverCalls === 1
+          ? { status: "blocked" as const, receipt: { status: "not-dispatched", dispatched: false }, reason: "target no longer exists" }
+          : { status: "executed" as const, receipt: { status: "performed", dispatched: true } };
+      },
+      async health() { return {}; },
+      async close() {},
+    },
+    verifier: { async verify() { return { status: "confirmed" as const }; } },
+    interaction: { async publish() {}, async close() {} },
+  } as unknown as HostServices;
+  const runtime = new HostRuntime(services, { maxTurns: 2 });
+  await runtime.createTask({ text: "read the page", pairingId: "device-not-dispatched" });
+  await waitFor(() => current.status === "succeeded");
+  assert.equal(modelCalls, 2);
+  assert.equal(reviewCalls, 2);
+  assert.equal(driverCalls, 2);
+  await runtime.close();
+});
+
+test("uncertain result and cancellation never replay an old batch step", async () => {
+  let current: TaskView = { taskId: "task-uncertain-no-replay", status: "active", revision: 0, controlGeneration: 0, userRequest: "read once" };
+  let modelCalls = 0;
+  let driverCalls = 0;
+  const services = {
+    task: {
+      async create() { return current; },
+      async view() { return current; },
+      async recordReceipt() {},
+      async recordExecution() {},
+      async close() {},
+    },
+    agent: {
+      async next(input: { task: TaskView }) {
+        modelCalls += 1;
+        return { requestId: "uncertain", proposal: { kind: "act" as const, taskId: input.task.taskId, revision: input.task.revision, generation: input.task.controlGeneration, action: { steps: [{ id: "once", action: "click", effect: "read", arguments: {}, target: { reference: "css:#once" } }, { id: "tail", action: "click", effect: "read", arguments: {}, target: { reference: "css:#tail" } }] } } };
+      },
+      cancel() {},
+      async close() {},
+    },
+    review: { async evaluate() { return { kind: "allow" as const, permit: undefined }; } },
+    execution: {
+      async stop() { return { confirmed: true }; },
+      async execute() { driverCalls += 1; return { status: "uncertain" as const, receipt: { status: "possibly-dispatched", dispatched: true } }; },
+      async health() { return {}; },
+      async close() {},
+    },
+    verifier: { async verify() { return { status: "unconfirmed" as const, missing: ["delivery result"] }; } },
+    interaction: { async publish() {}, async close() {} },
+  } as unknown as HostServices;
+  const runtime = new HostRuntime(services, { maxTurns: 2 });
+  await runtime.createTask({ text: "read once", pairingId: "device-uncertain-no-replay" });
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(modelCalls, 1);
+  assert.equal(driverCalls, 1);
+  await runtime.close();
+});
+
+test("an explicit cancel aborts the batch without starting a new model turn", async () => {
+  let current: TaskView = { taskId: "task-cancel-no-replay", status: "active", revision: 0, controlGeneration: 0, userRequest: "read once" };
+  let modelCalls = 0;
+  let driverCalls = 0;
+  let runtime!: HostRuntime;
+  const services = {
+    task: {
+      async create() { return current; },
+      async view() { return current; },
+      async command(command: { type: string }) {
+        if (command.type === "cancel") current = { ...current, status: "cancelled" };
+        return { accepted: true, view: current };
+      },
+      async recordReceipt() {},
+      async recordExecution() {},
+      async close() {},
+    },
+    agent: {
+      async next(input: { task: TaskView }) {
+        modelCalls += 1;
+        return { requestId: "cancel", proposal: { kind: "act" as const, taskId: input.task.taskId, revision: input.task.revision, generation: input.task.controlGeneration, action: { steps: [{ id: "once", action: "click", effect: "read", arguments: {}, target: { reference: "css:#once" } }, { id: "tail", action: "click", effect: "read", arguments: {}, target: { reference: "css:#tail" } }] } } };
+      },
+      cancel() {},
+      async close() {},
+    },
+    review: { async evaluate() { return { kind: "allow" as const, permit: undefined }; } },
+    execution: {
+      async stop() { return { confirmed: true }; },
+      async execute() {
+        driverCalls += 1;
+        await runtime.command({ type: "cancel", taskId: current.taskId, commandId: "cancel-current", pairingId: "device-cancel-no-replay" });
+        return { status: "executed" as const, receipt: { status: "performed" } };
+      },
+      async health() { return {}; },
+      async close() {},
+    },
+    verifier: { async verify() { return { status: "confirmed" as const }; } },
+    interaction: { async publish() {}, async close() {} },
+  } as unknown as HostServices;
+  runtime = new HostRuntime(services, { maxTurns: 2 });
+  await runtime.createTask({ text: "read once", pairingId: "device-cancel-no-replay" });
+  await waitFor(() => current.status === "cancelled");
+  assert.equal(modelCalls, 1);
+  assert.equal(driverCalls, 1);
+  await runtime.close();
+});
+
 test("real HostAgentPort receives two execution facts in one next-model memory", async () => {
   const capabilities: GuiBackendCapabilities = {
     observe: { scopes: ["page"], supportsText: true, supportsStructured: true, supportsScreenshot: false },
