@@ -66,6 +66,61 @@ test("speech onset invalidates playback, raises generation, and late approval ca
   assert.equal(late.status, "rejected");
 });
 
+test("replay re-reads the current approval with a new playback id without opening a model or control path", async () => {
+  const controls: string[] = [];
+  let now = 1_000;
+  const controller = new InteractionController("task-replay-current", {
+    now: () => now,
+    requestControl: async (request) => { controls.push(request.kind); return { applied: true }; },
+  });
+  controller.presentApproval(approval(0));
+  const firstPlayback = controller.queuePlayback("确认当前通知内容", "approval-1");
+  assert.equal(controller.markPlaybackStarted(firstPlayback.playbackId), true);
+  now = 1_200;
+  const replay = await controller.handle(command("task-replay-current", "replay-current", "replay", { approvalId: "approval-1", revision: 0 }));
+  assert.equal(replay.status, "applied");
+  const snapshot = controller.snapshot();
+  assert.equal(snapshot.status, "waiting_user");
+  assert.equal(snapshot.approval?.approvalId, "approval-1");
+  assert.notEqual(snapshot.playback?.playbackId, firstPlayback.playbackId);
+  assert.equal(snapshot.playback?.approvalId, "approval-1");
+  assert.deepEqual(controls, []);
+  assert.equal(controller.markPlaybackEnded(firstPlayback.playbackId), false);
+
+  const lateOldPlaybackVoice = await controller.handle(command("task-replay-current", "old-playback-voice", "speech_final", {
+    approvalId: "approval-1",
+    playbackId: firstPlayback.playbackId,
+    utteranceId: "old-utterance",
+    text: "确认发送",
+  }));
+  assert.equal(lateOldPlaybackVoice.status, "rejected");
+  assert.equal(controller.snapshot().approval?.approvalId, "approval-1");
+});
+
+test("replay cannot create a task or resume ordinary work after an approval expires or a task is terminal", async () => {
+  let now = 1_000;
+  const controller = new InteractionController("task-replay-negative", { now: () => now });
+  controller.presentApproval({ ...approval(0), expiresAt: 1_100 });
+  controller.queuePlayback("会过期的确认", "approval-1");
+  now = 1_101;
+  const expired = await controller.handle(command("task-replay-negative", "replay-expired", "replay", { approvalId: "approval-1", revision: 0 }));
+  assert.equal(expired.status, "rejected");
+  assert.equal(controller.snapshot().approval, undefined);
+  assert.equal(controller.snapshot().playback, undefined);
+
+  controller.setWorking("正在查看普通页面。");
+  const working = await controller.handle(command("task-replay-negative", "replay-working", "replay", { approvalId: "approval-1", revision: 0 }));
+  assert.equal(working.status, "rejected");
+  assert.equal(controller.snapshot().status, "working");
+  assert.equal(controller.snapshot().playback, undefined);
+
+  controller.setResult({ outcome: "succeeded", text: "已完成", checkedAt: now });
+  const terminal = await controller.handle(command("task-replay-negative", "replay-terminal", "replay", { approvalId: "approval-1", revision: 0 }));
+  assert.equal(terminal.status, "rejected");
+  assert.equal(controller.snapshot().status, "completed");
+  assert.equal(controller.snapshot().result?.text, "已完成");
+});
+
 test("explicit cancel is distinct from the urgent pause control", async () => {
   const controls: string[] = [];
   const controller = new InteractionController("task-cancel", {

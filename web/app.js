@@ -1,5 +1,5 @@
 import { MobileFeedback, normalizeFeedbackMode } from "./mobile-feedback.js";
-import { MobileFeedbackPresenter, cleanFeedbackText } from "./mobile-feedback-presenter.js";
+import { MobileFeedbackPresenter, cleanFeedbackText, isLocalReplayCommand, replayPauseNotice } from "./mobile-feedback-presenter.js";
 
 const configuration = window.LIGHTSPEAKER_CONFIG || {};
 const apiBase = String(configuration.apiBase || "").replace(/\/$/u, "");
@@ -922,10 +922,28 @@ async function reject() {
 }
 
 async function replay() {
+  await replayCurrentPublicContent();
+}
+
+async function replayCurrentPublicContent() {
+  const applyPauseNotice = () => {
+    const notice = replayPauseNotice(state.snapshot, state.lastControlReceipt);
+    if (notice) setTaskStatus(notice);
+  };
   const approval = state.snapshot?.approval;
-  if (!approval) return;
+  if (approval) {
+    stopLocalPlayback();
+    await sendCommand("replay", { approvalId: approval.approvalId, revision: approval.revision });
+    return true;
+  }
   stopLocalPlayback();
-  await sendCommand("replay", { approvalId: approval.approvalId, revision: approval.revision });
+  if (feedbackPresenter.replayLatestPublic(state.taskId, state.snapshot?.revision)) {
+    applyPauseNotice();
+    return true;
+  }
+  setTaskStatus("当前没有可重听的进度或结果。");
+  setVoiceStatus("当前没有可重听内容。", "idle");
+  return false;
 }
 
 function stopPlaybackOnly() {
@@ -1022,9 +1040,22 @@ function voiceOnsetConfirmed() {
 // voice decision. Never invent an utterance id after the microphone missed the
 // onset event: the Host must have accepted this exact id first.
 async function submitSpeechTranscript(text) {
+  if (isLocalReplayCommand(text)) {
+    clearVoiceOnset();
+    await replayCurrentPublicContent();
+    return;
+  }
   const onset = state.voiceOnset;
   const pendingOnset = state.voiceOnsetPromise;
   if (pendingOnset) await pendingOnset;
+  if (onset?.deferred) {
+    const accepted = await sendDeferredSpeechOnset(onset);
+    if (!accepted) {
+      setVoiceStatus("电脑没有确认改口开始，未提交新的要求。", "error");
+      clearVoiceOnset();
+      return;
+    }
+  }
   if (onset?.revisionOnly && (state.voiceOnset !== onset || !voiceOnsetConfirmed())) {
     setVoiceStatus("旧确认未能安全作废，未提交这次改口；请使用文字或按钮。", "error");
     showNotice("电脑没有确认旧确认已作废，本次语音没有提交新的要求。", "warning");
@@ -1062,6 +1093,21 @@ async function submitSpeechTranscript(text) {
   clearVoiceOnset();
 }
 
+async function sendDeferredSpeechOnset(onset) {
+  if (!onset?.deferred || state.voiceOnset !== onset) return false;
+  const promise = sendCommand("speech_onset", { utteranceId: onset.utteranceId }).then((payload) => {
+    if (state.voiceOnset !== onset) return false;
+    const status = payload?.receipt?.status;
+    onset.accepted = status === "accepted" || status === "applied";
+    if (onset.accepted) setVoiceStatus("电脑已确认改口开始，旧确认已作废。", "listening");
+    return onset.accepted;
+  }).catch(() => false);
+  state.voiceOnsetPromise = promise;
+  const accepted = await promise;
+  if (state.voiceOnsetPromise === promise) state.voiceOnsetPromise = undefined;
+  return accepted;
+}
+
 function onSpeechOnset() {
   if (state.voiceOnset !== undefined || state.voiceOnsetPromise !== undefined) return;
   const snapshot = state.snapshot;
@@ -1090,17 +1136,19 @@ function onSpeechOnset() {
     return;
   }
   const utteranceId = crypto.randomUUID();
-  const revisionOnly = snapshot?.status === "waiting_user"
-    && approval
-    && playback?.state === "ended"
-    && !VOICE_APPROVAL_EVIDENCE;
-  const onset = { utteranceId, accepted: false, ...(revisionOnly ? { revisionOnly: true } : {}) };
+  const deferReplaySafeOnset = Boolean(approval && !VOICE_APPROVAL_EVIDENCE);
+  const revisionOnly = snapshot?.status === "waiting_user" && approval && !VOICE_APPROVAL_EVIDENCE;
+  const onset = { utteranceId, accepted: false, ...(revisionOnly ? { revisionOnly: true } : {}), ...(deferReplaySafeOnset ? { deferred: true } : {}) };
   state.voiceOnset = onset;
   state.utteranceId = utteranceId;
   state.voiceMetrics.onsetAt = performance.now();
   state.voiceMetrics.uploadBacklogAtOnset = Math.max(0, state.voiceMetrics.chunksQueued - state.voiceMetrics.chunksSent);
   publishVoiceMetrics();
   stopLocalPlayback();
+  if (deferReplaySafeOnset) {
+    setVoiceStatus("已检测到说话；如果是“重听”，不会改变确认单。", "listening");
+    return;
+  }
   const extras = revisionOnly ? { utteranceId } : { utteranceId, ...currentQuestionCommandExtras() };
   // Only a verified voice-decision deployment binds a post-playback onset to
   // the approval.  Button-only deployments deliberately omit that binding so

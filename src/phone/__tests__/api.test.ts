@@ -51,6 +51,48 @@ test("phone API never accepts a non-HTTPS pairing origin except loopback develop
   await voice.close();
 });
 
+test("phone API forwards replay to the current Interaction approval without creating a task or model turn", async () => {
+  const pairing = new PairingService({ randomToken: () => "replay-token-abcdefghijklmnopqrstuvwxyz" });
+  const voice = new VoiceSessionManager(new UnavailableVoiceProvider());
+  const controller = new InteractionController("task-phone-replay");
+  controller.presentApproval({
+    approvalId: "approval-phone-replay",
+    operationId: "operation-phone-replay",
+    revision: 0,
+    title: "准备受控操作",
+    consequence: "公开测试操作",
+    fields: [{ label: "内容", value: "公开测试操作" }],
+    speakText: "准备受控操作。",
+    speechComplete: true,
+    expiresAt: Date.now() + 60_000,
+    buttonAvailable: true,
+    voiceAvailable: false,
+  });
+  const firstPlayback = controller.queuePlayback("准备受控操作。", "approval-phone-replay");
+  const api = new PhoneApi({ pairing, voice, interaction: controller, defaultOrigin: "https://localhost:4123" });
+  const challenge = await api.handle({ method: "GET", path: "/api/pairing/challenge", local: true, origin: "https://localhost:4123" });
+  const token = new URL((challenge.body as { pairingUrl: string }).pairingUrl).searchParams.get("pair")!;
+  const pending = await api.handle({ method: "POST", path: "/api/pairing/request", body: { token, deviceName: "replay-phone" } });
+  const requestId = (pending.body as { requestId: string }).requestId;
+  await api.handle({ method: "POST", path: `/api/pairing/requests/${requestId}`, local: true, body: { action: "approve" } });
+  const status = await api.handle({ method: "GET", path: `/api/pairing/requests/${requestId}?token=${encodeURIComponent(token)}` });
+  const session = (status.body as { session: { sessionToken: string; csrfToken: string; deviceId: string } }).session;
+  assert.equal(api.claimTask("task-phone-replay", session.deviceId), true);
+
+  const response = await api.handle({
+    method: "POST",
+    path: "/api/phone/commands",
+    headers: { authorization: `Bearer ${session.sessionToken}`, "x-csrf-token": session.csrfToken },
+    body: { commandId: "phone-replay", taskId: "task-phone-replay", kind: "replay", approvalId: "approval-phone-replay", revision: 0 },
+  });
+  assert.equal(response.status, 200);
+  const snapshot = (response.body as { snapshot: { status: string; approval?: { approvalId: string }; playback?: { playbackId: string } } }).snapshot;
+  assert.equal(snapshot.status, "waiting_user");
+  assert.equal(snapshot.approval?.approvalId, "approval-phone-replay");
+  assert.notEqual(snapshot.playback?.playbackId, firstPlayback.playbackId);
+  await voice.close();
+});
+
 test("control lease expiry revokes the phone session and notifies the interaction layer", async () => {
   let now = 1_000;
   let expired = false;

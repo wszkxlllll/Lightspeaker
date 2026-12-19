@@ -11,6 +11,7 @@ export class MobileFeedbackPresenter {
   #statusText;
   #setTaskStatus;
   #eventText;
+  #latestPublic;
 
   constructor({ scheduler, state, statusText, setTaskStatus, eventText }) {
     this.#scheduler = scheduler;
@@ -30,6 +31,7 @@ export class MobileFeedbackPresenter {
     if (snapshot.approval) return;
     const kind = snapshot.result ? "result" : snapshot.controlPending ? "control" : "progress";
     const priority = snapshot.result ? MOBILE_FEEDBACK_PRIORITY.result : snapshot.controlPending ? MOBILE_FEEDBACK_PRIORITY.control : MOBILE_FEEDBACK_PRIORITY.progress;
+    if (kind === "result" || kind === "progress") this.#latestPublic = { text: notice, taskId: snapshot.taskId, revision: snapshot.revision, kind, priority };
     this.enqueue({
       id: `snapshot:${snapshot.taskId}:${snapshot.revision}:${snapshot.controlGeneration}:${snapshot.status}:${snapshot.connection}:${snapshot.controlPending}:${snapshot.result?.text || ""}`,
       text: notice,
@@ -125,6 +127,7 @@ export class MobileFeedbackPresenter {
     if (!answer || snapshot?.approval || snapshot?.controlPending) return;
     const source = publicSourceLabel(snapshot?.recap?.sourceUrl);
     const text = source ? `${answer} 来源：${source}` : answer;
+    this.#latestPublic = { text, taskId: snapshot.taskId, revision: snapshot.revision, kind: "result", priority: MOBILE_FEEDBACK_PRIORITY.result };
     this.enqueue({
       id: `recap-answer:${snapshot.taskId}:${snapshot.revision}`,
       dedupeKey: `recap-answer:${snapshot.taskId}:${snapshot.revision}:${text}`,
@@ -136,6 +139,20 @@ export class MobileFeedbackPresenter {
       interrupt: true,
       expiresAt: Date.now() + 30_000,
     });
+  }
+
+  replayLatestPublic(taskId, revision) {
+    const latest = this.#latestPublic;
+    if (!latest || latest.taskId !== taskId || latest.revision !== revision) return false;
+    const nonce = Date.now();
+    this.enqueue({
+      ...latest,
+      id: `replay:${taskId}:${revision}:${nonce}`,
+      dedupeKey: `replay:${taskId}:${revision}:${nonce}`,
+      interrupt: latest.kind === "result",
+      expiresAt: Date.now() + 30_000,
+    });
+    return true;
   }
 
   invalidateCurrentPlayback(reason = "stopped") {
@@ -152,6 +169,23 @@ export function cleanFeedbackText(value) {
     .replace(/^#{1,6}\s+/gmu, "")
     .replace(/\s+/gu, " ")
     .trim();
+}
+
+export function isLocalReplayCommand(value) {
+  const normalized = String(value ?? "")
+    .trim()
+    .toLocaleLowerCase("zh-CN")
+    .replace(/[\s，。！？、,.!?；;：:…“”‘’"'「」『』]/gu, "");
+  return new Set(["重听", "再听一遍", "再听一次", "再念一遍", "再念一次", "重新听一遍", "重新听一次", "重新念一遍", "重新念一次"]).has(normalized);
+}
+
+export function replayPauseNotice(snapshot, receipt) {
+  if (!snapshot || snapshot.approval || ["completed", "cancelled", "error"].includes(snapshot.status)) return "";
+  if (receipt?.kind !== "speech_onset") return "";
+  const accepted = receipt.status === "accepted" || receipt.status === "applied";
+  if (!accepted) return "已重听当前内容；电脑暂停回执尚未确认。";
+  if (snapshot.status === "paused") return "任务已暂停。已重听当前内容；点“继续任务”后接着办。";
+  return "已重听当前内容；电脑暂停状态尚未同步。";
 }
 
 function publicSourceLabel(value) {
