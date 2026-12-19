@@ -263,6 +263,29 @@ textarea::placeholder, input::placeholder { color: #7e898d; opacity: 1; }
 .phone-shell:has(#resultCard:not(.hidden)) > .task-card { order: 4; }
 .phone-shell:has(#resultCard:not(.hidden)) #taskTitle { font-size: 0; }
 .phone-shell:has(#resultCard:not(.hidden)) #taskTitle::after { content: attr(data-followup-title); font-size: clamp(1.2rem, 3.5vw, 1.45rem); }
+.phone-shell:has(#resultCard:not(.hidden)) > .task-card { display: flex; flex-direction: column; }
+.phone-shell:has(#resultCard:not(.hidden)) > .task-card > .task-heading { order: 0; }
+.phone-shell:has(#resultCard:not(.hidden)) > .task-card > .voice-action { order: 1; }
+.phone-shell:has(#resultCard:not(.hidden)) > .task-card > .task-form { order: 2; }
+.phone-shell:has(#resultCard:not(.hidden)) > .task-card > .voice-strip { order: 3; }
+.phone-shell:has(#resultCard:not(.hidden)) > .task-card > .voice-disclosure { order: 4; }
+.phone-shell:has(#resultCard:not(.hidden)) > .task-card > .task-settings { order: 5; }
+.phone-shell:has(#resultCard:not(.hidden)) > .task-card > .transcript-box { order: 6; }
+.phone-shell:has(#resultCard:not(.hidden)) > .task-card > .cancel-button { order: 7; }
+.phone-shell:has(#resultCard:not(.hidden)) > .task-card > .recap-actions { order: 8; }
+.phone-shell:has(#resultCard:not(.hidden)) > .task-card > .task-status {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  margin: -1px;
+  padding: 0;
+  border: 0;
+  white-space: nowrap;
+}
+.phone-shell:has(#resultCard:not(.hidden)) #recapSummary { display: none !important; }
+.phone-shell:has(#resultCard:not(.hidden)) .recap-actions { gap: 6px 12px; margin-top: 5px; }
 
 .approval-card { border-color: #e8c795; border-inline-start: 4px solid var(--amber); background: #fffaf2; }
 .approval-header { margin-bottom: 13px; }
@@ -297,6 +320,9 @@ textarea::placeholder, input::placeholder { color: #7e898d; opacity: 1; }
 .result-handoff { margin-top: 15px; border-top: 1px solid var(--line); padding-top: 13px; }
 .result-handoff-title { margin: 0 0 5px; font-size: 1rem; }
 .result-handoff-note, .result-handoff-status { margin: 6px 0; color: var(--muted); font-size: .82rem; line-height: 1.55; }
+.result-handoff-details { margin-top: 7px; color: var(--muted); font-size: .8rem; line-height: 1.55; }
+.result-handoff-details summary { width: fit-content; cursor: pointer; color: var(--teal-dark); font-weight: 750; }
+.result-handoff-details p { margin: 5px 0 0; }
 .result-handoff-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .result-handoff-actions .button { min-height: 43px; font-size: .86rem; }
 .saved-methods-slot { margin-top: 13px; border-top: 1px solid var(--line); padding-top: 10px; }

@@ -169,26 +169,37 @@ export function createResultHandoff({
 
       const note = ownerDocument.createElement("p");
       note.className = "result-handoff-note";
-      note.textContent = canShare
-        ? "保存只会在你按键后下载本地 UTF-8 备忘。分享会打开系统选择器，可能把这份公开结果交给你选择的应用；你可以取消。"
-        : "保存只会在你按键后下载本地 UTF-8 备忘。此浏览器没有系统分享功能，仍可保存。";
+      note.textContent = "保存到本地；分享由你选择，可随时取消。";
       setAttribute(note, "data-result-handoff-note", "true");
+
+      const details = ownerDocument.createElement("details");
+      details.className = "result-handoff-details";
+      setAttribute(details, "data-result-handoff-details", "true");
+      const detailsSummary = ownerDocument.createElement("summary");
+      detailsSummary.textContent = "说明";
+      const detailsText = ownerDocument.createElement("p");
+      setAttribute(detailsText, "data-result-handoff-details-text", "true");
+      detailsText.textContent = canShare
+        ? "保存会下载当前公开结果到本地文件；分享会打开系统选择器，发送前由你选择，随时可以取消。"
+        : "保存会下载当前公开结果到本地文件；此浏览器没有系统分享功能。";
+      details.appendChild(detailsSummary);
+      details.appendChild(detailsText);
 
       const actions = ownerDocument.createElement("div");
       actions.className = "result-handoff-actions";
       const saveButton = ownerDocument.createElement("button");
       saveButton.type = "button";
       saveButton.className = "button button-secondary";
-      saveButton.textContent = "保存为 UTF-8 备忘";
+      saveButton.textContent = "保存备忘";
       setAttribute(saveButton, "data-result-handoff-save", "true");
-      setAttribute(saveButton, "aria-label", "保存公开结果为 UTF-8 备忘文件");
+      setAttribute(saveButton, "aria-label", "保存公开结果到本地备忘文件");
 
       const shareButton = ownerDocument.createElement("button");
       shareButton.type = "button";
       shareButton.className = "button button-secondary";
-      shareButton.textContent = "打开系统分享";
+      shareButton.textContent = "分享";
       setAttribute(shareButton, "data-result-handoff-share", "true");
-      setAttribute(shareButton, "aria-label", "打开系统分享选择器");
+      setAttribute(shareButton, "aria-label", "打开分享选择器");
 
       const status = ownerDocument.createElement("p");
       status.className = "result-handoff-status";
@@ -201,10 +212,11 @@ export function createResultHandoff({
       actions.appendChild(shareButton);
       section.appendChild(title);
       section.appendChild(note);
+      section.appendChild(details);
       section.appendChild(actions);
       section.appendChild(status);
       rootElement.appendChild(section);
-      ui = { section, note, saveButton, shareButton, status };
+      ui = { section, note, details, saveButton, shareButton, status };
       saveButton.addEventListener?.("click", () => { void saveCurrent(currentToken); });
       shareButton.addEventListener?.("click", () => { void shareCurrent(currentToken); });
       setActionsVisible(false);
@@ -246,10 +258,10 @@ export function createResultHandoff({
       if (!parent?.appendChild || !hasFunction(anchor, "click")) throw new Error("download_unavailable");
       parent.appendChild(anchor);
       anchor.click();
-      report("save-requested", "已发起本地保存。请在浏览器下载区或文件夹中查看 UTF-8 备忘文件。");
+      report("save-requested", "已开始下载，请在下载区查看。");
       return { ok: true, reason: "save-requested" };
     } catch {
-      report("save-failed", "本地保存未完成，未报告为成功；公开结果仍可查看。");
+      report("save-failed", "保存未完成；公开结果仍可查看。");
       return { ok: false, reason: "save-failed" };
     } finally {
       try { if (anchor?.parentNode) anchor.parentNode.removeChild(anchor); } catch { /* best effort cleanup */ }
@@ -264,21 +276,19 @@ export function createResultHandoff({
       return { ok: false, reason: "missing" };
     }
     if (!canShare) {
-      report("share-unavailable", "此浏览器没有系统分享功能；仍可保存本地 UTF-8 备忘。");
+      report("share-unavailable", "此浏览器没有分享功能；仍可保存到本地。");
       return { ok: false, reason: "unsupported" };
     }
-    report("share-opening", "正在打开系统分享选择器；请确认去向。你可以取消，取消不会算成功。");
+    report("share-opening", "正在打开分享选择器；请确认去向。");
     try {
       await ownerNavigator.share({ title: SHARE_TITLE, text: currentResult.text, url: currentResult.sourceUrl });
       if (token !== currentToken) return { ok: false, reason: "stale_binding" };
-      report("share-requested", "系统分享已由浏览器受理；是否被所选应用接收由系统决定。");
+      report("share-requested", "分享已交给系统处理。");
       return { ok: true, reason: "share-requested" };
     } catch (error) {
       if (token !== currentToken) return { ok: false, reason: "stale_binding" };
       const cancelled = cancellationError(error);
-      report(cancelled ? "share-cancelled" : "share-failed", cancelled
-        ? "你取消了系统分享，未报告为成功。"
-        : "系统分享未完成，未报告为成功。");
+      report(cancelled ? "share-cancelled" : "share-failed", cancelled ? "已取消分享。" : "分享未完成。");
       return { ok: false, cancelled, reason: cancelled ? "cancelled" : "share-failed" };
     }
   }
@@ -308,9 +318,7 @@ export function createResultHandoff({
       currentResult = normalized.value;
       showSection();
       setActionsVisible(true);
-      report("ready", canShare
-        ? "当前公开结果已准备好。可按键保存，或打开系统分享选择器。"
-        : "当前公开结果已准备好。可按键保存；此浏览器没有系统分享功能。");
+      report("ready", canShare ? "公开结果已准备好，可保存或分享。" : "公开结果已准备好，可保存到本地。");
       return { ok: true, canSave, canShare };
     },
 

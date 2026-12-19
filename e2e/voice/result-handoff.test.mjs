@@ -141,9 +141,9 @@ test("accepts the current public result and keeps save manual", async () => {
   assert.ok(section);
   assert.equal(section.hidden, false);
   assert.ok(saveButton);
-  assert.equal(saveButton.getAttribute("aria-label"), "保存公开结果为 UTF-8 备忘文件");
+  assert.equal(saveButton.getAttribute("aria-label"), "保存公开结果到本地备忘文件");
   assert.equal(shareButton.hidden, true, "ordinary browsers hide the unavailable share action");
-  assert.match(section.querySelector("[data-result-handoff-status]")?.textContent ?? "", /没有系统分享/u);
+  assert.match(section.querySelector("[data-result-handoff-status]")?.textContent ?? "", /可保存到本地/u);
 
   saveButton.click();
   await new Promise((resolve) => setImmediate(resolve));
@@ -151,7 +151,7 @@ test("accepts the current public result and keeps save manual", async () => {
   assert.equal(await objectUrls[0].blob.text(), "周一 10:00 开放。\n\n来源：https://museum.example/visit\n");
   assert.equal(revokedUrls[0], objectUrls[0].url);
   assert.equal(statuses.at(-1)?.kind, "save-requested");
-  assert.equal(statuses.at(-1)?.message.includes("UTF-8"), true);
+  assert.equal(statuses.at(-1)?.message, "已开始下载，请在下载区查看。");
 });
 
 test("rejects an explicit verified-false result without claiming the ordinary read is unverified", () => {
@@ -220,7 +220,7 @@ test("opens system sharing only on a user click and treats cancellation as non-s
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(calls, [{ title: "光语者公开结果", text: "可公开带走的结果", url: "https://museum.example/visit" }]);
   const status = section.querySelector("[data-result-handoff-status]")?.textContent ?? "";
-  assert.match(status, /取消了系统分享/u);
+  assert.match(status, /已取消分享/u);
   assert.doesNotMatch(status, /分享成功/u);
 });
 
@@ -245,10 +245,14 @@ test("keeps a screen-reader status and consequence disclosure in the controls", 
   const section = root.querySelector("[data-result-handoff]");
   const status = section?.querySelector("[data-result-handoff-status]");
   const note = section?.querySelector("[data-result-handoff-note]");
+  const details = section?.querySelector("[data-result-handoff-details]");
+  const detailsText = section?.querySelector("[data-result-handoff-details-text]");
   assert.equal(status?.getAttribute("role"), "status");
   assert.equal(status?.getAttribute("aria-live"), "polite");
-  assert.match(note?.textContent ?? "", /系统选择器/u);
-  assert.match(note?.textContent ?? "", /可以取消/u);
+  assert.match(note?.textContent ?? "", /保存到本地/u);
+  assert.ok(details);
+  assert.match(detailsText?.textContent ?? "", /系统选择器/u);
+  assert.match(detailsText?.textContent ?? "", /可以取消/u);
 });
 
 console.log(JSON.stringify({ ok: true, checks: 8, offline: true, browserStarted: false, externalServices: false }));
