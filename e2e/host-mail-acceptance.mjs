@@ -8,32 +8,36 @@
  */
 
 import { randomBytes } from "node:crypto";
-import { createWriteStream, mkdirSync } from "node:fs";
+import { mkdirSync } from "node:fs";
 import net from "node:net";
 import { spawn } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { captureMailboxBaselineSnapshot, readIsolatedMailbox } from "../dist/src/verify/isolated-mailbox.js";
+import { createPrivateWorkspace, requestOwnedHostShutdown, waitForExit, spawnOwnedHost } from "./support/lifecycle.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, "..");
 const args = parseArgs(process.argv.slice(2));
 const node = path.resolve(String(args.node ?? process.execPath));
-const labRoot = path.resolve(String(args["lab-root"] ?? "E:/Lightspeaker-Acceptance-20261219/mail-lab"));
-const runRoot = path.resolve(String(args["run-root"] ?? path.join(labRoot, "..", "host-mail-formal-round")));
+const lifecycleWorkspace = await createPrivateWorkspace("lightspeaker-host-mail-");
+const labRoot = path.resolve(String(args["lab-root"] ?? lifecycleWorkspace.path("mail-lab")));
+const runRoot = path.resolve(String(args["run-root"] ?? lifecycleWorkspace.path("host-mail-formal-round")));
 const hostPort = numberArg(args["host-port"], 4780);
 const smtpPort = numberArg(args["smtp-port"], 15225);
 const imapPort = numberArg(args["imap-port"], 15143);
 const httpPort = numberArg(args["http-port"], 15180);
 const decision = String(args.decision ?? "");
 const task = String(args.task ?? "").trim();
+const correction = String(args.correction ?? "").trim();
 const expectedTo = String(args["expected-to"] ?? "lin@exhibit.test").trim().toLowerCase();
-const expectedSubject = String(args["expected-subject"] ?? "").trim();
-const expectedBody = String(args["expected-body"] ?? "").trim();
+const expectedSubject = String(args["expected-subject"] ?? "");
+const expectedBody = String(args["expected-body"] ?? "");
 if (!task) fail("--task is required; this runner never invents model work");
+if (!correction) fail("--correction is required; the formal mail round must exercise a user revision");
 if (decision !== "approve" && decision !== "reject") fail("--decision must be approve or reject");
 if (!/^[^@\s]+@exhibit\.test$/u.test(expectedTo)) fail("--expected-to must be an isolated exhibit.test address");
-if (decision === "approve" && (!expectedSubject || !expectedBody)) fail("approval requires --expected-subject and --expected-body for independent verification");
+if (!expectedSubject || !expectedBody) fail("both decisions require --expected-subject and --expected-body for strict confirmation-card comparison");
 for (const port of [hostPort, smtpPort, imapPort, httpPort]) if (!Number.isInteger(port) || port < 1024 || port > 65535) fail("port is invalid");
 
 mkdirSync(runRoot, { recursive: true });
@@ -65,7 +69,7 @@ try {
   const mailArgs = [path.join(root, "e2e/mail-lab/mail-lab.mjs"), "start", `--lab-root=${labRoot}`, `--smtp-port=${smtpPort}`, `--imap-port=${imapPort}`, `--http-port=${httpPort}`];
   if (args["source-root"] !== undefined) mailArgs.push(`--source-root=${path.resolve(String(args["source-root"]))}`);
   if (args.java !== undefined) mailArgs.push(`--java=${String(args.java)}`);
-  mail = startProcess(node, mailArgs, path.join(runRoot, "mail.stdout.log"), path.join(runRoot, "mail.stderr.log"));
+  mail = startProcess(node, mailArgs);
   await waitFor(async () => (await httpReady(httpPort) && await tcpReady("127.0.0.1", smtpPort) && await tcpReady("127.0.0.1", imapPort)) ? true : undefined, 60_000, "isolated mail lab");
   const seed = await runNode(node, [path.join(root, "e2e/mail-preseed.mjs"), "--host", "127.0.0.1", "--port", String(smtpPort), "--from", "lin@exhibit.test", "--to", "sender@exhibit.test", "--subject", "Synthetic isolated notice", "--body", "A local notification for the formal model to read."]);
   if (seed.code !== 0) fail(`mail preseed failed: ${trimOutput(seed.stderr)}`);
@@ -76,18 +80,19 @@ try {
   process.env.LIGHTSPEAKER_AGENT_TRACE_FILE = path.join(runRoot, "agent-trace.jsonl");
   process.env.LIGHTSPEAKER_MODEL_USAGE_FILE = path.join(runRoot, "model-usage.jsonl");
   process.env.LIGHTSPEAKER_BROWSER_PROFILE_ROOT = path.join(runRoot, "browser-profile");
-  host = startProcess(node, [path.join(root, "e2e/host-preauth-run.mjs"), "--open", "--max-turns", "80", `--port=${hostPort}`, `--data-dir=${process.env.LIGHTSPEAKER_DATA_DIR}`, `--agent-trace-file=${process.env.LIGHTSPEAKER_AGENT_TRACE_FILE}`, `--model-usage-file=${process.env.LIGHTSPEAKER_MODEL_USAGE_FILE}`, `--browser-profile-root=${process.env.LIGHTSPEAKER_BROWSER_PROFILE_ROOT}`, `--browser-url=http://127.0.0.1:${httpPort}/?_task=mail&_action=compose`, `--approved-origin=http://127.0.0.1:${httpPort}`, "--allow-commit"], path.join(runRoot, "host.stdout.log"), path.join(runRoot, "host.stderr.log"));
+  const hostVisibility = args.visible === true ? ["--open"] : ["--no-open"];
+  host = startProcess(node, [path.join(root, "e2e/host-preauth-run.mjs"), ...hostVisibility, "--max-turns", "80", `--port=${hostPort}`, `--data-dir=${process.env.LIGHTSPEAKER_DATA_DIR}`, `--agent-trace-file=${process.env.LIGHTSPEAKER_AGENT_TRACE_FILE}`, `--model-usage-file=${process.env.LIGHTSPEAKER_MODEL_USAGE_FILE}`, `--browser-profile-root=${process.env.LIGHTSPEAKER_BROWSER_PROFILE_ROOT}`, `--browser-url=http://127.0.0.1:${httpPort}/?_task=mail&_action=compose`, `--approved-origin=http://127.0.0.1:${httpPort}`, "--allow-commit"], { ipc: true });
   const startup = await waitFor(async () => {
-    const output = host.output;
-    const match = /Phone pairing:\s*(\S+)/u.exec(output);
-    return match?.[1];
+    return host.pairingUrl;
   }, 120_000, "formal Host pairing URL");
-  console.log(JSON.stringify({ phase: "ready", decision, host: `http://127.0.0.1:${hostPort}`, roundcube: `http://127.0.0.1:${httpPort}/`, pairingUrl: startup, loginPrecondition: "completed outside the model", mailboxVerification: true }));
+  console.log(JSON.stringify({ phase: "ready", decision, host: `http://127.0.0.1:${hostPort}`, roundcube: `http://127.0.0.1:${httpPort}/`, pairingUrl: "redacted", loginPrecondition: "completed outside the model", mailboxVerification: true }));
 
-  const smokeArgs = [path.join(root, "e2e/host-smoke.mjs"), "--base-url", `http://127.0.0.1:${hostPort}`, "--pairing-url", startup, "--approve-pairing", "--scope", "ask_before_commit", "--task", task, "--decision", decision, "--timeout", String(args.timeout ?? 420_000)];
-  if (args.answers !== undefined || args.answer !== undefined) smokeArgs.push("--answers", String(args.answers ?? args.answer));
-  const smoke = await runNode(node, smokeArgs, { inherit: true });
-  console.log(JSON.stringify({ phase: "phone-protocol-finished", exitCode: smoke.code }));
+  const formalArgs = [path.join(root, "e2e/formal-phone-mail.mjs"), "--base-url", `http://127.0.0.1:${hostPort}`, "--pairing-url", startup, "--task", task, "--correction", correction, "--decision", decision, "--timeout", String(args.timeout ?? 420_000)];
+  formalArgs.push("--expected-to", expectedTo, "--expected-subject", expectedSubject, "--expected-body", expectedBody);
+  if (args.visible === true) formalArgs.push("--visible");
+  if (args.answers !== undefined || args.answer !== undefined) fail("formal web mail acceptance does not invent clarification answers; rerun with a task that reaches a confirmation card");
+  const smoke = await runNode(node, formalArgs);
+  console.log(JSON.stringify({ phase: "formal-phone-page-finished", exitCode: smoke.code }));
   const after = await captureMailboxBaselineSnapshot(mailboxConfig, baselineAddresses);
   if (decision === "reject") {
     const unchanged = baselineAddresses.every((address) => JSON.stringify(baseline[address]?.uids ?? []) === JSON.stringify(after[address]?.uids ?? []));
@@ -122,36 +127,66 @@ try {
     if (smoke.code !== 0 || checked.dispatch.status !== "accepted" || !checked.evidence.completeness.complete) process.exitCode = 2;
   }
 } finally {
-  await stopProcess(host);
-  if (mail?.child.exitCode === null) {
-    await runNode(node, [path.join(root, "e2e/mail-lab/mail-lab.mjs"), "stop", `--lab-root=${labRoot}`, `--smtp-port=${smtpPort}`, `--imap-port=${imapPort}`, `--http-port=${httpPort}`]).catch(() => undefined);
+  let cleanupSafe = true;
+  try {
+    await stopProcess(host);
+  } catch (error) {
+    cleanupSafe = false;
+    process.exitCode = 1;
+    console.error("host-mail-acceptance: graceful Host shutdown failed; details withheld");
   }
+  if (mail?.child.exitCode === null) {
+    await runNode(node, [path.join(root, "e2e/mail-lab/mail-lab.mjs"), "stop", `--lab-root=${labRoot}`, `--smtp-port=${smtpPort}`, `--imap-port=${imapPort}`, `--http-port=${httpPort}`]).catch((error) => {
+      cleanupSafe = false;
+      process.exitCode = 1;
+      console.error("host-mail-acceptance: mail lab stop request failed; details withheld");
+    });
+    await waitForExit(mail.child).catch((error) => {
+      cleanupSafe = false;
+      process.exitCode = 1;
+      console.error("host-mail-acceptance: mail lab did not exit gracefully; details withheld");
+    });
+  }
+  if (cleanupSafe) await lifecycleWorkspace.cleanup().catch((error) => {
+    process.exitCode = 1;
+    console.error("host-mail-acceptance: private workspace cleanup failed; details withheld");
+  });
+  else console.error("host-mail-acceptance: retaining owned workspace for manual recovery; path withheld");
 }
 
-function startProcess(executable, childArgs, stdoutPath, stderrPath) {
-  const stdout = createWriteStream(stdoutPath, { encoding: "utf8" });
-  const stderr = createWriteStream(stderrPath, { encoding: "utf8" });
-  const child = spawn(executable, childArgs, { cwd: root, env: process.env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
-  let output = "";
+function startProcess(executable, childArgs, options = {}) {
+  const child = options.ipc
+    ? spawnOwnedHost(executable, childArgs, { cwd: root, env: process.env })
+    : spawn(executable, childArgs, { cwd: root, env: process.env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+  let lineBuffer = "";
+  let pairingUrl;
   child.stdout.setEncoding("utf8");
   child.stderr.setEncoding("utf8");
-  child.stdout.on("data", (chunk) => { output += chunk; stdout.write(chunk); });
-  child.stderr.on("data", (chunk) => stderr.write(chunk));
-  child.stdout.on("end", () => { stdout.end(); });
-  child.stderr.on("end", () => { stderr.end(); });
-  return { child, get output() { return output; } };
+  child.stdout.on("data", (chunk) => {
+    if (pairingUrl !== undefined) return;
+    lineBuffer += String(chunk);
+    const lines = lineBuffer.split(/\r?\n/u);
+    lineBuffer = lines.pop() ?? "";
+    for (const line of lines) {
+      const match = /^Phone pairing:\s*(\S+)/u.exec(line);
+      if (match) {
+        pairingUrl = match[1];
+        lineBuffer = "";
+        break;
+      }
+    }
+    if (lineBuffer.length > 16_384) lineBuffer = lineBuffer.slice(-1_024);
+  });
+  child.stderr.resume();
+  return { child, get pairingUrl() { return pairingUrl; } };
 }
 
 async function runNode(executable, childArgs, options = {}) {
   const child = spawn(executable, childArgs, { cwd: root, env: process.env, windowsHide: true, stdio: options.inherit ? "inherit" : ["ignore", "pipe", "pipe"] });
   if (options.inherit) return await waitForChild(child);
-  let stdout = "";
-  let stderr = "";
-  child.stdout.setEncoding("utf8");
-  child.stderr.setEncoding("utf8");
-  child.stdout.on("data", (chunk) => { stdout += chunk; });
-  child.stderr.on("data", (chunk) => { stderr += chunk; });
-  return { ...(await waitForChild(child)), stdout, stderr };
+  child.stdout.resume();
+  child.stderr.resume();
+  return { ...(await waitForChild(child)), stdout: "", stderr: "" };
 }
 
 function waitForChild(child) { return new Promise((resolve) => child.once("close", (code, signal) => resolve({ code: code ?? 1, signal }))); }
@@ -182,8 +217,8 @@ async function waitFor(read, timeout, label) {
 
 async function stopProcess(wrapper) {
   if (!wrapper || wrapper.child.exitCode !== null) return;
-  wrapper.child.kill();
-  await Promise.race([waitForChild(wrapper.child), new Promise((resolve) => setTimeout(resolve, 5_000))]);
+  if (!wrapper.child.send) throw new Error("host-mail-acceptance: Host was not started with the owned Node IPC channel");
+  await requestOwnedHostShutdown(wrapper.child);
 }
 
 function difference(after, before) {

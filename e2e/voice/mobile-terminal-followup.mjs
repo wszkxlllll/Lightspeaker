@@ -132,7 +132,7 @@ try {
   assert.match(focus.reviseLabel, /改口/u);
   console.log(JSON.stringify({ ok: true, checks: ["terminal-text-follow-up-direct-command", "terminal-voice-follow-up-direct-command", "old-scope-not-forwarded", "no-reservation-before-follow-up", "approval-focus", "explicit-approval-button", "accessible-revise-control"], focus }));
 } finally {
-  await browser?.close().catch(() => undefined);
+  await browser?.close();
   server.close();
 }
 

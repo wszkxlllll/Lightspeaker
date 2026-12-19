@@ -231,6 +231,6 @@ try {
   await writeFile(join(outputDir, "qr-review-summary.json"), JSON.stringify(summary, null, 2), "utf8");
   console.log(JSON.stringify({ ...summary, screenshot: "E:/Lightspeaker-Acceptance-20261219/ux/qr-lan-visible.png", summaryFile: "E:/Lightspeaker-Acceptance-20261219/ux/qr-review-summary.json" }, null, 2));
 } finally {
-  await browser?.close().catch(() => undefined);
+  await browser?.close();
   server.close();
 }

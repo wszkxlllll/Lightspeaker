@@ -6,17 +6,18 @@
  * involved. The two surfaces use the real pairing API and real web assets.
  */
 import { once } from "node:events";
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
-import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { join, resolve } from "node:path";
 import { CdpClient, listDevToolsPages, readDevToolsActivePort } from "../../dist/src/browser/cdp.js";
 import { ManagedBrowserHost } from "../../dist/src/browser/index.js";
+import { createPrivateWorkspace, requestOwnedHostShutdown, spawnOwnedHost } from "../support/lifecycle.mjs";
 
 const projectRoot = resolve(fileURLToPath(new URL("../..", import.meta.url)));
-const outputDir = "E:/Lightspeaker-Acceptance-20261219/ux";
-const runtimeDir = "E:/Lightspeaker-Acceptance-20261219/ux/pairing-runtime";
+const workspace = await createPrivateWorkspace("lightspeaker-pairing-review-");
+const outputDir = workspace.path("artifacts");
+const runtimeDir = workspace.path("pairing-runtime");
 const edgePath = "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe";
 const nodePath = process.execPath;
 const hostWrapper = join(projectRoot, "scripts", "run-host.cjs");
@@ -114,11 +115,10 @@ let browser;
 let phoneCdp;
 try {
   await mkdir(outputDir, { recursive: true });
-  await rm(runtimeDir, { recursive: true, force: true });
   await mkdir(runtimeDir, { recursive: true });
   const port = await reservePortPair();
   const origin = `http://127.0.0.1:${port}`;
-  hostProcess = spawn(nodePath, [hostWrapper, hostEntry, "--host", "127.0.0.1", "--port", String(port), "--data-dir", runtimeDir, "--no-open", "--max-turns", "1"], { cwd: projectRoot, stdio: ["ignore", "ignore", "ignore"], windowsHide: true });
+  hostProcess = spawnOwnedHost(nodePath, [hostWrapper, hostEntry, "--host", "127.0.0.1", "--port", String(port), "--data-dir", runtimeDir, "--no-open", "--max-turns", "1"], { cwd: projectRoot });
   const health = await waitForHealth(origin, hostProcess);
   checks.push({ name: "isolated-host-health", passed: health.ok === true && health.capabilities?.phoneHttps === false });
 
@@ -133,7 +133,7 @@ try {
   checks.push({ name: "loopback-qr-is-hidden", passed: await evaluate(browser.page.options.cdp, "document.querySelector('#challengeQr')?.classList.contains('hidden') === true") });
   const managerLinkPath = join(outputDir, "real-pairing-manager-link.png");
   await capture(browser.page.options.cdp, managerLinkPath);
-  screenshots.push("E:/Lightspeaker-Acceptance-20261219/ux/real-pairing-manager-link.png");
+  screenshots.push(managerLinkPath);
 
   await browser.page.click({ locator: { kind: "css", selector: "#openPhoneButton" } });
   for (let attempt = 0; attempt < 100 && phoneCdp === undefined; attempt += 1) {
@@ -146,7 +146,7 @@ try {
   await waitFor(browser.page.options.cdp, "document.querySelector('#requestList .request-row') !== null", "pending phone request");
   const phoneWaitingPath = join(outputDir, "real-pairing-phone-waiting.png");
   await capture(phoneCdp, phoneWaitingPath);
-  screenshots.push("E:/Lightspeaker-Acceptance-20261219/ux/real-pairing-phone-waiting.png");
+  screenshots.push(phoneWaitingPath);
   checks.push({ name: "phone-request-visible-on-management", passed: await evaluate(browser.page.options.cdp, "document.querySelector('#requestList .request-row') !== null") });
 
   await evaluate(browser.page.options.cdp, "document.querySelector('#requestList .button-primary')?.scrollIntoView({ block: 'center' })");
@@ -157,7 +157,7 @@ try {
   const phoneConnectedPath = join(outputDir, "real-pairing-phone-connected.png");
   await capture(browser.page.options.cdp, managerApprovedPath);
   await capture(phoneCdp, phoneConnectedPath);
-  screenshots.push("E:/Lightspeaker-Acceptance-20261219/ux/real-pairing-manager-approved.png", "E:/Lightspeaker-Acceptance-20261219/ux/real-pairing-phone-connected.png");
+  screenshots.push(managerApprovedPath, phoneConnectedPath);
   checks.push({ name: "approved-phone-enters-task-view", passed: await evaluate(phoneCdp, "document.querySelector('#pairingCard')?.classList.contains('hidden') === true && document.querySelector('#taskCard')?.classList.contains('hidden') === false") });
   checks.push({ name: "approved-challenge-is-not-visible", passed: await evaluate(browser.page.options.cdp, "document.querySelector('#challengeResult')?.classList.contains('hidden') === true") });
 
@@ -169,16 +169,32 @@ try {
   const phoneRevokedPath = join(outputDir, "real-pairing-phone-revoked.png");
   await capture(browser.page.options.cdp, managerRevokedPath);
   await capture(phoneCdp, phoneRevokedPath);
-  screenshots.push("E:/Lightspeaker-Acceptance-20261219/ux/real-pairing-manager-revoked.png", "E:/Lightspeaker-Acceptance-20261219/ux/real-pairing-phone-revoked.png");
+  screenshots.push(managerRevokedPath, phoneRevokedPath);
   checks.push({ name: "revocation-removes-device-and-returns-phone-to-pairing", passed: await evaluate(phoneCdp, "document.querySelector('#pairingCard')?.classList.contains('hidden') === false && document.querySelector('#taskCard')?.classList.contains('hidden') === true") });
 
   const summaryPath = join(outputDir, "real-pairing-summary.json");
   await writeFile(summaryPath, JSON.stringify({ screenshots, checks, allPassed: checks.every((check) => check.passed) }, null, 2), "utf8");
-  console.log(JSON.stringify({ screenshots, checks, allPassed: checks.every((check) => check.passed), summary: "E:/Lightspeaker-Acceptance-20261219/ux/real-pairing-summary.json" }, null, 2));
+  console.log(JSON.stringify({ screenshots, checks, allPassed: checks.every((check) => check.passed), summary: summaryPath }, null, 2));
 } finally {
-  await browser?.close().catch(() => undefined);
+  let cleanupError;
+  try {
+    await browser?.close();
+  } catch (error) {
+    cleanupError = error instanceof Error ? error : new Error(String(error));
+    process.exitCode = 1;
+    console.error(`pairing-review: browser session cleanup failed: ${cleanupError.message}`);
+  }
   phoneCdp?.close();
-  if (hostProcess !== undefined && hostProcess.exitCode === null) hostProcess.kill("SIGTERM");
-  await wait(250);
-  await rm(runtimeDir, { recursive: true, force: true });
+  let shutdownError;
+  if (hostProcess !== undefined && hostProcess.exitCode === null) {
+    try {
+      await requestOwnedHostShutdown(hostProcess);
+    } catch (error) {
+      shutdownError = error instanceof Error ? error : new Error(String(error));
+      console.error(`pairing-review: graceful Host IPC shutdown failed: ${shutdownError.message}`);
+      process.exitCode = 1;
+    }
+  }
+  if (cleanupError === undefined && shutdownError === undefined) await workspace.cleanup();
+  else console.error(`pairing-review: retaining owned workspace for manual recovery: ${workspace.root}`);
 }

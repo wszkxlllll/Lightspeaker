@@ -72,7 +72,7 @@ try {
   assert.equal(`${result.live} ${result.urgent}`.includes("opaque-fragment"), false);
   console.log(JSON.stringify({ ok: true, checks: ["public-source-visible", "query-stripped", "fragment-stripped", "screen-reader-source"], result }));
 } finally {
-  await browser?.close().catch(() => undefined);
+  await browser?.close();
   server.close();
 }
 

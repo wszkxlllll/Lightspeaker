@@ -28,6 +28,7 @@ import { HostBrowserFacade } from "../../dist/src/host/browser-port.js";
 import { OpenAiResponsesProvider } from "../../dist/src/provider/openai-responses.js";
 import { createHostAgentPort as createProductionHostAgentPort } from "../../dist/src/agent/host-port.js";
 import { createDefaultHostServices } from "../../dist/src/host/default-services.js";
+import { requestOwnedHostShutdown, spawnOwnedHost } from "../support/lifecycle.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const NODE = process.env.LIGHTSPEAKER_NODE ?? process.execPath;
@@ -998,35 +999,42 @@ async function pairHost(baseUrl, pairingUrl) {
 }
 
 function collectHostLines(child) {
-  const stdout = [];
-  const stderr = [];
+  const state = { ready: false, pairingUrl: undefined, buffer: "" };
   child.stdout.setEncoding("utf8");
   child.stderr.setEncoding("utf8");
-  child.stdout.on("data", (chunk) => stdout.push(...String(chunk).split(/\r?\n/u).filter(Boolean)));
-  child.stderr.on("data", (chunk) => stderr.push(...String(chunk).split(/\r?\n/u).filter(Boolean)));
-  return { stdout, stderr };
+  child.stdout.on("data", (chunk) => {
+    if (state.pairingUrl !== undefined) return;
+    state.buffer += String(chunk);
+    const lines = state.buffer.split(/\r?\n/u);
+    state.buffer = lines.pop() ?? "";
+    for (const line of lines) {
+      if (line.includes("Lightspeaker Host ready")) state.ready = true;
+      const pairing = /^Phone pairing:\s*(\S+)/u.exec(line);
+      if (pairing) {
+        state.pairingUrl = pairing[1];
+        state.buffer = "";
+        break;
+      }
+    }
+    if (state.buffer.length > 16_384) state.buffer = state.buffer.slice(-1_024);
+  });
+  child.stderr.resume();
+  return state;
 }
 
 async function waitForHostReady(child, lines, timeoutMs = 10_000) {
   const deadline = Date.now() + timeoutMs;
-  let sawReady = false;
   while (Date.now() < deadline) {
-    sawReady ||= lines.stdout.some((line) => line.includes("Lightspeaker Host ready"));
-    const pairingLine = lines.stdout.find((line) => line.startsWith("Phone pairing: "));
-    if (sawReady && pairingLine) return pairingLine.slice("Phone pairing: ".length).trim();
-    if (child.exitCode !== null) throw new Error(`Host exited before ready: ${lines.stderr.join(" | ")}`);
+    if (lines.ready && lines.pairingUrl) return lines.pairingUrl;
+    if (child.exitCode !== null) throw new Error(`Host exited before ready (exitCode=${child.exitCode}); raw Host logs were discarded`);
     await sleep(20);
   }
-  throw new Error(`Host did not become ready: ${lines.stdout.join(" | ")} ${lines.stderr.join(" | ")}`);
+  throw new Error("Host did not become ready; raw Host logs were discarded");
 }
 
 async function stopChild(child) {
-  if (child.exitCode !== null) return;
-  child.kill("SIGTERM");
-  await Promise.race([
-    once(child, "exit"),
-    sleep(3_000).then(() => { if (child.exitCode === null) child.kill(); }),
-  ]);
+  if (!child || child.exitCode !== null) return;
+  await requestOwnedHostShutdown(child, { timeoutMs: 10_000 });
 }
 
 async function startHost({ modelOrigin, browserOrigin, usageFile, dataDir }) {
@@ -1056,7 +1064,7 @@ async function startHost({ modelOrigin, browserOrigin, usageFile, dataDir }) {
     "--data-dir", dataDir,
     "--max-turns", "8",
   ];
-  const child = spawn(NODE, args, { cwd: ROOT, env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+  const child = spawnOwnedHost(NODE, args, { cwd: ROOT, env });
   const lines = collectHostLines(child);
   try {
     const pairingUrl = await waitForHostReady(child, lines);
@@ -1455,7 +1463,7 @@ export async function runHostBenchmark({ outputDir }) {
       resume = await runResumeScenario(host.baseUrl, session, model, taskStartRoute, dataDir);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      throw new Error(`${message}; host stdout=${host.lines.stdout.join(" | ")}; host stderr=${host.lines.stderr.join(" | ")}`);
+      throw new Error(`${message}; Host diagnostics were discarded`);
     }
     const pauseStore = readStoredTask(dataDir, pause.taskId);
     const speechStore = readStoredTask(dataDir, speech.taskId);

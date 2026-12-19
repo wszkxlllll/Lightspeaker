@@ -139,7 +139,7 @@ try {
   assert.equal(agreeCommands.find((command) => command.kind === "speech_final")?.approvalId, undefined);
   console.log(JSON.stringify({ ok: true, checks: ["ended-playback-revision-only-onset", "old-approval-invalidated", "new-revision-card", "agree-never-approves", "no-approval-binding"], commandKinds: commands.map((command) => command.kind), revision }));
 } finally {
-  await browser?.close().catch(() => undefined);
+  await browser?.close();
   server.close();
 }
 

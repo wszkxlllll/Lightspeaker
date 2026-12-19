@@ -7,10 +7,9 @@
  * loopback management API, clicks the production page's mic button, and reads
  * the resulting public transcript/status. It does not print tokens or keys.
  */
-import { access, mkdtemp, rm, stat } from "node:fs/promises";
-import { spawn } from "node:child_process";
+import { access, mkdir, stat } from "node:fs/promises";
 import { resolve } from "node:path";
-import { once } from "node:events";
+import { createPrivateWorkspace, closeOwnedEdge, spawnOwnedEdge } from "../support/lifecycle.mjs";
 
 const args = parseArgs(process.argv.slice(2));
 const baseUrl = String(args["base-url"] ?? "http://127.0.0.1:4790").replace(/\/$/u, "");
@@ -21,18 +20,57 @@ if (!(await isFile(audio))) fail("synthetic WAV is missing; generate a 16 kHz mo
 const cdpModule = await import(await resolveCdpModule());
 const { CdpClient, listDevToolsPages, waitForDevToolsActivePort } = cdpModule;
 const edge = "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe";
-const profile = await mkdtemp("E:/Lightspeaker-fake-media-");
+const workspace = await createPrivateWorkspace("lightspeaker-fake-media-");
+const profile = workspace.path("edge-profile");
+await mkdir(profile);
 let child;
 let cdp;
+let browserCdp;
 let port;
 let removeDialogListener = () => undefined;
 let disclosureShown = false;
+let cleanupPromise;
+
+function cleanupOwnedEdge() {
+  if (cleanupPromise !== undefined) return cleanupPromise;
+  cleanupPromise = (async () => {
+    removeDialogListener();
+    cdp?.close();
+    let closeError;
+    try {
+      if (!browserCdp && child && child.exitCode === null) {
+        const endpoint = await waitForDevToolsActivePort(profile, undefined, 2_000);
+        browserCdp = await CdpClient.connect(endpoint.browserWebSocketUrl);
+      }
+      if (browserCdp) await closeOwnedEdge({ browserCdp, child, profileRoot: profile, workspaceRoot: workspace.root });
+      else if (child && child.exitCode === null) throw new Error("owned Edge has no browser CDP socket for graceful shutdown");
+    } catch (error) {
+      closeError = error instanceof Error ? error : new Error(String(error));
+    }
+    if (closeError !== undefined) {
+      console.error(`formal-host-fake-media: owned Edge cleanup failed: ${closeError.message}`);
+      process.exitCode = 1;
+    } else {
+      await workspace.cleanup();
+    }
+  })();
+  return cleanupPromise;
+}
+
+const onSignal = (code) => {
+  void cleanupOwnedEdge().then(() => process.exit(code), (error) => {
+    console.error(`formal-host-fake-media: signal cleanup failed: ${error instanceof Error ? error.message : String(error)}`);
+    process.exit(1);
+  });
+};
+process.once("SIGINT", () => onSignal(130));
+process.once("SIGTERM", () => onSignal(143));
 
 try {
   const challenge = await request(`${baseUrl}/api/pairing/challenge`);
   const token = new URL(challenge.pairingUrl).searchParams.get("pair");
   if (!token) fail("Host did not return a pairing token");
-  child = spawn(edge, [
+  child = spawnOwnedEdge(edge, [
     "--headless=new",
     "--remote-debugging-address=127.0.0.1",
     "--remote-debugging-port=0",
@@ -49,9 +87,10 @@ try {
     "--autoplay-policy=no-user-gesture-required",
     "--window-size=390,844",
     `${baseUrl}/?pair=${encodeURIComponent(token)}&voiceSource=synthetic`,
-  ], { stdio: "ignore", windowsHide: true });
+  ], { profileRoot: profile, workspaceRoot: workspace.root });
   const endpoint = await waitForDevToolsActivePort(profile, undefined, 15_000);
   port = endpoint.port;
+  browserCdp = await CdpClient.connect(endpoint.browserWebSocketUrl);
   const page = await waitForPageTarget(port, baseUrl, 15_000);
   cdp = await CdpClient.connect(String(page.webSocketDebuggerUrl));
   await cdp.command("Page.enable");
@@ -61,6 +100,22 @@ try {
     void cdp.command("Page.handleJavaScriptDialog", { accept: true }).catch(() => undefined);
   });
   await cdp.command("Runtime.enable");
+  await cdp.command("Runtime.evaluate", { expression: `(() => {
+    window.__LIGHTSPEAKER_PHONE_COMMANDS__ = [];
+    const originalFetch = window.fetch.bind(window);
+    window.fetch = async (...args) => {
+      const request = args[0];
+      const init = args[1];
+      const url = typeof request === 'string' ? request : request?.url || '';
+      if (String(url).includes('/api/phone/commands') && init?.body) {
+        try {
+          const body = JSON.parse(init.body);
+          window.__LIGHTSPEAKER_PHONE_COMMANDS__.push({ kind: body.kind, taskId: body.taskId, approvalId: body.approvalId, playbackId: body.playbackId, revision: body.revision, controlGeneration: body.controlGeneration });
+        } catch { /* command body is not part of this diagnostic */ }
+      }
+      return originalFetch(...args);
+    };
+  })()` });
   await cdp.command("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
 
   const requestId = await waitForPairingRequest(baseUrl, 10_000);
@@ -77,23 +132,20 @@ try {
   }
 
   const before = await evaluate(cdp, "({ voice: document.querySelector('#voiceStatus')?.textContent || '', task: document.querySelector('#taskStatus')?.textContent || '' })");
+  const voiceStartedAt = await evaluate(cdp, "performance.now()");
   await evaluate(cdp, "document.querySelector('#micButton')?.click()");
   const listening = await waitForDomValue(cdp, "document.querySelector('#voiceStatus')?.textContent || ''", /收音|转写|语音/u, timeoutMs);
   const partial = await waitForDomValue(cdp, "document.querySelector('#transcriptText')?.textContent || ''", /查|东|馆|参观|安排/u, timeoutMs);
   await delay(2_500);
   await evaluate(cdp, "document.querySelector('#micButton')?.click()");
   const finalVoice = await waitForDomValue(cdp, "document.querySelector('#voiceStatus')?.textContent || ''", /已收到完整转写|已转写/u, timeoutMs);
+  const finalTranscriptAt = await evaluate(cdp, "performance.now()");
   const transcript = await waitForDomValue(cdp, "document.querySelector('#transcriptText')?.textContent || ''", /查|东|馆|参观|安排/u, timeoutMs);
-  const status = await evaluate(cdp, "({ voice: document.querySelector('#voiceStatus')?.textContent || '', transcript: document.querySelector('#transcriptText')?.textContent || '', task: document.querySelector('#taskStatus')?.textContent || '', taskId: sessionStorage.getItem('lightspeaker.phone.task.v1') || '', viewport: { width: innerWidth, height: innerHeight }, metrics: window.__LIGHTSPEAKER_VOICE_METRICS__ || {} })");
+  if (args["wait-result"]) await waitForDom(cdp, "document.querySelector('#resultCard') && !document.querySelector('#resultCard').classList.contains('hidden')", timeoutMs);
+  const status = await evaluate(cdp, `({ voice: document.querySelector('#voiceStatus')?.textContent || '', transcript: document.querySelector('#transcriptText')?.textContent || '', task: document.querySelector('#taskStatus')?.textContent || '', result: document.querySelector('#resultText')?.textContent || '', taskId: sessionStorage.getItem('lightspeaker.phone.task.v1') || '', viewport: { width: innerWidth, height: innerHeight }, metrics: window.__LIGHTSPEAKER_VOICE_METRICS__ || {}, commands: window.__LIGHTSPEAKER_PHONE_COMMANDS__ || [], pageVoiceStartAt: ${Number(voiceStartedAt) || 0}, pageFinalTranscriptAt: ${Number(finalTranscriptAt) || 0}, pageOnsetToFinalMs: ${(Number(finalTranscriptAt) || 0) - (Number(voiceStartedAt) || 0)} })`);
   console.log(JSON.stringify({ syntheticAudio: true, fakeMediaFlag: true, paired: true, disclosureShown, before, listening, partial, finalVoice, transcript, status }));
 } finally {
-  removeDialogListener();
-  cdp?.close();
-  if (child && child.exitCode === null) {
-    child.kill();
-    await once(child, "exit").catch(() => undefined);
-  }
-  await rm(profile, { recursive: true, force: true }).catch(() => undefined);
+  await cleanupOwnedEdge();
 }
 
 async function waitForPairingRequest(base, timeout) {

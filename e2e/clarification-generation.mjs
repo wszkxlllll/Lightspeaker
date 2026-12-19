@@ -84,9 +84,10 @@ try {
     answerFactPreserved: answered.view.facts?.some((fact) => fact.key === "clarification.answer") === true,
   }));
 } finally {
-  await runtime.close().catch(() => undefined);
-  await execution.close().catch(() => undefined);
+  const cleanup = await Promise.allSettled([runtime.close(), execution.close()]);
   task.close();
   page.close();
   rmSync(dataDir, { recursive: true, force: true });
+  const failures = cleanup.filter((result) => result.status === "rejected").map((result) => result.reason instanceof Error ? result.reason.message : String(result.reason));
+  if (failures.length) throw new Error(`clarification-generation cleanup failed: ${failures.join("; ")}`);
 }

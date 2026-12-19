@@ -123,6 +123,6 @@ try {
   await writeFile(join(outputDir, "voice-safety-summary.json"), JSON.stringify(result, null, 2), "utf8");
   console.log(JSON.stringify({ ...result, summary: "E:/Lightspeaker-Acceptance-20261219/ux/voice-safety-summary.json" }, null, 2));
 } finally {
-  await browser?.close().catch(() => undefined);
+  await browser?.close();
   server.close();
 }

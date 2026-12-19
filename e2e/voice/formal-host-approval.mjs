@@ -5,10 +5,9 @@
  * only to publish public confirmation facts; it never sends mail, opens an
  * account, or pretends that a real side effect happened.
  */
-import { access, mkdtemp, rm } from "node:fs/promises";
-import { spawn } from "node:child_process";
-import { once } from "node:events";
+import { access, mkdir } from "node:fs/promises";
 import { resolve } from "node:path";
+import { createPrivateWorkspace, closeOwnedEdge, spawnOwnedEdge } from "../support/lifecycle.mjs";
 
 const node = process.env.LIGHTSPEAKER_NODE || "E:/DeskLatch/runtime/node/node-v24.22.3-win-x64/node.exe";
 const edge = "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe";
@@ -76,16 +75,67 @@ const config = {
 };
 const bridge = createPhoneBridge({ runtime, services, config });
 const host = await startHostServer(runtime, config, bridge.interaction, (pathname) => bridge.staticAsset(pathname));
-const profile = await mkdtemp("E:/Lightspeaker-approval-profile-");
+const workspace = await createPrivateWorkspace("lightspeaker-approval-");
+const profile = workspace.path("edge-profile");
+await mkdir(profile);
 let child;
 let cdp;
+let browserCdp;
+let cleanupPromise;
+
+function cleanupOwnedResources() {
+  if (cleanupPromise !== undefined) return cleanupPromise;
+  cleanupPromise = (async () => {
+    cdp?.close();
+    let closeError;
+    try {
+      if (!browserCdp && child && child.exitCode === null) {
+        const endpoint = await waitForDevToolsActivePort(profile, undefined, 2_000);
+        browserCdp = await CdpClient.connect(endpoint.browserWebSocketUrl);
+      }
+      if (browserCdp) await closeOwnedEdge({ browserCdp, child, profileRoot: profile, workspaceRoot: workspace.root });
+      else if (child && child.exitCode === null) throw new Error("owned Edge has no browser CDP socket for graceful shutdown");
+    } catch (error) {
+      closeError = error instanceof Error ? error : new Error(String(error));
+    }
+    if (closeError !== undefined) {
+      console.error(`formal-host-approval: owned Edge cleanup failed: ${closeError.message}`);
+      process.exitCode = 1;
+    } else {
+      try {
+        await workspace.cleanup();
+      } catch (error) {
+        const cleanupFailure = error instanceof Error ? error : new Error(String(error));
+        process.exitCode = 1;
+        console.error(`formal-host-approval: private workspace cleanup failed: ${cleanupFailure.message}`);
+      }
+    }
+    const localCleanup = await Promise.allSettled([host.close(), bridge.close()]);
+    const localFailures = localCleanup.filter((result) => result.status === "rejected").map((result) => result.reason instanceof Error ? result.reason.message : String(result.reason));
+    if (localFailures.length) {
+      process.exitCode = 1;
+      console.error(`formal-host-approval: local Host cleanup failed: ${localFailures.join("; ")}`);
+    }
+  })();
+  return cleanupPromise;
+}
+
+const onSignal = (code) => {
+  void cleanupOwnedResources().then(() => process.exit(code), (error) => {
+    console.error(`formal-host-approval: signal cleanup failed: ${error instanceof Error ? error.message : String(error)}`);
+    process.exit(1);
+  });
+};
+process.once("SIGINT", () => onSignal(130));
+process.once("SIGTERM", () => onSignal(143));
 
 try {
   const challenge = await request(`${baseUrl}/api/pairing/challenge`);
   const token = new URL(challenge.pairingUrl).searchParams.get("pair");
   if (!token) throw new Error("challenge did not return a token");
-  child = spawn(edge, ["--headless=new", "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check", "--disable-sync", "--disable-extensions", "--disable-background-networking", "--disable-gpu", `${baseUrl}/?pair=${encodeURIComponent(token)}`], { stdio: "ignore", windowsHide: true });
+  child = spawnOwnedEdge(edge, ["--headless=new", "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check", "--disable-sync", "--disable-extensions", "--disable-background-networking", "--disable-gpu", `${baseUrl}/?pair=${encodeURIComponent(token)}`], { profileRoot: profile, workspaceRoot: workspace.root });
   const endpoint = await waitForDevToolsActivePort(profile, undefined, 15_000);
+  browserCdp = await CdpClient.connect(endpoint.browserWebSocketUrl);
   const page = await waitForPageTarget(endpoint.port, baseUrl, 15_000);
   cdp = await CdpClient.connect(String(page.webSocketDebuggerUrl));
   await cdp.command("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
@@ -153,11 +203,7 @@ try {
   const secondFinal = await evaluate(cdp, "({ taskId: sessionStorage.getItem('lightspeaker.phone.task.v1'), status: document.querySelector('#taskStatus')?.textContent || '', result: document.querySelector('#resultText')?.textContent || '' })");
   console.log(JSON.stringify({ controlledEvidence: true, paired: true, selectedScope, createdScopes, initialRevision, revisedRevision, pausedText, resumedText, card, replayVisible, replayQueued, incompleteCard, incompleteApproveBlocked, questionText, answerEvidence, verifiedResult, secondInitialRevision, secondFinal, decisions: commands.filter((item) => item.type === "approve" || item.type === "reject"), externalWrite: false }));
 } finally {
-  cdp?.close();
-  if (child && child.exitCode === null) { child.kill(); await once(child, "exit").catch(() => undefined); }
-  await rm(profile, { recursive: true, force: true }).catch(() => undefined);
-  await host.close().catch(() => undefined);
-  await bridge.close().catch(() => undefined);
+  await cleanupOwnedResources();
 }
 
 function richApproval(approvalId, revision, controlGeneration, suffix = "", complete = true) {

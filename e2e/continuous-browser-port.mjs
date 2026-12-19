@@ -25,6 +25,7 @@ const server = createServer((request, response) => {
 server.listen(0, "127.0.0.1");
 await once(server, "listening");
 const origin = `http://127.0.0.1:${server.address().port}`;
+const activeExecutions = new Set();
 
 function task(taskId, revision = 0, controlGeneration = 0) {
   return { taskId, status: "running", revision, controlGeneration, userRequest: "work with the isolated page" };
@@ -61,6 +62,7 @@ async function open(path, hooks = {}) {
   const execution = new BrowserExecutionPort({ browserMode: "headless", browserUrl: `${origin}${path}`, browserOrigins: [origin] });
   const facade = new HostBrowserFacade(execution);
   execution.setSafetyHooks(facade.executionHooks(hooks));
+  activeExecutions.add(execution);
   return { execution, facade };
 }
 
@@ -222,5 +224,20 @@ try {
     sameOriginNavigation: { evidence: navigationEvidence.facts.observed, execution: navigationResult.status, url: navigationAfter.observation?.url },
   }));
 } finally {
-  server.close();
+  let cleanupError;
+  for (const execution of activeExecutions) {
+    try {
+      await execution.close();
+    } catch (error) {
+      cleanupError ??= error instanceof Error ? error : new Error(String(error));
+    }
+  }
+  await new Promise((resolvePromise) => server.close((error) => {
+    if (error) cleanupError ??= error instanceof Error ? error : new Error(String(error));
+    resolvePromise();
+  }));
+  if (cleanupError) {
+    console.error(`continuous-browser-port: cleanup failed: ${cleanupError.message}`);
+    process.exitCode = 1;
+  }
 }

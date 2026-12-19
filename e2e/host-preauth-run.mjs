@@ -42,12 +42,28 @@ try {
   throw error;
 }
 
-const shutdown = async () => {
-  await host.close().catch(() => undefined);
-  await runtime.close().catch(() => undefined);
+let shutdownPromise;
+const shutdown = () => {
+  if (shutdownPromise !== undefined) return shutdownPromise;
+  shutdownPromise = (async () => {
+    const results = await Promise.allSettled([host?.close(), runtime.close()]);
+    const failures = results.filter((result) => result.status === "rejected").map((result) => result.reason instanceof Error ? result.reason.message : String(result.reason));
+    if (failures.length) throw new Error(`Host shutdown failed: ${failures.join("; ")}`);
+  })();
+  return shutdownPromise;
 };
-process.once("SIGINT", () => { void shutdown().finally(() => process.exit(0)); });
-process.once("SIGTERM", () => { void shutdown().finally(() => process.exit(0)); });
+const finishShutdown = () => {
+  void shutdown().then(() => process.exit(0), (error) => {
+    console.error(`host-preauth-run: graceful shutdown failed: ${error instanceof Error ? error.message : String(error)}`);
+    process.exit(1);
+  });
+};
+process.once("SIGINT", finishShutdown);
+process.once("SIGTERM", finishShutdown);
+process.on("message", (message) => {
+  if (message?.type === "lightspeaker.shutdown") finishShutdown();
+});
+process.once("disconnect", finishShutdown);
 
 async function preAuthenticate(execution, passwordValue) {
   const task = { taskId: "isolated-login-precondition", status: "running", revision: 0, controlGeneration: 0, userRequest: "test-only isolated mailbox login precondition" };
