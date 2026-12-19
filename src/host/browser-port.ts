@@ -12,6 +12,9 @@ import type { AgentProposal, ExecutionPort, ExecutionResult, TaskView } from "./
 
 /** Host-side browser view projection. Dispatch remains owned by execution/port.ts. */
 export class HostBrowserFacade {
+  private readonly agentObservations = new Map<string, BrowserObservation>();
+  private readonly agentObservationsByTask = new Map<string, BrowserObservation>();
+
   public constructor(private readonly execution: ExecutionPort) {}
 
   public capabilities(): GuiBackendCapabilities {
@@ -42,7 +45,22 @@ export class HostBrowserFacade {
   public async observeForAgent(task: TaskView, signal: AbortSignal): Promise<AgentObservation> {
     const result = await this.observeExecution(task, signal);
     if (result.status !== "executed" || !isObservation(result.observation)) throw new Error(result.reason ?? "BROWSER_OBSERVE_FAILED");
+    this.rememberObservation(task, result.observation);
     return this.projectObservation(result.observation);
+  }
+
+  /** Keep the Host-local raw observation received by Runtime/Agent. The model
+   * only receives projectObservation; Review may use this binding to issue one
+   * targeted live re-observation for a queried control. */
+  public rememberObservation(task: Pick<TaskView, "taskId" | "revision" | "controlGeneration">, observation: BrowserObservation): void {
+    this.agentObservations.set(observationKey(task), observation);
+    this.agentObservationsByTask.set(task.taskId, observation);
+  }
+
+  /** Runtime's compact continuation cache has only taskId; retain its raw
+   * observation too, while target generation/fingerprint checks remain strict. */
+  public rememberObservationForTaskId(taskId: string, observation: BrowserObservation): void {
+    this.agentObservationsByTask.set(taskId, observation);
   }
 
   public projectObservation(observation: BrowserObservation): AgentObservation {
@@ -128,20 +146,22 @@ export class HostBrowserFacade {
   }
 
   public async evidenceFor(step: any, task: TaskView, signal = new AbortController().signal): Promise<SurfaceEvidence> {
-    const result = await this.observeExecution(task, signal);
+    const prepared = await this.observeForEvidence(step, task, signal);
+    const result = prepared.result;
     if (result.status !== "executed" || !isObservation(result.observation)) throw new Error(result.reason ?? "BROWSER_OBSERVE_FAILED");
-    const observation = result.observation;
+    let observation = result.observation;
+    if (prepared.recoverable) return targetRecoveryEvidence(observation);
     if ((step.action === "navigate" || step.action === "scroll") && step.target?.reference === "page:viewport") return navigationEvidence(observation);
     if (step.action === "drag") {
       const from = step.target?.from;
       const to = step.target?.to;
       const source = from ? resolveElement({ target: from }, observation) : undefined;
       const destination = to ? resolveElement({ target: to }, observation) : undefined;
-      if (!source || !destination) throw new Error("DRAG_TARGET_REFERENCE_NOT_FOUND");
+      if (!source || !destination || isSensitiveField(source) || isSensitiveField(destination)) return targetRecoveryEvidence(observation);
       return dragEvidence(observation, source, destination);
     }
     const element = resolveElement(step, observation);
-    if (!element) throw new Error("TARGET_REFERENCE_NOT_FOUND");
+    if (!element || isSensitiveField(element)) return targetRecoveryEvidence(observation);
     // Some applications place a real submit button outside the native form
     // and invoke the form through an explicit command (Roundcube's Send is
     // `rcmail.command('send', ...)`).  When that command is observed and the
@@ -229,14 +249,145 @@ export class HostBrowserFacade {
     };
   }
 
-  private async observeExecution(task: TaskView, signal: AbortSignal): Promise<ExecutionResult> {
+  private async observeExecution(task: TaskView, signal: AbortSignal, query?: string): Promise<ExecutionResult> {
     if (!this.execution.observe) throw new Error("BROWSER_OBSERVE_UNAVAILABLE");
-    return this.execution.observe({ task, proposal: { kind: "observe", taskId: task.taskId, revision: task.revision, generation: task.controlGeneration, request: { scope: "page" } }, signal });
+    return this.execution.observe({ task, proposal: { kind: "observe", taskId: task.taskId, revision: task.revision, generation: task.controlGeneration, request: { scope: "page", ...(query === undefined ? {} : { query }) } }, signal });
+  }
+
+  private async observeForEvidence(step: any, task: TaskView, signal: AbortSignal): Promise<{ readonly result: ExecutionResult; readonly recoverable: boolean }> {
+    const remembered = this.agentObservations.get(observationKey(task)) ?? this.agentObservationsByTask.get(task.taskId);
+    const hint = targetHintForStep(step, remembered);
+    if (hint?.invalid === true) {
+      return { result: { status: "executed", observation: remembered }, recoverable: true };
+    }
+    if (hint?.query !== undefined) {
+      let result = await this.observeExecution(task, signal, hint.query);
+      if (result.status !== "executed" || !isObservation(result.observation)) {
+        result = await this.observeExecution(task, signal);
+        return { result, recoverable: true };
+      }
+      const liveObservation = result.observation;
+      const allFound = hint.targets.every((target) => targetFoundInObservation(target, liveObservation));
+      return { result, recoverable: !allFound };
+    }
+    return { result: await this.observeExecution(task, signal), recoverable: false };
   }
 }
 
 function isObservation(value: unknown): value is BrowserObservation {
   return Boolean(value && typeof value === "object" && Array.isArray((value as BrowserObservation).elements) && typeof (value as BrowserObservation).url === "string");
+}
+
+function observationKey(task: Pick<TaskView, "taskId" | "revision" | "controlGeneration">): string {
+  return `${task.taskId}\u0000${task.revision}\u0000${task.controlGeneration}`;
+}
+
+interface TargetHint {
+  readonly fingerprints: readonly string[];
+  readonly targets: readonly any[];
+  readonly query?: string;
+  readonly invalid?: boolean;
+}
+
+function targetHintForStep(step: any, remembered: BrowserObservation | undefined): TargetHint | undefined {
+  if (step.action === "navigate" && step.target?.reference === "page:viewport") return undefined;
+  const targets = step.action === "drag" ? [step.target?.from, step.target?.to] : [step.target];
+  if (remembered === undefined) {
+    const tokens = targets.map(targetReferenceToken).filter((token): token is string => token !== undefined);
+    return tokens.length === targets.length && tokens.length > 0
+      ? { fingerprints: [], targets, query: [...new Set(tokens)].join(" ") }
+      : undefined;
+  }
+  if (targets.some((target) => target === undefined)) return { fingerprints: [], targets, invalid: true };
+  const elements: BrowserElementSnapshot[] = [];
+  for (const target of targets) {
+    const resolved = uniqueRememberedTarget(target, remembered);
+    if (resolved === "invalid") return { fingerprints: [], targets, invalid: true };
+    if (resolved !== undefined) elements.push(resolved);
+  }
+  if (elements.length !== targets.length) return undefined;
+  if (elements.some((element) => isSensitiveField(element))) return { fingerprints: [], targets, invalid: true };
+  const tokens = elements.map((element) => stableTargetToken(element, remembered)).filter((token): token is string => token !== undefined);
+  if (tokens.length !== elements.length) return { fingerprints: elements.map((element) => element.fingerprint), targets };
+  return { fingerprints: elements.map((element) => element.fingerprint), targets, query: [...new Set(tokens)].join(" ") };
+}
+
+function targetReferenceToken(target: any): string | undefined {
+  const reference = typeof target?.reference === "string" ? target.reference.trim() : "";
+  if (reference.startsWith("css:#")) return reference.slice(5).trim() || undefined;
+  if (reference.startsWith("role:")) {
+    const [, ...nameParts] = reference.slice(5).split("|");
+    return nameParts.join("|").trim() || undefined;
+  }
+  return undefined;
+}
+
+function uniqueRememberedTarget(target: any, observation: BrowserObservation): BrowserElementSnapshot | "invalid" | undefined {
+  if (!target || typeof target !== "object") return "invalid";
+  if (Array.isArray(target.coordinates)) return undefined;
+  const reference = typeof target.reference === "string" ? target.reference.trim() : "";
+  if (!reference || reference === "page:viewport") return undefined;
+  const temporary = decodeBrowserControlReference(reference);
+  if (temporary !== undefined) {
+    if (!sameObservationGeneration(temporary.observationId, observation.observationId)
+      || temporary.domMutationVersion !== undefined && temporary.domMutationVersion !== observation.domMutationVersion) return "invalid";
+    const matches = observation.elements.filter((candidate) => candidate.fingerprint === temporary.fingerprint && candidate.index === temporary.index);
+    return matches.length === 1 ? matches[0] : "invalid";
+  }
+  if (reference.startsWith("role:")) {
+    const [role, ...nameParts] = reference.slice(5).split("|");
+    const matches = observation.elements.filter((candidate) => candidate.role === role && (!nameParts.length || candidate.name === nameParts.join("|")));
+    return matches.length === 1 ? matches[0] : "invalid";
+  }
+  if (reference.startsWith("css:#")) {
+    const matches = observation.elements.filter((candidate) => candidate.id === reference.slice(5));
+    return matches.length === 1 ? matches[0] : "invalid";
+  }
+  const indexed = /^(?:control|element):(\d+)$/u.exec(reference);
+  if (indexed) {
+    const index = Number(indexed[1]);
+    const matches = observation.elements.filter((candidate) => candidate.index === index);
+    return matches.length === 1 ? matches[0] : "invalid";
+  }
+  return undefined;
+}
+
+function targetFoundInObservation(target: any, observation: BrowserObservation): boolean {
+  if (!target || typeof target !== "object" || Array.isArray(target)) return false;
+  if (Array.isArray(target.coordinates)) return false;
+  const reference = typeof target.reference === "string" ? target.reference.trim() : "";
+  const temporary = decodeBrowserControlReference(reference);
+  if (temporary !== undefined) return uniqueRememberedTarget(target, observation) !== undefined && uniqueRememberedTarget(target, observation) !== "invalid";
+  if (reference.startsWith("role:")) {
+    if ((observation.queryMeta?.ambiguousNameCandidateCount ?? 0) > 0) return false;
+    const [role, ...nameParts] = reference.slice(5).split("|");
+    return observation.elements.filter((candidate) => candidate.role === role && (!nameParts.length || candidate.name === nameParts.join("|"))).length === 1;
+  }
+  if (reference.startsWith("css:#")) return observation.elements.filter((candidate) => candidate.id === reference.slice(5)).length === 1;
+  const indexed = /^(?:control|element):(\d+)$/u.exec(reference);
+  return indexed ? observation.elements.filter((candidate) => candidate.index === Number(indexed[1])).length === 1 : false;
+}
+
+function stableTargetToken(element: BrowserElementSnapshot, observation: BrowserObservation): string | undefined {
+  for (const candidate of [element.id, element.fieldName, element.name]) {
+    if (typeof candidate !== "string" || !candidate.trim() || queryTerms(candidate).length === 0) continue;
+    const matches = observation.elements.filter((item) => item.id === candidate || item.fieldName === candidate || item.name === candidate);
+    if (matches.length === 1) return candidate;
+  }
+  return undefined;
+}
+
+function targetRecoveryEvidence(observation: BrowserObservation): SurfaceEvidence {
+  return adaptSurfaceEvidence({
+    kind: "generic",
+    surface: { sessionId: observation.pageId, generation: pageGenerationOf(observation.observationId), origin: observation.origin, path: safePath(observation.url), revision: businessFingerprint(observation) },
+    target: { kind: "control", displayName: "current observed control", proof: "unknown" },
+    fields: [],
+    uncertainFields: ["target"],
+    control: { kind: "read", enabled: false, located: false, activation: "other" },
+    facts: { observed: "unknown", submitBoundary: "unknown", automaticPersistence: "unknown", consequences: [] },
+    source: { kind: "accessibility", direct: true, authoritative: true },
+  });
 }
 
 function isInViewport(element: BrowserElementSnapshot): boolean {
@@ -348,7 +499,7 @@ function referenceFor(observation: BrowserObservation, element: BrowserElementSn
     ? observation.elements.filter((candidate) => candidate.role === element.role && candidate.name === element.name)
     : [];
   const sameId = element.id === undefined ? [] : observation.elements.filter((candidate) => candidate.id === element.id);
-  if (element.id && sameId.length === 1) return `css:#${element.id}`;
+  if (element.id && sameId.length === 1 && safeCssId(element.id)) return `css:#${element.id}`;
   // A label-derived name on an editable element can change while the user is
   // typing (rich text is a common case). Prefer the observation-bound token
   // unless the control also exposes a stable field name; duplicate names are
@@ -367,6 +518,13 @@ function referenceFor(observation: BrowserObservation, element: BrowserElementSn
   return encodeBrowserControlReference(reference);
 }
 
+function safeCssId(id: string): boolean {
+  // BrowserPage receives this as a querySelector selector. Keep generated
+  // references to the unescaped CSS subset only; punctuation/whitespace must
+  // use role/name or the observation-bound control reference instead.
+  return /^[A-Za-z_][A-Za-z0-9_-]*$/u.test(id);
+}
+
 function resolveElement(step: any, observation: BrowserObservation): BrowserElementSnapshot | undefined {
   const target = step.target ?? {};
   if (step.action === "drag" && target.from !== undefined) return resolveElement({ target: target.from }, observation);
@@ -382,10 +540,14 @@ function resolveElement(step: any, observation: BrowserObservation): BrowserElem
     return observation.elements.find((candidate) => candidate.fingerprint === temporary.fingerprint);
   }
   const control = /^control:(\d+)$/u.exec(reference);
-  if (control) return observation.elements[Number(control[1])];
+  if (control) {
+    const index = Number(control[1]);
+    return observation.elements.find((element) => element.index === index) ?? observation.elements[index];
+  }
   if (reference.startsWith("role:")) {
     const [role, ...names] = reference.slice(5).split("|");
-    return observation.elements.find((element) => element.role === role && (!names.length || element.name === names.join("|")));
+    const matches = observation.elements.filter((element) => element.role === role && (!names.length || element.name === names.join("|")));
+    return matches.length === 1 ? matches[0] : undefined;
   }
   if (reference.startsWith("css:#")) return observation.elements.find((element) => element.id === reference.slice(5));
   if (/^element:\d+$/u.test(reference)) return observation.elements[Number(reference.slice("element:".length))];

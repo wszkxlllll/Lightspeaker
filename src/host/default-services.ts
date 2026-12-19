@@ -163,6 +163,7 @@ function createCachedAgentBrowser(browser: HostBrowserFacade): {
     },
     cache(taskId, observation) {
       if (observation && typeof observation === "object" && Array.isArray((observation as { elements?: unknown }).elements)) {
+        browser.rememberObservationForTaskId(taskId, observation as any);
         pending.set(taskId, browser.projectObservation(observation as any));
       }
     },

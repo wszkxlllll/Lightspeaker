@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { BROWSER_NAMED_KEYS, type BrowserObservation } from "../../browser/types.js";
+import { BROWSER_NAMED_KEYS, encodeBrowserControlReference, type BrowserObservation } from "../../browser/types.js";
 import { HostBrowserFacade } from "../browser-port.js";
 import type { ExecutionPort, TaskView } from "../contracts.js";
 
@@ -309,6 +309,93 @@ test("only explicit target scroll into view may start from a CSS-visible offscre
 
   const clickEvidence = await facade.evidenceFor({ action: "click", effect: "read", target: { reference: "control:0" }, arguments: {} }, task);
   assert.equal(clickEvidence.control.enabled, false);
+});
+
+test("Host reuses a queried target beyond the first page, then keeps it through scroll and click", async () => {
+  const current = observation();
+  const target = { index: 199, tag: "a", role: "link", name: "MDN reference", id: "mdn-link", type: "a", disabled: false, editable: false, rect: { x: 10, y: 900, width: 120, height: 30 }, visible: true, inViewport: false, obstructed: false, fingerprint: "shared-anchor-fingerprint" };
+  const queried = { ...current, observationId: "page:0:query-1", query: "mdn-link", elements: [target] };
+  let live = queried;
+  const calls: string[] = [];
+  const execution = { observe: async (input: any) => { calls.push(input.proposal.request.query ?? "page"); return { status: "executed" as const, observation: live }; } } as unknown as ExecutionPort;
+  const facade = new HostBrowserFacade(execution);
+  facade.rememberObservationForTaskId(task.taskId, queried);
+
+  const scroll = await facade.evidenceFor({ action: "scroll", effect: "read", target: { reference: "css:#mdn-link" }, arguments: { intoView: true } }, task);
+  assert.equal(scroll.facts.observed, "read");
+  assert.equal(scroll.control.enabled, true);
+  assert.deepEqual(calls, ["mdn-link"]);
+
+  const afterScroll = { ...queried, observationId: "page:0:query-2", elements: [{ ...target, inViewport: true }] };
+  live = afterScroll;
+  facade.rememberObservationForTaskId(task.taskId, afterScroll);
+  const click = await facade.evidenceFor({ action: "click", effect: "read", target: { reference: "css:#mdn-link" }, arguments: {} }, task);
+  assert.equal(click.facts.observed, "read");
+  assert.equal(click.control.enabled, true);
+  assert.deepEqual(calls, ["mdn-link", "mdn-link"]);
+});
+
+test("Host rejects ambiguous role/name and expired temporary references without exposing a user-facing stop", async () => {
+  const current = observation();
+  const duplicate = { ...current, observationId: "page:0:query-ambiguous", elements: [
+    { ...current.elements[0]!, index: 199, tag: "a", role: "link", name: "Same link", fingerprint: "same-a" },
+    { ...current.elements[1]!, index: 200, tag: "a", role: "link", name: "Same link", fingerprint: "same-b" },
+  ] };
+  const execution = { observe: async () => ({ status: "executed" as const, observation: duplicate }) } as unknown as ExecutionPort;
+  const facade = new HostBrowserFacade(execution);
+  facade.rememberObservationForTaskId(task.taskId, duplicate);
+  const ambiguous = await facade.evidenceFor({ action: "click", effect: "read", target: { reference: "role:link|Same link" }, arguments: {} }, task);
+  assert.equal(ambiguous.facts.observed, "unknown");
+  assert.equal(ambiguous.completeness.uncertain.includes("target"), true);
+
+  const expiredReference = encodeBrowserControlReference({ observationId: "page:1:old", index: 199, fingerprint: "same-a", visible: true, obstructed: false, focused: false, domMutationVersion: 0 });
+  const expired = await facade.evidenceFor({ action: "click", effect: "read", target: { reference: expiredReference }, arguments: {} }, task);
+  assert.equal(expired.facts.observed, "unknown");
+  assert.equal(expired.completeness.uncertain.includes("target"), true);
+});
+
+test("Host rechecks both dual drag endpoints by their own ids even when fingerprints are shared", async () => {
+  const current = observation();
+  const source = { ...current.elements[0]!, index: 199, tag: "div", role: "slider", name: "Source", id: "drag-source-id", editable: true, fingerprint: "shared-drag-fingerprint" };
+  const destination = { ...current.elements[1]!, index: 200, tag: "div", role: "slider", name: "Destination", id: "drag-destination-id", editable: true, fingerprint: "shared-drag-fingerprint" };
+  const queried = { ...current, observationId: "page:0:drag-query", query: "drag-source-id drag-destination-id", elements: [source, destination] };
+  const calls: string[] = [];
+  const execution = { observe: async (input: any) => { calls.push(input.proposal.request.query ?? "page"); return { status: "executed" as const, observation: queried }; } } as unknown as ExecutionPort;
+  const facade = new HostBrowserFacade(execution);
+  facade.rememberObservationForTaskId(task.taskId, queried);
+  const evidence = await facade.evidenceFor({ action: "drag", effect: "draft", target: { from: { reference: "css:#drag-source-id" }, to: { reference: "css:#drag-destination-id" } }, arguments: {} }, task);
+  assert.equal(evidence.facts.observed, "draft");
+  assert.deepEqual(calls, ["drag-source-id drag-destination-id"]);
+});
+
+test("offscreen scroll evidence performs one target-directed observation without widening other actions", async () => {
+  const observedRequests: { readonly query?: string }[] = [];
+  const current = observation();
+  const target = { index: 277, tag: "a", role: "link", name: "Web Storage API", type: "a", disabled: false, editable: false, rect: { x: 300, y: 4200, width: 120, height: 20 }, visible: true, inViewport: false, obstructed: false, fingerprint: "web-storage-link", actionSignals: ["href=https://developer.mozilla.org/en-US/docs/Web/API/Web_Storage_API"] };
+  const targeted = { ...current, elements: [...current.elements, target] };
+  const execution = {
+    observe: async (input: { readonly proposal: { readonly request?: { readonly query?: string } } }) => {
+      observedRequests.push(input.proposal.request ?? {});
+      return { status: "executed" as const, observation: input.proposal.request?.query === "Web Storage API" ? targeted : current };
+    },
+  } as unknown as ExecutionPort;
+  const facade = new HostBrowserFacade(execution);
+  const evidence = await facade.evidenceFor({ action: "scroll", effect: "read", target: { reference: "role:link|Web Storage API" }, arguments: { intoView: true } }, task);
+  assert.equal(evidence.facts.observed, "read");
+  assert.equal(evidence.control.enabled, true);
+  assert.deepEqual(observedRequests, [{ scope: "page", query: "Web Storage API" }]);
+
+  const clickRequests: { readonly query?: string }[] = [];
+  const clickExecution = {
+    observe: async (input: { readonly proposal: { readonly request?: { readonly query?: string } } }) => {
+      clickRequests.push(input.proposal.request ?? {});
+      return { status: "executed" as const, observation: current };
+    },
+  } as unknown as ExecutionPort;
+  const clickEvidence = await new HostBrowserFacade(clickExecution).evidenceFor({ action: "click", effect: "read", target: { reference: "role:link|Web Storage API" }, arguments: {} }, task);
+  assert.equal(clickEvidence.facts.observed, "unknown");
+  assert.equal(clickEvidence.completeness.uncertain.includes("target"), true);
+  assert.deepEqual(clickRequests, [{ scope: "page", query: "Web Storage API" }]);
 });
 
 test("select evidence keeps the observed value separate from the proposed option", async () => {
