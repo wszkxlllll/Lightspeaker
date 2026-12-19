@@ -21,7 +21,6 @@ export function buildGuiToolDefinitions(capabilities: GuiBackendCapabilities): r
     "Read the currently authorized GUI environment. Use the narrowest useful scope and query.",
     "Set includeScreenshot only when text/structured evidence is insufficient; explain why.",
     "This is observation only and cannot submit, approve, or change a record.",
-    "When page:viewport reports a real query nextOffset, continue the same query with exactly that offset; never derive an offset from the page capacity or resultLimit. If nextOffset is absent, do not guess a continuation.",
     capabilities.observe.description ?? "",
     `Available scopes: ${capabilities.observe.scopes.join(", ") || "none"}.`,
     `Text=${capabilities.observe.supportsText ? "yes" : "no"}; structured=${capabilities.observe.supportsStructured ? "yes" : "no"}; screenshot=${capabilities.observe.supportsScreenshot ? "yes" : "no"}.`,
