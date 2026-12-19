@@ -502,8 +502,14 @@ async function runExplicitNextTask({ page, cdp, text, timeoutMs: limit }) {
 }
 
 async function enterTextAndSubmit(page, text) {
+  const inputReveal = await page.scrollIntoView({ locator: { kind: "css", selector: "#taskInput" } });
+  if (inputReveal.status !== "performed") throw new AcceptanceError("手机页面任务输入框未能滚入视口。");
+  await page.observe();
   const input = await page.inputText({ locator: { kind: "css", selector: "#taskInput" } }, text);
   if (input.status !== "performed") throw new AcceptanceError("手机页面输入任务没有完成。");
+  const sendReveal = await page.scrollIntoView({ locator: { kind: "css", selector: "#sendTaskButton" } });
+  if (sendReveal.status !== "performed") throw new AcceptanceError("手机页面发送按钮未能滚入视口。");
+  await page.observe();
   const click = await page.click({ locator: { kind: "css", selector: "#sendTaskButton" } });
   if (click.status !== "performed") throw new AcceptanceError("手机页面发送委托没有完成。");
 }
