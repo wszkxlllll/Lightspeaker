@@ -59,7 +59,7 @@ export function buildCapabilityInstructions(capabilities: GuiBackendCapabilities
       effects: action.effects,
       target: action.target,
       coordinateSpace: action.coordinateSpace,
-      arguments: action.inputSchema,
+      arguments: inputSchemaForAgent(action),
     })).join("\n")
     : "(none)";
   const screenshot = capabilities.observe.supportsScreenshot
@@ -101,6 +101,8 @@ export function validateActProposal(proposal: ActProposal, capabilities: GuiBack
     if (!isJsonObject(step.arguments)) return { ok: false, reason: `step ${index + 1} arguments must be an object` };
     const argumentFailure = validateJsonSchema(step.arguments, capability.inputSchema, `step ${index + 1} arguments`);
     if (argumentFailure) return { ok: false, reason: argumentFailure };
+    const focusFailure = validateFocusTarget(step, capability, index);
+    if (focusFailure) return { ok: false, reason: focusFailure };
     const targetFailure = validateTarget(step.target, capability, index);
     if (targetFailure) return { ok: false, reason: targetFailure };
   }
@@ -134,7 +136,7 @@ function actSchema(capabilities: GuiBackendCapabilities): JsonSchema {
     properties: {
       id: { type: "string", description: "Stable id within this proposal; omit to use the step position." },
       action: { const: capability.name },
-      arguments: capability.inputSchema,
+      arguments: inputSchemaForAgent(capability),
       effect: { type: "string", enum: [...new Set(["unknown", ...capability.effects])] },
       target: targetSchema(capability.target),
       expected: { type: "array", items: { type: "object", additionalProperties: false, properties: { description: { type: "string" } }, required: ["description"] } },
@@ -222,7 +224,73 @@ function targetSchema(mode: GuiActionCapability["target"]): JsonSchema {
 
 function describeAction(action: GuiActionCapability): string {
   const effectText = action.effects.length ? action.effects.join(", ") : "unknown";
-  return `- ${action.name}: ${action.description} (effects: ${effectText}; target: ${action.target}; arguments: ${JSON.stringify(action.inputSchema)})`;
+  const focusDescription = focusModeDescription(action);
+  return `- ${action.name}: ${action.description}${focusDescription} (effects: ${effectText}; target: ${action.target}; arguments: ${JSON.stringify(inputSchemaForAgent(action))})`;
+}
+
+/**
+ * Some desktop drivers expose a focused-input rung through the ordinary
+ * `type` capability. Keep the relation in the generic Agent boundary instead
+ * of making the model guess how `focus` relates to the target object.
+ */
+function focusModeDescription(action: GuiActionCapability): string {
+  if (!hasFocusMode(action)) return "";
+  return " For focus=current use target.reference=current-focus and omit x/y or target.coordinates; for focus=point provide one point in target.coordinates or arguments.x/y, not both.";
+}
+
+function hasFocusMode(action: GuiActionCapability): boolean {
+  const properties = action.inputSchema.properties;
+  if (!isJsonObject(properties)) return false;
+  const focus = properties.focus;
+  if (!isJsonObject(focus) || !Array.isArray(focus.enum)) return false;
+  return focus.enum.includes("current") || focus.enum.includes("point");
+}
+
+/** Make focused desktop input alternatives explicit in the model schema. */
+function inputSchemaForAgent(action: GuiActionCapability): JsonSchema {
+  if (!hasFocusMode(action)) return action.inputSchema;
+  const properties = isJsonObject(action.inputSchema.properties) ? action.inputSchema.properties : {};
+  const baseProperties = Object.fromEntries(Object.entries(properties).filter(([key]) => key !== "focus" && key !== "x" && key !== "y"));
+  const baseRequired = Array.isArray(action.inputSchema.required)
+    ? action.inputSchema.required.filter((key): key is string => typeof key === "string" && key !== "focus" && key !== "x" && key !== "y")
+    : [];
+  return {
+    oneOf: [
+      {
+        type: "object",
+        additionalProperties: false,
+        properties: { ...baseProperties, focus: { const: "current" } },
+        required: [...baseRequired, "focus"],
+      },
+      {
+        type: "object",
+        additionalProperties: false,
+        properties: { ...baseProperties, focus: { const: "point" }, x: { type: "number" }, y: { type: "number" } },
+        required: [...baseRequired, "focus"],
+      },
+    ],
+    description: "Use focus=current with target.reference=current-focus, or focus=point with one coordinate source.",
+  };
+}
+
+function validateFocusTarget(step: ActProposal["steps"][number], capability: GuiActionCapability, index: number): string | undefined {
+  if (!hasFocusMode(capability)) return undefined;
+  const args = step.arguments;
+  const focus = args.focus;
+  const x = args.x;
+  const y = args.y;
+  const hasArgumentPoint = x !== undefined || y !== undefined;
+  const hasCompleteArgumentPoint = typeof x === "number" && Number.isFinite(x) && typeof y === "number" && Number.isFinite(y);
+  const hasTargetPoint = Array.isArray(step.target.coordinates);
+  if (hasArgumentPoint && !hasCompleteArgumentPoint) return `step ${index + 1} focus coordinates need both arguments.x and arguments.y`;
+  if (hasArgumentPoint && hasTargetPoint) return `step ${index + 1} must provide the focus point in arguments.x/y or target.coordinates, not both`;
+  if (focus === "current") {
+    if (step.target.reference !== "current-focus") return `step ${index + 1} focus=current requires target.reference=current-focus`;
+    if (hasArgumentPoint || hasTargetPoint) return `step ${index + 1} focus=current must not include coordinates`;
+  }
+  if (focus === "point" && !hasCompleteArgumentPoint && !hasTargetPoint) return `step ${index + 1} focus=point needs one coordinate point`;
+  if (step.target.reference === "current-focus" && focus !== "current") return `step ${index + 1} target.reference=current-focus requires focus=current`;
+  return undefined;
 }
 
 function validateCapabilities(capabilities: GuiBackendCapabilities): void {

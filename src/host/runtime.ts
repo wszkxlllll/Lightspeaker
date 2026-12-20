@@ -27,6 +27,8 @@ interface ObservationFailure {
   readonly controlGeneration: number;
   readonly signature: string;
   readonly count: number;
+  /** One fresh model recovery turn is allowed before a bounded partial result. */
+  readonly recoveryIssued?: boolean;
 }
 
 interface StepActResult {
@@ -369,6 +371,7 @@ export class HostRuntime {
         if (response.proposal.kind === "finish") {
           const correctionKey = `${taskId}\u0000${current.revision}\u0000${current.controlGeneration}`;
           const unfinished = mergeRemainingProgress(unfinishedProgress(current), remainingFromFinish(response.proposal.result));
+          let finishResult = response.proposal.result;
           if (unfinished.length > 0 && !this.finishCorrections.has(correctionKey)) {
             this.finishCorrections.add(correctionKey);
             await this.services.task.recordFact?.(taskId, {
@@ -379,15 +382,24 @@ export class HostRuntime {
             this.emit("agent.autocorrect", taskId, { remaining: unfinished, revision: current.revision, controlGeneration: current.controlGeneration });
             continue;
           }
-          this.emit("task.finished.proposed", taskId, { result: response.proposal.result });
-          const finishedWrite = await this.services.task.finish?.(taskId, response.proposal.result);
+          if (unfinished.length > 0) {
+            finishResult = partialFinishResult(response.proposal.result, unfinished);
+            await this.services.task.recordFact?.(taskId, {
+              kind: "agent.autocorrect.exhausted",
+              source: "host",
+              payload: { reason: "自动纠偏后仍存在未完成步骤", remaining: unfinished, automaticRetry: false },
+            });
+            this.emit("agent.partial", taskId, { remaining: unfinished, revision: current.revision, controlGeneration: current.controlGeneration });
+          }
+          this.emit("task.finished.proposed", taskId, { result: finishResult });
+          const finishedWrite = await this.services.task.finish?.(taskId, finishResult);
           if (finishedWrite && finishedWrite.accepted === false) {
             await this.handleFinishRejection(taskId, finishedWrite.reason, finishedWrite.view);
             return;
           }
           const finished = await this.services.task.view(taskId);
           if (finished) {
-            const report = publicFinishResult(response.proposal.result);
+            const report = publicFinishResult(finishResult);
             const terminal = ["succeeded", "completed", "failed", "cancelled", "canceled"].includes(finished.status.toLowerCase());
             await this.publish(report !== undefined && terminal ? { ...finished, lastResult: report } : finished);
             // Learning is an optional local side effect. Do not hold the
@@ -481,39 +493,88 @@ export class HostRuntime {
       && previous.signature === signature
       ? previous.count + 1
       : 1;
-    this.observationFailures.set(taskId, { revision: task.revision, controlGeneration: task.controlGeneration, signature, count });
-    if (count < 2) return "continue";
-
-    const next = "revise_or_pause";
-    this.emit("execution.observation.blocked", taskId, {
-      status,
-      reason: boundedReason,
-      attempts: count,
-      automaticRetry: false,
-      next,
+    const recoveryIssued = previous?.recoveryIssued === true;
+    this.observationFailures.set(taskId, {
       revision: task.revision,
       controlGeneration: task.controlGeneration,
+      signature,
+      count,
+      ...(recoveryIssued ? { recoveryIssued: true } : {}),
     });
-    await this.services.task.recordFact?.(taskId, {
-      kind: "read.observation.blocked",
-      source: "execution",
-      payload: { status, reason: boundedReason, attempts: count, automaticRetry: false, next },
-    });
-    const question = `当前页面读取未完成：${boundedReason}。请改用其他查看方式或暂停任务；Host 不会重复同一读取。`;
-    let waiting = await this.services.task.view(taskId);
-    if (this.services.task.requestClarification !== undefined) {
-      try {
-        waiting = await this.services.task.requestClarification(taskId, question);
-      } catch (error) {
-        this.emit("execution.observation.clarification_failed", taskId, { reason: safeError(error) });
-      }
-    } else {
-      await this.services.task.fail?.(taskId, question);
-      waiting = await this.services.task.view(taskId);
+    if (count >= 2 && !recoveryIssued) {
+      // Keep the task active and give the model one fresh observation turn.
+      // A repeated screenshot/query failure is a stale-evidence problem, not
+      // a missing user choice. Never feed the failed observation back as
+      // current and never ask the user to approve a technical retry.
+      this.observationFailures.set(taskId, {
+        revision: task.revision,
+        controlGeneration: task.controlGeneration,
+        signature,
+        count,
+        recoveryIssued: true,
+      });
+      this.emit("execution.observation.recovery", taskId, {
+        status,
+        reason: boundedReason,
+        attempts: count,
+        automaticRetry: false,
+        next: "fresh_model_observation",
+        revision: task.revision,
+        controlGeneration: task.controlGeneration,
+      });
+      await this.services.task.recordFact?.(taskId, {
+        kind: "read.observation.recovery",
+        source: "execution",
+        payload: {
+          status,
+          reason: boundedReason,
+          attempts: count,
+          next: "fresh_model_observation",
+          completed: "previous execution facts are retained",
+          notDone: "the failed observation-dependent step was not completed",
+          unknown: "no business result is inferred from the failed read",
+        },
+      });
+      return "continue";
     }
-    if (waiting) await this.publish(waiting);
-    this.observationFailures.delete(taskId);
-    return "wait";
+    if (count >= 3 && recoveryIssued) {
+      const summary = `当前页面读取或控件定位连续失败（${boundedReason}）。已停止重复操作；已完成事实保留，当前步骤未完成，业务结果未知。`;
+      this.emit("execution.observation.partial", taskId, {
+        status,
+        reason: boundedReason,
+        attempts: count,
+        automaticRetry: false,
+        next: "revise_or_pause",
+        revision: task.revision,
+        controlGeneration: task.controlGeneration,
+      });
+      await this.services.task.recordFact?.(taskId, {
+        kind: "read.observation.blocked",
+        source: "execution",
+        payload: {
+          status,
+          reason: boundedReason,
+          attempts: count,
+          next: "revise_or_pause",
+          automaticRetry: false,
+          completed: "previous execution facts are retained",
+          notDone: "the failed observation-dependent step was not completed",
+          unknown: "no business result is inferred from the failed read",
+        },
+      });
+      const finished = await this.services.task.finish?.(taskId, { status: "partial", summary, delivery: "answer", remaining: [] });
+      const view = finished && typeof finished === "object" && "view" in finished && finished.view !== undefined
+        ? finished.view
+        : await this.services.task.view(taskId);
+      if (view) await this.publish(view);
+      this.observationFailures.delete(taskId);
+      return "wait";
+    }
+    if (count < 2) return "continue";
+    // The branches above cover the bounded recovery path. Keep a safe
+    // non-interactive fallback for an adapter that reports an inconsistent
+    // attempt count; never turn a technical read failure into clarification.
+    return "continue";
   }
 
   private async act(
@@ -524,12 +585,12 @@ export class HostRuntime {
   ): Promise<"continue" | "wait"> {
     const steps = actionSteps(proposal);
     if (steps.length === 0) return "wait";
-    const declaredRemaining = declaredRemainingGoals(proposal);
-    if (declaredRemaining !== undefined) {
+    const declaredProgress = declaredProgressGoals(proposal);
+    if (declaredProgress !== undefined) {
       await this.services.task.recordFact?.(taskId, {
         kind: "agent.goals",
         source: "agent",
-        payload: { revision: task.revision, controlGeneration: task.controlGeneration, remaining: declaredRemaining },
+        payload: { revision: task.revision, controlGeneration: task.controlGeneration, ...declaredProgress },
       });
     }
     const signature = batchSignature(proposal);
@@ -984,25 +1045,52 @@ function unfinishedProgress(task: TaskView): readonly { readonly label: string; 
   const projectedItems = factItems
     .filter((item) => typeof item === "string" && item.trim())
     .map((label) => ({ label: String(label).trim().slice(0, 120) }));
-  if (latestGoals !== undefined) return projectedItems.slice(0, 8);
-  const continuation = task.continuation as (typeof task.continuation & {
-    readonly progress?: { readonly notDone?: readonly { readonly label?: unknown; readonly effect?: unknown }[] };
-  }) | undefined;
-  const items = continuation?.progress?.notDone;
-  if (!Array.isArray(items)) return [];
-  return items
-    .filter((item) => item && typeof item.label === "string" && item.label.trim())
-    .slice(0, 8)
-    .map((item) => ({ label: String(item.label).trim().slice(0, 120), ...(typeof item.effect === "string" ? { effect: item.effect } : {}) }));
+  // A continuation belongs to a previous task. It is context for the Agent,
+  // not proof that this task still has work. Only current-revision goals and
+  // current execution facts can trigger the one bounded correction.
+  return mergeRemainingProgress(projectedItems, unfinishedExecutionFacts(task)).slice(0, 8);
 }
 
-function declaredRemainingGoals(proposal: Extract<AgentProposal, { kind: "act" }>): readonly string[] | undefined {
+function unfinishedExecutionFacts(task: TaskView): readonly { readonly label: string; readonly effect?: string }[] {
+  const items: { label: string; effect?: string }[] = [];
+  for (const fact of task.facts ?? []) {
+    if (fact.key !== "execution" || !fact.value || typeof fact.value !== "object" || Array.isArray(fact.value)) continue;
+    const value = fact.value as Record<string, unknown>;
+    const revision = value.revision;
+    const generation = value.controlGeneration;
+    if (typeof revision === "number" && revision !== task.revision) continue;
+    if (typeof generation === "number" && generation !== task.controlGeneration) continue;
+    const executionStatus = typeof value.executionStatus === "string" ? value.executionStatus.toLowerCase() : "";
+    const verificationStatus = typeof value.verificationStatus === "string" ? value.verificationStatus.toLowerCase() : "";
+    const effect = typeof value.effect === "string" ? value.effect : undefined;
+    const dispatchUnknown = ["blocked", "failed", "not_started", "not-dispatched", "not_dispatched", "rejected", "cancelled", "canceled", "unknown", "uncertain", "possibly-dispatched", "possibly_dispatched"].includes(executionStatus);
+    const verificationUnknown = ["unconfirmed", "unknown", "uncertain", "pending", "verification_pending"].includes(verificationStatus);
+    const commitUnverified = effect === "commit" && executionStatus === "executed" && verificationStatus !== "confirmed" && verificationStatus !== "verified";
+    if (!dispatchUnknown && !verificationUnknown && !commitUnverified) continue;
+    const reason = typeof value.reason === "string" && value.reason.trim() ? value.reason.trim().slice(0, 120) : undefined;
+    const label = reason ?? (dispatchUnknown ? `${effect ?? "GUI"} 动作未完成` : `${effect ?? "GUI"} 结果尚未核验`);
+    if (!items.some((item) => item.label === label)) items.push({ label, ...(effect === undefined ? {} : { effect }) });
+  }
+  return items.slice(0, 8);
+}
+
+function declaredProgressGoals(proposal: Extract<AgentProposal, { kind: "act" }>): { readonly goals?: readonly string[]; readonly remaining?: readonly string[] } | undefined {
   const action = proposal.action as { readonly remaining?: unknown };
-  if (!Array.isArray(action.remaining)) return undefined;
-  return action.remaining
-    .filter((item) => typeof item === "string" && item.trim())
-    .map((item) => String(item).trim().slice(0, 240))
-    .slice(0, 8);
+  const goals = (proposal.action as { readonly goals?: unknown }).goals;
+  const normalize = (value: unknown): readonly string[] | undefined => {
+    if (!Array.isArray(value)) return undefined;
+    return value
+      .filter((item) => typeof item === "string" && item.trim())
+      .map((item) => String(item).trim().slice(0, 240))
+      .slice(0, 8);
+  };
+  const normalizedGoals = normalize(goals);
+  const normalizedRemaining = normalize(action.remaining);
+  if (normalizedGoals === undefined && normalizedRemaining === undefined) return undefined;
+  return {
+    ...(normalizedGoals === undefined ? {} : { goals: normalizedGoals }),
+    ...(normalizedRemaining === undefined ? {} : { remaining: normalizedRemaining }),
+  };
 }
 
 function remainingFromFinish(result: unknown): readonly { readonly label: string }[] {
@@ -1013,6 +1101,18 @@ function remainingFromFinish(result: unknown): readonly { readonly label: string
     .filter((item) => typeof item === "string" && item.trim().length > 0)
     .slice(0, 8)
     .map((label) => ({ label: String(label).trim().slice(0, 120) }));
+}
+
+function partialFinishResult(result: unknown, unfinished: readonly { readonly label: string; readonly effect?: string }[]): unknown {
+  const record = asRecord(result);
+  const originalSummary = typeof record?.summary === "string" && record.summary.trim() ? record.summary.trim().slice(0, 1_000) : "模型结束时仍有步骤未完成";
+  const remaining = unfinished.map((item) => item.label).slice(0, 8);
+  return {
+    ...(record ?? {}),
+    status: "partial",
+    summary: `${originalSummary} 当前未完成：${remaining.join("；")}。未将其视为已完成。`,
+    remaining,
+  };
 }
 
 function mergeRemainingProgress(
@@ -1248,7 +1348,11 @@ function proposalHasCommit(proposal: Extract<AgentProposal, { kind: "act" }>): b
 function isBackendSwitchAction(proposal: Extract<AgentProposal, { kind: "act" }>): boolean {
   const action = proposal.action as { readonly steps?: readonly unknown[] };
   const first = Array.isArray(action.steps) ? action.steps[0] : undefined;
-  return Boolean(first && typeof first === "object" && !Array.isArray(first) && (first as Record<string, unknown>).action === "switch_app");
+  const name = first && typeof first === "object" && !Array.isArray(first) ? (first as Record<string, unknown>).action : undefined;
+  // Desktop drivers expose the native foreground transition as `switch`;
+  // the Host backend router uses `switch_app`. Both are hard environment
+  // boundaries and invalidate the old proposal tail.
+  return name === "switch" || name === "switch_app";
 }
 
 function readFact(result: { observation?: unknown; receipt?: unknown; status: string; reason?: string }, taskId?: string): unknown {

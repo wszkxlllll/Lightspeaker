@@ -68,20 +68,17 @@ test("a failed screenshot keeps structured observation and gives the model one r
   await runtime.close();
 });
 
-test("the same ordinary observation failure becomes visible clarification instead of an infinite retry", async () => {
+test("the same ordinary observation failure gets one fresh recovery and then an honest partial result", async () => {
   let current: TaskView = { taskId: "task-observe-repeat", status: "active", revision: 0, controlGeneration: 0, userRequest: "read the page" };
   let modelCalls = 0;
   let observeCalls = 0;
-  let question = "";
   const services = {
     task: {
       async create() { return current; },
       async view() { return current; },
       async recordFact() {},
-      async requestClarification(_taskId: string, text: string) {
-        question = text;
-        current = { ...current, status: "waiting_user", pendingQuestion: { questionId: "question-observe-repeat", question: text, revision: current.revision, controlGeneration: current.controlGeneration } };
-        return current;
+      async finish(_taskId: string, result: { status: string; summary: string }) {
+        current = { ...current, status: "completed", lastResult: { outcome: result.status, text: result.summary, checkedAt: Date.now(), source: "agent" } };
       },
       async close() {},
     },
@@ -101,13 +98,12 @@ test("the same ordinary observation failure becomes visible clarification instea
   } as unknown as HostServices;
   const runtime = new HostRuntime(services, { maxTurns: 5 });
   await runtime.createTask({ text: "read the page", pairingId: "observe-repeat" });
-  await waitFor(() => current.status === "waiting_user");
-  assert.equal(modelCalls, 2);
-  assert.equal(observeCalls, 2);
-  assert.match(question, /structured query is unavailable/u);
-  assert.match(question, /不会重复同一读取/u);
+  await waitFor(() => current.status === "completed");
+  assert.equal(modelCalls, 3);
+  assert.equal(observeCalls, 3);
+  assert.match(String(current.lastResult && typeof current.lastResult === "object" ? (current.lastResult as { text?: unknown }).text : ""), /未完成|未知/u);
   await new Promise((resolve) => setTimeout(resolve, 20));
-  assert.equal(modelCalls, 2);
+  assert.equal(modelCalls, 3);
   await runtime.close();
 });
 

@@ -9,9 +9,9 @@ const capabilities: GuiBackendCapabilities = {
   actions: [{ name: "click", description: "click", inputSchema: { type: "object" }, effects: ["read"], target: "reference" }],
 };
 
-test("Host agent returns a recoverable clarification after repeated identical no-progress feedback", async () => {
+test("Host agent refreshes after repeated ordinary no-progress feedback instead of asking for clarification", async () => {
   const act = { kind: "act" as const, steps: [{ id: "same", action: "click", arguments: {}, effect: "read" as const, target: { reference: "control:1" } }] };
-  const provider = new QueueProvider([response("one", act), response("two", act)]);
+  const provider = new QueueProvider([response("one", act), response("two", act), response("three", act)]);
   const browser = {
     capabilities: () => capabilities,
     async observeForAgent() { return { id: "obs", summary: "same page", complete: true, fields: { "page:text": { value: "same" } } }; },
@@ -24,15 +24,15 @@ test("Host agent returns a recoverable clarification after repeated identical no
   const second = await port.next({ task, signal: new AbortController().signal });
   assert.equal(second.proposal.kind, "act");
   port.record(task.taskId, { status: "blocked", reason: "target unchanged", observation: { observationId: "obs-2", text: "same" } });
-  const guarded = await port.next({ task, signal: new AbortController().signal });
-  assert.equal(guarded.proposal.kind, "clarify");
-  assert.equal(provider.requests.length, 2);
+  const refreshed = await port.next({ task, signal: new AbortController().signal });
+  assert.equal(refreshed.proposal.kind, "act");
+  assert.equal(provider.requests.length, 3);
 });
 
-test("Host agent ignores rewritten target descriptions when suppressing a repeated first step", async () => {
+test("Host agent ignores rewritten target descriptions while refreshing a repeated first step", async () => {
   const first = { kind: "act" as const, steps: [{ id: "first", action: "click", arguments: {}, effect: "read" as const, target: { reference: "role:link|See more", description: "directions" } }] };
   const second = { kind: "act" as const, steps: [{ id: "different-id", action: "click", arguments: {}, effect: "read" as const, target: { reference: "role:link|See more", description: "the Louvre address" } }, { id: "later", action: "click", arguments: {}, effect: "read" as const, target: { reference: "control:99" } }] };
-  const provider = new QueueProvider([response("one", first), response("two", second)]);
+  const provider = new QueueProvider([response("one", first), response("two", second), response("three", second)]);
   const browser = {
     capabilities: () => capabilities,
     async observeForAgent() { return { id: "obs", summary: "same page", complete: true, fields: { "page:text": { value: "same" } } }; },
@@ -43,30 +43,29 @@ test("Host agent ignores rewritten target descriptions when suppressing a repeat
   port.record(task.taskId, { status: "blocked", reason: "target unchanged" });
   await port.next({ task, signal: new AbortController().signal });
   port.record(task.taskId, { status: "blocked", reason: "target unchanged" });
-  const guarded = await port.next({ task, signal: new AbortController().signal });
-  assert.equal(guarded.proposal.kind, "clarify");
-  assert.equal(provider.requests.length, 2);
+  const refreshed = await port.next({ task, signal: new AbortController().signal });
+  assert.equal(refreshed.proposal.kind, "act");
+  assert.equal(provider.requests.length, 3);
 });
 
-test("Host agent keeps a blocked action guard across an unchanged observe turn", async () => {
+test("Host agent refreshes after needs_evidence instead of reusing the old observation", async () => {
   const act = { kind: "act" as const, steps: [{ id: "same", action: "click", arguments: {}, effect: "read" as const, target: { reference: "role:link|See more" } }] };
-  const observe = { kind: "observe" as const, request: { scope: "page" as const } };
-  const provider = new QueueProvider([response("one", act), response("two", observe), response("three", act)]);
+  const provider = new QueueProvider([response("one", act), response("two", act), response("three", act)]);
+  let observes = 0;
   const browser = {
     capabilities: () => capabilities,
-    async observeForAgent() { return { id: "obs", summary: "same page", complete: true, fields: { "page:text": { value: "same" } } }; },
+    async observeForAgent() { observes += 1; return { id: `obs-${observes}`, summary: "same page", complete: true, fields: { "page:text": { value: "same" } } }; },
   };
   const port = createHostAgentPort({ provider, browser });
   const task = { taskId: "task-observe-guard", revision: 1, controlGeneration: 1, userRequest: "read", facts: [] };
   await port.next({ task, signal: new AbortController().signal });
   port.record(task.taskId, { kind: "review", status: "needs_evidence", reason: "blocked" });
   await port.next({ task, signal: new AbortController().signal });
-  port.record(task.taskId, { kind: "observe", status: "executed", observation: { observationId: "same-observation", text: "same" } });
-  await port.next({ task, signal: new AbortController().signal });
   port.record(task.taskId, { kind: "review", status: "needs_evidence", reason: "blocked" });
-  const guarded = await port.next({ task, signal: new AbortController().signal });
-  assert.equal(guarded.proposal.kind, "clarify");
+  const refreshed = await port.next({ task, signal: new AbortController().signal });
+  assert.equal(refreshed.proposal.kind, "act");
   assert.equal(provider.requests.length, 3);
+  assert.equal(observes, 3);
 });
 
 test("Host agent carries a compact live observation reference with a finish proposal", async () => {
@@ -148,6 +147,32 @@ test("Host agent replays the exact pending proposal after approval without a sec
   port.record(task.taskId, { kind: "act", execution: { status: "executed" } });
   await port.next({ task, signal: new AbortController().signal });
   assert.equal(provider.requests.length, 2);
+});
+
+test("Host agent sends a fresh post-action observation to the next model turn", async () => {
+  const act = { kind: "act" as const, steps: [{ id: "click", action: "click", arguments: {}, effect: "read" as const, target: { reference: "control:1" } }] };
+  const provider = new QueueProvider([
+    response("post-action-1", act),
+    response("post-action-2", { kind: "clarify", question: "下一步？" }),
+  ]);
+  let observationCount = 0;
+  const browser = {
+    capabilities: () => capabilities,
+    async observeForAgent() {
+      observationCount += 1;
+      return { id: `post-action-observation-${observationCount}`, summary: "current page", complete: true, fields: { "page:text": { value: `state-${observationCount}` } } };
+    },
+  };
+  const port = createHostAgentPort({ provider, browser });
+  const task = { taskId: "task-post-action-observation", revision: 0, controlGeneration: 0, userRequest: "read", facts: [] };
+  await port.next({ task, signal: new AbortController().signal });
+  port.record(task.taskId, { kind: "act", execution: { status: "executed", receipt: { status: "performed" } } });
+  await port.next({ task, signal: new AbortController().signal });
+  assert.equal(observationCount, 2);
+  const content = provider.requests[1]?.input.at(-1)?.content?.[0];
+  const text = content?.type === "text" ? content.text : "";
+  assert.match(text, /post-action-observation-2/u);
+  assert.doesNotMatch(text, /post-action-observation-1/u);
 });
 
 test("Host agent accepts clock facts only when every asserted time is present in the observed source", async () => {
@@ -236,6 +261,39 @@ test("Host agent does not turn an unverified submission claim into success", asy
   assert.equal((result.proposal.result as { status?: string }).status, "partial");
   assert.match(String((result.proposal.result as { summary?: string }).summary), /尚未核实.*提交/u);
   assert.equal(provider.requests.length, 1);
+});
+
+test("Host agent consumes the flattened verified operation fact without trusting a model-only claim", async () => {
+  const provider = new QueueProvider([response("flat-verified-finish", { kind: "finish", status: "success", summary: "已核实提交结果。", delivery: "external_effect" })]);
+  const browser = {
+    capabilities: () => ({ ...capabilities, actions: [{ ...capabilities.actions[0], effects: ["read", "draft", "commit"] as const }] }),
+    async observeForAgent() { return { id: "obs-flat-verified", summary: "Compose page · https://example.test", complete: true, fields: { "page:text": { value: "message sent" } } }; },
+  };
+  const port = createHostAgentPort({ provider, browser });
+  const task = {
+    taskId: "task-flat-verified",
+    revision: 2,
+    controlGeneration: 1,
+    scope: { maxEffect: "commit", allowCommit: true },
+    userRequest: "send the message",
+    facts: [{
+      key: "execution",
+      source: "host",
+      value: {
+        executionStatus: "executed",
+        verificationStatus: "confirmed",
+        businessVerified: true,
+        operationId: "operation-flat-verified",
+        revision: 2,
+        controlGeneration: 1,
+      },
+    }],
+  };
+  const result = await port.next({ task, signal: new AbortController().signal });
+  assert.equal(result.proposal.kind, "finish");
+  if (result.proposal.kind !== "finish") return;
+  assert.equal((result.proposal.result as { status?: string }).status, "success");
+  assert.equal((result.proposal.result as { operationId?: string }).operationId, "operation-flat-verified");
 });
 
 test("Host agent reports a performed draft without claiming submission", async () => {

@@ -5,6 +5,33 @@ import type { HostBackendDescriptor, HostBackendFactoryContext, HostBackendRegis
 
 export const BACKEND_SWITCH_ACTION = "switch_app";
 
+interface SwitchRequest {
+  readonly backend?: string;
+  /** Compatibility intent only. Host never matches or launches this name. */
+  readonly app?: string;
+}
+
+interface SwitchTransition {
+  readonly from: string;
+  readonly to: string;
+  readonly routeChanged: boolean;
+  readonly applicationRequested?: string;
+  readonly foregroundChanged: boolean | "unknown" | "not-requested";
+}
+
+type SwitchReceipt = {
+  readonly kind: "backend-switch";
+  readonly from: string;
+  readonly to: string;
+  readonly environmentChanged: boolean;
+  readonly routeChanged: boolean;
+  readonly foregroundChanged: boolean | "unknown" | "not-requested";
+  readonly applicationRequested?: string;
+  readonly applicationActivation?: "not-requested" | "visual-required";
+  readonly environmentId: string;
+  readonly epoch: number;
+};
+
 export class HostBackendManager {
   private readonly sessions = new Map<string, HostBackendSession>();
   private readonly operationSessions = new Map<string, { taskId: string; id: string; epoch: number }>();
@@ -31,23 +58,36 @@ export class HostBackendManager {
   }
   public capabilities(taskId?: string): GuiBackendCapabilities {
     const binding = taskId === undefined ? { id: this.activeId } : this.binding(taskId);
-    return addSwitch(this.sessions.get(binding.id)!.capabilities, this.availableIds(binding.id));
+    const session = this.sessions.get(binding.id)!;
+    return addSwitch(session.capabilities, this.availableIds(binding.id));
   }
 
   public async observeForAgent(task: Pick<TaskView, "taskId" | "revision" | "controlGeneration" | "userRequest" | "facts" | "scope" | "continuation">, signal: AbortSignal): Promise<AgentObservation> {
     const binding = this.binding(task.taskId);
-    return addContext(await this.sessions.get(binding.id)!.agentBrowser.observeForAgent(task, signal), this.sessions.get(binding.id)!.descriptor, binding.epoch);
+    const session = this.sessions.get(binding.id)!;
+    return addContext(await session.agentBrowser.observeForAgent(task, signal), session.descriptor, binding.epoch);
   }
   public cacheEpoch(taskId?: string): string { return this.epochId(taskId); }
-  public rememberObservationForTaskId(taskId: string, observation: unknown): void { const binding = this.binding(taskId); this.sessions.get(binding.id)!.agentBrowser.rememberObservationForTaskId?.(taskId, observation); }
+  public rememberObservationForTaskId(taskId: string, observation: unknown): void {
+    const binding = this.binding(taskId);
+    if (isAgentObservation(observation) && !agentObservationMatchesBinding(observation, this.sessions.get(binding.id)!.descriptor, binding.epoch)) return;
+    this.sessions.get(binding.id)!.agentBrowser.rememberObservationForTaskId?.(taskId, observation);
+  }
   public projectObservation(observation: unknown, taskId?: string): AgentObservation | undefined {
-    if (isAgentObservation(observation)) return observation;
-    const session = taskId === undefined ? this.active() : this.sessions.get(this.binding(taskId).id)!;
-    return session.agentBrowser.projectObservation?.(observation);
+    const binding = taskId === undefined ? undefined : this.binding(taskId);
+    const session = taskId === undefined ? this.active() : this.sessions.get(binding!.id)!;
+    if (isAgentObservation(observation)) return binding === undefined || agentObservationMatchesBinding(observation, session.descriptor, binding.epoch) ? observation : undefined;
+    return session.agentBrowser.projectObservation?.(observation, taskId);
   }
 
   public async review(context: ReviewContext): Promise<ReviewDecision> {
-    if (firstAction(context.proposal.action) === BACKEND_SWITCH_ACTION) return { kind: "allow", permit: { kind: BACKEND_SWITCH_ACTION, epoch: this.epochId(context.task.taskId) } };
+    if (firstAction(context.proposal.action) === BACKEND_SWITCH_ACTION) {
+      const request = switchRequest(context.proposal.action);
+      if (request === undefined) return { kind: "stop", reason: "switch_app requires a backend or application target" };
+      const target = this.resolveSwitchTarget(context.task.taskId, request);
+      if (!target.ok) return { kind: "stop", reason: target.reason };
+      return { kind: "allow", permit: { kind: BACKEND_SWITCH_ACTION, epoch: this.epochId(context.task.taskId), target: request } };
+    }
     return this.sessions.get(this.binding(context.task.taskId).id)!.review.evaluate(context);
   }
   public async evaluate(context: ReviewContext): Promise<ReviewDecision> { return this.review(context); }
@@ -64,49 +104,76 @@ export class HostBackendManager {
     const first = firstStep(context.proposal.action);
     if (first?.action !== BACKEND_SWITCH_ACTION) {
       const binding = this.binding(context.task.taskId);
-      const execution = this.sessions.get(binding.id)!.execution;
+      const session = this.sessions.get(binding.id)!;
+      const execution = session.execution;
       const result = await execution.execute.call(execution, context);
       for (const operationId of operationIds(context.proposal.action)) this.operationSessions.set(operationId, { taskId: context.task.taskId, id: binding.id, epoch: binding.epoch });
       return {
         ...result,
         receipt: result.receipt && typeof result.receipt === "object" && !Array.isArray(result.receipt)
-          ? { ...(result.receipt as Record<string, unknown>), backendId: this.sessions.get(binding.id)!.descriptor.id, environmentId: this.sessions.get(binding.id)!.descriptor.environmentId, backendEpoch: binding.epoch }
+          ? { ...(result.receipt as Record<string, unknown>), backendId: session.descriptor.id, environmentId: session.descriptor.environmentId, backendEpoch: binding.epoch }
           : result.receipt,
       };
     }
     const steps = actionSteps(context.proposal.action);
     if (steps.length !== 1) return { status: "blocked", reason: "switch_app must be the last step in a batch" };
-    const target = switchTarget(context.proposal.action);
-    if (target === undefined) return { status: "blocked", reason: "switch_app requires a backend or application target" };
+    const request = switchRequest(context.proposal.action);
+    if (request === undefined) return { status: "blocked", reason: "switch_app requires a backend or application target" };
     try {
-      await this.switchTo(context.task.taskId, target, context.signal);
+      const transition = await this.switchTo(context.task.taskId, request, context.signal);
+      // A route switch and an application foreground switch are intentionally
+      // separate facts. The returned frame is always fresh for the new route;
+      // an app name is only an intent hint for the model's next visual action.
+      const observation = await this.observeForAgent(context.task, context.signal);
       return {
         status: "executed",
-        observation: await this.observeForAgent(context.task, context.signal),
-        receipt: { kind: "backend-switch", environmentChanged: true, to: this.descriptor().id, environmentId: this.descriptor().environmentId, epoch: this.binding(context.task.taskId).epoch },
+        observation,
+        receipt: switchReceipt(transition, this.descriptor(), this.binding(context.task.taskId).epoch),
+        ...(transition.applicationRequested === undefined
+          ? {}
+          : {
+              reason: transition.foregroundChanged === false
+                ? "Current CUA remains selected; use the returned full-desktop observation and normal visual act steps."
+                : "Host did not activate the named application; use the returned full-desktop observation and normal visual act steps.",
+            }),
       };
     } catch (error) {
       return { status: "blocked", reason: error instanceof Error ? error.message : String(error) };
     }
   }
   public async observe(input: Parameters<NonNullable<ExecutionPort["observe"]>>[0]): Promise<ExecutionResult> {
-    const observe = this.sessions.get(this.binding(input.task.taskId).id)!.execution.observe;
-    return observe ? observe.call(this.sessions.get(this.binding(input.task.taskId).id)!.execution, input) : { status: "blocked", reason: "active backend cannot observe" };
+    const session = this.sessions.get(this.binding(input.task.taskId).id)!;
+    const observe = session.execution.observe;
+    return observe ? observe.call(session.execution, input) : { status: "blocked", reason: "active backend cannot observe" };
   }
   public async prepareRead(input: Parameters<NonNullable<ExecutionPort["prepareRead"]>>[0]): Promise<ExecutionResult> {
-    const prepareRead = this.sessions.get(this.binding(input.taskId).id)!.execution.prepareRead;
-    return prepareRead ? prepareRead.call(this.sessions.get(this.binding(input.taskId).id)!.execution, input) : { status: "blocked", reason: "active backend cannot prepare a read" };
+    const session = this.sessions.get(this.binding(input.taskId).id)!;
+    const prepareRead = session.execution.prepareRead;
+    return prepareRead ? prepareRead.call(session.execution, input) : { status: "blocked", reason: "active backend cannot prepare a read" };
   }
   public async verify(input: Parameters<VerifierPort["verify"]>[0]): Promise<Awaited<ReturnType<VerifierPort["verify"]>>> {
     const first = firstStep(input.proposal.action);
-    if (first?.action === BACKEND_SWITCH_ACTION) return { status: "confirmed", result: { kind: "backend-switch", backendId: this.descriptor().id, epoch: this.epoch } };
+    if (first?.action === BACKEND_SWITCH_ACTION) {
+      const receipt = switchReceiptFrom(input.execution.receipt);
+      if (receipt === undefined) return { status: "unconfirmed", missing: ["backend switch receipt is unavailable"] };
+      if (receipt.applicationRequested !== undefined) {
+        if (!receipt.routeChanged && receipt.foregroundChanged === false) {
+          return {
+            status: "confirmed",
+            result: { kind: "backend-switch", noOp: true, routeChanged: false, foregroundChanged: false, applicationIntent: receipt.applicationRequested },
+          };
+        }
+        return { status: "unconfirmed", result: { kind: "backend-switch", routeChanged: receipt.routeChanged, application: receipt.applicationRequested }, missing: ["application foreground must be located and changed through visual observe/act"] };
+      }
+      if (!receipt.routeChanged) return { status: "unconfirmed", missing: ["backend target did not change"] };
+      return { status: "confirmed", result: { kind: "backend-switch", routeChanged: receipt.routeChanged, foregroundChanged: receipt.foregroundChanged, backendId: receipt.to, epoch: receipt.epoch } };
+    }
     const binding = operationIds(input.proposal.action).map((id) => this.operationSessions.get(id)).find((value): value is { taskId: string; id: string; epoch: number } => value !== undefined);
     if (binding === undefined) {
       // A single currently-created session is not enough evidence after a
       // restart: another configured backend may own the old operation. Keep
       // the historical fallback only when the enabled switch set has exactly
-      // one possible environment (the Edge-only recovery case); factories
-      // merely registered for explicit single-backend modes do not count.
+      // one possible environment (the Edge-only recovery case).
       if (this.switchableBackendIds().length === 1) return this.active().verifier.verify(input);
       return { status: "unconfirmed", missing: ["backend session for operation is unavailable"] };
     }
@@ -126,7 +193,11 @@ export class HostBackendManager {
     const health = await this.active().execution.health();
     return { ...health, backendId: this.descriptor().id, environmentId: this.descriptor().environmentId, epoch: this.epoch, availableBackends: this.switchableBackendIds() };
   }
-  public async close(): Promise<void> { const sessions = [...this.sessions.values()]; this.sessions.clear(); await Promise.all(sessions.map((session) => session.close().catch(() => undefined))); }
+  public async close(): Promise<void> {
+    const sessions = [...this.sessions.values()];
+    this.sessions.clear();
+    await Promise.all(sessions.map((session) => session.close().catch(() => undefined)));
+  }
 
   private active(): HostBackendSession {
     const session = this.sessions.get(this.activeId);
@@ -141,26 +212,21 @@ export class HostBackendManager {
     return created;
   }
   private availableIds(currentId = this.activeId): readonly string[] { return this.switchableBackendIds(currentId).filter((id) => id !== currentId); }
-  /**
-   * Registry membership is not the same thing as a user-enabled switch target.
-   * The default registry contains the remote-CDP factory for explicit
-   * single-backend use, but it must not appear as an automatic Edge target.
-   * Edge/CUA are the only pair that may be switched when CUA is registered;
-   * native, remote-CDP and E2B remain single-backend modes unless an explicit
-   * future policy enables a different pair.
-   */
+  /** Registry membership is not the same thing as a user-enabled switch target. */
   private switchableBackendIds(currentId = this.activeId): readonly string[] {
     const configured = normalizeTargetId(this.context.config.backend) ?? this.initialId;
     const edgeCuaMode = configured === "edge" || configured === "cua" || currentId === "edge" || currentId === "cua";
     const allowed = edgeCuaMode ? new Set(["edge", "cua"]) : new Set([configured]);
     return this.registry.list().map((factory) => factory.id).filter((id) => allowed.has(id));
   }
-  private async switchTo(taskId: string, target: string, signal: AbortSignal): Promise<void> {
+  private async switchTo(taskId: string, request: SwitchRequest, signal: AbortSignal): Promise<SwitchTransition> {
     if (signal.aborted) throw new Error("backend switch cancelled");
     const current = this.binding(taskId);
-    const enabled = this.switchableBackendIds(current.id);
-    const id = normalizeTarget(target, this.registry, enabled);
-    if (id === current.id) return;
+    const resolved = this.resolveSwitchTarget(taskId, request);
+    if (!resolved.ok) throw new Error(resolved.reason);
+    const id = resolved.id;
+    const applicationRequested = request.app;
+    if (id === current.id && applicationRequested === undefined) throw new Error("HOST_BACKEND_ALREADY_ACTIVE");
     let session = this.sessions.get(id);
     if (session === undefined) {
       session = await this.registry.create(id, this.context);
@@ -170,23 +236,70 @@ export class HostBackendManager {
       }
       this.sessions.set(id, session);
     }
-    this.activeId = id;
-    this.epoch += 1;
-    this.taskBindings.set(taskId, { id, epoch: current.epoch + 1 });
+    const routeChanged = id !== current.id;
+    if (routeChanged) {
+      this.activeId = id;
+      this.epoch += 1;
+      this.taskBindings.set(taskId, { id, epoch: current.epoch + 1 });
+    } else if (applicationRequested !== undefined) {
+      // Re-observation is a new target-binding generation, but does not imply
+      // that Windows foreground changed. This only invalidates old image/point
+      // references before the model uses the returned frame.
+      this.epoch += 1;
+      this.taskBindings.set(taskId, { id, epoch: current.epoch + 1 });
+    }
+    const foregroundChanged = applicationRequested === undefined
+      ? "not-requested"
+      : routeChanged
+        ? "unknown"
+        : id === "cua"
+          ? false
+          : "unknown";
+    return {
+      from: current.id,
+      to: id,
+      routeChanged,
+      ...(applicationRequested === undefined ? {} : { applicationRequested }),
+      foregroundChanged,
+    };
+  }
+  private resolveSwitchTarget(taskId: string, request: SwitchRequest): { ok: true; id: string } | { ok: false; reason: string } {
+    const current = this.binding(taskId);
+    const enabled = this.switchableBackendIds(current.id);
+    const backend = request.backend === undefined ? applicationBackendAlias(request.app) : normalizeTarget(request.backend, this.registry, enabled);
+    const id = backend ?? (current.id === "cua" ? current.id : enabled.includes("cua") ? "cua" : undefined);
+    if (id === undefined) return { ok: false, reason: "HOST_APPLICATION_SWITCH_NOT_AVAILABLE" };
+    if (!enabled.includes(id) && id !== current.id) return { ok: false, reason: `HOST_BACKEND_SWITCH_NOT_ENABLED:${id}` };
+    if (id === current.id && request.app === undefined) return { ok: false, reason: "HOST_BACKEND_ALREADY_ACTIVE" };
+    return { ok: true, id };
   }
 }
 
 export function backendManagerAction(capabilities: GuiBackendCapabilities, available: readonly string[] = []): GuiActionCapability {
   return {
     name: BACKEND_SWITCH_ACTION,
-    description: "Switch to a registered GUI backend and return a fresh observation. Available backends: " + (available.join(", ") || capabilities.backendId || "current") + ".",
+    description: "Route to an available GUI environment and return a fresh observation. `app` is an intent hint only; the Host never matches a window name or launches a command. The receipt separates route change from foreground evidence. Available backends: " + (available.join(", ") || "none") + ".",
     effects: ["read"], target: "none",
-    inputSchema: { type: "object", additionalProperties: false, properties: { backend: { type: "string", ...(available.length ? { enum: available } : {}) }, app: { type: "string" } } },
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        ...(available.length ? { backend: { type: "string", enum: available } } : {}),
+        app: { type: "string", minLength: 1, maxLength: 256 },
+      },
+      anyOf: [
+        ...(available.length ? [{ required: ["backend"] }] : []),
+        { required: ["app"] },
+      ],
+    },
   };
 }
-
 function addSwitch(capabilities: GuiBackendCapabilities, available: readonly string[]): GuiBackendCapabilities {
-  return capabilities.actions.some((action) => action.name === BACKEND_SWITCH_ACTION) ? capabilities : { ...capabilities, actions: [...capabilities.actions, backendManagerAction(capabilities, available)] };
+  const actions = capabilities.actions.filter((action) => action.name !== BACKEND_SWITCH_ACTION);
+  // No alternative environment means no manager-level switch action. A CUA
+  // backend may still expose its own visual `switch` action.
+  if (available.length === 0) return actions.length === capabilities.actions.length ? capabilities : { ...capabilities, actions };
+  return { ...capabilities, actions: [...actions, backendManagerAction(capabilities, available)] };
 }
 function actionSteps(action: unknown): readonly { action?: unknown; operationId?: unknown; arguments?: unknown }[] {
   if (!action || typeof action !== "object" || Array.isArray(action)) return [];
@@ -197,21 +310,30 @@ function actionSteps(action: unknown): readonly { action?: unknown; operationId?
 function firstStep(action: unknown): { action?: unknown; operationId?: unknown; arguments?: unknown } | undefined { return actionSteps(action)[0]; }
 function firstAction(action: unknown): unknown { return firstStep(action)?.action; }
 function operationIds(action: unknown): readonly string[] { return actionSteps(action).map((step) => step.operationId).filter((value): value is string => typeof value === "string"); }
-function switchTarget(action: unknown): string | undefined {
+function switchRequest(action: unknown): SwitchRequest | undefined {
   const args = firstStep(action)?.arguments;
   if (!args || typeof args !== "object" || Array.isArray(args)) return undefined;
-  const value = (args as { backend?: unknown; app?: unknown }).backend ?? (args as { app?: unknown }).app;
-  return typeof value === "string" && value.trim() ? value.trim() : undefined;
+  const backend = stringTarget((args as { backend?: unknown }).backend);
+  const app = stringTarget((args as { app?: unknown }).app);
+  return backend === undefined && app === undefined ? undefined : { ...(backend === undefined ? {} : { backend }), ...(app === undefined ? {} : { app }) };
+}
+function stringTarget(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const normalized = value.trim();
+  return normalized.length === 0 ? undefined : normalized;
+}
+function applicationBackendAlias(app: string | undefined): string | undefined {
+  const normalized = app?.toLowerCase();
+  if (normalized === "edge" || normalized === "browser" || normalized === "web") return "edge";
+  if (normalized === "cua" || normalized === "desktop" || normalized === "windows") return "cua";
+  return undefined;
 }
 function normalizeTarget(target: string, registry: HostBackendRegistry, enabled: readonly string[]): string {
   const aliases: Record<string, string> = { browser: "edge", web: "edge", desktop: "cua", windows: "cua" };
   const id = aliases[target.toLowerCase()] ?? target.toLowerCase();
-  try {
-    registry.resolve(id);
-  } catch (error) {
-    if (enabled.includes("cua")) return "cua";
-    throw error;
-  }
+  // An unknown backend is never reinterpreted as an application. The caller
+  // must use the `app` field, which is handled by the visual desktop route.
+  registry.resolve(id);
   if (enabled.includes(id)) return id;
   throw new Error(`HOST_BACKEND_SWITCH_NOT_ENABLED:${id}`);
 }
@@ -220,9 +342,62 @@ function normalizeTargetId(value: string | undefined): string | undefined {
   const normalized = value.trim().toLowerCase();
   return normalized.length === 0 ? undefined : normalized;
 }
+function switchReceipt(transition: SwitchTransition, descriptor: HostBackendDescriptor, epoch: number): SwitchReceipt {
+  return {
+    kind: "backend-switch",
+    from: transition.from,
+    to: transition.to,
+    environmentChanged: transition.routeChanged,
+    routeChanged: transition.routeChanged,
+    foregroundChanged: transition.foregroundChanged,
+    ...(transition.applicationRequested === undefined ? {} : { applicationRequested: transition.applicationRequested, applicationActivation: "visual-required" as const }),
+    environmentId: descriptor.environmentId,
+    epoch,
+  };
+}
+function switchReceiptFrom(value: unknown): SwitchReceipt | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const receipt = value as Record<string, unknown>;
+  if (receipt.kind !== "backend-switch" || typeof receipt.from !== "string" || typeof receipt.to !== "string" || typeof receipt.routeChanged !== "boolean" || typeof receipt.environmentChanged !== "boolean" || (typeof receipt.foregroundChanged !== "boolean" && receipt.foregroundChanged !== "unknown" && receipt.foregroundChanged !== "not-requested") || typeof receipt.environmentId !== "string" || !Number.isSafeInteger(receipt.epoch)) return undefined;
+  const applicationRequested = stringTarget(receipt.applicationRequested);
+  return {
+    kind: "backend-switch",
+    from: receipt.from,
+    to: receipt.to,
+    environmentChanged: receipt.environmentChanged,
+    routeChanged: receipt.routeChanged,
+    foregroundChanged: receipt.foregroundChanged,
+    ...(applicationRequested === undefined ? {} : { applicationRequested, applicationActivation: "visual-required" as const }),
+    environmentId: receipt.environmentId,
+    epoch: receipt.epoch as number,
+  };
+}
 function addContext(observation: AgentObservation, descriptor: HostBackendDescriptor, epoch: number): AgentObservation {
-  return { ...observation, summary: observation.summary + " [backend=" + descriptor.id + "; epoch=" + epoch + "]", fields: { ...(observation.fields ?? {}), "backend.id": { value: descriptor.id }, "backend.environmentId": { value: descriptor.environmentId }, "backend.epoch": { value: epoch } } };
+  return {
+    ...observation,
+    summary: observation.summary + " [backend=" + descriptor.id + "; epoch=" + epoch + "]",
+    fields: { ...(observation.fields ?? {}), "backend.id": { value: descriptor.id }, "backend.environmentId": { value: descriptor.environmentId }, "backend.epoch": { value: epoch } },
+  };
 }
 function isAgentObservation(value: unknown): value is AgentObservation {
   return Boolean(value && typeof value === "object" && !Array.isArray(value) && typeof (value as { id?: unknown }).id === "string" && typeof (value as { summary?: unknown }).summary === "string" && typeof (value as { complete?: unknown }).complete === "boolean");
+}
+
+function agentObservationMatchesBinding(observation: AgentObservation, descriptor: HostBackendDescriptor, epoch: number): boolean {
+  const fields = observation.fields;
+  if (fields === undefined) return true;
+  const backendId = fieldScalar(fields["backend.id"]);
+  const environmentId = fieldScalar(fields["backend.environmentId"]);
+  const backendEpoch = fieldScalar(fields["backend.epoch"]);
+  if (backendId !== undefined && backendId !== descriptor.id) return false;
+  if (environmentId !== undefined && environmentId !== descriptor.environmentId) return false;
+  if (backendEpoch !== undefined && Number(backendEpoch) !== epoch) return false;
+  return true;
+}
+
+function fieldScalar(value: unknown): string | number | undefined {
+  if (typeof value === "string" || typeof value === "number") return value;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const nested = (value as { value?: unknown }).value;
+  return typeof nested === "string" || typeof nested === "number" ? nested : undefined;
 }

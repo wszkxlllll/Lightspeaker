@@ -116,14 +116,20 @@ interface CachedAgentBrowser {
 
 /** Explicit delegate instead of mutating HostAgentPort's runtime methods. */
 class ObservationCachingAgentPort implements AgentPort {
+  private readonly contexts = new Map<string, { revision: number; controlGeneration: number }>();
+
   public constructor(private readonly delegate: AgentPort, private readonly cache: CachedAgentBrowser) {}
 
   public next(input: Parameters<AgentPort["next"]>[0]): ReturnType<AgentPort["next"]> {
+    const previous = this.contexts.get(input.task.taskId);
+    if (previous !== undefined && (previous.revision !== input.task.revision || previous.controlGeneration !== input.task.controlGeneration)) this.cache.clear(input.task.taskId);
+    this.contexts.set(input.task.taskId, { revision: input.task.revision, controlGeneration: input.task.controlGeneration });
     return this.delegate.next(input);
   }
 
   public cancel(taskId: string): void {
     this.cache.clear(taskId);
+    this.contexts.delete(taskId);
     this.delegate.cancel(taskId);
   }
 
@@ -132,12 +138,19 @@ class ObservationCachingAgentPort implements AgentPort {
   }
 
   public record(taskId: string, output: unknown): void {
+    // A task revision, control generation, or backend switch can make the
+    // previous image unsafe to reuse.  Drop the one-shot prefetch before
+    // inspecting the new result; a fresh result below replaces it explicitly.
+    // This keeps a late/blocked step from leaking the old foreground image into
+    // the next model turn.
+    this.cache.clear(taskId);
     const observation = observationFromAgentOutput(output);
     if (observation !== undefined) this.cache.cache(taskId, observation);
     this.delegate.record?.(taskId, output);
   }
 
   public async close(): Promise<void> {
+    this.contexts.clear();
     await this.delegate.close?.();
   }
 }

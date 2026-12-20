@@ -796,12 +796,17 @@ test("explicit remaining goals trigger one automatic correction and then clear n
   let executeCalls = 0;
   let autocorrections = 0;
   let clarificationRequests = 0;
+  let declaredGoals: readonly string[] | undefined;
   const services = {
     task: {
       async create() { return current; },
       async view() { return current; },
       async recordFact(_taskId: string, fact: { kind: string; source: string; payload: unknown }) {
         if (fact.kind === "agent.autocorrect") autocorrections += 1;
+        if (fact.kind === "agent.goals" && fact.payload && typeof fact.payload === "object" && !Array.isArray(fact.payload)) {
+          const goals = (fact.payload as { goals?: unknown }).goals;
+          if (Array.isArray(goals)) declaredGoals = goals.filter((item): item is string => typeof item === "string");
+        }
         current = { ...current, facts: [...(current.facts ?? []), { key: fact.kind, value: fact.payload, source: fact.source }] };
       },
       async requestClarification(_taskId: string) { clarificationRequests += 1; return current; },
@@ -813,7 +818,7 @@ test("explicit remaining goals trigger one automatic correction and then clear n
       async next(input: { task: TaskView }) {
         modelCalls += 1;
         if (modelCalls === 1) {
-          return { requestId: "goal-act-1", proposal: { kind: "act" as const, taskId: input.task.taskId, revision: input.task.revision, generation: input.task.controlGeneration, action: { remaining: ["写入结果"], steps: [{ id: "read", action: "click", effect: "read", arguments: {}, target: { reference: "css:#read" } }] } } };
+          return { requestId: "goal-act-1", proposal: { kind: "act" as const, taskId: input.task.taskId, revision: input.task.revision, generation: input.task.controlGeneration, action: { goals: ["查询资料", "写入结果"], remaining: ["写入结果"], steps: [{ id: "read", action: "click", effect: "read", arguments: {}, target: { reference: "css:#read" } }] } } };
         }
         if (modelCalls === 2) {
           return { requestId: "goal-early-finish", proposal: { kind: "finish" as const, taskId: input.task.taskId, revision: input.task.revision, generation: input.task.controlGeneration, result: { status: "success", summary: "已完成查询。" } } };
@@ -843,6 +848,61 @@ test("explicit remaining goals trigger one automatic correction and then clear n
   assert.equal(executeCalls, 2);
   assert.equal(autocorrections, 1);
   assert.equal(clarificationRequests, 0);
+  assert.deepEqual(declaredGoals, ["查询资料", "写入结果"]);
+  await runtime.close();
+});
+
+test("a repeated early finish becomes partial after the single automatic correction", async () => {
+  let current: TaskView = { taskId: "task-goal-correction-exhausted", status: "active", revision: 0, controlGeneration: 0, facts: [] };
+  let modelCalls = 0;
+  let autocorrections = 0;
+  let finishedResult: { status?: string; summary?: string; remaining?: readonly string[] } | undefined;
+  let clarificationRequests = 0;
+  const services = {
+    task: {
+      async create() { return current; },
+      async view() { return current; },
+      async recordFact(_taskId: string, fact: { kind: string; source: string; payload: unknown }) {
+        if (fact.kind === "agent.autocorrect") autocorrections += 1;
+        current = { ...current, facts: [...(current.facts ?? []), { key: fact.kind, value: fact.payload, source: fact.source }] };
+      },
+      async requestClarification(_taskId: string) { clarificationRequests += 1; return current; },
+      async finish(_taskId: string, result: { status: string; summary: string; remaining?: readonly string[] }) {
+        finishedResult = result;
+        current = { ...current, status: "completed" };
+      },
+      async close() {},
+    },
+    agent: {
+      async next(input: { task: TaskView }) {
+        modelCalls += 1;
+        if (modelCalls === 1) {
+          return { requestId: "exhausted-act", proposal: { kind: "act" as const, taskId: input.task.taskId, revision: input.task.revision, generation: input.task.controlGeneration, action: { goals: ["查询资料", "写入结果"], remaining: ["写入结果"], steps: [{ id: "read", action: "click", effect: "read", arguments: {}, target: { reference: "css:#read" } }] } } };
+        }
+        return { requestId: `exhausted-finish-${modelCalls}`, proposal: { kind: "finish" as const, taskId: input.task.taskId, revision: input.task.revision, generation: input.task.controlGeneration, result: { status: "success", summary: "已完成查询。" } } };
+      },
+      cancel() {},
+      async close() {},
+    },
+    review: { async evaluate() { return { kind: "allow" as const, permit: undefined }; } },
+    execution: {
+      async stop() { return { confirmed: true }; },
+      async execute() { return { status: "executed" as const, receipt: { status: "performed" } }; },
+      async health() { return {}; },
+      async close() {},
+    },
+    verifier: { async verify() { return { status: "confirmed" as const }; } },
+    interaction: { async publish() {}, async close() {} },
+  } as unknown as HostServices;
+  const runtime = new HostRuntime(services, { maxTurns: 4 });
+  await runtime.createTask({ text: "查询并写入结果", pairingId: "device-goal-correction-exhausted" });
+  await waitFor(() => current.status === "completed");
+  assert.equal(modelCalls, 3);
+  assert.equal(autocorrections, 1);
+  assert.equal(clarificationRequests, 0);
+  assert.equal(finishedResult?.status, "partial");
+  assert.deepEqual(finishedResult?.remaining, ["写入结果"]);
+  assert.match(finishedResult?.summary ?? "", /未将其视为已完成/u);
   await runtime.close();
 });
 

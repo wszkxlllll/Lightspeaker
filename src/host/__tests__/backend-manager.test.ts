@@ -107,3 +107,90 @@ test("registered remote CDP is not an Edge switch target or recovery candidate",
   assert.deepEqual(calls, ["verify:edge"]);
   await manager.close();
 });
+
+test("manager does not expose switch_app when no alternate environment is enabled", async () => {
+  const calls: string[] = [];
+  const edge = session("edge", calls);
+  const factories: HostBackendFactory[] = [{ id: "edge", descriptor: { id: "edge", version: "test", kind: "browser" }, async create() { return edge; } }];
+  const registry = {
+    list: () => factories,
+    resolve: (id?: string) => factories.find((factory) => factory.id === id) ?? (() => { throw new Error("unknown"); })(),
+    create: async (id: string | undefined, context: any) => (await registry.resolve(id).create(context)),
+  } as any;
+  const manager = new HostBackendManager(registry, { config: { backend: "edge" } as any, task: {} as any }, "edge", edge);
+  assert.equal(manager.capabilities().actions.some((candidate) => candidate.name === "switch_app"), false);
+  await manager.close();
+});
+
+test("same backend switch is blocked instead of being reported as a changed environment", async () => {
+  const calls: string[] = [];
+  const edge = session("edge", calls);
+  const factories: HostBackendFactory[] = [{ id: "edge", descriptor: { id: "edge", version: "test", kind: "browser" }, async create() { return edge; } }];
+  const registry = {
+    list: () => factories,
+    resolve: (id?: string) => factories.find((factory) => factory.id === id) ?? (() => { throw new Error("unknown"); })(),
+    create: async (id: string | undefined, context: any) => (await registry.resolve(id).create(context)),
+  } as any;
+  const manager = new HostBackendManager(registry, { config: { backend: "edge" } as any, task: {} as any }, "edge", edge);
+  const task = { taskId: "same", revision: 0, controlGeneration: 0, status: "running", scope: { maxEffect: "read", allowCommit: false }, facts: [] } as any;
+  const result = await manager.execute({ task, proposal: { kind: "act", taskId: task.taskId, revision: 0, generation: 0, action: { steps: [{ id: "same", action: "switch_app", effect: "read", arguments: { backend: "edge" }, target: {} }] } }, signal: new AbortController().signal });
+  assert.equal(result.status, "blocked");
+  assert.match(result.reason ?? "", /HOST_BACKEND_ALREADY_ACTIVE/u);
+  await manager.close();
+});
+
+test("application intent only routes to CUA and leaves foreground activation to visual observe/act", async () => {
+  const calls: string[] = [];
+  const edge = session("edge", calls);
+  const cua = session("cua", calls);
+  const factories: HostBackendFactory[] = [
+    { id: "edge", descriptor: { id: "edge", version: "test", kind: "browser" }, async create() { return edge; } },
+    { id: "cua", descriptor: { id: "cua", version: "test", kind: "native" }, async create() { return cua; } },
+  ];
+  const registry = {
+    list: () => factories,
+    resolve: (id?: string) => factories.find((factory) => factory.id === id) ?? (() => { throw new Error("unknown"); })(),
+    create: async (id: string | undefined, context: any) => (await registry.resolve(id).create(context)),
+  } as any;
+  const manager = new HostBackendManager(registry, { config: { backend: "edge" } as any, task: {} as any }, "edge", edge);
+  const task = { taskId: "app-intent", revision: 0, controlGeneration: 0, status: "running", scope: { maxEffect: "read", allowCommit: false }, facts: [] } as any;
+  const result = await manager.execute({ task, proposal: { kind: "act", taskId: task.taskId, revision: 0, generation: 0, action: { steps: [{ id: "app", action: "switch_app", effect: "read", arguments: { app: "notepad" }, target: {} }] } }, signal: new AbortController().signal });
+  assert.equal(result.status, "executed");
+  assert.equal((result.receipt as any).routeChanged, true);
+  assert.equal((result.receipt as any).foregroundChanged, "unknown");
+  assert.equal((result.receipt as any).applicationActivation, "visual-required");
+  assert.equal((result.observation as any).fields["backend.id"].value, "cua");
+
+  const repeated = await manager.execute({ task, proposal: { kind: "act", taskId: task.taskId, revision: 0, generation: 0, action: { steps: [{ id: "app-again", action: "switch_app", effect: "read", arguments: { app: "notepad" }, target: {} }] } }, signal: new AbortController().signal });
+  assert.equal(repeated.status, "executed");
+  assert.equal((repeated.receipt as any).routeChanged, false);
+  assert.equal((repeated.receipt as any).foregroundChanged, false);
+  assert.equal((repeated.receipt as any).applicationActivation, "visual-required");
+  assert.equal((repeated.observation as any).fields["backend.id"].value, "cua");
+  const verification = await manager.verify({ task, proposal: { kind: "act", taskId: task.taskId, revision: 0, generation: 0, action: { steps: [{ id: "app-verify", action: "switch_app", effect: "read", arguments: { app: "notepad" }, target: {} }] } }, execution: repeated, signal: new AbortController().signal } as any);
+  assert.equal(verification.status, "confirmed");
+  assert.equal((verification.result as any).noOp, true);
+  await manager.close();
+});
+
+test("late observation from the previous backend cannot repopulate the current image cache", async () => {
+  const calls: string[] = [];
+  const edge = session("edge", calls);
+  const cua = session("cua", calls);
+  const factories: HostBackendFactory[] = [
+    { id: "edge", descriptor: { id: "edge", version: "test", kind: "browser" }, async create() { return edge; } },
+    { id: "cua", descriptor: { id: "cua", version: "test", kind: "native" }, async create() { return cua; } },
+  ];
+  const registry = {
+    list: () => factories,
+    resolve: (id?: string) => factories.find((factory) => factory.id === id) ?? (() => { throw new Error("unknown"); })(),
+    create: async (id: string | undefined, context: any) => (await registry.resolve(id).create(context)),
+  } as any;
+  const manager = new HostBackendManager(registry, { config: { backend: "edge" } as any, task: {} as any }, "edge", edge);
+  const task = { taskId: "late-image", revision: 0, controlGeneration: 0, status: "running", scope: { maxEffect: "read", allowCommit: false }, facts: [] } as any;
+  await manager.execute({ task, proposal: { kind: "act", taskId: task.taskId, revision: 0, generation: 0, action: { steps: [{ id: "route", action: "switch_app", effect: "read", arguments: { backend: "cua" }, target: {} }] } }, signal: new AbortController().signal });
+  const old = { id: "old-edge-image", summary: "old edge", complete: true, fields: { "backend.id": { value: "edge" }, "backend.environmentId": { value: "edge-environment" }, "backend.epoch": { value: 0 } } };
+  manager.rememberObservationForTaskId(task.taskId, old);
+  assert.equal(manager.projectObservation(old, task.taskId), undefined);
+  await manager.close();
+});

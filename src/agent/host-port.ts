@@ -60,12 +60,9 @@ interface ProgressState {
   readonly blocked: boolean;
   readonly blockedProposal?: string;
   readonly blockedCount?: number;
-}
-
-interface CachedObservation {
-  readonly revision: number;
-  readonly generation: number;
-  readonly observation: AgentObservation;
+  /** One fresh-observation recovery turn is allowed before a bounded partial result. */
+  readonly recoveryIssued?: boolean;
+  readonly blockedReason?: string;
 }
 
 interface SentObservation {
@@ -101,7 +98,6 @@ export class HostAgentPort {
   private readonly histories = new Map<string, ProviderInputItem[]>();
   private readonly pending = new Map<string, PendingTurn>();
   private readonly progress = new Map<string, ProgressState>();
-  private readonly reuseObservation = new Map<string, CachedObservation>();
   private readonly sentObservations = new Map<string, SentObservation>();
   /** Compact continuation context; unlike pending proposals it survives a revise. */
   private readonly memories = new Map<string, TaskMemoryState>();
@@ -127,20 +123,47 @@ export class HostAgentPort {
       this.pending.delete(task.taskId);
     }
     const previous = this.progress.get(task.taskId);
-    if (previous?.blocked) {
+    if (previous?.blocked && previous.recoveryIssued === true) {
       this.pending.delete(task.taskId);
       this.progress.delete(task.taskId);
-      await this.trace({ type: "no_progress.blocked", taskId: task.taskId, revision: task.revision });
+      const reason = previous.blockedReason ?? "当前动作连续未得到可用证据";
+      await this.trace({ type: "no_progress.partial", taskId: task.taskId, revision: task.revision, reason });
       return {
-        requestId: `guard-${randomUUID()}`,
-        proposal: { kind: "clarify", taskId: task.taskId, revision: task.revision, generation: task.controlGeneration, question: "当前页面在重复操作后没有提供新的证据；是否要换一个查找范围或由你接管？" },
+        requestId: `guard-partial-${randomUUID()}`,
+        proposal: {
+          kind: "finish",
+          taskId: task.taskId,
+          revision: task.revision,
+          generation: task.controlGeneration,
+          result: {
+            status: "partial",
+            delivery: "answer",
+            summary: `当前动作未派发或无法核对（${reason}）。已停止重复操作；已完成的事实保留，未完成步骤和业务结果均未被假定为成功。`,
+          },
+        },
       };
     }
-    const cached = this.reuseObservation.get(task.taskId);
-    const observation = cached?.revision === task.revision && cached.generation === task.controlGeneration
-      ? cached.observation
-      : await this.browser.observeForAgent(task, input.signal);
-    if (cached !== undefined) this.reuseObservation.delete(task.taskId);
+    if (previous?.blocked) {
+      // Do not replay the previous observation or turn this ordinary failure
+      // into a user clarification. One fresh model turn gets the current
+      // observation plus the bounded progress projection and may choose a
+      // different action/target.
+      this.progress.set(task.taskId, {
+        ...previous,
+        blocked: false,
+        count: 0,
+        recoveryIssued: true,
+      });
+      const memory = this.memories.get(task.taskId);
+      if (memory?.progress !== undefined) {
+        memory.progress = { ...memory.progress, next: "continue" };
+        memory.latestProgress = "上一动作未派发或证据不足；已刷新当前观察，保留已完成/未完成事实，不重放旧目标。";
+      }
+      await this.trace({ type: "no_progress.recovery", taskId: task.taskId, revision: task.revision });
+    }
+    // Every ordinary recovery turn obtains a fresh backend observation. A
+    // stale target is never replayed merely because Review requested evidence.
+    const observation = await this.browser.observeForAgent(task, input.signal);
     const sent = this.sentObservations.get(task.taskId);
     const repeatedObservation = sent?.revision === task.revision && sent.generation === task.controlGeneration && sent.observationId === observation.id;
     const modelObservation = repeatedObservation && observation.image === undefined
@@ -226,23 +249,23 @@ export class HostAgentPort {
     const turn = this.pending.get(taskId);
     if (turn === undefined) return;
     const result = toJson(output);
-    const resultRecordForObservation = result && typeof result === "object" && !Array.isArray(result) ? result as JsonObject : undefined;
     const stepIndex = stepIndexForFeedback(taskId, turn, result);
     const signature = stableJson({ proposal: turn.proposalSignature, stepIndex, result: normalizeProgress(result) });
     const previous = this.progress.get(taskId);
     const resultRecord = result && typeof result === "object" && !Array.isArray(result) ? result as JsonObject : undefined;
     const reviewNeedsEvidence = resultRecord?.kind === "review" && resultRecord.status === "needs_evidence";
-    if (reviewNeedsEvidence) {
-      this.reuseObservation.set(taskId, { revision: turn.revision, generation: turn.generation, observation: turn.observation });
-    } else {
-      this.reuseObservation.delete(taskId);
-    }
+    // A Review needs_evidence result means the prior target/evidence is stale
+    // or insufficient. The next model turn must obtain a fresh observation;
+    // never feed the old observation back as if it were current.
     const blockedCount = reviewNeedsEvidence && previous?.blockedProposal === turn.proposalSignature
       ? (previous.blockedCount ?? 0) + 1
       : reviewNeedsEvidence
         ? 1
         : previous?.blockedCount ?? 0;
     const sameResult = previous?.signature === signature;
+    const blockedReason = reviewNeedsEvidence
+      ? typeof resultRecord?.reason === "string" ? resultRecord.reason.slice(0, 240) : "需要新的当前界面证据"
+      : typeof resultRecord?.reason === "string" ? resultRecord.reason.slice(0, 240) : undefined;
     const progress: ProgressState = reviewNeedsEvidence
       ? {
           signature,
@@ -250,6 +273,8 @@ export class HostAgentPort {
           blocked: blockedCount >= 2,
           blockedProposal: turn.proposalSignature,
           blockedCount,
+          ...(previous?.recoveryIssued === true ? { recoveryIssued: true } : {}),
+          ...(blockedReason === undefined ? {} : { blockedReason }),
         }
       : resultRecord?.kind === "observe" && previous?.blockedProposal !== undefined
         ? {
@@ -258,9 +283,17 @@ export class HostAgentPort {
             blocked: previous.blocked,
             blockedProposal: previous.blockedProposal,
             blockedCount: previous.blockedCount,
+            ...(previous.recoveryIssued === true ? { recoveryIssued: true } : {}),
+            ...(previous.blockedReason === undefined ? {} : { blockedReason: previous.blockedReason }),
           }
         : sameResult
-          ? { signature, count: previous!.count + 1, blocked: true }
+          ? {
+              signature,
+              count: previous!.count + 1,
+              blocked: true,
+              ...(previous?.recoveryIssued === true ? { recoveryIssued: true } : {}),
+              ...(blockedReason === undefined ? {} : { blockedReason }),
+            }
           : { signature, count: 0, blocked: false };
     this.progress.set(taskId, progress);
     this.rememberProgressFromFeedback(taskId, turn, result, stepIndex);
@@ -291,7 +324,6 @@ export class HostAgentPort {
     this.histories.delete(taskId);
     this.pending.delete(taskId);
     this.progress.delete(taskId);
-    this.reuseObservation.delete(taskId);
     this.sentObservations.delete(taskId);
   }
 
@@ -301,7 +333,6 @@ export class HostAgentPort {
     this.memories.delete(taskId);
     this.pending.delete(taskId);
     this.progress.delete(taskId);
-    this.reuseObservation.delete(taskId);
     this.sentObservations.delete(taskId);
   }
 
@@ -315,7 +346,6 @@ export class HostAgentPort {
     this.memories.clear();
     this.pending.clear();
     this.progress.clear();
-    this.reuseObservation.clear();
     this.sentObservations.clear();
     await this.provider.close?.();
   }
@@ -738,21 +768,16 @@ function verifiedOperationId(task: HostTaskView | undefined): string | undefined
   for (const fact of task?.facts ?? []) {
     if (fact.key !== "execution" || !fact.value || typeof fact.value !== "object" || Array.isArray(fact.value)) continue;
     const value = fact.value as Record<string, unknown>;
-    const verification = value.verification;
-    if (!verification || typeof verification !== "object" || Array.isArray(verification)) continue;
-    const verificationRecord = verification as Record<string, unknown>;
-    const status = verificationRecord.status;
-    const verificationResult = verificationRecord.result;
-    const resultRecord = verificationResult && typeof verificationResult === "object" && !Array.isArray(verificationResult)
-      ? verificationResult as Record<string, unknown>
-      : undefined;
-    const businessVerified = value.businessVerified === true || resultRecord?.businessVerified === true || resultRecord?.status === "verified";
+    // Task exposes a deliberately flattened execution fact. Do not depend on
+    // the private nested verifier payload being present in the model view.
+    const status = value.verificationStatus;
+    const businessVerified = value.businessVerified === true;
     if (!businessVerified) continue;
     const proposal = value.proposal;
     const proposalOperationId = proposal && typeof proposal === "object" && !Array.isArray(proposal)
       ? (proposal as Record<string, unknown>).operationId
       : undefined;
-    const operationId = value.operationId ?? verificationRecord.operationId ?? proposalOperationId;
+    const operationId = value.operationId ?? proposalOperationId;
     if ((status === "confirmed" || status === "verified") && typeof operationId === "string" && operationId.trim()) return operationId;
   }
   return undefined;

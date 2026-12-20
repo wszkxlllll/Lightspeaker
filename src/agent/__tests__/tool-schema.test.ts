@@ -59,3 +59,36 @@ test("GUI act schema carries dual drag endpoints and validates them independentl
   const missing = validateActProposal({ kind: "act", steps: [{ id: "drag", action: "drag", arguments: {}, effect: "draft", target: { from: { reference: "control:1" } } }] }, dualCapabilities);
   assert.equal(missing.ok, false);
 });
+
+test("desktop focused typing exposes one coordinate rung and rejects ambiguous duplicates", () => {
+  const desktopCapabilities: GuiBackendCapabilities = {
+    observe: { scopes: ["focused", "workspace"], supportsText: false, supportsStructured: true, supportsScreenshot: true },
+    actions: [{
+      name: "type",
+      description: "type on the current desktop",
+      inputSchema: {
+        type: "object",
+        additionalProperties: false,
+        required: ["text"],
+        properties: { text: { type: "string" }, x: { type: "number" }, y: { type: "number" }, focus: { type: "string", enum: ["point", "current"] } },
+      },
+      effects: ["draft", "unknown"],
+      target: "either",
+      coordinateSpace: "screen-pixels",
+    }],
+  };
+  const actTool = buildGuiToolDefinitions(desktopCapabilities).find((tool) => tool.name === "act");
+  const actParameters = actTool?.parameters as { readonly properties?: { readonly steps?: { readonly items?: { readonly anyOf?: readonly { readonly properties?: { readonly arguments?: { readonly oneOf?: readonly unknown[] } } }[] } } } };
+  assert.equal(actParameters.properties?.steps?.items?.anyOf?.[0]?.properties?.arguments?.oneOf?.length, 2);
+  assert.match(actTool?.description ?? "", /current-focus/u);
+  const focused = validateActProposal({ kind: "act", steps: [{ id: "focused", action: "type", arguments: { text: "hello", focus: "current" }, effect: "draft", target: { reference: "current-focus" } }] }, desktopCapabilities);
+  assert.deepEqual(focused, { ok: true });
+  const wrongTarget = validateActProposal({ kind: "act", steps: [{ id: "wrong", action: "type", arguments: { text: "hello", focus: "current" }, effect: "draft", target: { reference: "other" } }] }, desktopCapabilities);
+  assert.equal(wrongTarget.ok, false);
+  if (!wrongTarget.ok) assert.match(wrongTarget.reason, /current-focus/u);
+  const duplicatePoint = validateActProposal({ kind: "act", steps: [{ id: "duplicate", action: "type", arguments: { text: "hello", focus: "point", x: 10, y: 20 }, effect: "draft", target: { coordinates: [10, 20] } }] }, desktopCapabilities);
+  assert.equal(duplicatePoint.ok, false);
+  if (!duplicatePoint.ok) assert.match(duplicatePoint.reason, /not both/u);
+  const point = validateActProposal({ kind: "act", steps: [{ id: "point", action: "type", arguments: { text: "hello", focus: "point" }, effect: "draft", target: { coordinates: [10, 20] } }] }, desktopCapabilities);
+  assert.deepEqual(point, { ok: true });
+});

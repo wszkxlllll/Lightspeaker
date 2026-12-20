@@ -680,11 +680,17 @@ function redactExecutionFact(result: unknown, operationIdOverride?: string): Rec
   const execution = record.result && typeof record.result === "object" ? (record.result as Record<string, unknown>) : {};
   const verification = record.verification && typeof record.verification === "object" ? (record.verification as Record<string, unknown>) : {};
   const verificationResult = verification.result;
+  const verificationResultRecord = verificationResult && typeof verificationResult === "object" && !Array.isArray(verificationResult)
+    ? verificationResult as Record<string, unknown>
+    : undefined;
   const verificationText = typeof verificationResult === "string"
     ? verificationResult
-    : verificationResult && typeof verificationResult === "object" && !Array.isArray(verificationResult)
-      ? stringValue((verificationResult as Record<string, unknown>).summary) || stringValue((verificationResult as Record<string, unknown>).text)
+    : verificationResultRecord !== undefined
+      ? stringValue(verificationResultRecord.summary) || stringValue(verificationResultRecord.text)
       : "";
+  const businessVerified = verification.businessVerified === true
+    || verificationResultRecord?.businessVerified === true
+    || verificationResultRecord?.status === "verified";
   const steps = objectRecord(proposal.action).steps;
   const effects = Array.isArray(steps)
     ? [...new Set(steps.map((step) => stringValue(objectRecord(step).effect)).filter((effect) => effect === "read" || effect === "draft" || effect === "commit" || effect === "unknown"))]
@@ -694,6 +700,7 @@ function redactExecutionFact(result: unknown, operationIdOverride?: string): Rec
     executionStatus: typeof execution.status === "string" ? execution.status : undefined,
     ...(effects.length === 1 ? { effect: effects[0] } : effects.length > 1 ? { effects } : {}),
     verificationStatus: typeof verification.status === "string" ? verification.status : undefined,
+    ...(businessVerified ? { businessVerified: true } : {}),
     ...(verificationText ? { verificationSummary: verificationText.slice(0, 1_000) } : {}),
     reason: typeof execution.reason === "string" ? execution.reason : undefined,
     recordedAt: Date.now(),
