@@ -1,7 +1,12 @@
 import { strict as assert } from "node:assert";
+import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { readFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { test } from "node:test";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { prepareIfNeeded } from "./mail-lab.mjs";
 import { createHostControl, hostProcessBelongsToRound, requestGracefulHostShutdown, resolveOpenManage, sendHostShutdown, waitForHost } from "./portable-drill.mjs";
 
 const hostInfo = {
@@ -33,6 +38,112 @@ class MockSocket extends EventEmitter {
     queueMicrotask(() => this.emit("data", "ok\n"));
   }
 }
+
+function mailLabConfig(root) {
+  const runtime = path.join(root, "runtime");
+  return {
+    runtime,
+    roundcube: path.join(runtime, "assets", "roundcubemail-1.7.7"),
+    php: path.join(runtime, "assets", "php"),
+    greenmail: path.join(runtime, "assets", "greenmail-standalone-2.1.18.jar"),
+    state: path.join(root, "state"),
+    rounds: path.join(root, "state", "rounds"),
+    logs: path.join(root, "state", "logs"),
+    evidence: path.join(root, "evidence"),
+  };
+}
+
+async function completeAssets(config) {
+  await mkdir(path.join(config.roundcube, "public_html"), { recursive: true });
+  await mkdir(config.php, { recursive: true });
+  await writeFile(path.join(config.roundcube, "public_html", "index.php"), "<?php\n", "utf8");
+  await writeFile(path.join(config.php, "php.exe"), "portable-test-php\n", "utf8");
+  await writeFile(config.greenmail, "portable-test-greenmail\n", "utf8");
+}
+
+function runNode(args) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => { stdout += chunk; });
+    child.stderr.on("data", (chunk) => { stderr += chunk; });
+    child.once("error", reject);
+    child.once("close", (code, signal) => resolve({ code, signal, stdout, stderr }));
+  });
+}
+
+test("assets-only mail runtime rebuilds omitted generated helpers without a source root", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "lightspeaker-mail-assets-"));
+  try {
+    const config = mailLabConfig(root);
+    await completeAssets(config);
+    await prepareIfNeeded(config);
+    assert.match(await readFile(path.join(config.runtime, "GreenMailServer.java"), "utf8"), /class GreenMailServer/u);
+    assert.match(await readFile(path.join(config.runtime, "initialize-db.php"), "utf8"), /Database initialization failed/u);
+    await assert.rejects(readFile(path.join(config.runtime, "asset-manifest.json"), "utf8"), /ENOENT/u);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("assets-only mail runtime preserves valid helpers and uses controlled siblings for stale ones", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "lightspeaker-mail-existing-"));
+  try {
+    const config = mailLabConfig(root);
+    await completeAssets(config);
+    await prepareIfNeeded(config);
+    const javaFile = path.join(config.runtime, "GreenMailServer.java");
+    const phpFile = path.join(config.runtime, "initialize-db.php");
+    const javaBefore = await readFile(javaFile, "utf8");
+    const phpBefore = await readFile(phpFile, "utf8");
+    const javaMtime = (await stat(javaFile)).mtimeMs;
+    const phpMtime = (await stat(phpFile)).mtimeMs;
+    await prepareIfNeeded(config);
+    assert.equal(await readFile(javaFile, "utf8"), javaBefore);
+    assert.equal(await readFile(phpFile, "utf8"), phpBefore);
+    assert.equal((await stat(javaFile)).mtimeMs, javaMtime);
+    assert.equal((await stat(phpFile)).mtimeMs, phpMtime);
+
+    await writeFile(javaFile, "sentinel-java\n", "utf8");
+    await writeFile(phpFile, "sentinel-php\n", "utf8");
+    await prepareIfNeeded(config);
+    assert.equal(await readFile(javaFile, "utf8"), "sentinel-java\n");
+    assert.equal(await readFile(phpFile, "utf8"), "sentinel-php\n");
+    assert.notEqual(config.greenmailServerSource, javaFile);
+    assert.notEqual(config.initializeDbSource, phpFile);
+    assert.match(await readFile(config.greenmailServerSource, "utf8"), /class GreenMailServer/u);
+    assert.match(await readFile(config.initializeDbSource, "utf8"), /Database initialization failed/u);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("mail-lab packaged entry executes its help command directly", async () => {
+  const script = fileURLToPath(new URL("./mail-lab.mjs", import.meta.url));
+  const invoked = process.platform === "win32"
+    ? path.join(path.dirname(script).toUpperCase(), path.basename(script))
+    : script;
+  const result = await runNode([invoked, "help"]);
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stdout, /mail-lab\.mjs prepare/u);
+});
+
+test("mail runtime still reports the missing source error when a large asset is absent", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "lightspeaker-mail-missing-"));
+  try {
+    const config = mailLabConfig(root);
+    await mkdir(path.join(config.roundcube, "public_html"), { recursive: true });
+    await mkdir(config.php, { recursive: true });
+    await writeFile(path.join(config.roundcube, "public_html", "index.php"), "<?php\n", "utf8");
+    await writeFile(path.join(config.php, "php.exe"), "portable-test-php\n", "utf8");
+    await assert.rejects(prepareIfNeeded(config), /A source root is required to prepare the lab/u);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 test("portable drill requests Host shutdown through the authenticated local control", async () => {
   const socket = new MockSocket();

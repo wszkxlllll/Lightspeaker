@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { existsSync, createReadStream, createWriteStream, mkdirSync, readFileSync, writeFileSync, readdirSync, rmSync, cpSync, copyFileSync, statSync } from "node:fs";
+import { existsSync, createReadStream, createWriteStream, mkdirSync, readFileSync, writeFileSync, readdirSync, rmSync, cpSync, copyFileSync, statSync, realpathSync, lstatSync } from "node:fs";
 import { promises as fs } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
 import http from "node:http";
@@ -99,6 +99,8 @@ function loadConfig(args, { requireSource }) {
     roundcube: path.join(runtime, "assets", "roundcubemail-1.7.7"),
     php: path.join(runtime, "assets", "php"),
     greenmail: path.join(runtime, "assets", "greenmail-standalone-2.1.18.jar"),
+    greenmailServerSource: path.join(runtime, "GreenMailServer.java"),
+    initializeDbSource: path.join(runtime, "initialize-db.php"),
     state: path.join(labRoot, "state"),
     rounds: path.join(labRoot, "state", "rounds"),
     logs: path.join(labRoot, "state", "logs"),
@@ -185,13 +187,12 @@ async function prepare(config) {
   if (!existsSync(config.greenmail)) copyFileSync(sourceGreenmail, config.greenmail);
   if ((await sha256(config.greenmail)) !== HASHES.greenmail) throw new Error("Cached GreenMail JAR hash mismatch");
 
-  writeFileSync(path.join(config.runtime, "GreenMailServer.java"), greenMailSource(), "utf8");
-  writeFileSync(path.join(config.runtime, "initialize-db.php"), initializeDbSource(), "utf8");
+  ensureGeneratedRuntimeFiles(config, true);
   writeFileSync(path.join(config.runtime, "asset-manifest.json"), JSON.stringify({
     schemaVersion: 1,
     releases: { roundcube: HASHES.roundcube, php: HASHES.php, greenmail: HASHES.greenmail },
     isolated: true,
-  }, null, 2) + "\n", "utf8");
+  }, null, 2) + "\n");
   return { releases: hashes, isolatedRuntime: config.runtime };
 }
 
@@ -199,10 +200,68 @@ async function prepareIfNeeded(config) {
   if (!existsSync(path.join(config.roundcube, "public_html", "index.php")) || !existsSync(path.join(config.php, "php.exe")) || !existsSync(config.greenmail)) {
     await prepare(config);
   }
+  // The three large assets are the only user-supplied runtime inputs. These
+  // small launch helpers belong to this exact script version. Missing files
+  // are restored from the in-process templates; a stale canonical file is
+  // preserved and the controlled sibling is used instead, so user data and
+  // symlink targets are never overwritten on the assets-only fast path.
+  ensureGeneratedRuntimeFiles(config, false);
   mkdirSync(config.state, { recursive: true });
   mkdirSync(config.rounds, { recursive: true });
   mkdirSync(config.logs, { recursive: true });
   mkdirSync(config.evidence, { recursive: true });
+}
+
+function ensureGeneratedRuntimeFiles(config, overwrite) {
+  mkdirSync(config.runtime, { recursive: true });
+  const generated = [
+    ["GreenMailServer.java", greenMailSource()],
+    ["initialize-db.php", initializeDbSource()],
+  ];
+  const selected = {};
+  for (const [name, contents] of generated) {
+    const file = path.join(config.runtime, name);
+    const sibling = path.join(config.runtime, name.replace(/\.(java|php)$/u, ".lightspeaker-generated.$1"));
+    selected[name] = ensureGeneratedFile(file, sibling, contents, overwrite);
+  }
+  config.greenmailServerSource = selected["GreenMailServer.java"];
+  config.initializeDbSource = selected["initialize-db.php"];
+  return selected;
+}
+
+function normalizeGeneratedText(value) {
+  return String(value).replace(/^\uFEFF/u, "").replace(/\r\n?/gu, "\n");
+}
+
+function ensureGeneratedFile(file, sibling, contents, overwrite) {
+  const expected = normalizeGeneratedText(contents);
+  if (!existsSync(file)) {
+    try {
+      writeFileSync(file, contents, { encoding: "utf8", flag: "wx" });
+    } catch (error) {
+      if (error?.code !== "EEXIST") throw error;
+    }
+  }
+  if (existsSync(file)) {
+    let existing;
+    try { existing = normalizeGeneratedText(readFileSync(file, "utf8")); } catch { existing = undefined; }
+    if (existing === expected) return file;
+    if (overwrite && !lstatSync(file).isSymbolicLink()) {
+      writeFileSync(file, contents, "utf8");
+      return file;
+    }
+  }
+  if (existsSync(sibling)) {
+    if (lstatSync(sibling).isSymbolicLink()) throw new Error(`Controlled runtime helper is a symbolic link: ${sibling}`);
+    if (normalizeGeneratedText(readFileSync(sibling, "utf8")) !== expected) writeFileSync(sibling, contents, "utf8");
+    return sibling;
+  }
+  try {
+    writeFileSync(sibling, contents, { encoding: "utf8", flag: "wx" });
+  } catch (error) {
+    if (error?.code !== "EEXIST") throw error;
+  }
+  return sibling;
 }
 
 async function startAndWait(config) {
@@ -252,7 +311,7 @@ async function startService(config, password) {
   const childEnv = minimalChildEnv();
   const javaLog = createWriteStream(path.join(config.logs, `${roundId}-greenmail.log`), { flags: "a" });
   const phpLog = createWriteStream(path.join(config.logs, `${roundId}-roundcube.log`), { flags: "a" });
-  const java = spawn(config.java, ["--class-path", config.greenmail, path.join(config.runtime, "GreenMailServer.java")], {
+  const java = spawn(config.java, ["--class-path", config.greenmail, config.greenmailServerSource], {
     cwd: config.runtime,
     env: { ...childEnv, MAIL_LAB_PASSWORD: password, MAIL_LAB_SMTP_PORT: String(config.ports.smtp), MAIL_LAB_IMAP_PORT: String(config.ports.imap) },
     stdio: ["ignore", "pipe", "pipe"], windowsHide: true,
@@ -711,7 +770,28 @@ function printHelp() {
   console.log(`mail-lab.mjs prepare|start|health|verify|reset|stop|smoke\n\nRequired environment or options:\n  MAIL_LAB_ROOT / --lab-root       ASCII-only isolated runtime directory\n  MAIL_LAB_SOURCE_ROOT / --source-root  old exhibition asset root, only read during prepare\n  MAIL_LAB_PASSWORD                 synthetic process-local mailbox password for start/reset/verify\n  MAIL_LAB_JAVA / --java            JDK 23 java executable\n\nDefault loopback ports (override with MAIL_LAB_*_PORT or options):\n  Roundcube HTTP 15180, SMTP 15225, IMAP 15143\n\nverify requires --expect-file. The file is supplied by the caller after the current\nuser decision; the tool never creates an approval, answer, or recipient choice.`);
 }
 
-main().catch((error) => {
-  console.error(`mail-lab: ${error instanceof Error ? error.message : String(error)}`);
-  process.exitCode = 1;
-});
+export { ensureGeneratedRuntimeFiles, loadConfig, prepare, prepareIfNeeded };
+
+function isDirectExecution() {
+  if (!process.argv[1]) return false;
+  try {
+    const invoked = realpathSync(process.argv[1]);
+    const current = realpathSync(scriptPath);
+    return process.platform === "win32"
+      ? invoked.toLowerCase() === current.toLowerCase()
+      : invoked === current;
+  } catch {
+    const invoked = path.resolve(process.argv[1]);
+    const current = path.resolve(scriptPath);
+    return process.platform === "win32"
+      ? invoked.toLowerCase() === current.toLowerCase()
+      : invoked === current;
+  }
+}
+
+if (isDirectExecution()) {
+  main().catch((error) => {
+    console.error(`mail-lab: ${error instanceof Error ? error.message : String(error)}`);
+    process.exitCode = 1;
+  });
+}
