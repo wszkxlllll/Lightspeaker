@@ -224,6 +224,156 @@ test("a pending reservation can retry a lost first response through its session 
   await voice.close();
 });
 
+test("a pending read-only reservation cannot be widened by its first command", async () => {
+  const pairing = new PairingService({ randomToken: () => "pending-scope-token-abcdefghijklmnopqrstuvwxyz" });
+  const voice = new VoiceSessionManager(new UnavailableVoiceProvider());
+  const realTask = new InteractionController("pending-scope-real", { onUserText: () => ({ initial: true }) });
+  let createdScope: TaskScopeSelection | undefined;
+  const api = new PhoneApi({
+    pairing,
+    voice,
+    getInteraction: (_session, taskId) => taskId === realTask.taskId ? realTask : undefined,
+    createTask: async () => ({ taskId: "pending-scope-slot" }),
+    createTaskFromText: async (_session, _text, scope) => { createdScope = scope; return { taskId: realTask.taskId }; },
+  });
+  const session = await pairPhone(api, "pending-scope-phone");
+  const auth = phoneAuth(session);
+  const reservation = await api.handle({ method: "POST", path: "/api/phone/tasks/new", headers: auth, body: { scope: { mode: "read", allowCommit: false } } });
+  assert.equal(reservation.status, 201);
+  const pendingTaskId = (reservation.body as { taskId: string }).taskId;
+  assert.equal(api.claimTask(pendingTaskId, session.deviceId), true);
+
+  const widened = await api.handle({ method: "POST", path: "/api/phone/commands", headers: auth, body: {
+    commandId: "pending-scope-widen",
+    taskId: pendingTaskId,
+    kind: "text",
+    text: "提交这项操作",
+    scope: { mode: "ask_before_commit", allowCommit: true },
+  } });
+  assert.equal(widened.status, 409);
+  assert.equal((widened.body as { error: { code: string } }).error.code, "TASK_SCOPE_CONFLICT");
+  assert.equal(createdScope, undefined);
+
+  const first = await api.handle({ method: "POST", path: "/api/phone/commands", headers: auth, body: {
+    commandId: "pending-scope-read",
+    taskId: pendingTaskId,
+    kind: "text",
+    text: "继续查询公开信息",
+    scope: { mode: "read", allowCommit: false },
+  } });
+  assert.equal(first.status, 200);
+  assert.deepEqual(createdScope, { mode: "read", allowCommit: false, explicit: true });
+  await voice.close();
+});
+
+test("a pending reservation rechecks the latest write guard before first materialization", async () => {
+  const pairing = new PairingService({ randomToken: () => "pending-late-guard-token-abcdefghijklmnopqrstuvwxyz" });
+  const voice = new VoiceSessionManager(new UnavailableVoiceProvider());
+  let blocked = false;
+  let created = 0;
+  const api = new PhoneApi({
+    pairing,
+    voice,
+    createTask: async () => ({ taskId: "pending-late-guard-slot" }),
+    canStartNewTask: async () => blocked ? { allowed: false, reason: "latest write is still unresolved" } : { allowed: true },
+    createTaskFromText: async () => { created += 1; return { taskId: "should-not-materialize" }; },
+  });
+  const session = await pairPhone(api, "pending-late-guard-phone");
+  const auth = phoneAuth(session);
+  const reservation = await api.handle({ method: "POST", path: "/api/phone/tasks/new", headers: auth, body: { scope: { mode: "read", allowCommit: false } } });
+  assert.equal(reservation.status, 201);
+  const pendingTaskId = (reservation.body as { taskId: string }).taskId;
+  assert.equal(api.claimTask(pendingTaskId, session.deviceId), true);
+  blocked = true;
+  const first = await api.handle({ method: "POST", path: "/api/phone/commands", headers: auth, body: { commandId: "pending-late-guard-first", taskId: pendingTaskId, kind: "text", text: "继续查询" } });
+  assert.equal(first.status, 409);
+  assert.equal(created, 0);
+  await voice.close();
+});
+
+test("concurrent new-task reservations are serialized and retry the same pending id", async () => {
+  const pairing = new PairingService({ randomToken: () => "concurrent-reservation-token-abcdefghijklmnopqrstuvwxyz" });
+  const voice = new VoiceSessionManager(new UnavailableVoiceProvider());
+  let api!: PhoneApi;
+  let session!: TestPhoneSession;
+  let createStarted!: () => void;
+  let releaseCreate!: () => void;
+  const started = new Promise<void>((resolve) => { createStarted = resolve; });
+  const gate = new Promise<void>((resolve) => { releaseCreate = resolve; });
+  let createCalls = 0;
+  api = new PhoneApi({
+    pairing,
+    voice,
+    canStartNewTask: async () => ({ allowed: true }),
+    createTask: async () => {
+      createCalls += 1;
+      createStarted();
+      await gate;
+      const taskId = `pending-concurrent-${String(createCalls)}`;
+      api.claimTask(taskId, session.deviceId);
+      return { taskId };
+    },
+  });
+  session = await pairPhone(api, "concurrent-reservation-phone");
+  const auth = phoneAuth(session);
+  const firstPromise = api.handle({ method: "POST", path: "/api/phone/tasks/new", headers: auth, body: { scope: { mode: "read", allowCommit: false } } });
+  await started;
+  const secondPromise = api.handle({ method: "POST", path: "/api/phone/tasks/new", headers: auth, body: { scope: { mode: "read", allowCommit: false } } });
+  releaseCreate();
+  const first = await firstPromise;
+  const second = await secondPromise;
+  assert.equal(first.status, 201);
+  assert.equal(second.status, 201);
+  assert.equal((second.body as { taskId: string }).taskId, (first.body as { taskId: string }).taskId);
+  assert.equal(createCalls, 1);
+  await voice.close();
+});
+
+test("default materialization and new-task reservation share one device creation lock", async () => {
+  const pairing = new PairingService({ randomToken: () => "default-create-lock-token-abcdefghijklmnopqrstuvwxyz" });
+  const voice = new VoiceSessionManager(new UnavailableVoiceProvider());
+  let api!: PhoneApi;
+  let session!: TestPhoneSession;
+  let createStarted!: () => void;
+  let releaseCreate!: () => void;
+  const started = new Promise<void>((resolve) => { createStarted = resolve; });
+  const gate = new Promise<void>((resolve) => { releaseCreate = resolve; });
+  let busy = false;
+  let durableCreates = 0;
+  let reservationCreates = 0;
+  const controllers = new Map<string, InteractionController>();
+  api = new PhoneApi({
+    pairing,
+    voice,
+    getInteraction: (_session, taskId) => controllers.get(taskId),
+    canStartNewTask: async () => ({ allowed: !busy }),
+    createTask: async () => { reservationCreates += 1; return { taskId: "pending-after-default" }; },
+    createTaskFromText: async () => {
+      durableCreates += 1;
+      createStarted();
+      await gate;
+      busy = true;
+      const controller = new InteractionController("default-materialized", { onUserText: () => ({ initial: true }) });
+      controllers.set(controller.taskId, controller);
+      return { taskId: controller.taskId };
+    },
+  });
+  session = await pairPhone(api, "default-create-lock-phone");
+  const auth = phoneAuth(session);
+  const firstPromise = api.handle({ method: "POST", path: "/api/phone/commands", headers: auth, body: { commandId: "default-first", taskId: "default", kind: "text", text: "先查公开信息" } });
+  await started;
+  const reservationPromise = api.handle({ method: "POST", path: "/api/phone/tasks/new", headers: auth, body: { scope: { mode: "read", allowCommit: false } } });
+  releaseCreate();
+  const first = await firstPromise;
+  const reservation = await reservationPromise;
+  assert.equal(first.status, 200);
+  assert.equal(reservation.status, 409);
+  assert.equal((reservation.body as { error: { code: string } }).error.code, "TASK_RESULT_UNVERIFIED");
+  assert.equal(durableCreates, 1);
+  assert.equal(reservationCreates, 0);
+  await voice.close();
+});
+
 test("a published non-default controller without an owner is private while default remains the start slot", async () => {
   const pairing = new PairingService({ randomToken: () => "orphan-token-abcdefghijklmnopqrstuvwxyz" });
   const voice = new VoiceSessionManager(new UnavailableVoiceProvider());

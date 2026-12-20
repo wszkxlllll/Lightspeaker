@@ -33,7 +33,7 @@ export interface PhoneApiOptions {
   readonly getPublicBootstrap?: (session?: PairingSession) => Readonly<Record<string, unknown>>;
   readonly createTask?: (session: PairingSession, scope?: TaskScopeSelection) => Promise<{ readonly taskId: string; readonly snapshot?: unknown }> | { readonly taskId: string; readonly snapshot?: unknown };
   /** Prevent a same-device task switch from hiding an unresolved write. */
-  readonly canStartNewTask?: (session: PairingSession) => Promise<{ allowed: boolean; reason?: string }> | { allowed: boolean; reason?: string };
+  readonly canStartNewTask?: (session: PairingSession, scope: TaskScopeSelection) => Promise<{ allowed: boolean; reason?: string }> | { allowed: boolean; reason?: string };
   readonly createTaskFromText?: (session: PairingSession, text: string, scope?: TaskScopeSelection, continuation?: PublicTaskContinuation) => Promise<{ readonly taskId: string }> | { readonly taskId: string };
   /** Reclaim a Host task created after the phone session lost authority before delivery. */
   readonly onTaskCreationAborted?: (taskId: string, deviceId: string) => Promise<void> | void;
@@ -82,7 +82,9 @@ export class PhoneApi {
   private readonly leaseTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly commandTaskIds = new Map<string, string>();
   private readonly commandDigests = new Map<string, string>();
+  private readonly creationTails = new Map<string, Promise<void>>();
   private readonly reservedTaskScopes = new Map<string, TaskScopeSelection>();
+  private readonly reservedTaskSessions = new Map<string, string>();
   private readonly terminalFollowups = new Map<string, string>();
   private readonly unsubscribePairingExpiry: () => void;
 
@@ -124,6 +126,7 @@ export class PhoneApi {
     if (expectedDeviceId !== undefined && owner !== undefined && owner !== expectedDeviceId) return;
     this.taskOwners.delete(taskId);
     this.reservedTaskScopes.delete(taskId);
+    this.reservedTaskSessions.delete(taskId);
   }
 
   public close(): void {
@@ -133,6 +136,9 @@ export class PhoneApi {
     this.commandTaskIds.clear();
     this.commandDigests.clear();
     this.pendingTaskAliases.clear();
+    this.reservedTaskScopes.clear();
+    this.reservedTaskSessions.clear();
+    this.creationTails.clear();
     this.terminalFollowups.clear();
     this.unsubscribePairingExpiry();
   }
@@ -275,6 +281,10 @@ export class PhoneApi {
     const taskId = this.resolvePendingAlias(session, requestedTaskId, commandId);
     const accessError = this.taskAccessError(session, taskId);
     if (accessError) return accessError;
+    const reservedScope = this.reservedTaskScopes.get(taskId);
+    if (taskId.startsWith("pending-") && reservedScope !== undefined && requestedScope !== undefined && !sameTaskScope(reservedScope, requestedScope)) {
+      return errorResponse(409, "TASK_SCOPE_CONFLICT", "这项手机预留任务的权限范围已经锁定，第一条要求不能改动。" );
+    }
     const commandKey = commandId === undefined ? undefined : `${session.sessionId}:${commandId}`;
     const commandDigest = commandKey === undefined ? undefined : stableDigest(body);
     if (commandKey !== undefined) {
@@ -283,12 +293,13 @@ export class PhoneApi {
       if (priorTaskId !== undefined && priorDigest !== undefined && priorDigest !== commandDigest) {
         return errorResponse(409, "COMMAND_CONFLICT", "同一个命令编号已经对应了另一项手机操作。" );
       }
-      if (priorTaskId !== undefined && commandId !== undefined) {
+        if (priorTaskId !== undefined && commandId !== undefined) {
         const priorController = this.controllerFor(session, priorTaskId);
         const priorReceipt = priorController?.receipt(commandId);
         if (priorController && priorReceipt) {
           return response(priorReceipt.status === "rejected" ? 409 : priorReceipt.status === "outcome_unknown" ? 503 : 200, { receipt: priorReceipt, snapshot: priorController.snapshot() });
         }
+          return errorResponse(503, "COMMAND_IN_FLIGHT", "同一条手机命令正在创建任务，请稍后同步原回执。" );
       }
     }
     // A /tasks/new reservation is only a phone-side slot. Even if a previous
@@ -301,6 +312,8 @@ export class PhoneApi {
     let createdTaskId: string | undefined;
     let createdFollowupKey: string | undefined;
     if (controller && initialInput && text && isTerminalInteractionStatus(controller.snapshot().status)) {
+      const releaseFollowup = await this.acquireCreationLock(`create:${session.deviceId}`);
+      try {
       // A terminal Task is immutable.  A follow-up text command starts a new
       // same-session task rather than revising the completed/cancelled one.
       // This fallback is always read-only: a stale client must not smuggle the
@@ -310,6 +323,8 @@ export class PhoneApi {
       const followupKey = `${session.deviceId}:${taskId}`;
       if (this.terminalFollowups.has(followupKey)) return errorResponse(409, "TASK_FOLLOWUP_EXISTS", "当前任务已经有后续任务，请先同步那项任务。" );
       const scope = defaultTaskScope();
+      const followupGuard = await this.guardNewTaskCreation(session, scope);
+      if (followupGuard !== undefined) return followupGuard;
       const continuation = await this.getTaskContinuation?.(session, taskId);
       const continuationAccessError = this.taskAccessError(session, taskId);
       if (!this.sessionStillAuthorized(session)) return errorResponse(401, "SESSION_INVALID", pairingMessage("SESSION_INVALID"));
@@ -336,10 +351,44 @@ export class PhoneApi {
         }
         controller = this.controllerFor(session, created.taskId);
         if (controller) body.taskId = created.taskId;
+        if (commandKey !== undefined) {
+          this.commandTaskIds.set(commandKey, created.taskId);
+          this.commandDigests.set(commandKey, commandDigest ?? stableDigest(body));
+        }
+      }
+      } finally {
+        releaseFollowup();
       }
     }
     if (!controller && !createdFollowup && this.createTaskFromText && initialInput && text) {
-      const scope = requestedScope ?? this.reservedTaskScopes.get(taskId) ?? defaultTaskScope();
+      const releaseMaterialization = await this.acquireCreationLock(`create:${session.deviceId}`);
+      try {
+        if (commandKey !== undefined) {
+          const priorTaskId = this.commandTaskIds.get(commandKey);
+          const priorDigest = this.commandDigests.get(commandKey);
+          if (priorTaskId !== undefined && priorDigest !== undefined && priorDigest !== commandDigest) {
+            return errorResponse(409, "COMMAND_CONFLICT", "同一个命令编号已经对应了另一项手机操作。" );
+          }
+          if (priorTaskId !== undefined && commandId !== undefined) {
+            const priorController = this.controllerFor(session, priorTaskId);
+            const priorReceipt = priorController?.receipt(commandId);
+            if (priorController && priorReceipt) {
+              return response(priorReceipt.status === "rejected" ? 409 : priorReceipt.status === "outcome_unknown" ? 503 : 200, { receipt: priorReceipt, snapshot: priorController.snapshot() });
+            }
+            return errorResponse(503, "COMMAND_IN_FLIGHT", "同一条手机命令正在创建任务，请稍后同步原回执。" );
+          }
+        }
+        const latestAccessError = this.taskAccessError(session, taskId);
+        if (latestAccessError) return latestAccessError;
+      // A pending reservation owns its scope.  Do not let a stale or hostile
+      // first command replace a read-only reservation with a write-capable
+      // scope before the durable Host task exists.
+      const scope = taskId.startsWith("pending-")
+        ? reservedScope ?? requestedScope ?? defaultTaskScope()
+        : requestedScope ?? defaultTaskScope();
+      const materializationGuard = await this.guardNewTaskCreation(session, scope);
+      if (materializationGuard !== undefined) return materializationGuard;
+      if (!this.sessionStillAuthorized(session)) return errorResponse(401, "SESSION_INVALID", pairingMessage("SESSION_INVALID"));
       const created = await this.createTaskFromText(session, text, scope);
       if (created.taskId) {
         const sourceAccessError = this.taskAccessError(session, taskId);
@@ -362,6 +411,13 @@ export class PhoneApi {
         }
         controller = this.controllerFor(session, created.taskId);
         if (controller) body.taskId = created.taskId;
+        if (commandKey !== undefined) {
+          this.commandTaskIds.set(commandKey, created.taskId);
+          this.commandDigests.set(commandKey, commandDigest ?? stableDigest(body));
+        }
+      }
+      } finally {
+        releaseMaterialization();
       }
     }
     if (!controller) {
@@ -417,15 +473,27 @@ export class PhoneApi {
   private async newTask(request: PhoneApiRequest): Promise<PhoneApiResponse> {
     const session = this.authorize(request);
     this.requireCsrf(request, session);
-    if (!this.createTask) return errorResponse(503, "TASK_CREATE_UNAVAILABLE", "电脑端尚未提供新任务入口，请先在 Host 端开始下一项任务。");
-    const switchGuard = await this.canStartNewTask?.(session);
-    if (switchGuard && !switchGuard.allowed) return errorResponse(409, "TASK_RESULT_UNVERIFIED", switchGuard.reason ?? "上一项写入结果尚未核实，请先查看其状态。" );
     const body = asRecord(request.body);
     const scope = body.scope === undefined ? defaultTaskScope() : parseTaskScope(body.scope);
     if (scope === undefined) return errorResponse(400, "TASK_SCOPE_INVALID", "权限上限无效，请从手机页面提供的三档范围中选择。" );
-    const created = await this.createTask(session, scope);
-    this.reservedTaskScopes.set(created.taskId, scope);
-    return response(201, created);
+    if (!this.createTask) return errorResponse(503, "TASK_CREATE_UNAVAILABLE", "电脑端尚未提供新任务入口，请先在 Host 端开始下一项任务。");
+    const release = await this.acquireCreationLock(`create:${session.deviceId}`);
+    try {
+      const existingReservation = this.pendingReservationFor(session);
+      if (existingReservation !== undefined) {
+        const existingScope = this.reservedTaskScopes.get(existingReservation);
+        if (existingScope !== undefined && !sameTaskScope(existingScope, scope)) return errorResponse(409, "TASK_SCOPE_CONFLICT", "这项手机预留任务的权限范围已经锁定，第一条要求不能改动。" );
+        return response(201, { taskId: existingReservation });
+      }
+      const switchGuard = await this.canStartNewTask?.(session, scope);
+      if (switchGuard && !switchGuard.allowed) return errorResponse(409, "TASK_RESULT_UNVERIFIED", switchGuard.reason ?? "上一项写入结果尚未核实，请先查看其状态。" );
+      const created = await this.createTask(session, scope);
+      this.reservedTaskScopes.set(created.taskId, scope);
+      this.reservedTaskSessions.set(created.taskId, session.sessionId);
+      return response(201, created);
+    } finally {
+      release();
+    }
   }
 
   private async voiceRoute(request: PhoneApiRequest, url: URL, sessionId?: string, action?: string): Promise<PhoneApiResponse> {
@@ -487,6 +555,34 @@ export class PhoneApi {
   private async abortCreatedTask(taskId: string, deviceId: string): Promise<void> {
     this.releaseTask(taskId, deviceId);
     try { await this.onTaskCreationAborted?.(taskId, deviceId); } catch { /* cleanup is best effort after authority loss */ }
+  }
+
+  private async guardNewTaskCreation(session: PairingSession, scope: TaskScopeSelection): Promise<PhoneApiResponse | undefined> {
+    const guard = await this.canStartNewTask?.(session, scope);
+    if (guard && !guard.allowed) return errorResponse(409, "TASK_RESULT_UNVERIFIED", guard.reason ?? "上一项写入结果尚未核实，请先查看其状态。" );
+    return undefined;
+  }
+
+  private async acquireCreationLock(key: string): Promise<() => void> {
+    const previous = this.creationTails.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => { release = resolve; });
+    const tail = previous.then(() => current);
+    this.creationTails.set(key, tail);
+    await previous;
+    return () => {
+      release();
+      if (this.creationTails.get(key) === tail) this.creationTails.delete(key);
+    };
+  }
+
+  private pendingReservationFor(session: PairingSession): string | undefined {
+    for (const taskId of this.reservedTaskScopes.keys()) {
+      if (taskId.startsWith("pending-")
+        && this.taskOwners.get(taskId) === session.deviceId
+        && this.reservedTaskSessions.get(taskId) === session.sessionId) return taskId;
+    }
+    return undefined;
   }
 
   private taskAccessError(session: PairingSession, taskId: string): PhoneApiResponse | undefined {
@@ -642,4 +738,8 @@ function parseTaskScope(value: unknown): TaskScopeSelection | undefined {
   const allowCommit = mode === "ask_before_commit";
   if (record.allowCommit !== undefined && record.allowCommit !== allowCommit) return undefined;
   return { mode, allowCommit, explicit: true };
+}
+
+function sameTaskScope(left: TaskScopeSelection, right: TaskScopeSelection): boolean {
+  return left.mode === right.mode && left.allowCommit === right.allowCommit;
 }

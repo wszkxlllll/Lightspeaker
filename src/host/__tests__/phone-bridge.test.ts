@@ -465,6 +465,83 @@ test("same-device new-task switch stays blocked while a write result is unverifi
   await bridge.close();
 });
 
+test("same-device can start a read-only task after a dispatched write has a receipt", async () => {
+  const unresolved: TaskView = {
+    taskId: "receipt-backed-unresolved-write",
+    status: "waiting_verification",
+    revision: 1,
+    controlGeneration: 0,
+    facts: [
+      { key: "verification.pending", value: { operationId: "operation-receipt-backed", next: "waiting_verification" }, source: "verifier" },
+      { key: "execution", value: { operationId: "operation-receipt-backed", executionStatus: "executed", verificationStatus: "unconfirmed" }, source: "host" },
+    ],
+  };
+  const views = new Map<string, TaskView>([[unresolved.taskId, unresolved]]);
+  const fakeTask = {
+    async create() { return unresolved; },
+    async view(taskId: string) { return views.get(taskId); },
+    async command(_command: unknown) { return { accepted: true, view: unresolved }; },
+    async close() {},
+  };
+  const services = {
+    task: fakeTask,
+    agent: { cancel() {}, async close() {} },
+    review: { async evaluate() { return { kind: "stop" as const, reason: "test" }; }, async decide() { return { accepted: true }; } },
+    execution: { async stop() { return { confirmed: true }; }, resume() {}, async execute() { return { status: "blocked" as const }; }, async health() { return {}; }, async close() {} },
+    verifier: { async verify() { return { status: "unconfirmed" as const }; } },
+  } as unknown as HostServices;
+  const runtime = { async createTask() { return unresolved; }, async view(taskId: string) { return fakeTask.view(taskId); }, async command(command: Parameters<HostServices["task"]["command"]>[0]) { return fakeTask.command(command); } };
+  const bridge = createPhoneBridge({ runtime, services, config: { phoneOrigin: "https://localhost:4780", port: 4780 } });
+  const challenge = await bridge.phoneApi.handle({ method: "GET", path: "/api/pairing/challenge", local: true, origin: "https://localhost:4780" });
+  const token = new URL((challenge.body as { pairingUrl: string }).pairingUrl).searchParams.get("pair")!;
+  const request = await bridge.phoneApi.handle({ method: "POST", path: "/api/pairing/request", body: { token, deviceName: "只读查询手机" } });
+  const requestId = (request.body as { requestId: string }).requestId;
+  await bridge.phoneApi.handle({ method: "POST", path: `/api/pairing/requests/${requestId}`, local: true, body: { action: "approve" } });
+  const status = await bridge.phoneApi.handle({ method: "GET", path: `/api/pairing/requests/${requestId}?token=${encodeURIComponent(token)}` });
+  const session = (status.body as { session: { sessionToken: string; csrfToken: string; deviceId: string } }).session;
+  await bridge.interaction.publish(unresolved);
+  assert.equal(bridge.claimTask(unresolved.taskId, session.deviceId), true);
+  views.set(unresolved.taskId, { ...unresolved, status: "active" });
+  await bridge.interaction.publish({ ...unresolved, status: "active" });
+  const activeConflict = await bridge.phoneApi.handle({ method: "POST", path: "/api/phone/tasks/new", headers: { authorization: `Bearer ${session.sessionToken}`, "x-csrf-token": session.csrfToken }, body: { scope: { mode: "read", allowCommit: false } } });
+  assert.equal(activeConflict.status, 409);
+  const approvalView: TaskView = { ...unresolved, status: "waiting_approval", pendingApproval: { approvalId: "approval-active", revision: 1, summary: "pending" } };
+  views.set(unresolved.taskId, approvalView);
+  await bridge.interaction.publish(approvalView);
+  const approvalConflict = await bridge.phoneApi.handle({ method: "POST", path: "/api/phone/tasks/new", headers: { authorization: `Bearer ${session.sessionToken}`, "x-csrf-token": session.csrfToken }, body: { scope: { mode: "read", allowCommit: false } } });
+  assert.equal(approvalConflict.status, 409);
+  views.set(unresolved.taskId, unresolved);
+  await bridge.interaction.publish(unresolved);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(bridge.interaction.controller(unresolved.taskId).snapshot().canStartReadOnlyTask, true);
+  views.set(unresolved.taskId, {
+    ...unresolved,
+    facts: [
+      { key: "verification.pending", value: { operationId: "operation-receipt-backed", next: "waiting_verification" }, source: "verifier" },
+      { key: "execution", value: { operationId: "different-operation", executionStatus: "executed", verificationStatus: "unconfirmed" }, source: "host" },
+    ],
+  });
+  const unrelatedReceipt = await bridge.phoneApi.handle({ method: "POST", path: "/api/phone/tasks/new", headers: { authorization: `Bearer ${session.sessionToken}`, "x-csrf-token": session.csrfToken }, body: { scope: { mode: "read", allowCommit: false } } });
+  assert.equal(unrelatedReceipt.status, 409);
+  views.set(unresolved.taskId, {
+    ...unresolved,
+    facts: [
+      { key: "verification.pending", value: { operationId: "operation-receipt-backed", next: "waiting_verification" }, source: "verifier" },
+      { key: "verification.pending", value: { operationId: "operation-second-unknown", next: "waiting_verification" }, source: "verifier" },
+      { key: "execution", value: { operationId: "operation-receipt-backed", executionStatus: "executed", verificationStatus: "unconfirmed" }, source: "host" },
+    ],
+  });
+  const oneUnknownMissing = await bridge.phoneApi.handle({ method: "POST", path: "/api/phone/tasks/new", headers: { authorization: `Bearer ${session.sessionToken}`, "x-csrf-token": session.csrfToken }, body: { scope: { mode: "read", allowCommit: false } } });
+  assert.equal(oneUnknownMissing.status, 409);
+  views.set(unresolved.taskId, unresolved);
+  const readOnly = await bridge.phoneApi.handle({ method: "POST", path: "/api/phone/tasks/new", headers: { authorization: `Bearer ${session.sessionToken}`, "x-csrf-token": session.csrfToken }, body: { scope: { mode: "read", allowCommit: false } } });
+  assert.equal(readOnly.status, 201);
+  const draft = await bridge.phoneApi.handle({ method: "POST", path: "/api/phone/tasks/new", headers: { authorization: `Bearer ${session.sessionToken}`, "x-csrf-token": session.csrfToken }, body: { scope: { mode: "draft", allowCommit: false } } });
+  assert.equal(draft.status, 409);
+  assert.equal((draft.body as { error: { code: string } }).error.code, "TASK_SCOPE_CONFLICT");
+  await bridge.close();
+});
+
 test("revoking during Host task creation cancels the late task and leaves no device claim", async () => {
   const oldTask: TaskView = {
     taskId: "deferred-old-task",

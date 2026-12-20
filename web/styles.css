@@ -95,6 +95,9 @@ textarea::placeholder, input::placeholder { color: #8e8e93; opacity: 1; }
 .icon-button { display: inline-grid; width: 44px; height: 44px; min-width: 44px; place-items: center; border: 1px solid var(--line-strong); border-radius: 10px; background: transparent; color: var(--ink); }
 .icon-button:hover { border-color: var(--ink); }
 .icon-button svg { width: 19px; height: 19px; fill: none; stroke: currentColor; stroke-linecap: round; stroke-width: 1.8; }
+.icon-button-label { display: none; font-size: .82rem; font-weight: 600; white-space: nowrap; }
+.icon-button.has-label { display: inline-flex; width: auto; padding: 0 10px; gap: 6px; }
+.icon-button.has-label .icon-button-label { display: inline; }
 .task-status { margin-bottom: 14px; color: var(--ink-soft); font-size: .92rem; line-height: 1.55; }
 
 .voice-action { display: flex; align-items: center; flex-direction: column; gap: 10px; margin: 8px 0 19px; }

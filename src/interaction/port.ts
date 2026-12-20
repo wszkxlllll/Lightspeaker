@@ -55,7 +55,7 @@ export interface PhonePortContext {
   readonly createTaskFromText?: (session: PairingSession, text: string, scope?: TaskScopeSelection, continuation?: PublicTaskContinuation) => Promise<{ readonly taskId: string }>;
   readonly onTaskCreationAborted?: (taskId: string, deviceId: string) => Promise<void> | void;
   readonly getTaskContinuation?: (session: PairingSession, taskId: string) => Promise<PublicTaskContinuation | undefined> | PublicTaskContinuation | undefined;
-  readonly canStartNewTask?: (session: PairingSession) => Promise<{ allowed: boolean; reason?: string }> | { allowed: boolean; reason?: string };
+  readonly canStartNewTask?: (session: PairingSession, scope: TaskScopeSelection) => Promise<{ allowed: boolean; reason?: string }> | { allowed: boolean; reason?: string };
   readonly voiceProvider?: VoiceProvider;
   readonly pairingService?: PairingService;
   readonly getPublicBootstrap?: (session?: PairingSession) => Readonly<Record<string, unknown>>;

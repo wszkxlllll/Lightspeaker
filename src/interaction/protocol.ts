@@ -216,6 +216,8 @@ export interface PublicInteractionSnapshot {
   readonly transcript?: TranscriptView;
   readonly question?: PendingQuestionView;
   readonly scope?: TaskScopeView;
+  /** Server-computed, read-only continuation affordance for an unresolved write. */
+  readonly canStartReadOnlyTask?: boolean;
   readonly result?: ResultView;
   readonly eventSequence: number;
 }
@@ -689,6 +691,12 @@ export class InteractionController {
       this.snapshotValue = { ...this.snapshotValue, approval: undefined };
     }
     this.emit("connection.changed", { connection });
+  }
+
+  /** Update the server-side read-only continuation projection without emitting a user event. */
+  public setReadOnlyTaskAvailability(allowed: boolean): void {
+    if (this.snapshotValue.canStartReadOnlyTask === allowed) return;
+    this.snapshotValue = { ...this.snapshotValue, canStartReadOnlyTask: allowed };
   }
 
   /** Host presents a newly reviewed confirmation. It is tied to the current revision. */

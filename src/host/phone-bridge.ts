@@ -68,7 +68,7 @@ export class PhoneBridge {
       now: options.now,
       interactionCallbacks: (taskId) => this.callbacksFor(taskId),
       getTaskContinuation: (session, taskId) => this.getTaskContinuation(session, taskId),
-      canStartNewTask: (session) => this.canStartNewTask(session),
+      canStartNewTask: (session, scope) => this.canStartNewTask(session, scope),
       createTaskFromText: async (session, text, scope, continuation) => {
         const view = await this.createTaskFromPhone(session, text, scope, continuation);
         return { taskId: view.taskId };
@@ -82,6 +82,11 @@ export class PhoneBridge {
       },
     });
     this.interaction = composed;
+    const publish = composed.publish.bind(composed);
+    composed.publish = async (view) => {
+      await publish(view);
+      await this.refreshReadOnlyAvailability(view.taskId).catch(() => undefined);
+    };
     this.phoneApi = composed.phoneApi;
     // HostRuntime reads services.interaction on every publish. Assigning this
     // single port here prevents a second, hidden phone state path.
@@ -226,15 +231,63 @@ export class PhoneBridge {
     return publicContinuationFromView(taskId, view);
   }
 
-  private async canStartNewTask(session: PairingSession): Promise<{ allowed: boolean; reason?: string }> {
-    for (const taskId of this.tasksByDevice.get(session.deviceId) ?? []) {
+  private async canStartNewTask(session: PairingSession, scope: TaskScopeSelection): Promise<{ allowed: boolean; reason?: string }> {
+    return this.canStartNewTaskForDevice(session.deviceId, scope);
+  }
+
+  private async canStartNewTaskForDevice(deviceId: string, scope: TaskScopeSelection): Promise<{ allowed: boolean; reason?: string }> {
+    const unresolved: TaskView[] = [];
+    for (const taskId of this.tasksByDevice.get(deviceId) ?? []) {
       if (taskId.startsWith("pending-")) continue;
       const view = await this.runtime.view(taskId);
-      if (view && unresolvedWrite(view)) {
-        return { allowed: false, reason: "上一项写入结果尚未核实，请先查看当前任务状态；不会自动重发。" };
+      if (!view) continue;
+      const status = view.status.toLowerCase();
+      if (isTerminalTask(status) || status === "paused" || status === "idle") continue;
+      if (status === "waiting_verification") {
+        if (unresolvedWrite(view)) unresolved.push(view);
+        continue;
+      }
+      return { allowed: false, reason: "同一手机还有任务正在处理或等待决定，请先完成、暂停或改口；不会并行启动新的写入。" };
+    }
+    if (unresolved.length === 0) return { allowed: true };
+    if (scope.mode !== "read") return { allowed: false, reason: "上一项写入结果尚未核实；只能先开始独立的只读任务，不会自动重发。" };
+    for (const view of unresolved) {
+      const controller = this.interaction.controllers().get(view.taskId);
+      const snapshot = controller?.snapshot();
+      const operationIds = unresolvedWriteOperationIds(view);
+      if (snapshot === undefined
+        || snapshot.connection !== "connected"
+        || snapshot.controlPending
+        || snapshot.approval !== undefined
+        || snapshot.status !== "waiting_verification"
+        || operationIds.length === 0
+        || !operationIds.every((operationId) => hasCompletedWriteExecution(view, operationId))) {
+        return { allowed: false, reason: "上一项写入仍缺少可确认的完成回执，暂不能切换；不会自动重发。" };
       }
     }
     return { allowed: true };
+  }
+
+  private async refreshReadOnlyAvailability(taskId: string): Promise<void> {
+    const controller = this.interaction.controllers().get(taskId);
+    if (!controller) return;
+    const view = await this.runtime.view(taskId);
+    if (!view || view.status.toLowerCase() !== "waiting_verification" || !unresolvedWrite(view)) {
+      controller.setReadOnlyTaskAvailability(false);
+      return;
+    }
+    const deviceId = this.deviceForTask(taskId);
+    if (deviceId === undefined) {
+      controller.setReadOnlyTaskAvailability(false);
+      return;
+    }
+    const result = await this.canStartNewTaskForDevice(deviceId, { mode: "read", allowCommit: false, explicit: true });
+    controller.setReadOnlyTaskAvailability(result.allowed);
+  }
+
+  private deviceForTask(taskId: string): string | undefined {
+    for (const [deviceId, tasks] of this.tasksByDevice) if (tasks.has(taskId)) return deviceId;
+    return undefined;
   }
 
   private recordTaskClaim(taskId: string, deviceId: string): void {
@@ -244,6 +297,7 @@ export class PhoneBridge {
       this.tasksByDevice.set(deviceId, tasks);
     }
     tasks.add(taskId);
+    void this.refreshReadOnlyAvailability(taskId).catch(() => undefined);
   }
 
   private forgetTaskClaim(taskId: string, deviceId: string): void {
@@ -435,11 +489,36 @@ function publicContinuationUrlFromFacts(facts: TaskView["facts"]): string | unde
 
 function unresolvedWrite(view: TaskView): boolean {
   if (view.status !== "waiting_verification") return false;
+  if (unresolvedWriteOperationIds(view).length > 0) return true;
   const result = view.lastResult && typeof view.lastResult === "object" && !Array.isArray(view.lastResult)
     ? view.lastResult as Record<string, unknown>
     : undefined;
   if (result?.outcome === "unknown") return true;
   return (view.facts ?? []).some((fact) => fact.key === "verification.pending");
+}
+
+function unresolvedWriteOperationIds(view: TaskView): readonly string[] {
+  const operationIds = new Set<string>();
+  for (const fact of view.facts ?? []) {
+    if (fact.key !== "verification.pending" || !fact.value || typeof fact.value !== "object" || Array.isArray(fact.value)) continue;
+    const operationId = (fact.value as Record<string, unknown>).operationId;
+    if (typeof operationId === "string" && operationId.trim()) operationIds.add(operationId.trim());
+  }
+  const result = view.lastResult && typeof view.lastResult === "object" && !Array.isArray(view.lastResult)
+    ? view.lastResult as Record<string, unknown>
+    : undefined;
+  if (result?.outcome === "unknown" && typeof result.operationId === "string" && result.operationId.trim()) operationIds.add(result.operationId.trim());
+  return [...operationIds];
+}
+
+function hasCompletedWriteExecution(view: TaskView, operationId: string): boolean {
+  for (const fact of [...(view.facts ?? [])].reverse()) {
+    if (fact.key !== "execution" || !fact.value || typeof fact.value !== "object" || Array.isArray(fact.value)) continue;
+    const execution = fact.value as Record<string, unknown>;
+    if (execution.operationId !== operationId) continue;
+    return execution.executionStatus === "executed";
+  }
+  return false;
 }
 
 export function createPhoneBridge(options: PhoneBridgeOptions): PhoneBridge {

@@ -60,6 +60,7 @@ const dom = {
   resumeButton: document.querySelector("#resumeButton"),
   cancelButton: document.querySelector("#cancelButton"),
   newTaskButton: document.querySelector("#newTaskButton"),
+  newTaskButtonLabel: document.querySelector("#newTaskButtonLabel"),
   nextTaskButton: document.querySelector("#nextTaskButton"),
   taskStatus: document.querySelector("#taskStatus"),
   recapActions: document.querySelector("#recapActions"),
@@ -327,10 +328,11 @@ function statusText(snapshot) {
   if (snapshot.connection !== "connected") return "连接暂时中断，无法确认电脑是否停下；恢复后先核实当前状态。";
   if (snapshot.controlPending) return "正在请求电脑暂停，收到确认前不会继续提交。";
   if (typeof snapshot.progress?.text === "string" && snapshot.progress.text.trim()) {
+    const text = snapshot.progress.text.trim();
     const reason = typeof snapshot.progress.waitingReason === "string" && snapshot.progress.waitingReason.trim()
       ? ` ${snapshot.progress.waitingReason.trim()}`
       : "";
-    return `${snapshot.progress.text.trim()}${reason}`;
+    return reason && text.includes(reason.trim()) ? text : `${text}${reason}`;
   }
   if (snapshot.result?.text) return resultAnnouncementText(snapshot);
   if (typeof snapshot.latestNotice === "string" && snapshot.latestNotice.trim()) return snapshot.latestNotice.trim();
@@ -573,6 +575,16 @@ function focusAfterDecision() {
 
 function isTerminalSnapshot(snapshot = state.snapshot) {
   return Boolean(snapshot && ["completed", "cancelled", "error"].includes(snapshot.status));
+}
+
+function canStartReadOnlyTask(snapshot = state.snapshot) {
+  return Boolean(snapshot
+    && snapshot.status === "waiting_verification"
+    && snapshot.canStartReadOnlyTask === true);
+}
+
+function canStartAnotherTask(snapshot = state.snapshot) {
+  return !state.taskStarting && Boolean(snapshot) && (snapshot.status === "idle" || isTerminalSnapshot(snapshot) || canStartReadOnlyTask(snapshot));
 }
 
 const TASK_SCOPE_COPY = {
@@ -863,14 +875,34 @@ function renderSnapshot(snapshot) {
   void updateSavedMethods(snapshot).catch(() => undefined);
   try { feedbackPresenter.enqueueSnapshot(snapshot); } catch { state.lastFeedbackKey = undefined; }
   renderTaskScope(snapshot);
+  if (canStartReadOnlyTask(snapshot)) {
+    state.scopeMode = "read";
+    state.scopeLocked = true;
+    if (dom.taskScope) {
+      dom.taskScope.value = "read";
+      dom.taskScope.disabled = true;
+    }
+    setTextIfChanged(dom.taskScopeStatus, "上一项写入仍在核验；新任务只允许独立只读查询，不会自动重发旧操作。");
+    updateSettingsSummary();
+  }
   const canResume = snapshot.connection === "connected" && snapshot.status === "paused" && !snapshot.controlPending;
   dom.resumeButton.classList.toggle("hidden", !canResume);
   dom.resumeButton.disabled = !canResume;
   const canCancel = snapshot.taskId !== "default" && !["completed", "cancelled", "error"].includes(snapshot.status);
   dom.cancelButton.classList.toggle("hidden", !canCancel);
-  const canStartNext = !state.taskStarting && ["idle", "completed", "cancelled", "error"].includes(snapshot.status);
+  const canStartNext = canStartAnotherTask(snapshot);
   dom.newTaskButton.disabled = !canStartNext;
   dom.nextTaskButton.disabled = !canStartNext;
+  const readOnlyEscape = canStartReadOnlyTask(snapshot);
+  const nextTaskLabel = readOnlyEscape ? "继续查询（只读）" : "开始下一项任务";
+  dom.newTaskButton.setAttribute("aria-label", nextTaskLabel);
+  dom.newTaskButton.setAttribute("title", nextTaskLabel);
+  dom.newTaskButton.classList.toggle("has-label", readOnlyEscape);
+  if (dom.newTaskButtonLabel) dom.newTaskButtonLabel.textContent = nextTaskLabel;
+  dom.nextTaskButton.textContent = nextTaskLabel;
+  dom.sendTaskButton.disabled = state.taskStarting || state.sending;
+  dom.micButton.disabled = state.taskStarting;
+  if (dom.followupMicButton) dom.followupMicButton.disabled = state.taskStarting;
   if (snapshot.transcript?.text) {
     dom.transcriptBox.classList.remove("hidden");
     dom.transcriptText.textContent = snapshot.transcript.text;
@@ -918,6 +950,7 @@ function renderSnapshot(snapshot) {
 
 function applyPayload(payload) {
   if (payload?.snapshot?.taskId && payload.snapshot.taskId !== state.taskId) {
+    resetVoiceForTaskSwitch();
     state.taskId = payload.snapshot.taskId;
     state.pendingTask = false;
     sessionStorage.setItem(TASK_KEY, state.taskId);
@@ -934,12 +967,24 @@ function applyPayload(payload) {
   if (payload?.snapshot?.eventSequence) state.lastSequence = Math.max(state.lastSequence, payload.snapshot.eventSequence);
 }
 
+function resetVoiceForTaskSwitch() {
+  state.voiceFinalEpoch += 1;
+  state.voiceFinalQueue = [];
+  state.voiceFinalSeen.clear();
+  if (state.voiceMode === "server" && state.voiceSessionId) void cancelServerVoice();
+  else if (state.voiceWanted || state.voiceActive || state.recognition) stopRecognition();
+  else clearVoiceOnset();
+  dom.transcriptBox?.classList?.add?.("hidden");
+  if (dom.transcriptText) dom.transcriptText.textContent = "";
+}
+
 async function markPlayback(action, playbackId) {
   if (!state.session || !playbackId) return;
   const sessionGeneration = state.sessionGeneration;
+  const taskId = state.taskId;
   try {
     const payload = await requestJson("/api/phone/playback", { method: "POST", mutating: true, body: JSON.stringify({ taskId: state.taskId, action, playbackId }) });
-    if (!isCurrentSessionGeneration(sessionGeneration)) return;
+    if (!isCurrentSessionGeneration(sessionGeneration) || state.taskId !== taskId || state.pendingTask) return;
     applyPayload(payload);
   } catch (error) {
     if (action === "ended") setTextIfChanged(dom.playbackText, "播放回执未确认，请改用重听或按钮。");
@@ -1037,6 +1082,7 @@ async function sendCommand(kind, extras = {}) {
     }
     state.reconnectFailures = 0;
     setConnection("connected", "已连接");
+    if (!canApplyTaskPayload(command, payload)) return undefined;
     applyPayload(payload);
     if (["pause", "urgent_stop", "speech_onset", "cancel", "resume"].includes(kind)) {
       feedbackPresenter.showControlReceipt(kind, payload?.receipt?.status, payload?.receipt?.message);
@@ -1056,6 +1102,13 @@ async function sendCommand(kind, extras = {}) {
     return payload;
   } catch (error) {
     if (!isCurrentSessionGeneration(sessionGeneration)) return undefined;
+    if (state.taskId !== command.taskId) {
+      if (commandKey !== undefined) {
+        state.pendingCommands.delete(commandKey);
+        updatePendingAccessibility();
+      }
+      return undefined;
+    }
     if (commandAt !== undefined) {
       const responseAt = performance.now();
       state.voiceMetrics.pauseResponseAt = responseAt;
@@ -1095,11 +1148,17 @@ async function syncPendingReceipts(sessionGeneration = state.sessionGeneration) 
   if (!state.session || state.pendingCommands.size === 0) return;
   for (const [key, pending] of [...state.pendingCommands]) {
     if (!isCurrentSessionGeneration(sessionGeneration)) return;
+    if (state.taskId !== pending.taskId) {
+      state.pendingCommands.delete(key);
+      updatePendingAccessibility();
+      continue;
+    }
     try {
       const payload = await requestJson(`/api/phone/commands/${encodeURIComponent(pending.commandId)}?taskId=${encodeURIComponent(pending.taskId)}`);
       if (!isCurrentSessionGeneration(sessionGeneration)) return;
       state.pendingCommands.delete(key);
       updatePendingAccessibility();
+      if (!canApplyTaskPayload(pending.command, payload)) continue;
       applyPayload(payload);
     } catch (error) {
       if (!isCurrentSessionGeneration(sessionGeneration)) return;
@@ -1132,16 +1191,19 @@ function applyVoiceSnapshot(payload) {
 async function pollState() {
   if (!state.session || state.pendingTask) return;
   const sessionGeneration = state.sessionGeneration;
+  const requestedTaskId = state.taskId;
   try {
     await syncPendingReceipts(sessionGeneration);
-    if (!isCurrentSessionGeneration(sessionGeneration)) return;
+    if (!isCurrentSessionGeneration(sessionGeneration) || state.pendingTask || state.taskId !== requestedTaskId) return;
     const payload = await requestJson(`/api/phone/state?taskId=${encodeURIComponent(state.taskId)}&after=${state.lastSequence}`);
-    if (!isCurrentSessionGeneration(sessionGeneration)) return;
+    if (!isCurrentSessionGeneration(sessionGeneration) || state.pendingTask || state.taskId !== requestedTaskId) return;
+    if (payload?.snapshot?.taskId && payload.snapshot.taskId !== requestedTaskId) return;
     state.reconnectFailures = 0;
     setConnection("connected", "已连接");
     showNotice("");
     applyPayload(payload);
   } catch (error) {
+    if (!isCurrentSessionGeneration(sessionGeneration) || state.pendingTask || state.taskId !== requestedTaskId) return;
     if (error.status === 404 && error.code === "TASK_NOT_FOUND") {
       state.reconnectFailures = 0;
       setConnection("connected", "已连接");
@@ -1153,6 +1215,14 @@ async function pollState() {
     handleNetworkError(error);
     if (error.status === 401) await enterPairing("手机授权已失效，请重新配对。");
   }
+}
+
+function canApplyTaskPayload(command, payload) {
+  if (!command || state.taskId !== command.taskId) return false;
+  const responseTaskId = payload?.snapshot?.taskId;
+  if (!responseTaskId || responseTaskId === command.taskId) return true;
+  return command.kind === "text"
+    && (state.pendingTask || isTerminalSnapshot(state.snapshot) || command.taskId === "default" && state.snapshot?.status === "idle");
 }
 
 function handleNetworkError(error) {
@@ -1170,7 +1240,7 @@ async function submitTask(event) {
   // approval/result playback start after the model round trip on browsers
   // that otherwise reject asynchronous speech synthesis.
   feedback.unlockAudio();
-  if (state.sending) return;
+  if (state.sending || state.taskStarting) return;
   const text = dom.taskInput.value.trim();
   if (!text) { dom.taskInput.focus(); return; }
   state.sending = true;
@@ -2113,27 +2183,50 @@ async function enterTaskView() {
 
 async function startNextTask({ focus = true } = {}) {
   feedback.unlockAudio();
-  if (state.taskStarting || state.pendingTask || (state.snapshot && !["idle", "completed", "cancelled", "error"].includes(state.snapshot.status))) {
-    showNotice("当前任务还没有结束，请先继续、修改、暂停或等待结果。", "warning");
+  if (state.taskStarting || state.pendingTask || !canStartAnotherTask(state.snapshot)) {
+    showNotice(canStartReadOnlyTask(state.snapshot)
+      ? "正在准备独立的只读查询；旧操作仍保留核验，不会自动重发。"
+      : "当前任务还没有结束，请先继续、修改、暂停或等待结果。", "warning");
+    return false;
+  }
+  if (state.sending
+    || state.pendingCommands.size > 0
+    || state.voiceFinalInFlight
+    || state.voiceFinalQueue.length > 0
+    || state.voiceOnsetQueue.length > 0
+    || state.voiceOnsetPromise !== undefined
+    || state.voiceWanted
+    || state.voiceCapture !== undefined) {
+    showNotice("当前输入、命令回执或语音仍在处理中；完成后再切换，不会把旧内容送到新任务。", "warning");
     return false;
   }
   // A new task never inherits the previous task's scope or approval.  Saved
   // public methods only fill this ordinary read-only input; they never grant
   // draft/commit capability.
+  const readOnlyEscape = canStartReadOnlyTask(state.snapshot);
   state.scopeMode = "read";
-  state.scopeLocked = false;
-  applyScopeCapability({ maxEffect: state.scopeMaxEffect, allowCommit: state.scopeMaxEffect === "commit" });
+  state.scopeLocked = readOnlyEscape;
+  applyScopeCapability(readOnlyEscape
+    ? { maxEffect: "read", allowCommit: false }
+    : { maxEffect: state.scopeMaxEffect, allowCommit: state.scopeMaxEffect === "commit" });
   if (dom.taskScope) {
-    dom.taskScope.disabled = false;
+    dom.taskScope.disabled = readOnlyEscape;
     dom.taskScope.value = state.scopeMode;
-    setTextIfChanged(dom.taskScopeStatus, taskScopeStatus(state.scopeMode));
+    setTextIfChanged(dom.taskScopeStatus, readOnlyEscape
+      ? "上一项写入仍在核验；本项固定为只读。"
+      : taskScopeStatus(state.scopeMode));
   }
   state.taskStarting = true;
   dom.newTaskButton.disabled = true;
   dom.nextTaskButton.disabled = true;
+  dom.sendTaskButton.disabled = true;
+  dom.micButton.disabled = true;
+  if (dom.followupMicButton) dom.followupMicButton.disabled = true;
+  setTaskStatus(readOnlyEscape ? "正在准备独立只读查询，旧操作仍保留核验。" : "正在准备下一项任务。");
   try {
     const result = await requestJson("/api/phone/tasks/new", { method: "POST", mutating: true, body: JSON.stringify({ scope: selectedTaskScope() }) });
     if (result.taskId) {
+      resetVoiceForTaskSwitch();
       state.taskId = result.taskId;
       state.pendingTask = true;
       sessionStorage.setItem(TASK_KEY, state.taskId);
@@ -2152,6 +2245,9 @@ async function startNextTask({ focus = true } = {}) {
     showNotice(error.message || "电脑端尚未准备好下一项任务。", "warning");
   } finally {
     state.taskStarting = false;
+    dom.sendTaskButton.disabled = state.sending;
+    dom.micButton.disabled = false;
+    if (dom.followupMicButton) dom.followupMicButton.disabled = false;
     if (!state.snapshot) {
       dom.newTaskButton.disabled = false;
       dom.nextTaskButton.disabled = false;
