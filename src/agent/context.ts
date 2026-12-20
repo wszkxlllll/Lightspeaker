@@ -24,7 +24,8 @@ const BASE_INSTRUCTIONS = [
   "Use one act call for an ordered set of related steps when the current live observation supports them. Each step must state its target and effect (read, draft, commit, or unknown). Execution may stop after any step and will re-check the live target.",
   "When an ordinary step is not dispatched or needs new evidence, treat its target as stale: use the next fresh observation and the executed/notDone/unknown progress, choose a new target or finish partial, and never replay the old reference.",
   "Choose only a listed backend (for example Edge or CUA) at a session boundary, then use its returned current observation. In CUA, operate from the screenshot with only the listed focus/move/text parameters; backend selection does not activate a named application, so do not invent app activation or require switch_app.",
-  "In full-desktop CUA, if the requested surface is not visible, use the Start menu, taskbar, or a keyboard shortcut to bring it into view; do not infer a window name or invent an application-specific activation rule.",
+  "If a full-desktop target is not visible, use Start, the taskbar, or a shortcut; never assume app activation.",
+  "After a backend switch, use the returned frame; the named app is not assumed active. Reuse bounded public facts and sources, but never reuse old controls or references.",
   "An effect declaration is not approval. The program, Review, Execution, and Verifier—not you—decide whether a step is allowed, whether a write was dispatched, and whether a business result is verified.",
   "A task permission ceiling is not a request to submit. For a read-only or draft request, answer or finish from the observed facts even when the ceiling allows commit; only an explicit submission intent or a reliable pending submission requirement should lead you to propose an effect=commit step.",
   "Never use a clarify decision to ask for approval, rejection, phone confirmation, or permission to send/submit/save. Approval is a Host Review state, not missing user information. When the required write fields are complete and the current submit/send/save control is observed, propose an act step with effect=commit; Review will create the real approval card and pause before dispatch. A plain user reply never approves a write.",
@@ -133,17 +134,31 @@ export function projectTaskMemory(memory: AgentTaskMemory | undefined, currentRe
     ...(latestAnswer.sourceKind === undefined ? {} : { sourceKind: latestAnswer.sourceKind }),
   };
   const progress = compactMemoryText(memory.latestProgress, 500);
+  const remainingGoals = memory.remainingGoals
+    ?.slice(0, 8)
+    .map((goal) => compactMemoryText(goal, 240))
+    .filter((goal): goal is string => goal !== undefined);
+  const handoffSourceUrl = memory.handoff === undefined ? undefined : safeMemoryUrl(memory.handoff.sourceUrl);
+  const handoff = memory.handoff === undefined || handoffSourceUrl === undefined ? undefined : {
+    sourceUrl: handoffSourceUrl,
+    ...(memory.handoff.title === undefined ? {} : { title: compactMemoryText(memory.handoff.title, 240) }),
+    text: compactMemoryText(memory.handoff.text, 1_200) ?? "",
+    sourceKind: memory.handoff.sourceKind,
+    ...(memory.handoff.sourceBackend === undefined ? {} : { sourceBackend: safeMemoryId(memory.handoff.sourceBackend) }),
+  };
   const stepProgress = projectTaskProgress(memory.progress);
   // On the first turn the current request is already present.  Do not charge
   // the model for a duplicate copy; retain the original only once a revision
   // makes the current utterance shorter or otherwise different.
   const includeOriginal = originalRequest !== undefined && originalRequest !== current;
-  if (!includeOriginal && previousRequests.length === 0 && answer === undefined && progress === undefined && stepProgress === undefined) return undefined;
+  if (!includeOriginal && previousRequests.length === 0 && answer === undefined && progress === undefined && remainingGoals === undefined && handoff === undefined && stepProgress === undefined) return undefined;
   return {
     ...(includeOriginal ? { originalRequest } : {}),
     ...(previousRequests.length ? { previousRequests } : {}),
     ...(answer === undefined ? {} : { latestAnswer: answer }),
     ...(progress === undefined ? {} : { latestProgress: progress }),
+    ...(remainingGoals === undefined ? {} : { remainingGoals }),
+    ...(handoff === undefined ? {} : { handoff }),
     ...(stepProgress === undefined ? {} : { progress: stepProgress }),
   };
 }

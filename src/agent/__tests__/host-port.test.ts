@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { createHostAgentPort } from "../host-port.js";
+import { HostBrowserFacade } from "../../host/browser-port.js";
+import type { ExecutionPort } from "../../execution/port.js";
 import type { GuiBackendCapabilities, ModelProvider, ProviderRequest, ProviderResponse } from "../../provider/contracts.js";
 import { stableDigest } from "../../shared/ids.js";
 
@@ -742,6 +744,66 @@ test("Host does not mark a changed CUA image as unchanged", async () => {
   const content = provider.requests[1]?.input.at(-1)?.content?.[0];
   const envelope = JSON.parse(content?.type === "text" ? content.text : "") as { memory?: { latestProgress?: string } };
   assert.equal(envelope.memory?.latestProgress?.includes("当前观察与上一轮没有可见变化") ?? false, false);
+});
+
+test("Host carries bounded public facts and remaining goals into the first post-switch model request", async () => {
+  const handoffCapabilities: GuiBackendCapabilities = {
+    observe: { scopes: ["focused", "workspace"], supportsText: true, supportsStructured: true, supportsScreenshot: true },
+    actions: [
+      { name: "switch_app", description: "route", inputSchema: { type: "object", additionalProperties: false, properties: { backend: { type: "string" }, app: { type: "string" } } }, effects: ["read"], target: "none" },
+      { name: "scroll", description: "scroll", inputSchema: { type: "object", additionalProperties: false, properties: { direction: { type: "string" } } }, effects: ["read"], target: "coordinates" },
+    ],
+  };
+  const provider = new QueueProvider([
+    response("route-to-cua", { kind: "act", goals: ["查开放时间", "写入新记事本文档"], remaining: ["写入新记事本文档"], steps: [{ id: "route", action: "switch_app", arguments: { backend: "cua", app: "document" }, effect: "read", target: {} }] }),
+    response("use-current-cua-frame", { kind: "act", steps: [{ id: "scroll", action: "scroll", arguments: { direction: "down" }, effect: "read", target: { coordinates: [10, 10] } }] }),
+  ]);
+  let observationCount = 0;
+  const browserFacade = new HostBrowserFacade({} as unknown as ExecutionPort, { approvedOrigins: ["https://example.test"] });
+  const browser = {
+    capabilities: () => handoffCapabilities,
+    handoffObservation: (observation: Parameters<HostBrowserFacade["handoffObservation"]>[0]) => browserFacade.handoffObservation(observation),
+    async observeForAgent() {
+      observationCount += 1;
+      if (observationCount === 1) return {
+        id: "edge-observation-old",
+        summary: "开放时间 · https://example.test/library",
+        complete: true,
+        fields: { "backend.id": { value: "edge" }, "backend.environmentId": { value: "edge-env" }, "page:text": { value: "周六、周日 09:00—16:00 开放。" }, "control:1": { reference: "expired-edge-control", role: "link", name: "旧入口" } },
+      };
+      return {
+        id: "cua-observation-current",
+        summary: "CUA authorized desktop observation",
+        complete: true,
+        fields: { "backend.id": { value: "cua" }, "backend.environmentId": { value: "cua-env" }, desktop: { width: 100, height: 80 } },
+        image: { mediaType: "image/png", dataBase64: "current-frame" },
+      };
+    },
+  };
+  const port = createHostAgentPort({ provider, browser });
+  const task: { taskId: string; revision: number; controlGeneration: number; userRequest: string; facts: readonly { key: string; source: string; value: unknown }[] } = {
+    taskId: "task-cross-backend-handoff",
+    revision: 0,
+    controlGeneration: 0,
+    userRequest: "查上海图书馆周末开放时间并写入新记事本文档，保留草稿不外发",
+    facts: [],
+  };
+  await port.next({ task, signal: new AbortController().signal });
+  port.record(task.taskId, { kind: "act", execution: { status: "executed", receipt: { status: "performed" } } });
+  const second = await port.next({ task, signal: new AbortController().signal });
+  assert.equal(second.proposal.kind, "act");
+  const content = provider.requests[1]?.input.at(-1)?.content?.[0];
+  const envelope = JSON.parse(content?.type === "text" ? content.text : "") as { userRequest?: string; facts?: unknown; observations?: readonly { fields?: Record<string, unknown> }[] };
+  const serialized = JSON.stringify(envelope);
+  assert.equal(envelope.userRequest, task.userRequest);
+  assert.equal(serialized.includes("周六、周日 09:00—16:00"), true);
+  assert.equal(serialized.includes("写入新记事本文档"), true);
+  assert.equal(serialized.includes("expired-edge-control"), false);
+  assert.equal(serialized.includes("private@example.test"), false);
+  assert.equal(serialized.includes("edge-observation-old"), false);
+  assert.equal(serialized.includes("approved-public-body"), true);
+  assert.equal(serialized.includes("sourceUrl"), true);
+  assert.equal(JSON.stringify(envelope.observations?.[0]?.fields).includes("cua"), true);
 });
 
 class QueueProvider implements ModelProvider {

@@ -3,7 +3,7 @@ import { BROWSER_ALLOWED_KEY_CHORDS, isAllowedBrowserKeyChord } from "../browser
 import { queryTerms } from "../browser/query-ranking.js";
 import { adaptEmailEvidence, adaptSurfaceEvidence } from "../review/adapters.js";
 import type { SurfaceEvidence } from "../review/contracts.js";
-import type { AgentObservation } from "../agent/contracts.js";
+import type { AgentHandoff, AgentObservation } from "../agent/contracts.js";
 import type { GuiBackendCapabilities } from "../provider/contracts.js";
 import type { ActStepProposal } from "../provider/contracts.js";
 import type { BrowserExecutionHooks } from "../execution/port.js";
@@ -13,8 +13,15 @@ import type { AgentProposal, ExecutionPort, ExecutionResult, TaskView } from "./
 /** Host-side browser view projection. Dispatch remains owned by execution/port.ts. */
 export class HostBrowserFacade {
   private readonly agentObservations = new Map<string, AgentObservationBinding>();
+  private readonly approvedOrigins: ReadonlySet<string>;
+  private readonly allowSensitiveFields: boolean;
+  private readonly handoffEnabled: boolean;
 
-  public constructor(private readonly execution: ExecutionPort) {}
+  public constructor(private readonly execution: ExecutionPort, options: { readonly approvedOrigins?: readonly string[]; readonly allowSensitiveFields?: boolean; readonly handoffEnabled?: boolean } = {}) {
+    this.approvedOrigins = new Set(options.approvedOrigins ?? []);
+    this.allowSensitiveFields = options.allowSensitiveFields === true;
+    this.handoffEnabled = options.handoffEnabled !== false;
+  }
 
   public capabilities(): GuiBackendCapabilities {
     return {
@@ -144,6 +151,32 @@ export class HostBrowserFacade {
     const capture = observation as BrowserObservation & { readonly screenshot?: { readonly mediaType: string; readonly dataBase64: string } };
     const summary = `${observation.title || "Untitled page"} · ${observation.url} · ${observation.elements.length} controls · viewport ${observation.viewport.width}x${observation.viewport.height} at ${observation.scroll.x},${observation.scroll.y}${textTruncated ? " · text truncated" : ""}${observation.query === undefined ? "" : ` · query ${observation.query}${queryMeta?.hasMore ? ` · results ${queryMeta.resultOffset}+${queryMeta.returnedCandidateCount}` : ""}`}`;
     return { id: observation.observationId, summary, complete: observation.complete, fields, ...(capture.screenshot === undefined ? {} : { image: capture.screenshot }) };
+  }
+
+  /**
+   * Produce a small, non-actionable handoff only for an explicitly approved
+   * browser origin. Sensitive-field opt-in disables this transfer entirely;
+   * controls and references are never included.
+   */
+  public handoffObservation(observation: AgentObservation): AgentHandoff | undefined {
+    if (!this.handoffEnabled || this.allowSensitiveFields || this.approvedOrigins.size === 0) return undefined;
+    const sourceUrl = summaryUrl(observation.summary);
+    if (sourceUrl === undefined) return undefined;
+    let parsed: URL;
+    try { parsed = new URL(sourceUrl); } catch { return undefined; }
+    if (!this.approvedOrigins.has(parsed.origin)) return undefined;
+    if (!isPublicHandoffHost(parsed.hostname)) return undefined;
+    const page = observation.fields?.["page:text"];
+    if (!page || typeof page !== "object" || Array.isArray(page) || typeof (page as Record<string, unknown>).value !== "string") return undefined;
+    const text = (page as Record<string, unknown>).value as string;
+    if (!text.trim()) return undefined;
+    const title = observation.summary.split(" · ")[0]?.trim();
+    return {
+      sourceUrl: `${parsed.origin}${parsed.pathname === "/" ? "" : parsed.pathname}`.slice(0, 500),
+      ...(title ? { title: title.slice(0, 240) } : {}),
+      text: text.slice(0, 1_200),
+      sourceKind: "approved-public-body",
+    };
   }
 
   public async evidenceFor(step: any, task: TaskView, signal = new AbortController().signal): Promise<SurfaceEvidence> {
@@ -308,6 +341,19 @@ export class HostBrowserFacade {
 
 function isObservation(value: unknown): value is BrowserObservation {
   return Boolean(value && typeof value === "object" && Array.isArray((value as BrowserObservation).elements) && typeof (value as BrowserObservation).url === "string");
+}
+
+function summaryUrl(summary: string): string | undefined {
+  return /https?:\/\/[^\s·\]]+/iu.exec(summary)?.[0];
+}
+
+function isPublicHandoffHost(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  if (host === "localhost" || host.endsWith(".local") || host === "::1") return false;
+  if (/^127\./u.test(host) || /^10\./u.test(host) || /^192\.168\./u.test(host) || /^169\.254\./u.test(host)) return false;
+  const private172 = /^172\.(\d{1,3})\./u.exec(host);
+  if (private172 !== null && Number(private172[1]) >= 16 && Number(private172[1]) <= 31) return false;
+  return true;
 }
 
 function screenshotStatusOf(observation: BrowserObservation): { readonly status: "unavailable"; readonly reason: string; readonly recoverable: true } | undefined {

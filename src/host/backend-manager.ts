@@ -1,4 +1,4 @@
-import type { AgentObservation } from "../agent/contracts.js";
+import type { AgentHandoff, AgentObservation } from "../agent/contracts.js";
 import type { GuiActionCapability, GuiBackendCapabilities } from "../provider/contracts.js";
 import type { ExecutionContext, ExecutionPort, ExecutionResult, ReviewContext, ReviewDecision, ReviewPort, TaskView, VerifierPort } from "./contracts.js";
 import type { HostBackendDescriptor, HostBackendFactoryContext, HostBackendRegistry, HostBackendSession } from "./backend-contracts.js";
@@ -78,6 +78,13 @@ export class HostBackendManager {
     const session = taskId === undefined ? this.active() : this.sessions.get(binding!.id)!;
     if (isAgentObservation(observation)) return binding === undefined || agentObservationMatchesBinding(observation, session.descriptor, binding.epoch) ? observation : undefined;
     return session.agentBrowser.projectObservation?.(observation, taskId);
+  }
+  public handoffObservation(observation: AgentObservation): AgentHandoff | undefined {
+    const backendId = fieldScalar(observation.fields?.["backend.id"]);
+    const session = typeof backendId === "string"
+      ? [...this.sessions.values()].find((candidate) => candidate.descriptor.id === backendId)
+      : this.active();
+    return session?.agentBrowser.handoffObservation?.(observation);
   }
 
   public async review(context: ReviewContext): Promise<ReviewDecision> {

@@ -175,6 +175,9 @@ function createCachedAgentBrowser(browser: HostBackendAgentBrowser): CachedAgent
     ...(browser.projectObservation === undefined ? {} : {
       projectObservation: (observation: unknown, taskId?: string) => browser.projectObservation?.(observation, taskId),
     }),
+    ...(browser.handoffObservation === undefined ? {} : {
+      handoffObservation: (observation: AgentObservation) => browser.handoffObservation?.(observation),
+    }),
   };
   return {
     browser: cachedBrowser,

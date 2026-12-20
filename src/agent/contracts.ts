@@ -29,6 +29,15 @@ export interface AgentObservation {
   readonly image?: { readonly mediaType: string; readonly dataBase64: string; readonly width?: number; readonly height?: number };
 }
 
+/** Short, backend-approved public context handed across an environment switch. */
+export interface AgentHandoff {
+  readonly sourceUrl: string;
+  readonly title?: string;
+  readonly text: string;
+  readonly sourceKind: "approved-public-body";
+  readonly sourceBackend?: string;
+}
+
 /**
  * A model-only view of work already attempted in this task.  It is derived
  * from Task facts (or the current Host feedback before those facts are
@@ -70,6 +79,8 @@ export interface AgentTaskMemory {
     readonly sourceKind?: "body" | "controls" | "authorized-screen";
   };
   readonly latestProgress?: string;
+  readonly remainingGoals?: readonly string[];
+  readonly handoff?: AgentHandoff;
   readonly progress?: AgentTaskProgress;
 }
 

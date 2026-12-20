@@ -105,7 +105,11 @@ async function createBrowserBackendSession(
       learning: context.learning,
     }),
   });
-  browser = new HostBrowserFacade(execution);
+  browser = new HostBrowserFacade(execution, {
+    approvedOrigins: context.config.approvedOrigins,
+    allowSensitiveFields: context.config.allowSensitiveFields === true,
+    handoffEnabled: context.config.browserProfileRoot === undefined,
+  });
   review = new BrowserReviewPort(browser, context.config);
   const verifier = new GenericVerifierPort(mailbox?.reader);
   const rawCapabilities = browser.capabilities();
@@ -186,6 +190,9 @@ function createEdgeAgentBrowser(browser: HostBrowserFacade, capabilities: HostBa
     },
     projectObservation(observation): AgentObservation | undefined {
       return isBrowserObservation(observation) ? browser.projectObservation(observation) : undefined;
+    },
+    handoffObservation(observation) {
+      return browser.handoffObservation(observation);
     },
     async observeForAgent(task, signal) {
       const observation = await browser.observeForAgent({ ...task, status: "running" }, signal);

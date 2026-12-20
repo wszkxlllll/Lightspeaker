@@ -118,6 +118,37 @@ test("model fact projection keeps bounded source proof and drops raw/private Tas
   assert.ok(serialized.length < 10_000, `fact projection unexpectedly large: ${serialized.length}`);
 });
 
+test("model fact projection carries bounded public read facts and current remaining goals without stale controls", () => {
+  const projected = projectFactsForModel([
+    {
+      key: "read.observation",
+      source: "browser",
+      value: {
+        observationId: "old-page-observation",
+        pageId: "old-page",
+        source: "browser-visible-page",
+        url: "https://example.test/library?session=private",
+        title: "上海图书馆开放时间",
+        complete: true,
+        text: "周六、周日 09:00—16:00 开放。",
+        fields: { "control:1": { reference: "expired-control", name: "旧按钮", value: "private@example.test" } },
+      },
+    },
+    {
+      key: "agent.goals",
+      source: "agent",
+      value: { revision: 0, controlGeneration: 0, goals: ["查开放时间", "写入记事本文档"], remaining: ["写入记事本文档"] },
+    },
+  ]);
+  const serialized = JSON.stringify(projected);
+  assert.equal(serialized.includes("周六、周日 09:00—16:00"), true);
+  assert.equal(serialized.includes("library"), true);
+  assert.equal(serialized.includes("写入记事本文档"), true);
+  assert.equal(serialized.includes("old-page-observation"), false);
+  assert.equal(serialized.includes("expired-control"), false);
+  assert.equal(serialized.includes("private@example.test"), false);
+});
+
 test("model fact projection preserves only the newest trusted clarification answer", () => {
   const facts = [
     { key: "clarification.answer", source: "paired-user", value: { questionId: "question-current", text: "OLD_USER_SENTINEL old@example.test" } },

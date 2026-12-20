@@ -5,7 +5,7 @@ import { checkStatusClaims } from "./evidence.js";
 import { validateActProposal } from "./tool-schema.js";
 import { stableDigest } from "../shared/ids.js";
 import { isJsonObject } from "../provider/contracts.js";
-import type { AgentObservation, AgentProgressItem, AgentTaskInput, AgentTaskMemory, AgentTaskProgress, AgentExperienceHint } from "./contracts.js";
+import type { AgentHandoff, AgentObservation, AgentProgressItem, AgentTaskInput, AgentTaskMemory, AgentTaskProgress, AgentExperienceHint } from "./contracts.js";
 import type {
   GuiBackendCapabilities,
   GuiProposal,
@@ -30,6 +30,8 @@ interface HostTaskView {
 interface HostBrowserPort {
   observeForAgent(task: HostTaskView, signal: AbortSignal): Promise<AgentObservation>;
   capabilities(taskId?: string): GuiBackendCapabilities;
+  /** Backend-owned authorization check for short public context handoff. */
+  handoffObservation?(observation: AgentObservation): AgentHandoff | undefined;
 }
 
 interface HostAgentContext {
@@ -87,8 +89,11 @@ interface TaskMemoryState {
   latestAnswer?: NonNullable<AgentTaskMemory["latestAnswer"]>;
   latestProgress?: string;
   observationNotice?: string;
+  remainingGoals?: readonly string[];
+  handoff?: AgentHandoff;
   progress?: AgentTaskProgress;
   revision: number;
+  controlGeneration?: number;
 }
 
 const MAX_HISTORY_ITEMS = 12;
@@ -179,6 +184,7 @@ export class HostAgentPort {
     const observation = await this.browser.observeForAgent(task, input.signal);
     const observationState = this.trackObservation(task, observation);
     this.setObservationNotice(task, observationState);
+    this.setHandoffObservation(task, observation);
     const sent = this.sentObservations.get(task.taskId);
     const repeatedObservation = sent?.revision === task.revision && sent.generation === task.controlGeneration && sent.observationId === observation.id;
     const modelObservation = repeatedObservation && observation.image === undefined
@@ -250,6 +256,7 @@ export class HostAgentPort {
           },
         };
       }
+      this.rememberDeclaredProgress(task, response.decision);
     }
     // The Host currently authorizes only the first act step.  Compare the
     // executable step's stable target identity, rather than model prose or a
@@ -405,7 +412,12 @@ export class HostAgentPort {
         state.lastRequest = currentRequest;
       }
     }
+    if (state.revision !== task.revision || state.controlGeneration !== undefined && state.controlGeneration !== task.controlGeneration) {
+      state.handoff = undefined;
+      state.remainingGoals = undefined;
+    }
     state.revision = Math.max(state.revision, task.revision);
+    state.controlGeneration = task.controlGeneration;
     const factProgress = deriveTaskProgress(task.facts, task.revision);
     if (factProgress !== undefined) state.progress = mergeTaskProgress(state.progress, factProgress);
     if (state.progress !== undefined && state.progress.revision < task.revision) state.progress = { ...state.progress, revision: task.revision };
@@ -425,13 +437,15 @@ export class HostAgentPort {
       .map((value) => compactNoticeText(value, 500))
       .filter((value): value is string => value !== undefined)
       .join(" ") || undefined;
-    const hasContinuation = state.previousRequests.length > 0 || state.latestAnswer !== undefined || combinedProgress !== undefined || state.progress !== undefined || progressForModel !== undefined;
+    const hasContinuation = state.previousRequests.length > 0 || state.latestAnswer !== undefined || combinedProgress !== undefined || state.remainingGoals !== undefined || state.handoff !== undefined || state.progress !== undefined || progressForModel !== undefined;
     if (!hasContinuation && state.originalRequest === currentRequest) return undefined;
     return {
       ...(state.originalRequest === undefined ? {} : { originalRequest: state.originalRequest }),
       ...(state.previousRequests.length ? { previousRequests: [...state.previousRequests] } : {}),
       ...(state.latestAnswer === undefined ? {} : { latestAnswer: { ...state.latestAnswer } }),
       ...(combinedProgress === undefined ? {} : { latestProgress: combinedProgress }),
+      ...(state.remainingGoals === undefined ? {} : { remainingGoals: [...state.remainingGoals] }),
+      ...(state.handoff === undefined ? {} : { handoff: { ...state.handoff } }),
       ...(progressForModel === undefined ? {} : { progress: { ...progressForModel } }),
     };
   }
@@ -478,6 +492,48 @@ export class HostAgentPort {
     memory.observationNotice = state.unchangedCount > 0
       ? `当前观察与上一轮没有可见变化（连续第 ${state.unchangedCount} 次）。不要重复刚才的动作；请改用其他当前可见策略，或如实说明已知与未知。`
       : undefined;
+    this.memories.set(task.taskId, memory);
+  }
+
+  private setHandoffObservation(task: HostTaskView, observation: AgentObservation): void {
+    const backendId = backendIdFromObservation(observation);
+    const candidate = this.browser.handoffObservation?.(observation);
+    const memory = this.memories.get(task.taskId) ?? { previousRequests: [], revision: task.revision };
+    if (memory.revision !== task.revision || memory.controlGeneration !== undefined && memory.controlGeneration !== task.controlGeneration) {
+      memory.handoff = undefined;
+      memory.remainingGoals = undefined;
+    }
+    memory.revision = task.revision;
+    memory.controlGeneration = task.controlGeneration;
+    if (candidate !== undefined && backendId !== undefined) {
+      memory.handoff = { ...candidate, sourceBackend: backendId };
+    } else if (memory.handoff !== undefined && backendId !== undefined && memory.handoff.sourceBackend !== backendId) {
+      // Keep the approved public summary when entering another backend; only
+      // the old controls/references are discarded. The current frame remains
+      // the sole source for new actions.
+    } else if (memory.handoff !== undefined && backendId === memory.handoff.sourceBackend) {
+      // Returning to the source backend does not need a duplicate handoff.
+      memory.handoff = undefined;
+    }
+    this.memories.set(task.taskId, memory);
+  }
+
+  private rememberDeclaredProgress(task: HostTaskView, decision: Extract<ProviderResponse["decision"], { kind: "act" }>): void {
+    const memory = this.memories.get(task.taskId) ?? { previousRequests: [], revision: task.revision };
+    if (memory.revision !== task.revision || memory.controlGeneration !== undefined && memory.controlGeneration !== task.controlGeneration) {
+      memory.remainingGoals = undefined;
+      memory.handoff = undefined;
+    }
+    memory.revision = task.revision;
+    memory.controlGeneration = task.controlGeneration;
+    if (decision.remaining === undefined) {
+      this.memories.set(task.taskId, memory);
+      return;
+    }
+    memory.remainingGoals = decision.remaining
+      .filter((goal): goal is string => typeof goal === "string" && goal.trim().length > 0)
+      .slice(0, 8)
+      .map((goal) => goal.trim().slice(0, 240));
     this.memories.set(task.taskId, memory);
   }
 
@@ -1116,6 +1172,13 @@ function observationTextLength(observation: AgentObservation): number {
   if (!page || typeof page !== "object" || Array.isArray(page)) return 0;
   const value = (page as JsonObject).value;
   return typeof value === "string" ? value.length : 0;
+}
+
+function backendIdFromObservation(observation: AgentObservation): string | undefined {
+  const value = observation.fields?.["backend.id"];
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const scalar = (value as JsonObject).value;
+  return typeof scalar === "string" && scalar.trim() ? scalar.trim() : undefined;
 }
 
 function observationFingerprint(observation: AgentObservation): { readonly fingerprint: string; readonly imageBytes?: number; readonly imageDigest?: string } {

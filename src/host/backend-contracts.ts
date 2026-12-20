@@ -1,5 +1,5 @@
 import type { GuiBackendCapabilities } from "../provider/contracts.js";
-import type { AgentObservation } from "../agent/contracts.js";
+import type { AgentHandoff, AgentObservation } from "../agent/contracts.js";
 import type { ExecutionPort, ReviewPort, TaskPort, TaskView, VerifierPort } from "./contracts.js";
 import type { HostConfig } from "./config.js";
 import type { MailIntegration } from "../verify/mail-integration.js";
@@ -25,6 +25,8 @@ export interface HostBackendAgentBrowser {
   /** Cache generation changes when a task switches environment. */
   cacheEpoch?(taskId?: string): string;
   observeForAgent(task: Pick<TaskView, "taskId" | "revision" | "controlGeneration" | "userRequest" | "facts" | "scope" | "continuation">, signal: AbortSignal): Promise<AgentObservation>;
+  /** Return only backend-authorized, bounded public context for a route handoff. */
+  handoffObservation?(observation: AgentObservation): AgentHandoff | undefined;
   /** Optional raw-observation binding used to reuse one backend observation. */
   rememberObservationForTaskId?(taskId: string, observation: unknown): void;
   /** Optional backend-owned projection; returns undefined for foreign evidence. */
