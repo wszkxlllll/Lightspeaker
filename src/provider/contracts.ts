@@ -203,6 +203,9 @@ export interface ModelProvider {
   close?(): Promise<void>;
 }
 
+/** Stable cross-provider categories used only for public failure projection. */
+export type ProviderErrorCategory = "model_timeout";
+
 export class ProviderError extends Error {
   public constructor(
     message: string,
@@ -210,6 +213,7 @@ export class ProviderError extends Error {
     public readonly retryable = false,
     public readonly httpStatus?: number,
     options?: ErrorOptions,
+    public readonly category?: ProviderErrorCategory,
   ) {
     super(message, options);
     this.name = "ProviderError";

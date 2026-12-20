@@ -135,7 +135,7 @@ export class FetchResponsesHttpClient implements ResponsesHttpClient {
     } catch (error) {
       if (signal.aborted) throw signal.reason ?? error;
       if (timeoutController.signal.aborted) {
-        throw new ProviderError("OpenAI request timed out.", "OPENAI_REQUEST_TIMEOUT", true);
+        throw new ProviderError("OpenAI request timed out.", "OPENAI_REQUEST_TIMEOUT", true, undefined, undefined, "model_timeout");
       }
       if (error instanceof ProviderError) throw error;
       throw new ProviderError("OpenAI network request failed.", "OPENAI_NETWORK_ERROR", true);
@@ -185,7 +185,7 @@ export class FetchResponsesHttpClient implements ResponsesHttpClient {
           }
         } catch (error) {
           if (signal.aborted) throw signal.reason ?? error;
-          if (timeoutController.signal.aborted) throw new ProviderError("OpenAI request timed out.", "OPENAI_REQUEST_TIMEOUT", true);
+          if (timeoutController.signal.aborted) throw new ProviderError("OpenAI request timed out.", "OPENAI_REQUEST_TIMEOUT", true, undefined, undefined, "model_timeout");
           if (error instanceof ProviderError) throw error;
           throw new ProviderError("OpenAI streaming request failed.", "OPENAI_STREAM_NETWORK_ERROR", true);
         } finally {
@@ -198,7 +198,7 @@ export class FetchResponsesHttpClient implements ResponsesHttpClient {
       clearTimeout(timer);
       signal.removeEventListener("abort", onAbort);
       if (signal.aborted) throw signal.reason ?? error;
-      if (timeoutController.signal.aborted) throw new ProviderError("OpenAI request timed out.", "OPENAI_REQUEST_TIMEOUT", true);
+      if (timeoutController.signal.aborted) throw new ProviderError("OpenAI request timed out.", "OPENAI_REQUEST_TIMEOUT", true, undefined, undefined, "model_timeout");
       if (error instanceof ProviderError) throw error;
       throw new ProviderError("OpenAI streaming request failed.", "OPENAI_STREAM_NETWORK_ERROR", true);
     }

@@ -332,8 +332,9 @@ export class HostRuntime {
         } catch (error) {
           if (controller.signal.aborted) return;
           const message = safeError(error);
-          this.emit("agent.failed", taskId, { turn, message });
-          await this.failTask(taskId, message);
+          const category = failureCategory(error);
+          this.emit("agent.failed", taskId, { turn, message, ...(category === undefined ? {} : { category }) });
+          await this.failTask(taskId, publicFailureReason(error, message));
           return;
         }
         if (controller.signal.aborted) return;
@@ -349,11 +350,13 @@ export class HostRuntime {
           });
           continue;
         }
+        const proposedAction = response.proposal.kind === "act" ? firstActionContext(response.proposal) : undefined;
         this.emit("agent.proposal", taskId, {
           requestId: response.requestId,
           kind: response.proposal.kind,
           revision: current.revision,
           controlGeneration: current.controlGeneration,
+          ...(proposedAction === undefined ? {} : proposedAction),
         });
 
         if (response.proposal.kind === "clarify") {
@@ -993,7 +996,8 @@ export class HostRuntime {
 
   private async handleRuntimeFailure(taskId: string, error: unknown): Promise<void> {
     const reason = safeError(error).slice(0, 1_000) || "Host 执行链出现未处理错误";
-    try { this.emit("agent.failed", taskId, { message: reason, source: "host-runtime" }); } catch { /* failure reporting must not create another detached rejection */ }
+    const category = failureCategory(error);
+    try { this.emit("agent.failed", taskId, { message: reason, source: "host-runtime", ...(category === undefined ? {} : { category }) }); } catch { /* failure reporting must not create another detached rejection */ }
     try {
       const current = await this.services.task.view(taskId);
       // A protected uncertain write remains an active reconciliation boundary;
@@ -1003,7 +1007,7 @@ export class HostRuntime {
         await this.publish(current);
         return;
       }
-      await this.failTask(taskId, reason);
+      await this.failTask(taskId, publicFailureReason(error, reason));
     } catch (failure) {
       // Failure reporting is best effort. Never let a second persistence or
       // UI exception become an unhandled rejection from the detached run.
@@ -1321,53 +1325,85 @@ function safeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function failureCategory(error: unknown): "model_timeout" | undefined {
+  const category = error && typeof error === "object" ? (error as { readonly category?: unknown }).category : undefined;
+  return category === "model_timeout" ? category : undefined;
+}
+
+function publicFailureReason(error: unknown, fallback: string): string {
+  return failureCategory(error) === "model_timeout" ? "MODEL_TIMEOUT" : fallback;
+}
+
+function firstActionContext(proposal: Extract<AgentProposal, { kind: "act" }>): Record<string, string> | undefined {
+  const action = proposal.action as { readonly steps?: readonly unknown[] };
+  const first = Array.isArray(action.steps) ? action.steps[0] : undefined;
+  if (!first || typeof first !== "object" || Array.isArray(first)) return undefined;
+  const record = first as Record<string, unknown>;
+  const name = record.action;
+  if (typeof name !== "string" || !name.trim()) return undefined;
+  const argumentsRecord = asRecord(record.arguments);
+  return {
+    action: name.trim(),
+    ...(typeof argumentsRecord?.backend === "string" && argumentsRecord.backend.trim() ? { backend: argumentsRecord.backend.trim() } : {}),
+    ...(typeof argumentsRecord?.app === "string" && argumentsRecord.app.trim() ? { app: argumentsRecord.app.trim() } : {}),
+  };
+}
+
 function progressForEvent(event: HostEvent): ProgressInput | undefined {
   const data = event.data && typeof event.data === "object" ? event.data as Record<string, unknown> : undefined;
   switch (event.type) {
     case "task.created":
       return { phase: "starting", text: "已收到委托，准备开始。" };
     case "agent.turn.started":
-      return { phase: "thinking", text: "正在理解当前要求，准备下一步。" };
+      return data?.turn === 0 ? { phase: "thinking", text: "正在处理当前任务。" } : undefined;
     case "agent.proposal":
       return data?.kind === "observe"
         ? { phase: "observing", text: "正在查看当前页面。" }
-        : data?.kind === "act"
-          ? { phase: "reviewing", text: "正在检查下一步是否安全。" }
+        : data?.kind === "act" && data.action === "switch_app"
+          ? data.backend === "cua"
+            ? { phase: "executing", text: "准备查看电脑桌面。" }
+            : data.backend === "edge"
+              ? { phase: "executing", text: "准备回到浏览器。" }
+              : { phase: "executing", text: "准备切换操作环境。" }
           : undefined;
     case "execution.observed":
       return data?.status === "failed" || data?.status === "blocked" || data?.status === "uncertain"
         ? { phase: "blocked", text: "查看遇到阻碍，等待补充或恢复。", waitingReason: "页面信息暂时不足或读取未完成。" }
-        : { phase: "observing", text: "已取得页面信息，正在整理结果。" };
+        : undefined;
     case "review.finished":
       return data?.kind === "approval"
         ? { phase: "waiting_user", text: "当前操作需要你的确认。", waitingReason: "关键操作必须由你决定是否继续。" }
         : data?.kind === "stop"
           ? { phase: "blocked", text: "安全检查未通过，等待你改口或暂停。", waitingReason: "当前动作无法安全执行。" }
-          : { phase: "reviewing", text: "正在检查下一步是否安全。" };
+          : undefined;
     case "approval.requested":
       return { phase: "waiting_user", text: "等待你确认当前操作。", waitingReason: "确认单已准备好，未收到决定前不会派发。" };
     case "task.waiting_for_user":
       return { phase: "waiting_user", text: "正在等待你的补充。", waitingReason: "下一步需要你的回答。" };
     case "execution.finished":
       return data?.status === "executed"
-        ? { phase: "executing", text: "页面步骤已完成，正在核对当前结果。" }
+        ? undefined
         : { phase: "blocked", text: "操作没有完成，正在保留当前状态。", waitingReason: "执行器尚未确认可以继续。" };
     case "verification.pending":
       return { phase: "waiting_verification", text: "操作已发出，正在核实结果；不会自动重发。", waitingReason: "业务结果尚未得到独立查证。" };
     case "verification.finished":
-      return data?.status === "confirmed"
-        ? { phase: "verifying", text: "结果已核实，正在整理反馈。" }
-        : { phase: "waiting_verification", text: "结果还缺少独立核验，正在等待查证。", waitingReason: "查证未完成，不会重复提交。" };
+      return data?.status === "confirmed" && asRecord(data.result)?.businessVerified === true
+        ? { phase: "verifying", text: "结果已核实。" }
+        : data?.status === "confirmed"
+          ? undefined
+          : { phase: "waiting_verification", text: "结果还没有核实，任务未完成。", waitingReason: "等待独立核对，不会重复操作。" };
     case "verification.recheck.updated":
       return { phase: "waiting_verification", text: "正在核实上一项操作的结果。", waitingReason: "只读查证仍在进行，不会自动重发。" };
     case "task.finish.rejected":
       return data?.verificationWait === true
-        ? { phase: "waiting_verification", text: "提交结果尚未核实，未再次执行。", waitingReason: "当前只保留已记录的执行状态，不能把模型自称成功当作已完成。" }
+        ? { phase: "waiting_verification", text: "结果还没有核实，任务未完成。", waitingReason: "等待独立核对，不会重复操作。" }
         : undefined;
     case "agent.failed":
-      return { phase: "error", text: "模型暂时没有给出可用结果，任务停在这里。", waitingReason: "可以修改要求或稍后重试。" };
+      return data?.category === "model_timeout"
+        ? { phase: "error", text: "这次等待时间太长，任务还没完成。", waitingReason: "模型没有返回可用结果。" }
+        : { phase: "error", text: "这次处理没有完成，任务已停下。", waitingReason: "可以修改要求或查看已保留的进展。" };
     case "agent.budget.exhausted":
-      return { phase: "blocked", text: "处理次数已用尽，保留已有进展，等待你决定下一步。", waitingReason: "没有新的可验证进展，未自动重复尝试。" };
+      return { phase: "blocked", text: "处理次数已用尽，任务未完成，已保留已有进展。", waitingReason: "没有新的可验证进展，未自动重复尝试。" };
     case "execution.stop.unconfirmed":
       return { phase: "paused", text: "暂停尚未由电脑确认，暂不允许提交。", waitingReason: "执行器未确认已阻止后续输入。" };
     default:

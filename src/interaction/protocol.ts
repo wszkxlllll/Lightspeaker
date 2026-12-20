@@ -628,7 +628,8 @@ export class InteractionController {
     // failed result on the phone.
     if (view.lastResult !== undefined && typeof view.lastResult === "object" && view.lastResult !== null) {
       const result = view.lastResult as Record<string, unknown>;
-      const text = typeof result.text === "string" ? result.text : typeof result.message === "string" ? result.message : undefined;
+      const rawText = typeof result.text === "string" ? result.text : typeof result.message === "string" ? result.message : undefined;
+      const text = publicResultText(rawText, result);
       const verified = result.verified === true || result.status === "verified";
       const sourceUrl = publicSourceOrigin(result.sourceUrl);
       const outcome = result.outcome === undefined && status === "completed"
@@ -657,7 +658,7 @@ export class InteractionController {
 
   public setResult(result: ResultView): void {
     this.retireQuestion(this.snapshotValue.question?.questionId);
-    this.resultValue = structuredClone(result);
+    this.resultValue = structuredClone({ ...result, text: publicResultText(result.text, result as unknown as Record<string, unknown>) ?? result.text });
     const resultStatus = result.outcome === "succeeded"
       ? "completed"
       : result.outcome === "cancelled"
@@ -1351,6 +1352,19 @@ function publicRecapText(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
   const text = value.trim();
   return text ? text.slice(0, 2_000) : undefined;
+}
+
+/**
+ * Keep provider diagnostics in Host/task logs, but do not read raw transport
+ * failures aloud on the phone. This is intentionally a narrow stable error
+ * projection, not a general keyword classifier.
+ */
+function publicResultText(value: unknown, result: Record<string, unknown>): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const text = value.trim();
+  const category = result.category ?? result.errorCategory ?? result.code;
+  if (category === "model_timeout" || text === "MODEL_TIMEOUT") return "这次等待时间太长，任务还没完成。";
+  return text;
 }
 
 function publicSourceOrigin(value: unknown): string | undefined {

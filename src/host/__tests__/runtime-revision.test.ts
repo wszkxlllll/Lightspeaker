@@ -350,7 +350,7 @@ test("uncertain protected dispatch keeps reconciliation pending but allows a fre
   assert.equal(modelCalls >= 2, true);
   assert.equal(current.status, "waiting_verification");
   assert.equal(failCalls, 0);
-  assert.equal(progress.some((entry) => entry.phase === "waiting_verification" && entry.text.includes("尚未核实")), true);
+  assert.equal(progress.some((entry) => entry.phase === "waiting_verification" && entry.text.includes("结果还没有核实")), true);
   assert.equal(progress.some((entry) => entry.text.includes("提交结果仍待核对")), false);
   await runtime.close();
 });
@@ -1299,7 +1299,7 @@ test("Host projects bounded stage feedback without exposing model or browser pay
   await runtime.createTask({ text: "read", pairingId: "device-progress-projection" });
   await waitFor(() => progress.some((entry) => entry.phase === "thinking"));
   assert.equal(progress.some((entry) => entry.text.includes("privateToken")), false);
-  assert.equal(progress.some((entry) => entry.text.includes("正在理解当前要求")), true);
+  assert.equal(progress.some((entry) => entry.text.includes("正在处理当前任务")), true);
   await runtime.close();
 });
 

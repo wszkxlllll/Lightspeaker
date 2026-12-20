@@ -437,6 +437,18 @@ test("a durable Task failure is visible on the phone instead of being mistaken f
   assert.match(controller.snapshot().result?.text ?? "", /没有足够证据结案/u);
 });
 
+test("standard model timeout category is projected as a short unfinished status", () => {
+  const controller = new InteractionController("task-provider-timeout");
+  controller.syncTaskView({
+    taskId: "task-provider-timeout",
+    status: "failed",
+    lastResult: { outcome: "failed", text: "MODEL_TIMEOUT", category: "model_timeout", source: "host-runtime" },
+  });
+  assert.equal(controller.snapshot().status, "error");
+  assert.equal(controller.snapshot().result?.text, "这次等待时间太长，任务还没完成。");
+  assert.doesNotMatch(controller.snapshot().result?.text ?? "", /MODEL_TIMEOUT|OpenAI|重试|提交/u);
+});
+
 test("public continuation and current progress project into one recap without exposing private facts", () => {
   const controller = new InteractionController("task-recap");
   controller.syncTaskView({
