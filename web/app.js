@@ -301,9 +301,21 @@ function showNotice(message, tone = "warning") {
 }
 
 function updatePendingAccessibility() {
-  const busy = state.pendingCommands.size > 0;
+  const busy = hasInFlightPendingCommand();
   dom.taskForm.setAttribute("aria-busy", String(busy));
   dom.approvalCard.setAttribute("aria-busy", String(busy));
+}
+
+function hasInFlightPendingCommand() {
+  return [...state.pendingCommands.values()].some((pending) => pending.inFlight === true);
+}
+
+function settlePendingCommand(commandKey) {
+  if (commandKey === undefined) return;
+  const pending = state.pendingCommands.get(commandKey);
+  if (!pending || pending.inFlight !== true) return;
+  state.pendingCommands.set(commandKey, { ...pending, inFlight: false });
+  updatePendingAccessibility();
 }
 
 function setPairingProgress(message) {
@@ -1070,12 +1082,15 @@ async function sendCommand(kind, extras = {}) {
     publishVoiceMetrics();
   }
   if (commandKey !== undefined) {
-    state.pendingCommands.set(commandKey, { commandId: command.commandId, taskId: state.taskId, command });
+    state.pendingCommands.set(commandKey, { commandId: command.commandId, taskId: state.taskId, command, inFlight: true });
     updatePendingAccessibility();
   }
   try {
     const payload = await requestJson("/api/phone/commands", { method: "POST", mutating: true, body: JSON.stringify(command) });
-    if (!isCurrentSessionGeneration(sessionGeneration)) return undefined;
+    if (!isCurrentSessionGeneration(sessionGeneration)) {
+      settlePendingCommand(commandKey);
+      return undefined;
+    }
     if (commandKey !== undefined) {
       state.pendingCommands.delete(commandKey);
       updatePendingAccessibility();
@@ -1101,7 +1116,10 @@ async function sendCommand(kind, extras = {}) {
     }
     return payload;
   } catch (error) {
-    if (!isCurrentSessionGeneration(sessionGeneration)) return undefined;
+    if (!isCurrentSessionGeneration(sessionGeneration)) {
+      settlePendingCommand(commandKey);
+      return undefined;
+    }
     if (state.taskId !== command.taskId) {
       if (commandKey !== undefined) {
         state.pendingCommands.delete(commandKey);
@@ -1122,6 +1140,11 @@ async function sendCommand(kind, extras = {}) {
     if (commandKey !== undefined && [400, 401, 404, 409].includes(error.status)) {
       state.pendingCommands.delete(commandKey);
       updatePendingAccessibility();
+    } else {
+      // Keep an unknown receipt for later audit/query, but it is no longer the
+      // POST request that must block a task switch.  The server remains the
+      // authority for whether a new task may actually be created.
+      settlePendingCommand(commandKey);
     }
     handleNetworkError(error);
     if (commandKey !== undefined && ![400, 401, 404, 409].includes(error.status)) {
@@ -1133,7 +1156,7 @@ async function sendCommand(kind, extras = {}) {
 }
 
 function pendingCommandKind(kind) {
-  return [...state.pendingCommands.values()].some((pending) => pending.command?.kind === kind);
+  return [...state.pendingCommands.values()].some((pending) => pending.inFlight === true && pending.command?.kind === kind);
 }
 
 function commandKeyFor(taskId, kind, extras) {
@@ -1153,6 +1176,9 @@ async function syncPendingReceipts(sessionGeneration = state.sessionGeneration) 
       updatePendingAccessibility();
       continue;
     }
+    // Do not race the original POST.  A receipt lookup is only for a command
+    // whose POST already ended without a confirmed outcome.
+    if (pending.inFlight === true) continue;
     try {
       const payload = await requestJson(`/api/phone/commands/${encodeURIComponent(pending.commandId)}?taskId=${encodeURIComponent(pending.taskId)}`);
       if (!isCurrentSessionGeneration(sessionGeneration)) return;
@@ -2190,7 +2216,7 @@ async function startNextTask({ focus = true } = {}) {
     return false;
   }
   if (state.sending
-    || state.pendingCommands.size > 0
+    || hasInFlightPendingCommand()
     || state.voiceFinalInFlight
     || state.voiceFinalQueue.length > 0
     || state.voiceOnsetQueue.length > 0
