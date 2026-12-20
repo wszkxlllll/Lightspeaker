@@ -46,7 +46,7 @@ http://127.0.0.1:15180/
 
 便携包另外生成四个中文入口：`启动隔离邮箱.cmd`、`启动智能隔离邮箱.cmd`、`检查隔离邮箱.cmd`、`停止隔离邮箱.cmd`。它们调用 `portable-entry.ps1`，默认要求独立的 `E:\Lightspeaker-Portable-MailLab`，并拒绝当前 acceptance 目录及其子目录；默认 Host/SMTP/IMAP/Roundcube 端口为 `16890/16725/16743/16780`，和 acceptance 的端口不同。若端口被占用，入口只失败，不停止占用者。
 
-先把可信来源的 `runtime\assets` 放进独立 LabRoot，再双击 `启动隔离邮箱.cmd`。该入口只启动本机合成邮箱和不含模型的 Host，不填写任务、不发送、不批准；密码由 `drill.ps1` 在当前进程中隐藏询问，不写入文件、参数或日志。需要模型时才使用 `启动智能隔离邮箱.cmd`，并手动选择获准的外部 `.env`；它仍不能替用户作出确认。不要直接双击带有 acceptance 默认参数的高级 `smart-start.cmd`，除非显式传入独立 `-LabRoot` 和一组空闲端口。
+先把可信来源的 `runtime\assets` 放进独立 LabRoot，再双击 `启动隔离邮箱.cmd`。该入口只启动本机合成邮箱和不含模型的 Host，不填写任务、不发送、不批准。密码由 `drill.ps1` 在当前进程中隐藏询问，不写入文件、参数或日志。需要模型时才使用 `启动智能隔离邮箱.cmd`，并手动选择获准的外部 `.env`。这个中文入口按便携演示习惯默认打开可见浏览器，也可以传 `-NoOpen`。它仍不能替用户作出确认。不要直接双击带有 acceptance 默认参数的高级 `smart-start.cmd`，除非显式传入独立 `-LabRoot` 和一组空闲端口。
 
 若用户只需要协议和复位回归，不需要登录密码，可以运行：
 
@@ -125,19 +125,20 @@ MAIL_LAB_SMTP_PORT=15225
 
 ## 智能体邮箱演练（显式选择）
 
-需要真实模型和可见隔离 Edge 时，使用 `smart-start.cmd`，不要把个人 Host 的 `start.cmd` 当成演练入口：
+需要真实模型时，使用高级 `smart-start.cmd`，不要把个人 Host 的 `start.cmd` 当成演练入口。它默认不打开浏览器。需要可见隔离 Edge 时请显式加 `-Open`。需要无窗口运行时加 `-NoOpen`。
 
 ```powershell
 & .\scripts\mail-lab\smart-start.cmd `
   -HostRoot 'E:\Lightspeaker-Acceptance-20261219\portable-mail-test' `
   -LabRoot 'E:\Lightspeaker-Acceptance-20261219\portable-mail-test\mail-lab' `
   -EnvFile '<authorized external .env path>' `
-  -HostPort 15990 -SmtpPort 15725 -ImapPort 15743 -HttpPort 15780
+  -HostPort 15990 -SmtpPort 15725 -ImapPort 15743 -HttpPort 15780 `
+  -Open
 ```
 
-它只在本次显式选择后读取 `.env` 中的 `OPENAI_API_KEY`、`OPENAI_BASE_URL`、`LIGHTSPEAKER_MODEL` 以及可选的 `DASHSCOPE_*` 语音字段；不会复制文件内容或写入产品配置。邮箱临时密码只询问一次，并与 Host reader 同进程传递。缺少模型凭据会在启动前明确报错；缺少语音字段只报告语音不可用，使用 `-RequireVoice` 时才阻止启动。
+它只读取这次指定的 `.env` 中的模型和可选语音字段。不会复制文件内容或写入产品配置。邮箱临时密码只询问一次，并与 Host reader 一起传递。缺少模型凭据会在启动前报错。缺少语音字段只提示不可用。只有 `-RequireVoice` 才会阻止启动。
 
-智能模式的 Host 只批准当前 Roundcube loopback origin，启动 `--visible --allow-commit --allow-sensitive-fields`，但每个受审写入仍须经过 Review、Execution 最终复查和独立邮箱查账；它不会自动提交任务、发送或批准。启动输出会给出 `/manage`、`/phone`、Roundcube 和一次性配对 URL。用户应手动登录 Roundcube 一次；可见浏览器在用户通过 `/manage` 配对并提交明确任务后打开当前 Roundcube 页面。
+使用 `-Open` 时会以可见浏览器打开管理页和 Roundcube。使用 `-NoOpen` 时不打开浏览器。Host 仍只批准当前 Roundcube loopback origin。每次写入都要经过系统复查并到邮箱查账。它不会自动提交任务、发送或批准。启动输出会给出 `/manage`、`/phone`、Roundcube 和一次性配对 URL。用户应手动登录 Roundcube 一次。
 
 智能模式不会把模型 key、邮箱密码或配对 URL 写入日志；`smart-health.cmd` 只输出 `modelConfigured`、`mailboxVerification`、端点和轮次 ID。离线 `drill-start.cmd` 仍保留，默认不读模型、不允许 commit。
 
