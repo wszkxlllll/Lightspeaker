@@ -1,8 +1,107 @@
 # Lightspeaker 运行与验收
 
-**先选体验方式。** 在电脑上体验时，使用本机管理页提供的手机预览。换成实体手机时，可以使用已配置的[公网手机入口](#公网手机入口运维预置后)，也可以在受信局域网中使用 HTTPS。隔离邮件另需测试环境。当前验收范围见[接续记录](docs/roadmap.md#当前接续记录)。
+这份说明先给出普通使用者的可执行入口，后面保留开发、无障碍、云端/公网和隔离实验的专业说明。先看[README](README.md)判断自己拿到的是源码还是 Windows 便携包。
 
-**先核对版本。** 新版管理页分为“设备”和“本机经验”。如果只有连接区和设备列表，就是此前的浏览器版。演示者双击中文启动入口后可以看到管理页和执行浏览器。后台自检可以在包目录依次执行 `start.cmd --headless`、`check.cmd`、`stop.cmd`，仅本次不打开可见窗口。
+## 源码最短路径
+
+源码需要 Node 24 或更新版本、npm 和 Microsoft Edge。仓库有 `package-lock.json`，从源码安装时使用 `npm ci`。
+
+```powershell
+git clone https://github.com/wszkxlllll/Lightspeaker.git
+Set-Location Lightspeaker
+node --version                 # 需要 v24 或更新版本
+npm ci
+npm run build
+
+# 先只做预检，不请求模型、不打开业务浏览器。
+npm run start -- `
+  --check `
+  --browser-url https://developer.mozilla.org/en-US/docs/Web/API `
+  --approved-origin https://developer.mozilla.org `
+  --visible --open
+```
+
+预检会检查 Node/SQLite、编译结果和 Host 配置。要实际启动本机 Host，去掉 `--check`。没有模型凭据时可以打开管理页和做配对检查。要做真实模型任务，把环境文件放在仓库外，并显式传入。
+
+```powershell
+$envDirectory = Join-Path $env:LOCALAPPDATA 'Lightspeaker'
+if (-not (Test-Path -LiteralPath $envDirectory -PathType Container)) {
+  New-Item -ItemType Directory -Path $envDirectory | Out-Null
+}
+```
+
+先创建目录，再用本机文本编辑器新建 UTF-8（无 BOM）的 `host.env`。下面的占位符不是可用密钥，请替换为你自己获准使用的值。不要把真实密钥写进 PowerShell 命令、命令历史、GitHub、手机或便携包。
+
+```text
+OPENAI_API_KEY=<your-key>
+# 可选
+# OPENAI_BASE_URL=https://your-approved-endpoint.example/v1
+# LIGHTSPEAKER_MODEL=gpt-6.1-terra
+# 语音可选，按需填写自己的 DashScope 配置
+# DASHSCOPE_API_KEY=<your-dashscope-key>
+# DASHSCOPE_WORKSPACE_ID=<your-workspace>
+# DASHSCOPE_REALTIME_ASR_ENDPOINT=wss://your-approved-endpoint.example/realtime
+```
+
+将这段内容保存为 `$envDirectory\host.env`。
+
+如果目录已经存在，上面的命令不会覆盖其中的文件。创建文件并保存后，才执行下一段启动命令。
+
+```powershell
+$envFile = Join-Path $envDirectory 'host.env'
+npm run start -- `
+  --env-file $envFile `
+  --backend edge `
+  --browser-url https://developer.mozilla.org/en-US/docs/Web/API `
+  --approved-origin https://developer.mozilla.org `
+  --visible --open
+```
+
+模型名不是任意字符串。当前 Host 只接受 `gpt-6.1-sol`、`gpt-6.1-terra` 和 `gpt-6-astra`，默认是 `gpt-6.1-terra`。API key 还必须有对应模型和 Responses 接口的实际访问权限。`OPENAI_BASE_URL` 只能是没有账号、密码、查询串和片段的 HTTP(S) 地址，接口是否可用仍以你的服务权限为准。
+
+## 便携包第一次使用
+
+便携包已经带 Node 运行时、编译后的 Host 和网页，不需要源码、npm 或全局 Node。电脑仍需要 Microsoft Edge。包已经配置好时直接双击下面的入口。
+
+- 中文入口为 `启动光语者.cmd`
+- 英文入口为 `start.cmd`
+
+首次使用或换网址、模型、后端、端口时，双击 `首次设置光语者.cmd`，英文入口为 `setup.cmd`。按提示选择外部 `.env` 路径、`edge/cua/e2b` 后端、起始 URL、模型、端口和浏览器模式。直接回车是可见浏览器，只有明确输入 `headless` 才无窗口。设置只保存外部文件路径，不复制密钥。常用维护入口是 `检查光语者.cmd`/`check.cmd`、`重开光语者.cmd`/`restart.cmd` 和 `停止光语者.cmd`/`stop.cmd`。
+
+当前已部署的本机包启动页是 MDN Web API，使用 Edge 和 Terra。拿到其他包时，以该包的 `config/user.json` 和“首次设置”显示为准。不同包可以使用不同的起始网页和模型。
+
+## 快速体验
+
+1. 双击 `启动光语者.cmd`，等 Host 健康检查通过，管理页在电脑 Edge 中打开。
+2. 在管理页“设备”页点击“生成连接地址”，然后选择“在这台电脑打开手机体验”。这条回环地址只给同一台电脑使用。
+3. 手机页面发出配对请求后，回管理页核对手机名称和申请时间，再点击“允许这台手机”。配对和后续任务授权是两次决定。
+4. 手机“设置”里先选“只查看”，再用语音或“文字输入”提出一个公开网页问题。结果页可以“重听”或“继续追问”。
+5. 处理中点“暂停”，或在播报时说话触发打断。收到电脑确认前不要重复发送。要收尾时点“结束当前任务”，换人前回电脑撤销设备。停止整包服务用 `停止光语者.cmd`/`stop.cmd`。
+
+“只停播报”只停止手机声音，不等于暂停电脑。“暂停”只阻止后续操作，不回滚已经发生的变化。状态不明时先查看电脑回执或独立查账，不能重发原请求。
+
+## 手机与浏览器
+
+实体 iPhone/Android 不能访问电脑的 `127.0.0.1`。同机体验直接使用“在这台电脑打开手机体验”。实体手机需要同一受控局域网的 HTTPS（自己的证书、正确 SAN、手机手动信任公开证书），或者由运维预置公网入口。便携包可运行 `scripts/phone-access/phone-wizard.cmd` 选择私有网卡和证书。运维已配置公网入口的专用包可先运行 `scripts/public-phone/public-phone.cmd -CheckOnly`，再双击同一脚本。公网配置、SSH 身份和隧道路径不写入本说明。
+
+Safari/VoiceOver 可配合手机“设置”中的“读屏朗读”。不方便开口时使用“文字输入”或“键盘输入”，不需要麦克风。应用朗读、真实麦克风、外放、锁屏恢复和旁人说话要在实体手机单独体验，电脑浏览器模拟不能代替实机证据。
+
+没有个人电脑时，手机只是客户端。云电脑仍需要服务端 Host、可用的 E2B 模板（或其他明确配置的后端）、凭据和网络入口。仓库不会自动提供云电脑或创建付费资源。
+
+## 为什么没有看到确认单
+
+便携包默认是“只查看”。“可编辑草稿”最多修改草稿，也不会发送。只切换手机设置、只生成配对地址、只点击“允许这台手机”，都不会单独产生确认单。需要同时具备以下条件。
+
+1. 本轮 Host 显式允许提交，并使用隔离的合成邮箱环境。
+2. 手机已完成本次配对，电脑已核对并允许这台手机。
+3. 手机本次任务选择“提交前问我”。
+4. 智能体提出具体提交动作，系统能从当前页面核对对象和必要内容。
+
+确认单出现后，读清对象、正文和后果，再点“确认发送”或“不发送”。查看每步执行回执和独立查账结果。遇到断线、超时或结果不明，先查账，绝不重复提交。
+
+### 隔离提交演练
+
+按下方原有[隔离邮件联调](#5-隔离邮件联调)准备独立 Roundcube/GreenMail 和合成账号，或使用便携包的“启动智能隔离邮箱.cmd”。不要使用真实联系人、真实邮箱、个人 Host 的邮箱状态或个人密钥。该入口会把 `--allow-commit`、合成密码和 IMAP reader 限定在本轮进程，但不会自动填写、发送或批准。先配对并允许手机，再选“提交前问我”。分别演练拒绝和明确确认，核对回执及本轮邮箱增量。确认单、派发回执或查账缺一项，就记录为未核实，不补点、不重发。
 
 ## 1. 从一个语音任务开始
 
@@ -147,7 +246,7 @@ if ($browserUrl) { $hostArgs += @('--browser-url', $browserUrl, '--approved-orig
 
 ### 公网手机入口（运维预置后）
 
-公网模式必须显式使用产品包内的 `config/public-phone.json`。当前入口为 `https://47.108.197.221/lightspeaker-phone/`，Nginx 先剥掉固定前缀，再转服务器回环 `127.0.0.1:18793`；展机只绑定本机 phone listener，并由受限 SSH key 建立 `-R` 反向连接。不要把 `127.0.0.1:4780`、SSH 私钥或 known_hosts 发给手机。
+公网模式必须显式使用产品包内的 `config/public-phone.json`。公网主机、固定路径、服务器回环端口、SSH 用户、私钥和 known_hosts 都由运维预置，本文不写生产值；Nginx 需要剥掉固定前缀后再转发到该 Host 的专用回环端口。不要把 SSH 私钥、known_hosts 或本机回环地址发给手机。
 
 双击 `scripts/public-phone/public-phone.cmd` 后，启动器会启动显式 `public-reverse` Host、打开隔离管理页、等待管理 listener 确认，再以前台建立隧道。管理页生成带一次性连接码的完整 HTTPS 地址；批准仍只在本机管理页完成。启动器随后用系统证书校验公网页面，不忽略 TLS 错误。按 Ctrl+C 关闭本次隧道，Host 和浏览器不被强杀；手机断线后不会自动重发旧操作。
 
