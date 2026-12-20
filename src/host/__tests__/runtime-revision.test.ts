@@ -741,7 +741,7 @@ test("a pause aborts live review evidence before Host waits", async () => {
   await runtime.close();
 });
 
-test("a stopped review becomes a durable clarification without retrying the proposal", async () => {
+test("a stopped ordinary review yields a fresh model turn without a user clarification", async () => {
   let current: TaskView = { taskId: "task-review-stop", status: "active", revision: 0, controlGeneration: 0, facts: [] };
   let modelCalls = 0;
   let executeCalls = 0;
@@ -757,12 +757,14 @@ test("a stopped review becomes a durable clarification without retrying the prop
         current = { ...current, status: "waiting_user", pendingQuestion: { questionId: "question-stop", question, revision: current.revision, controlGeneration: current.controlGeneration } };
         return current;
       },
+      async finish() { current = { ...current, status: "completed" }; },
       async close() {},
     },
     agent: {
       async next(input: { task: TaskView }) {
         modelCalls += 1;
-        return { requestId: "review-stop-response", proposal: { kind: "act" as const, taskId: input.task.taskId, revision: input.task.revision, generation: input.task.controlGeneration, action: { steps: [{ id: "blocked-read", action: "click", effect: "read", arguments: {}, target: { reference: "css:#unknown" } }] } } };
+        if (modelCalls === 1) return { requestId: "review-stop-response", proposal: { kind: "act" as const, taskId: input.task.taskId, revision: input.task.revision, generation: input.task.controlGeneration, action: { steps: [{ id: "blocked-read", action: "click", effect: "read", arguments: {}, target: { reference: "css:#unknown" } }] } } };
+        return { requestId: "review-stop-finish", proposal: { kind: "finish" as const, taskId: input.task.taskId, revision: input.task.revision, generation: input.task.controlGeneration, result: { status: "success", summary: "已完成查看", delivery: "answer" } } };
       },
       cancel() {},
       async close() {},
@@ -779,12 +781,68 @@ test("a stopped review becomes a durable clarification without retrying the prop
   } as unknown as HostServices;
   const runtime = new HostRuntime(services, { maxTurns: 3 });
   await runtime.createTask({ text: "read", pairingId: "device-review-stop" });
-  await waitFor(() => current.status === "waiting_user");
-  assert.equal(modelCalls, 1);
+  await waitFor(() => current.status === "completed");
+  assert.equal(modelCalls, 2);
   assert.equal(executeCalls, 0);
-  assert.equal(current.facts?.some((fact) => fact.key === "review.blocked"), true);
-  assert.match(current.pendingQuestion?.question ?? "", /不会自动重试/u);
-  assert.equal(published.at(-1)?.status, "waiting_user");
+  assert.equal(current.facts?.some((fact) => fact.key === "review.retryable"), true);
+  assert.equal(current.pendingQuestion, undefined);
+  assert.equal(published.at(-1)?.status, "completed");
+  await runtime.close();
+});
+
+test("explicit remaining goals trigger one automatic correction and then clear naturally", async () => {
+  let current: TaskView = { taskId: "task-goal-correction", status: "active", revision: 0, controlGeneration: 0, facts: [] };
+  let modelCalls = 0;
+  let executeCalls = 0;
+  let autocorrections = 0;
+  let clarificationRequests = 0;
+  const services = {
+    task: {
+      async create() { return current; },
+      async view() { return current; },
+      async recordFact(_taskId: string, fact: { kind: string; source: string; payload: unknown }) {
+        if (fact.kind === "agent.autocorrect") autocorrections += 1;
+        current = { ...current, facts: [...(current.facts ?? []), { key: fact.kind, value: fact.payload, source: fact.source }] };
+      },
+      async requestClarification(_taskId: string) { clarificationRequests += 1; return current; },
+      async recordExecution() {},
+      async finish() { current = { ...current, status: "completed" }; },
+      async close() {},
+    },
+    agent: {
+      async next(input: { task: TaskView }) {
+        modelCalls += 1;
+        if (modelCalls === 1) {
+          return { requestId: "goal-act-1", proposal: { kind: "act" as const, taskId: input.task.taskId, revision: input.task.revision, generation: input.task.controlGeneration, action: { remaining: ["写入结果"], steps: [{ id: "read", action: "click", effect: "read", arguments: {}, target: { reference: "css:#read" } }] } } };
+        }
+        if (modelCalls === 2) {
+          return { requestId: "goal-early-finish", proposal: { kind: "finish" as const, taskId: input.task.taskId, revision: input.task.revision, generation: input.task.controlGeneration, result: { status: "success", summary: "已完成查询。" } } };
+        }
+        if (modelCalls === 3) {
+          return { requestId: "goal-act-2", proposal: { kind: "act" as const, taskId: input.task.taskId, revision: input.task.revision, generation: input.task.controlGeneration, action: { remaining: [], steps: [{ id: "write", action: "type", effect: "draft", arguments: { text: "result" }, target: { reference: "css:#result" } }] } } };
+        }
+        return { requestId: "goal-final", proposal: { kind: "finish" as const, taskId: input.task.taskId, revision: input.task.revision, generation: input.task.controlGeneration, result: { status: "success", summary: "查询和写入均已完成。", remaining: [] } } };
+      },
+      cancel() {},
+      async close() {},
+    },
+    review: { async evaluate() { return { kind: "allow" as const, permit: undefined }; } },
+    execution: {
+      async stop() { return { confirmed: true }; },
+      async execute() { executeCalls += 1; return { status: "executed" as const, receipt: { status: "performed" } }; },
+      async health() { return {}; },
+      async close() {},
+    },
+    verifier: { async verify() { return { status: "confirmed" as const }; } },
+    interaction: { async publish() {}, async close() {} },
+  } as unknown as HostServices;
+  const runtime = new HostRuntime(services, { maxTurns: 6 });
+  await runtime.createTask({ text: "查询并写入结果", pairingId: "device-goal-correction" });
+  await waitFor(() => current.status === "completed");
+  assert.equal(modelCalls, 4);
+  assert.equal(executeCalls, 2);
+  assert.equal(autocorrections, 1);
+  assert.equal(clarificationRequests, 0);
   await runtime.close();
 });
 

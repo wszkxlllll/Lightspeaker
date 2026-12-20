@@ -19,6 +19,7 @@ interface PendingBatch {
   readonly controlGeneration: number;
   readonly signature: string;
   readonly nextIndex: number;
+  readonly promoteToCommit?: boolean;
 }
 
 interface ObservationFailure {
@@ -32,6 +33,8 @@ interface StepActResult {
   readonly status: "continue" | "wait";
   readonly protected: boolean;
   readonly approvalPending?: boolean;
+  /** Review may promote a model-labeled read/draft after live evidence proves a commit boundary. */
+  readonly promoteToCommit?: boolean;
   readonly stopBatch?: boolean;
   /** The driver proved the ordinary step was not dispatched; ask Agent for a
    * fresh observation/proposal instead of replaying this stale step. */
@@ -56,6 +59,7 @@ export class HostRuntime {
    * prefix or run the old tail automatically.
    */
   private readonly pendingBatches = new Map<string, PendingBatch>();
+  private readonly finishCorrections = new Set<string>();
   private readonly observationFailures = new Map<string, ObservationFailure>();
   private readonly verificationRechecks = new Map<string, VerificationRecheckHandle>();
   private readonly taskExperience: TaskExperienceCoordinator;
@@ -155,7 +159,7 @@ export class HostRuntime {
     await this.publish(result.view);
     if (result.accepted) {
       this.pendingBatches.delete(input.taskId);
-      this.services.execution.resume?.(result.view.controlGeneration);
+      this.services.execution.resume?.(result.view.controlGeneration, input.taskId);
       this.requestRun(input.taskId);
     }
     return result;
@@ -269,11 +273,11 @@ export class HostRuntime {
       }
     }
     if (result.accepted && command.type === "revise") {
-      this.services.execution.resume?.(result.view.controlGeneration);
+      this.services.execution.resume?.(result.view.controlGeneration, command.taskId);
       this.requestRun(command.taskId);
     }
     if (result.accepted && command.type === "resume") {
-      this.services.execution.resume?.(result.view.controlGeneration);
+      this.services.execution.resume?.(result.view.controlGeneration, command.taskId);
       this.requestRun(command.taskId);
     }
     return result;
@@ -363,6 +367,18 @@ export class HostRuntime {
           return;
         }
         if (response.proposal.kind === "finish") {
+          const correctionKey = `${taskId}\u0000${current.revision}\u0000${current.controlGeneration}`;
+          const unfinished = mergeRemainingProgress(unfinishedProgress(current), remainingFromFinish(response.proposal.result));
+          if (unfinished.length > 0 && !this.finishCorrections.has(correctionKey)) {
+            this.finishCorrections.add(correctionKey);
+            await this.services.task.recordFact?.(taskId, {
+              kind: "agent.autocorrect",
+              source: "host",
+              payload: { reason: "模型结束时仍有明确未完成步骤", next: "continue", remaining: unfinished, automaticRetry: false },
+            });
+            this.emit("agent.autocorrect", taskId, { remaining: unfinished, revision: current.revision, controlGeneration: current.controlGeneration });
+            continue;
+          }
           this.emit("task.finished.proposed", taskId, { result: response.proposal.result });
           const finishedWrite = await this.services.task.finish?.(taskId, response.proposal.result);
           if (finishedWrite && finishedWrite.accepted === false) {
@@ -508,6 +524,14 @@ export class HostRuntime {
   ): Promise<"continue" | "wait"> {
     const steps = actionSteps(proposal);
     if (steps.length === 0) return "wait";
+    const declaredRemaining = declaredRemainingGoals(proposal);
+    if (declaredRemaining !== undefined) {
+      await this.services.task.recordFact?.(taskId, {
+        kind: "agent.goals",
+        source: "agent",
+        payload: { revision: task.revision, controlGeneration: task.controlGeneration, remaining: declaredRemaining },
+      });
+    }
     const signature = batchSignature(proposal);
     const pending = this.pendingBatches.get(taskId);
     const startIndex = pending !== undefined
@@ -539,7 +563,7 @@ export class HostRuntime {
         this.pendingBatches.delete(taskId);
         return "wait";
       }
-      const single = bindOperationId(current, stepProposal(proposal, index));
+      const single = bindOperationId(current, stepProposal(proposal, index, pending?.promoteToCommit === true && index === startIndex));
       const stepResult = await this.actStep(taskId, current, single, signal);
       if (stepResult.agentOutput !== undefined) {
         this.services.agent.record?.(taskId, {
@@ -564,11 +588,19 @@ export class HostRuntime {
             controlGeneration: current.controlGeneration,
             signature,
             nextIndex: index,
+            ...(stepResult.promoteToCommit === true ? { promoteToCommit: true } : {}),
           });
         } else {
           this.pendingBatches.delete(taskId);
         }
         return "wait";
+      }
+      if (isBackendSwitchAction(single)) {
+        // A backend/environment transition invalidates every later action in
+        // the old batch. The manager returns a fresh observation, so the next
+        // model turn can choose coordinates and capabilities for that target.
+        this.pendingBatches.delete(taskId);
+        return "continue";
       }
       if (stepResult.protected) {
         // A protected operation was approved and executed. Do not replay the
@@ -588,6 +620,9 @@ export class HostRuntime {
     signal: AbortSignal,
   ): Promise<StepActResult> {
     const protectedStep = proposalHasCommit(single);
+    // Review remains the local effect-classification gate for every step.
+    // Routine read/draft steps avoid the slower business verifier below, while
+    // Review can still upgrade a mislabeled submit or Enter action.
     const decision = await this.services.review.evaluate({ task, proposal: single, signal });
     this.emit("review.finished", taskId, {
       kind: decision.kind,
@@ -597,6 +632,19 @@ export class HostRuntime {
     });
     if (decision.kind === "stop") {
       const reason = (decision.reason?.trim() || "当前动作未通过安全检查").slice(0, 1_000);
+      if (!protectedStep) {
+        await this.services.task.recordFact?.(taskId, {
+          kind: "review.retryable",
+          source: "review",
+          payload: { reason, next: "observe_or_revise", automaticRetry: false },
+        });
+        return {
+          status: "continue",
+          protected: false,
+          stopBatch: true,
+          agentOutput: { kind: "review", status: "retryable", reason },
+        };
+      }
       // A stopped review is a user-visible state transition. Leaving the Task
       // active here made the phone look like it was still working while the
       // model had already lost its turn, and allowed a later resume to repeat
@@ -634,7 +682,7 @@ export class HostRuntime {
         revision: task.revision,
         controlGeneration: task.controlGeneration,
       });
-      return { status: "wait", protected: true, approvalPending: true };
+      return { status: "wait", protected: true, approvalPending: true, promoteToCommit: !protectedStep };
     }
 
     const result = await this.services.execution.execute({ task, proposal: single, permit: decision.permit, signal });
@@ -724,7 +772,14 @@ export class HostRuntime {
         agentOutput: { kind: "act", execution: result, verification },
       };
     }
-    const verification = await this.services.verifier.verify({ task, proposal: single, execution: result });
+    const verification = proposalHasCommit(single)
+      ? await this.services.verifier.verify({ task, proposal: single, execution: result })
+      : {
+          // A routine receipt confirms that the driver completed this step.
+          // It does not claim an external business side effect was verified.
+          status: "confirmed" as const,
+          result: { status: "performed", businessVerified: false, receipt: result.receipt },
+        };
     if (!proposalHasCommit(single)) {
       // Read/draft progress has no durable write operation. Never pass a
       // receipt-generated id to Task verification: those ids are local driver
@@ -912,10 +967,63 @@ function proposalStage(proposal: Extract<AgentProposal, { kind: "act" }>): { act
 function stepProposal(
   proposal: Extract<AgentProposal, { kind: "act" }>,
   index: number,
+  promoteToCommit = false,
 ): Extract<AgentProposal, { kind: "act" }> {
   const action = proposal.action as { readonly steps?: readonly unknown[] };
   const steps = actionSteps(proposal);
-  return { ...proposal, action: { ...action, steps: [steps[index]] } };
+  const step = steps[index];
+  const promoted = promoteToCommit && step && typeof step === "object" && !Array.isArray(step)
+    ? { ...step, effect: "commit" as const }
+    : step;
+  return { ...proposal, action: { ...action, steps: [promoted] } };
+}
+
+function unfinishedProgress(task: TaskView): readonly { readonly label: string; readonly effect?: string }[] {
+  const latestGoals = [...(task.facts ?? [])].reverse().find((fact) => fact.key === "agent.goals" && fact.value && typeof fact.value === "object" && !Array.isArray(fact.value) && (fact.value as Record<string, unknown>).revision === task.revision && (fact.value as Record<string, unknown>).controlGeneration === task.controlGeneration);
+  const factItems = (latestGoals?.value && typeof latestGoals.value === "object" && !Array.isArray(latestGoals.value) ? (latestGoals.value as Record<string, unknown>).remaining : []) as unknown[];
+  const projectedItems = factItems
+    .filter((item) => typeof item === "string" && item.trim())
+    .map((label) => ({ label: String(label).trim().slice(0, 120) }));
+  if (latestGoals !== undefined) return projectedItems.slice(0, 8);
+  const continuation = task.continuation as (typeof task.continuation & {
+    readonly progress?: { readonly notDone?: readonly { readonly label?: unknown; readonly effect?: unknown }[] };
+  }) | undefined;
+  const items = continuation?.progress?.notDone;
+  if (!Array.isArray(items)) return [];
+  return items
+    .filter((item) => item && typeof item.label === "string" && item.label.trim())
+    .slice(0, 8)
+    .map((item) => ({ label: String(item.label).trim().slice(0, 120), ...(typeof item.effect === "string" ? { effect: item.effect } : {}) }));
+}
+
+function declaredRemainingGoals(proposal: Extract<AgentProposal, { kind: "act" }>): readonly string[] | undefined {
+  const action = proposal.action as { readonly remaining?: unknown };
+  if (!Array.isArray(action.remaining)) return undefined;
+  return action.remaining
+    .filter((item) => typeof item === "string" && item.trim())
+    .map((item) => String(item).trim().slice(0, 240))
+    .slice(0, 8);
+}
+
+function remainingFromFinish(result: unknown): readonly { readonly label: string }[] {
+  if (!result || typeof result !== "object" || Array.isArray(result)) return [];
+  const remaining = (result as Record<string, unknown>).remaining;
+  if (!Array.isArray(remaining)) return [];
+  return remaining
+    .filter((item) => typeof item === "string" && item.trim().length > 0)
+    .slice(0, 8)
+    .map((label) => ({ label: String(label).trim().slice(0, 120) }));
+}
+
+function mergeRemainingProgress(
+  left: readonly { readonly label: string; readonly effect?: string }[],
+  right: readonly { readonly label: string; readonly effect?: string }[],
+): readonly { readonly label: string; readonly effect?: string }[] {
+  const result: { label: string; effect?: string }[] = [];
+  for (const item of [...left, ...right]) {
+    if (!result.some((candidate) => candidate.label === item.label)) result.push({ ...item });
+  }
+  return result.slice(0, 8);
 }
 
 function batchSignature(proposal: Extract<AgentProposal, { kind: "act" }>): string {
@@ -1135,6 +1243,12 @@ function proposalHasCommit(proposal: Extract<AgentProposal, { kind: "act" }>): b
     const effect = (step as Record<string, unknown>).effect;
     return effect === "commit" || effect === "unknown";
   });
+}
+
+function isBackendSwitchAction(proposal: Extract<AgentProposal, { kind: "act" }>): boolean {
+  const action = proposal.action as { readonly steps?: readonly unknown[] };
+  const first = Array.isArray(action.steps) ? action.steps[0] : undefined;
+  return Boolean(first && typeof first === "object" && !Array.isArray(first) && (first as Record<string, unknown>).action === "switch_app");
 }
 
 function readFact(result: { observation?: unknown; receipt?: unknown; status: string; reason?: string }, taskId?: string): unknown {

@@ -101,7 +101,7 @@ export class DesktopExecutionPort implements ExecutionPort {
         }
         return { status: "uncertain", receipt, reason: `desktop dispatch outcome is unknown: ${errorMessage(error)}` };
       }
-      const refreshed = await this.refreshAfterAction(current, result, context.signal);
+      const refreshed = await this.refreshAfterAction(current, result, context.signal, step);
       result = refreshed.result;
       const receipt = actionReceipt(this.descriptor, result, refreshed.reason);
       try {
@@ -130,8 +130,10 @@ export class DesktopExecutionPort implements ExecutionPort {
     task: TaskView,
     result: DesktopActionResult,
     signal: AbortSignal,
+    step?: ActStepProposal,
   ): Promise<{ readonly result: DesktopActionResult; readonly reason?: string }> {
     if (result.status === "not-dispatched" || result.after !== undefined) return { result };
+    if (!requiresPostActionObservation(step)) return { result };
     const includeScreenshot = result.before?.screenshot !== undefined;
     try {
       const after = await this.run(task.taskId, signal, (operationSignal) => this.facade.refreshObservation(task, includeScreenshot, operationSignal));
@@ -218,6 +220,12 @@ function isStep(value: unknown): value is ActStepProposal {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const step = value as Partial<ActStepProposal>;
   return typeof step.id === "string" && typeof step.action === "string" && !!step.arguments && typeof step.arguments === "object" && !Array.isArray(step.arguments) && !!step.target && typeof step.target === "object" && !Array.isArray(step.target) && (step.effect === "read" || step.effect === "draft" || step.effect === "commit" || step.effect === "unknown");
+}
+
+function requiresPostActionObservation(step: ActStepProposal | undefined): boolean {
+  if (step === undefined) return true;
+  if (step.effect === "commit" || step.effect === "unknown") return true;
+  return ["expectedText", "expectText", "expectedValue", "expectValue", "readback"].some((key) => typeof step.arguments[key] === "string" && String(step.arguments[key]).length > 0);
 }
 
 function operationIdFor(task: TaskView, step: ActStepProposal): string {

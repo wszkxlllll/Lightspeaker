@@ -45,24 +45,29 @@ export function createE2bBackendFactory(options: E2bDesktopDriverOptions): HostB
 
 /** Resolve only explicitly configured built-in desktop backends. */
 export function createConfiguredDesktopFactories(config: HostConfig): readonly HostBackendFactory[] {
-  if (config.backend === "cua") {
-    if (!config.cuaDriverPath || !config.cuaSdkEntryPath || config.cuaTargetPid === undefined || config.cuaTargetWindowId === undefined) return [];
+  if (config.backend === "cua" || (config.cuaDesktopMode === true && config.cuaDriverPath !== undefined && config.cuaSdkEntryPath !== undefined)) {
+    if (!config.cuaDriverPath || !config.cuaSdkEntryPath) return [];
     if (!existsSync(config.cuaDriverPath)) throw new Error(`CUA_DRIVER_NOT_FOUND:${config.cuaDriverPath}`);
     if (!existsSync(config.cuaSdkEntryPath)) throw new Error(`CUA_SDK_ENTRY_NOT_FOUND:${config.cuaSdkEntryPath}`);
-    const target = { pid: config.cuaTargetPid, windowId: config.cuaTargetWindowId, ...(config.cuaTargetDisplayName === undefined ? {} : { displayName: config.cuaTargetDisplayName }) };
+    const desktopMode = config.cuaDesktopMode !== false;
+    const target = desktopMode ? undefined : config.cuaTargetPid === undefined || config.cuaTargetWindowId === undefined
+      ? undefined
+      : { pid: config.cuaTargetPid, windowId: config.cuaTargetWindowId, ...(config.cuaTargetDisplayName === undefined ? {} : { displayName: config.cuaTargetDisplayName }) };
+    if (!desktopMode && target === undefined) return [];
     return [createCuaBackendFactory({
       driverExecutablePath: config.cuaDriverPath,
       sdkEntryPath: config.cuaSdkEntryPath,
-      target,
-      allowCoordinateInput: config.cuaAllowCoordinateInput === true,
+      ...(target === undefined ? {} : { target }),
+      desktopMode,
+      allowCoordinateInput: desktopMode ? true : config.cuaAllowCoordinateInput === true,
       // Production Windows CUA is an explicitly authorized foreground
       // target.  Do not leave delivery mode implicit: a matching driver
       // must never dispatch input as background activity.
       windowDeliveryMode: "foreground",
-      authorize: (context) => context.target.pid === target.pid && context.target.windowId === target.windowId,
+      authorize: (context) => desktopMode ? context.target.kind === "desktop" : context.target.pid === target!.pid && context.target.windowId === target!.windowId,
     })];
   }
-  if (config.backend === "e2b") {
+  if (config.backend === "e2b" || config.e2bApiKey !== undefined) {
     if (!config.e2bApiKey) return [];
     const computerOptions = {
       apiKey: config.e2bApiKey,

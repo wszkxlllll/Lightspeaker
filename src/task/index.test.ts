@@ -634,20 +634,20 @@ test("finish hook accepts a compact current observation proof without fixed fiel
   }
 });
 
-test("partial finish is failed durably while retaining an honest partial result", async () => {
+test("partial finish is completed durably while retaining an honest partial result", async () => {
   const directory = mkdtempSync(join(tmpdir(), "lightspeaker-task-partial-"));
   const port = createTaskPort({ config: { dataDir: directory } });
   try {
     const created = await port.create({ text: "read several fields", pairingId: "pair-partial" });
     await port.finish(created.taskId, { status: "partial", summary: "已读到部分字段，另一个字段仍缺失。" });
-    const failed = await port.view(created.taskId, "pair-partial");
-    assert.equal(failed?.status, "failed");
-    assert.equal(failed?.lastResult?.outcome, "partial");
-    assert.match(failed?.lastResult?.text ?? "", /部分字段/u);
+    const completed = await port.view(created.taskId, "pair-partial");
+    assert.equal(completed?.status, "succeeded");
+    assert.equal(completed?.lastResult?.outcome, "partial");
+    assert.match(completed?.lastResult?.text ?? "", /部分字段/u);
     const reopened = createTaskPort({ config: { dataDir: directory } });
     try {
       const persisted = await reopened.view(created.taskId, "pair-partial");
-      assert.equal(persisted?.status, "failed");
+      assert.equal(persisted?.status, "succeeded");
       assert.equal(persisted?.lastResult?.outcome, "partial");
     } finally {
       reopened.close();

@@ -119,6 +119,12 @@ test("an ordinary editable control is a draft boundary, but a custom trigger rem
   assert.equal(unknown.facts.observed, "unknown");
   assert.equal(unknown.facts.submitBoundary, "unknown");
   assert.equal(unknown.control.kind, "read");
+
+  const ordinaryTrigger = { ...current.elements[1]!, tag: "button", type: "button", role: "button", name: "Open details", actionSignals: [] };
+  const ordinaryExecution = { observe: async () => ({ status: "executed" as const, observation: { ...current, elements: [current.elements[0]!, ordinaryTrigger], forms: [] } }) } as unknown as ExecutionPort;
+  const ordinary = await new HostBrowserFacade(ordinaryExecution).evidenceFor({ action: "click", effect: "read", target: { reference: "control:1" }, arguments: {} }, task);
+  assert.equal(ordinary.facts.observed, "read");
+  assert.equal(ordinary.facts.submitBoundary, "absent");
 });
 
 test("read evidence ignores unrelated missing form fields while a structured disclosure remains read", async () => {

@@ -187,10 +187,11 @@ export class HostBrowserFacade {
     // proven non-writing draft transition.
     const displayInteraction = !editing && !submit && isDisplayInteraction(element);
     const readOnlyAid = step.action === "scroll" || step.action === "hover" || step.action === "focus" || step.action === "navigate";
-    const customButton = !editing && !submit && !readOnlyAid && !safeNavigation && !displayInteraction && (element.role === "button" || element.tag === "button");
+    const ordinaryVisualRead = isOrdinaryVisualRead(step, element, form, observation, editing, submit, readOnlyAid, safeNavigation, displayInteraction);
+    const customButton = !ordinaryVisualRead && !editing && !submit && !readOnlyAid && !safeNavigation && !displayInteraction && (element.role === "button" || element.tag === "button");
     const unknownPressChord = isUnknownPressChord(step);
     const controlKind = editing ? "draft" : submit ? "submit" : "read";
-    const observed = unknownPressChord ? "unknown" : submit ? "commit" : editing ? "draft" : readOnlyAid ? "read" : customButton ? "unknown" : "read";
+    const observed = unknownPressChord ? "unknown" : submit ? "commit" : editing ? "draft" : readOnlyAid || ordinaryVisualRead ? "read" : customButton ? "unknown" : "read";
     const automaticPersistence = editing && !isSensitiveField(element) ? automaticPersistenceFor(element, form, observation) : "absent";
     // A target scroll is the one read-only operation that intentionally starts
     // from a CSS-visible element outside the current viewport. It must still
@@ -609,6 +610,27 @@ function isDisplayInteraction(element: BrowserElementSnapshot): boolean {
   // native type, label, class, arbitrary script marker, or a dangling ID
   // alone is never enough; custom script-backed buttons remain unknown.
   return controlsRegion && stateRelation && !conflictingSignal && (element.role === "button" || element.role === "tab" || element.tag === "button");
+}
+
+function isOrdinaryVisualRead(
+  step: any,
+  element: BrowserElementSnapshot,
+  form: BrowserObservation["forms"][number] | undefined,
+  observation: BrowserObservation,
+  editing: boolean,
+  submit: boolean,
+  readOnlyAid: boolean,
+  safeNavigation: boolean,
+  displayInteraction: boolean,
+): boolean {
+  if (step.effect !== "read" || editing || submit || readOnlyAid || safeNavigation || displayInteraction) return false;
+  if (element.role !== "button" && element.tag !== "button") return false;
+  if (!element.visible || !isInViewport(element) || element.obstructed || element.disabled) return false;
+  if (form?.method?.toLowerCase() === "post") return false;
+  const signals = element.actionSignals ?? [];
+  if (signals.some((signal) => /^(?:command|data-command|data-action|data-event|onclick|formaction|download|data-content-button)=/iu.test(signal))) return false;
+  if (signals.some((signal) => /^href=/iu.test(signal) && !isSafeReadNavigation(element, observation))) return false;
+  return true;
 }
 
 function formForElement(element: BrowserElementSnapshot, observation: BrowserObservation): BrowserObservation["forms"][number] | undefined {

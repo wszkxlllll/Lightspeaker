@@ -40,6 +40,7 @@ const MAX_KEY_LENGTH = 32;
 const MAX_SCROLL_AMOUNT = 50;
 const MAX_COORDINATE = 16_000;
 const GEOMETRY_TOLERANCE_PX = 8;
+const DESKTOP_TARGET: CuaWindowTarget = Object.freeze({ pid: 1, windowId: 1, displayName: "Primary desktop", kind: "desktop", displayId: "primary" });
 
 export const CUA_BACKEND_ID = "lightspeaker-cua";
 export const CUA_BACKEND_VERSION = "native-cua";
@@ -55,9 +56,11 @@ export class CuaDesktopDriver implements DesktopDriver {
   public readonly safety: DesktopSafetyContract;
 
   private readonly options: CuaDesktopOptions;
+  private readonly desktopMode: boolean;
   private readonly targetIdentity: string;
   private readonly observations = new Map<string, CuaObservation>();
   private readonly coordinateInspectionCache = new Map<string, { readonly checkedAt: number; readonly current: boolean }>();
+  private readonly desktopCoordinateObservations = new Map<string, CuaObservation>();
   private readonly windowRefs = new Map<string, CuaWindowTarget>();
   private readonly active = new Map<string, Set<AbortController>>();
   private readonly authorizer: CuaAuthorizer;
@@ -76,16 +79,17 @@ export class CuaDesktopDriver implements DesktopDriver {
     validateOptions(options);
     this.options = options;
     this.environmentId = options.environmentId?.trim() || `cua-${randomUUID()}`;
-    this.currentTarget = cloneTarget(options.target);
+    this.desktopMode = options.desktopMode === true;
+    this.currentTarget = cloneTarget(this.desktopMode ? DESKTOP_TARGET : options.target!);
     this.targetIdentity = targetDigest(this.environmentId, this.currentTarget);
     this.authorizer = options.authorize ?? (() => true);
     this.maxElements = boundedInteger(options.maxElements, 1, 256, DEFAULT_MAX_ELEMENTS);
     this.maxDepth = boundedInteger(options.maxDepth, 1, 32, DEFAULT_MAX_DEPTH);
     this.safety = {
-      targeting: "explicit-single-target",
+      targeting: this.desktopMode ? "authorized-desktop" : "explicit-single-target",
       isolation: "authorized-host-target",
-      coordinateMode: "window",
-      coordinateSpace: "window-local-screenshot-pixels",
+      coordinateMode: this.desktopMode ? "screen" : "window",
+      coordinateSpace: this.desktopMode ? "screen-pixels" : "window-local-screenshot-pixels",
       preDispatchCheck: true,
       postDispatchVerification: true,
       keyPolicy: "capability-declared",
@@ -98,20 +102,20 @@ export class CuaDesktopDriver implements DesktopDriver {
       backendId: CUA_BACKEND_ID,
       version: CUA_BACKEND_VERSION,
       observe: {
-        description: "Capture one explicitly Host-selected visible Windows window through the native CUA driver.",
-        scopes: ["focused", "window"],
-        supportsText: true,
+        description: this.desktopMode ? "Capture the authorized primary Windows display through the native CUA driver." : "Capture one explicitly Host-selected visible Windows window through the native CUA driver.",
+        scopes: this.desktopMode ? ["focused", "workspace"] : ["focused", "window"],
+        supportsText: this.desktopMode ? false : true,
         supportsStructured: true,
         supportsScreenshot: true,
-        screenshotDescription: "A screenshot is captured only for the selected window and remains in Host memory.",
+        screenshotDescription: this.desktopMode ? "A screenshot of the authorized primary display remains in Host memory." : "A screenshot is captured only for the selected window and remains in Host memory.",
       },
-      actions: [
+      actions: ([
         {
           name: "click",
-          description: "Click one point in the selected window. Supports left, right, middle, single, double, and triple clicks.",
+          description: this.desktopMode ? "Click one point on the authorized primary display. Supports left, right, middle, single, double, and triple clicks." : "Click one point in the selected window. Supports left, right, middle, single, double, and triple clicks.",
           effects: ["read", "draft", "commit", "unknown"],
           target: "coordinates",
-          coordinateSpace: "window-local-screenshot-pixels",
+          coordinateSpace: this.desktopMode ? "screen-pixels" : "window-local-screenshot-pixels",
           inputSchema: {
             type: "object",
             additionalProperties: false,
@@ -125,34 +129,34 @@ export class CuaDesktopDriver implements DesktopDriver {
         },
         {
           name: "type",
-          description: "Type literal text into the selected window; line breaks remain text and are not converted into an action script.",
+          description: this.desktopMode ? "Type literal text at an explicitly supplied screen point on the authorized primary display; line breaks remain text." : "Type literal text into the selected window; line breaks remain text and are not converted into an action script.",
           effects: ["draft", "commit", "unknown"],
           target: "either",
-          coordinateSpace: "window-local-screenshot-pixels",
-          inputSchema: { type: "object", additionalProperties: false, required: ["text"], properties: { text: { type: "string", maxLength: MAX_TEXT_LENGTH }, x: { type: "number" }, y: { type: "number" } } },
+          coordinateSpace: this.desktopMode ? "screen-pixels" : "window-local-screenshot-pixels",
+          inputSchema: { type: "object", additionalProperties: false, required: this.desktopMode ? ["text", "x", "y"] : ["text"], properties: { text: { type: "string", maxLength: MAX_TEXT_LENGTH }, x: { type: "number" }, y: { type: "number" } } },
         },
         {
           name: "press",
-          description: "Press one validated key with optional modifiers in the selected window.",
+          description: this.desktopMode ? "Press one validated key with optional modifiers in the current foreground application." : "Press one validated key with optional modifiers in the selected window.",
           effects: ["read", "draft", "commit", "unknown"],
           target: "either",
-          coordinateSpace: "window-local-screenshot-pixels",
+          coordinateSpace: this.desktopMode ? "screen-pixels" : "window-local-screenshot-pixels",
           inputSchema: { type: "object", additionalProperties: false, required: ["key"], properties: { key: { type: "string", maxLength: MAX_KEY_LENGTH }, modifiers: { type: "array", items: { type: "string", maxLength: MAX_KEY_LENGTH } } } },
         },
         {
           name: "scroll",
-          description: "Scroll the selected window by bounded line or page ticks.",
+          description: this.desktopMode ? "Scroll the current foreground surface by bounded line or page ticks at an optional screen point." : "Scroll the selected window by bounded line or page ticks.",
           effects: ["read"],
           target: "coordinates",
-          coordinateSpace: "window-local-screenshot-pixels",
+          coordinateSpace: this.desktopMode ? "screen-pixels" : "window-local-screenshot-pixels",
           inputSchema: { type: "object", additionalProperties: false, required: ["direction"], properties: { x: { type: "number" }, y: { type: "number" }, direction: { type: "string", enum: ["up", "down", "left", "right"] }, amount: { type: "integer", minimum: 1, maximum: MAX_SCROLL_AMOUNT }, by: { type: "string", enum: ["line", "page"] } } },
         },
         {
           name: "drag",
-          description: "Press-drag-release between two points in the selected window.",
+          description: this.desktopMode ? "Press-drag-release between two screen points on the authorized primary display." : "Press-drag-release between two points in the selected window.",
           effects: ["read", "draft", "commit", "unknown"],
           target: "dual",
-          coordinateSpace: "window-local-screenshot-pixels",
+          coordinateSpace: this.desktopMode ? "screen-pixels" : "window-local-screenshot-pixels",
           inputSchema: { type: "object", additionalProperties: false, required: ["fromX", "fromY", "toX", "toY"], properties: { fromX: { type: "number" }, fromY: { type: "number" }, toX: { type: "number" }, toY: { type: "number" }, durationMs: { type: "integer", minimum: 0, maximum: 10_000 }, steps: { type: "integer", minimum: 1, maximum: 200 } } },
         },
         {
@@ -169,7 +173,7 @@ export class CuaDesktopDriver implements DesktopDriver {
           target: "reference",
           inputSchema: { type: "object", additionalProperties: false, required: ["windowRef"], properties: { windowRef: { type: "string", minLength: 1 } } },
         },
-      ],
+      ] as GuiBackendCapabilities["actions"]).filter((action) => !this.desktopMode || action.name !== "focus" && action.name !== "switch"),
     };
   }
 
@@ -210,7 +214,7 @@ export class CuaDesktopDriver implements DesktopDriver {
       this.assertNotClosed();
       await this.ensureOpen(operationSignal);
       await this.ensureForegroundForOpen(operationSignal);
-      if (input.scope === "workspace") throw new CuaError("CUA_WORKSPACE_SCOPE_UNSUPPORTED", "CUA captures one selected window only");
+      if (input.scope === "workspace" && !this.desktopMode) throw new CuaError("CUA_WORKSPACE_SCOPE_UNSUPPORTED", "CUA captures one selected window only");
       await this.authorize({ operation: "observe", target: this.currentTarget }, operationSignal);
       await this.assertTargetLive(operationSignal);
       const observation = await this.captureObservation(input, operationSignal);
@@ -231,7 +235,7 @@ export class CuaDesktopDriver implements DesktopDriver {
       }
       try {
         await this.authorize({ operation: "observe", target: this.currentTarget }, operationSignal);
-        if (input.step.action === "focus") await this.assertSpecificTargetLive(this.currentTarget, operationSignal, false);
+        if (input.step.action === "focus" && !this.desktopMode) await this.assertSpecificTargetLive(this.currentTarget, operationSignal, false);
         else await this.ensureInspectionForeground(operationSignal);
         const coordinatePoints = coordinatePointsForStep(input.step);
         if (coordinatePoints.length > 0 && !stepHasElementIdentity(input.step)) {
@@ -244,7 +248,12 @@ export class CuaDesktopDriver implements DesktopDriver {
           // reuse the just-checked binding for that immediate second inspect,
           // while a later model/user turn (over this short window) forces a
           // fresh local-state check.
-          const coordinateCurrent = previousCoordinateCheck !== undefined && Date.now() - previousCoordinateCheck.checkedAt <= 10_000
+          const reusableCoordinateCheck = previousCoordinateCheck !== undefined
+            && Date.now() - previousCoordinateCheck.checkedAt <= 10_000
+            && (this.desktopMode
+              ? await this.desktopForegroundStillBound(this.desktopCoordinateObservations.get(cached.observationId) ?? cached, operationSignal)
+              : true);
+          const coordinateCurrent = reusableCoordinateCheck
             ? previousCoordinateCheck.current
             : await this.captureCoordinateInspection(cached, coordinatePoints, operationSignal);
           this.coordinateInspectionCache.set(coordinateKey, { checkedAt: Date.now(), current: coordinateCurrent });
@@ -274,6 +283,9 @@ export class CuaDesktopDriver implements DesktopDriver {
       }
       const action = this.actionFromStep(input.step);
       if (action === undefined) return notDispatched(operationId, input.observation.observationId, "CUA_ACTION_UNSUPPORTED", input.step.action);
+      if (this.desktopMode && (action.kind === "focus" || action.kind === "switch")) {
+        return notDispatched(operationId, input.observation.observationId, "CUA_DESKTOP_WINDOW_ACTION_UNSUPPORTED", action.kind);
+      }
       if (isCoordinateOnlyAction(action) && this.options.allowCoordinateInput !== true) return notDispatched(operationId, input.observation.observationId, "CUA_COORDINATE_AUTHORIZATION_REQUIRED", input.step.action);
       if (!coordinatesWithinObservation(action, input.observation.viewport)) return notDispatched(operationId, input.observation.observationId, "CUA_COORDINATE_INVALID", input.step.action);
       if (action.kind === "switch") {
@@ -281,12 +293,20 @@ export class CuaDesktopDriver implements DesktopDriver {
       }
       try {
         await this.authorize({ operation: action.kind === "focus" ? "focus" : "act", action, target: this.currentTarget }, operationSignal);
-        if (action.kind === "focus") await this.assertSpecificTargetLive(this.currentTarget, operationSignal, false);
+        if (action.kind === "focus" && !this.desktopMode) await this.assertSpecificTargetLive(this.currentTarget, operationSignal, false);
         else await this.assertTargetLive(operationSignal);
       } catch (error) {
         return notDispatched(operationId, input.observation.observationId, errorCode(error), action.kind);
       }
-      return { ...(await this.dispatch(operationId, input.observation.observationId, action, operationSignal)), before: input.observation };
+      const result = await this.dispatch(operationId, input.observation.observationId, action, operationSignal);
+      // A dispatched desktop action may change the foreground or layout even
+      // when the native receipt is successful. Do not reuse the old coordinate
+      // frame for a later action; the next inspect will take one fresh frame.
+      if (this.desktopMode && desktopActionInvalidatesCoordinateFrame(action, input.step.effect)) {
+        this.desktopCoordinateObservations.clear();
+        this.coordinateInspectionCache.clear();
+      }
+      return { ...result, before: input.observation };
     }));
   }
 
@@ -303,7 +323,7 @@ export class CuaDesktopDriver implements DesktopDriver {
         const expected = expectedReadback(input.step);
         const observation = await this.captureObservation({
           task: input.task,
-          scope: "window",
+          scope: this.desktopMode ? "workspace" : "window",
           includeScreenshot: expected !== undefined && input.step.action === "type",
           ...(expected === undefined ? {} : { query: expected }),
         }, operationSignal);
@@ -323,7 +343,7 @@ export class CuaDesktopDriver implements DesktopDriver {
           evidence: buildInspectionEvidence(this.environmentId, observation, input.step),
         };
       } catch (error) {
-        return { status: "unconfirmed", reason: errorMessage(error), missing: ["fresh exact-window observation"] };
+        return { status: "unconfirmed", reason: errorMessage(error), missing: [this.desktopMode ? "fresh authorized-desktop observation" : "fresh exact-window observation"] };
       } finally {
         // Verifier observation is independent readback, not a new facade
         // binding. Restore the action-bound observation so the next Host
@@ -348,6 +368,7 @@ export class CuaDesktopDriver implements DesktopDriver {
     for (const operations of this.active.values()) for (const controller of operations) controller.abort(new Error("CUA driver closed"));
     this.active.clear();
     this.coordinateInspectionCache.clear();
+    this.desktopCoordinateObservations.clear();
     await this.enqueue(async () => {
       const handle = this.handle;
       this.handle = undefined;
@@ -377,21 +398,29 @@ export class CuaDesktopDriver implements DesktopDriver {
 
   private async captureObservation(input: Pick<DesktopObserveRequest, "scope" | "query" | "includeScreenshot"> & { readonly task: { readonly taskId: string } }, signal: AbortSignal): Promise<CuaObservation> {
     const handle = this.requireHandle();
-    const includeScreenshot = input.includeScreenshot === true;
+    const includeScreenshot = this.desktopMode || input.includeScreenshot === true;
     const query = typeof input.query === "string" && input.query.trim().length > 0 ? input.query.slice(0, MAX_QUERY_LENGTH) : undefined;
-    const result = await this.callTool("get_window_state", {
-      session: handle.session,
-      pid: this.currentTarget.pid,
-      window_id: this.currentTarget.windowId,
-      include_screenshot: includeScreenshot,
-      max_elements: this.maxElements,
-      max_depth: this.maxDepth,
-      ...(query === undefined ? {} : { query }),
-    }, signal);
+    const result = this.desktopMode
+      ? await this.callTool("get_desktop_state", { session: handle.session }, signal)
+      : await this.callTool("get_window_state", {
+        session: handle.session,
+        pid: this.currentTarget.pid,
+        window_id: this.currentTarget.windowId,
+        include_screenshot: includeScreenshot,
+        max_elements: this.maxElements,
+        max_depth: this.maxDepth,
+        ...(query === undefined ? {} : { query }),
+      }, signal);
     if (result.isError === true) throw new CuaError(result.errorCode ?? "CUA_OBSERVE_FAILED", resultErrorMessage(result));
     if (result.degraded === true) throw new CuaError("CUA_OBSERVE_DEGRADED", result.text ?? "CUA observation was degraded");
     const structured = parseStructuredJson(result);
     if (structured !== undefined) validateReportedIdentity(structured, this.currentTarget);
+    const reportedForegroundWindow = this.desktopMode && structured !== undefined
+      ? positiveInteger(structured.foreground_window_id ?? structured.foregroundWindowId)
+      : undefined;
+    const desktopForegroundWindow = this.desktopMode && this.options.driverFactory === undefined
+      ? reportedForegroundWindow ?? await readForegroundWindow(signal).catch(() => undefined) ?? null
+      : undefined;
     const screenshot = includeScreenshot ? extractScreenshot(result, structured) : undefined;
     const dimensions = screenshot === undefined ? undefined : pngDimensions(screenshot.dataBase64);
     const bounds = readBounds(structured);
@@ -400,16 +429,25 @@ export class CuaDesktopDriver implements DesktopDriver {
     if (!validDimension(width) || !validDimension(height)) throw new CuaError("CUA_VIEWPORT_INVALID", "CUA did not return a valid window viewport");
     const observationId = `${this.environmentId}:o${++this.sequence}`;
     const elements = projectElements(structured, this.maxElements);
+    const desktopRevision = this.desktopMode && structured !== undefined
+      ? stringValue(structured.desktop_revision ?? structured.desktopRevision ?? structured.screen_revision ?? structured.screenRevision)
+        ?? integerValue(structured.desktop_revision ?? structured.desktopRevision ?? structured.screen_revision ?? structured.screenRevision)
+      : undefined;
     const observation: CuaObservation = {
       observationId,
       environmentId: this.environmentId,
       target: cloneTarget(this.currentTarget),
       capturedAt: new Date().toISOString(),
-      viewport: { width, height, coordinateSpace: "window-local-screenshot-pixels" },
+      viewport: { width, height, coordinateSpace: this.desktopMode ? "screen-pixels" : "window-local-screenshot-pixels" },
       complete: structured?.complete !== false && structured?.truncated !== true && structured?.degraded !== true,
-      summary: `CUA exact-window observation (${elements.length} bounded controls${includeScreenshot ? ", screenshot" : ""})`,
+      summary: this.desktopMode
+        ? `CUA authorized desktop observation (${elements.length} bounded controls${includeScreenshot ? ", screenshot" : ""})`
+        : `CUA exact-window observation (${elements.length} bounded controls${includeScreenshot ? ", screenshot" : ""})`,
       fields: {
-        window: { bounds: bounds === undefined ? {} : { width: bounds.width, height: bounds.height } },
+        ...(this.desktopMode
+          ? { desktop: { displayId: this.options.displayId ?? "primary", width, height, ...(desktopForegroundWindow === undefined ? {} : { foregroundWindowId: desktopForegroundWindow }) } }
+          : { window: { bounds: bounds === undefined ? {} : { width: bounds.width, height: bounds.height } } }),
+        ...(desktopRevision === undefined ? {} : { desktopRevision }),
         ...(stringValue(structured?.snapshot_id ?? structured?.snapshotId) === undefined ? {} : { snapshotId: stringValue(structured?.snapshot_id ?? structured?.snapshotId)! }),
         ...(integerValue(structured?.ui_tree_revision ?? structured?.uiTreeRevision) === undefined ? {} : { uiTreeRevision: integerValue(structured?.ui_tree_revision ?? structured?.uiTreeRevision)! }),
         ...(typeof structured?.tree_markdown === "string" ? { treeMarkdown: structured.tree_markdown.slice(0, 16_384) } : {}),
@@ -419,6 +457,7 @@ export class CuaDesktopDriver implements DesktopDriver {
     };
     this.observations.set(observationId, observation);
     this.latestObservation = observation;
+    this.desktopCoordinateObservations.clear();
     this.trimObservations();
     return observation;
   }
@@ -554,10 +593,15 @@ export class CuaDesktopDriver implements DesktopDriver {
   }
 
   private async assertTargetLive(signal?: AbortSignal): Promise<void> {
+    if (this.desktopMode) {
+      this.requireHandle();
+      return;
+    }
     return this.assertSpecificTargetLive(this.currentTarget, signal, (this.options.windowDeliveryMode ?? "foreground") === "foreground");
   }
 
   private async ensureForegroundForOpen(signal?: AbortSignal): Promise<void> {
+    if (this.desktopMode) return;
     if (this.foregroundPrimed || (this.options.windowDeliveryMode ?? "foreground") !== "foreground") return;
     await this.assertSpecificTargetLive(this.currentTarget, signal, false);
     const handle = this.requireHandle();
@@ -569,6 +613,10 @@ export class CuaDesktopDriver implements DesktopDriver {
 
   /** Review may be delayed by a model turn; refocus only this exact approved target before fresh inspection. */
   private async ensureInspectionForeground(signal?: AbortSignal): Promise<void> {
+    if (this.desktopMode) {
+      await this.assertTargetLive(signal);
+      return;
+    }
     // Inspection must not steal focus after the user or another authorized
     // component moved away. A fresh explicit focus/switch step is required
     // before any later action can be inspected or dispatched.
@@ -591,12 +639,33 @@ export class CuaDesktopDriver implements DesktopDriver {
   }
 
   private async captureCoordinateInspection(cached: CuaObservation, points: readonly CuaPoint[], signal: AbortSignal): Promise<boolean> {
-    const fresh = await this.captureObservation({ task: { taskId: "coordinate-inspection" }, scope: "window", includeScreenshot: true }, signal);
+    const existingDesktopFrame = this.desktopMode ? this.desktopCoordinateObservations.get(cached.observationId) : undefined;
+    if (existingDesktopFrame !== undefined) {
+      if (!(await this.desktopForegroundStillBound(existingDesktopFrame, signal))) return false;
+      return !coordinateBindingChanged(cached, existingDesktopFrame, points);
+    }
+    const fresh = this.desktopMode
+      ? await this.captureObservation({ task: { taskId: "coordinate-inspection" }, scope: "workspace", includeScreenshot: true }, signal)
+      : await this.captureObservation({ task: { taskId: "coordinate-inspection" }, scope: "window", includeScreenshot: true }, signal);
+    if (this.desktopMode) this.desktopCoordinateObservations.set(cached.observationId, fresh);
     try {
       return !coordinateBindingChanged(cached, fresh, points);
     } finally {
-      this.observations.delete(fresh.observationId);
       this.latestObservation = cached;
+      if (!this.desktopMode) {
+        this.observations.delete(fresh.observationId);
+      }
+    }
+  }
+
+  private async desktopForegroundStillBound(frame: CuaObservation, signal: AbortSignal): Promise<boolean> {
+    if (!this.desktopMode || this.options.driverFactory !== undefined) return true;
+    const expected = desktopForegroundOf(frame);
+    if (expected === undefined || expected === null) return false;
+    try {
+      return (await readForegroundWindow(signal)) === expected;
+    } catch {
+      return false;
     }
   }
 
@@ -701,7 +770,10 @@ function validateOptions(options: CuaDesktopOptions): void {
   if (!options || typeof options !== "object") throw new Error("CUA_OPTIONS_REQUIRED");
   if (typeof options.driverExecutablePath !== "string" || options.driverExecutablePath.trim() === "") throw new Error("CUA_DRIVER_EXECUTABLE_REQUIRED");
   if (typeof options.sdkEntryPath !== "string" || options.sdkEntryPath.trim() === "") throw new Error("CUA_SDK_ENTRY_REQUIRED");
-  validateTarget(options.target);
+  if (options.desktopMode !== true) {
+    if (options.target === undefined) throw new Error("CUA_EXPLICIT_WINDOW_TARGET_REQUIRED");
+    validateTarget(options.target);
+  }
 }
 
 function validateTarget(target: CuaWindowTarget): void {
@@ -709,7 +781,7 @@ function validateTarget(target: CuaWindowTarget): void {
 }
 
 function cloneTarget(target: CuaWindowTarget): CuaWindowTarget {
-  return { pid: target.pid, windowId: target.windowId, ...(target.displayName === undefined ? {} : { displayName: target.displayName }) };
+  return { pid: target.pid, windowId: target.windowId, ...(target.displayName === undefined ? {} : { displayName: target.displayName }), ...(target.kind === undefined ? {} : { kind: target.kind }), ...(target.displayId === undefined ? {} : { displayId: target.displayId }) };
 }
 
 function sameTarget(left: CuaWindowTarget, right: CuaWindowTarget): boolean {
@@ -721,7 +793,7 @@ function samePublicTarget(publicTarget: DesktopObservation["target"], environmen
 }
 
 function targetDigest(environmentId: string, target: CuaWindowTarget): string {
-  return `target:${createHash("sha256").update(`${environmentId}:${target.pid}:${target.windowId}`).digest("hex").slice(0, 24)}`;
+  return `target:${createHash("sha256").update(`${environmentId}:${target.kind ?? "window"}:${target.displayId ?? ""}:${target.pid}:${target.windowId}`).digest("hex").slice(0, 24)}`;
 }
 
 function boundedInteger(value: number | undefined, min: number, max: number, fallback: number): number {
@@ -791,6 +863,18 @@ function isCoordinateOnlyAction(action: CuaAction): boolean {
   }
 }
 
+function desktopActionInvalidatesCoordinateFrame(action: CuaAction, effect: ActStepProposal["effect"]): boolean {
+  // Pointer movement, scrolling, key presses, and explicit side effects can
+  // change the visible foreground surface. A plain draft text write keeps the
+  // same focused field binding, so it does not force another full screenshot.
+  return action.kind === "click"
+    || action.kind === "press"
+    || action.kind === "scroll"
+    || action.kind === "drag"
+    || effect === "commit"
+    || effect === "unknown";
+}
+
 interface ObservationViewportLike {
   readonly width: number;
   readonly height: number;
@@ -804,6 +888,9 @@ interface ObservationLike {
 
 function coordinateBindingChanged(before: ObservationLike, after: ObservationLike, points: readonly CuaPoint[]): boolean {
   if (before.viewport === undefined || after.viewport === undefined || before.viewport.width !== after.viewport.width || before.viewport.height !== after.viewport.height) return true;
+  const beforeRevision = desktopRevisionOf(before);
+  const afterRevision = desktopRevisionOf(after);
+  if (beforeRevision !== undefined && afterRevision !== undefined && beforeRevision !== afterRevision) return true;
   for (const point of points) {
     if (point.x < 0 || point.y < 0 || point.x >= after.viewport.width || point.y >= after.viewport.height) return true;
     const pixelDifference = screenshotNeighborhoodDifference(before.screenshot, after.screenshot, point);
@@ -814,9 +901,27 @@ function coordinateBindingChanged(before: ObservationLike, after: ObservationLik
       if (pixelDifference > 4) return true;
       continue;
     }
+    // If the native driver cannot provide a decodable PNG neighborhood, a
+    // changed screenshot is still evidence that the old coordinate frame may
+    // be stale. Failing closed here is safer than dispatching into an
+    // unverified overlay or newly focused application.
+    if (before.screenshot?.dataBase64 !== undefined && after.screenshot?.dataBase64 !== undefined
+      && before.screenshot.dataBase64 !== after.screenshot.dataBase64) return true;
     if (localElementsFingerprint(before, point) !== localElementsFingerprint(after, point)) return true;
   }
   return false;
+}
+
+function desktopRevisionOf(observation: ObservationLike): string | number | undefined {
+  const value = observation.fields.desktopRevision;
+  return typeof value === "string" || typeof value === "number" ? value : undefined;
+}
+
+function desktopForegroundOf(observation: ObservationLike): number | null | undefined {
+  const desktop = observation.fields.desktop;
+  if (!isRecord(desktop)) return undefined;
+  const value = desktop.foregroundWindowId;
+  return value === null ? null : positiveInteger(value);
 }
 
 function visibleConsequenceChanged(before: ObservationLike, after: ObservationLike, step: ActStepProposal, expected: string): boolean {
@@ -1019,7 +1124,9 @@ function actionToolName(action: Exclude<CuaAction, { kind: "switch" }>): string 
 }
 
 function actionArguments(action: Exclude<CuaAction, { kind: "switch" }>, session: string, target: CuaWindowTarget, deliveryMode: "background" | "foreground"): Record<string, unknown> {
-  const base = { session, target: { kind: "window", pid: target.pid, window_id: target.windowId }, delivery_mode: deliveryMode };
+  const base = target.kind === "desktop"
+    ? { session, target: { kind: "desktop", display_id: target.displayId ?? "primary" }, delivery_mode: "foreground" }
+    : { session, target: { kind: "window", pid: target.pid, window_id: target.windowId }, delivery_mode: deliveryMode };
   switch (action.kind) {
     case "click": return { ...base, ...(action.elementToken === undefined ? (action.elementIndex === undefined ? { x: action.point.x, y: action.point.y } : { element_index: action.elementIndex }) : { element_token: action.elementToken }), ...(action.button === undefined ? {} : { button: action.button }), ...(action.count === undefined ? {} : { count: action.count }), ...(action.snapshotId === undefined ? {} : { snapshot_id: action.snapshotId }), ...(action.uiTreeRevision === undefined ? {} : { ui_tree_revision: action.uiTreeRevision }) };
     case "type": return { ...base, text: action.text, ...(action.elementToken === undefined ? (action.elementIndex === undefined ? (action.point === undefined ? {} : { x: action.point.x, y: action.point.y }) : { element_index: action.elementIndex }) : { element_token: action.elementToken }), ...(action.snapshotId === undefined ? {} : { snapshot_id: action.snapshotId }), ...(action.uiTreeRevision === undefined ? {} : { ui_tree_revision: action.uiTreeRevision }), ...(action.delayMs === undefined ? {} : { delay_ms: action.delayMs }), ...(action.literal === undefined ? {} : { literal: action.literal }) };
@@ -1134,12 +1241,13 @@ function projectElements(structured: Record<string, unknown> | undefined, max: n
 }
 
 function toDesktopObservation(observation: CuaObservation): DesktopObservation {
+  const desktop = observation.target.kind === "desktop";
   return {
     observationId: observation.observationId,
     environmentId: observation.environmentId,
-    target: { kind: "windows-cua-window", ...(observation.target.displayName === undefined ? {} : { displayName: observation.target.displayName }), identity: targetDigest(observation.environmentId, observation.target), proof: "stable-record" },
+    target: { kind: desktop ? "windows-cua-desktop" : "windows-cua-window", ...(observation.target.displayName === undefined ? {} : { displayName: observation.target.displayName }), identity: targetDigest(observation.environmentId, observation.target), proof: "stable-record" },
     mode: observation.screenshot === undefined ? "structured" : "hybrid",
-    scope: "window",
+    scope: desktop ? "workspace" : "window",
     summary: observation.summary,
     fields: observation.fields,
     complete: observation.complete,
@@ -1161,10 +1269,11 @@ function buildInspectionEvidence(environmentId: string, observation: CuaObservat
   const controlKind = isDraft ? "draft" : "read";
   const observedEffect = riskDeclared ? "unknown" : isDraft ? "draft" : "read";
   const boundary = riskDeclared ? "unknown" : "absent";
-  const safeWindowLabel = observation.target.displayName?.trim() || "授权前台窗口";
+  const desktop = observation.target.kind === "desktop";
+  const safeWindowLabel = observation.target.displayName?.trim() || (desktop ? "授权桌面" : "授权前台窗口");
   const fields: ObservedField[] = [{
-    key: "cua.window",
-    label: "授权窗口",
+    key: desktop ? "cua.desktop" : "cua.window",
+    label: desktop ? "授权桌面" : "授权窗口",
     value: safeWindowLabel,
     publicValue: safeWindowLabel,
     visibility: "public",
@@ -1192,8 +1301,8 @@ function buildInspectionEvidence(environmentId: string, observation: CuaObservat
     kind: "generic",
     evidenceId: `${environmentId}:e:${observation.observationId}`,
     capturedAt: observation.capturedAt,
-    surface: { sessionId: environmentId, generation: observation.observationId, origin: "windows-cua" },
-    target: { kind: "windows-cua-window", ...(observation.target.displayName === undefined ? {} : { displayName: observation.target.displayName }), identity: targetDigest(environmentId, observation.target), proof: "form-instance" },
+    surface: { sessionId: environmentId, generation: observation.observationId, origin: desktop ? "windows-cua-desktop" : "windows-cua" },
+    target: { kind: desktop ? "windows-cua-desktop" : "windows-cua-window", ...(observation.target.displayName === undefined ? {} : { displayName: observation.target.displayName }), identity: targetDigest(environmentId, observation.target), proof: "form-instance" },
     fields,
     control: { kind: controlKind, enabled: true, located: true, activation: action === "type" ? "keypress" : action === "drag" ? "other" : "click" },
     facts: { observed: observedEffect, submitBoundary: boundary, automaticPersistence: boundary, consequences: [] },

@@ -39,7 +39,7 @@ export function coordinateSpacesMatch(left: string | undefined, right: string | 
  * cloud driver must own an isolated sandbox for this run.
  */
 export interface DesktopSafetyContract {
-  readonly targeting: "explicit-single-target";
+  readonly targeting: "explicit-single-target" | "authorized-desktop";
   readonly isolation: DesktopIsolation;
   readonly coordinateMode: DesktopCoordinateMode;
   readonly coordinateSpace?: string;
@@ -234,7 +234,7 @@ function validateSingleDesktopTarget(
 export function validateDesktopDriverContract(driver: DesktopDriver, expectedIsolation?: DesktopIsolation): void {
   if (!driver || typeof driver !== "object") throw new Error("DESKTOP_DRIVER_INVALID");
   if (typeof driver.environmentId !== "string" || driver.environmentId.trim() === "") throw new Error("DESKTOP_ENVIRONMENT_ID_REQUIRED");
-  if (!driver.safety || driver.safety.targeting !== "explicit-single-target") throw new Error("DESKTOP_EXPLICIT_SINGLE_TARGET_REQUIRED");
+  if (!driver.safety || (driver.safety.targeting !== "explicit-single-target" && driver.safety.targeting !== "authorized-desktop")) throw new Error("DESKTOP_EXPLICIT_SINGLE_TARGET_REQUIRED");
   if (expectedIsolation !== undefined && driver.safety.isolation !== expectedIsolation) throw new Error("DESKTOP_ISOLATION_POLICY_MISMATCH");
   if (driver.safety.preDispatchCheck !== true || driver.safety.postDispatchVerification !== true) throw new Error("DESKTOP_VERIFICATION_POLICY_REQUIRED");
   if (driver.safety.keyPolicy !== "capability-declared") throw new Error("DESKTOP_KEY_POLICY_REQUIRED");

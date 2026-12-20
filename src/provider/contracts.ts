@@ -89,6 +89,9 @@ export interface ActStepProposal {
 export interface ActProposal {
   readonly kind: "act";
   readonly steps: readonly ActStepProposal[];
+  /** Optional user-goal projection carried with the normal action turn. */
+  readonly goals?: readonly string[];
+  readonly remaining?: readonly string[];
 }
 
 export interface ClarifyProposal {
@@ -104,6 +107,10 @@ export interface FinishProposal {
   readonly kind: "finish";
   readonly status: "success" | "partial" | "blocked";
   readonly summary: string;
+  /** Structured delivery classification, supplied with the normal finish turn. */
+  readonly delivery?: "answer" | "draft_ready" | "external_effect" | "none";
+  /** Explicit remaining goal items when the model detected an early finish. */
+  readonly remaining?: readonly string[];
 }
 
 export type GuiProposal = ObserveProposal | ActProposal;

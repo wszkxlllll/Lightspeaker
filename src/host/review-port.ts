@@ -71,7 +71,8 @@ export class BrowserReviewPort implements ReviewPort {
     const outcome = this.engine.prepare(input);
     if (outcome.status === "allowed") return { kind: "allow", permit: undefined };
     if (outcome.status === "approval_required") {
-      this.pending.set(outcome.confirmation.approvalId, { taskId: context.task.taskId, operationId, revision: context.task.revision, controlGeneration: context.task.controlGeneration, step, stepFingerprint: stableDigest(step) });
+      const canonicalStep = outcome.effect === "commit" && step.effect !== "commit" ? { ...step, effect: "commit" as const } : step;
+      this.pending.set(outcome.confirmation.approvalId, { taskId: context.task.taskId, operationId, revision: context.task.revision, controlGeneration: context.task.controlGeneration, step: canonicalStep, stepFingerprint: stableDigest(canonicalStep) });
       return {
         kind: "approval",
         approval: {

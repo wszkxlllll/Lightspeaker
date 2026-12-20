@@ -317,6 +317,7 @@ test("missing optional verification does not stall an authorized read or draft s
   let current: TaskView = { taskId: "task-optional-verification", status: "active", revision: 0, controlGeneration: 0, scope: { maxEffect: "draft", allowCommit: false, explicit: true } };
   let modelCalls = 0;
   let executionCalls = 0;
+  let verifierCalls = 0;
   const services = {
     task: {
       async create() { return current; },
@@ -341,7 +342,7 @@ test("missing optional verification does not stall an authorized read or draft s
       async health() { return {}; },
       async close() {},
     },
-    verifier: { async verify() { return { status: "unconfirmed" as const, missing: ["optional checker unavailable"] }; } },
+    verifier: { async verify() { verifierCalls += 1; return { status: "unconfirmed" as const, missing: ["optional checker unavailable"] }; } },
     interaction: { async publish() {}, async close() {} },
   } as unknown as HostServices;
   const runtime = new HostRuntime(services, { maxTurns: 2 });
@@ -350,6 +351,7 @@ test("missing optional verification does not stall an authorized read or draft s
     await waitFor(() => current.status === "succeeded");
     assert.equal(executionCalls, 1);
     assert.equal(modelCalls, 2);
+    assert.equal(verifierCalls, 0);
   } finally {
     await runtime.close();
   }

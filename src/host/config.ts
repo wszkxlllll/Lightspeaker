@@ -40,6 +40,7 @@ export interface HostConfig {
   cuaTargetPid?: number;
   cuaTargetWindowId?: number;
   cuaTargetDisplayName?: string;
+  cuaDesktopMode?: boolean;
   /** One explicit user grant for coordinate-only CUA input in this run. */
   cuaAllowCoordinateInput?: boolean;
   /** E2B credentials are read-only configuration and are never logged or sent to the phone. */
@@ -79,6 +80,7 @@ const allowedEnvKeys = new Set([
   "LIGHTSPEAKER_CUA_TARGET_PID",
   "LIGHTSPEAKER_CUA_TARGET_WINDOW_ID",
   "LIGHTSPEAKER_CUA_TARGET_NAME",
+  "LIGHTSPEAKER_CUA_DESKTOP_MODE",
   "LIGHTSPEAKER_CUA_ALLOW_COORDINATE_INPUT",
   "E2B_API_KEY",
   "LIGHTSPEAKER_E2B_TEMPLATE",
@@ -177,6 +179,7 @@ export function loadHostConfig(args: readonly string[], cwd = process.cwd()): Ho
     ...(parseOptionalPositiveInteger(env("LIGHTSPEAKER_CUA_TARGET_PID"), "CUA target PID") === undefined ? {} : { cuaTargetPid: parseOptionalPositiveInteger(env("LIGHTSPEAKER_CUA_TARGET_PID"), "CUA target PID") }),
     ...(parseOptionalPositiveInteger(env("LIGHTSPEAKER_CUA_TARGET_WINDOW_ID"), "CUA target window id") === undefined ? {} : { cuaTargetWindowId: parseOptionalPositiveInteger(env("LIGHTSPEAKER_CUA_TARGET_WINDOW_ID"), "CUA target window id") }),
     ...(env("LIGHTSPEAKER_CUA_TARGET_NAME") ? { cuaTargetDisplayName: env("LIGHTSPEAKER_CUA_TARGET_NAME") } : {}),
+    cuaDesktopMode: env("LIGHTSPEAKER_CUA_DESKTOP_MODE") === "true" || backend === "cua",
     ...(env("LIGHTSPEAKER_CUA_ALLOW_COORDINATE_INPUT") === undefined ? {} : { cuaAllowCoordinateInput: env("LIGHTSPEAKER_CUA_ALLOW_COORDINATE_INPUT") === "true" }),
     ...(env("E2B_API_KEY") ? { e2bApiKey: env("E2B_API_KEY") } : {}),
     ...(env("LIGHTSPEAKER_E2B_TEMPLATE") ? { e2bTemplate: env("LIGHTSPEAKER_E2B_TEMPLATE") } : {}),
@@ -218,6 +221,7 @@ export function parseArgs(args: readonly string[]): Record<string, string> {
   if (values.backend !== undefined) values.LIGHTSPEAKER_BACKEND = values.backend;
   if (values["model-usage-file"] !== undefined) values.LIGHTSPEAKER_MODEL_USAGE_FILE = values["model-usage-file"];
   if (values["agent-trace-file"] !== undefined) values.LIGHTSPEAKER_AGENT_TRACE_FILE = values["agent-trace-file"];
+  if (values["cua-desktop-mode"] !== undefined) values.LIGHTSPEAKER_CUA_DESKTOP_MODE = values["cua-desktop-mode"];
   if (values["data-dir"] !== undefined) values.LIGHTSPEAKER_DATA_DIR = values["data-dir"];
   if (values["approved-origin"] !== undefined) values["approved-origin"] = values["approved-origin"];
   if (values["phone-allowed-origin"] !== undefined) values.LIGHTSPEAKER_PHONE_ALLOWED_ORIGINS = values["phone-allowed-origin"];

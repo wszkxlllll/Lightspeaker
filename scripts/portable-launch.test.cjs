@@ -74,6 +74,7 @@ assert.equal(edgeConfig.privateMarker, "keep-this-setting");
 assert.equal(edgeConfig.e2bTemplate, "new-template");
 assert.equal(edgeConfig.e2bInitialApplication, "libreoffice-calc");
 assert.equal(edgeConfig.port, 4783);
+assert.equal(edgeConfig.cuaDesktopMode, false);
 
 const beforeCancel = JSON.stringify(current);
 const cancelInput = scriptedInput(["", new Error("cancelled by test")]);

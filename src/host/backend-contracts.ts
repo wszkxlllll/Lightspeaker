@@ -21,12 +21,14 @@ export interface HostBackendDescriptor {
 
 /** The only browser-facing surface Agent may receive from a backend. */
 export interface HostBackendAgentBrowser {
-  capabilities(): GuiBackendCapabilities;
+  capabilities(taskId?: string): GuiBackendCapabilities;
+  /** Cache generation changes when a task switches environment. */
+  cacheEpoch?(taskId?: string): string;
   observeForAgent(task: Pick<TaskView, "taskId" | "revision" | "controlGeneration" | "userRequest" | "facts" | "scope" | "continuation">, signal: AbortSignal): Promise<AgentObservation>;
   /** Optional raw-observation binding used to reuse one backend observation. */
   rememberObservationForTaskId?(taskId: string, observation: unknown): void;
   /** Optional backend-owned projection; returns undefined for foreign evidence. */
-  projectObservation?(observation: unknown): AgentObservation | undefined;
+  projectObservation?(observation: unknown, taskId?: string): AgentObservation | undefined;
 }
 
 /**

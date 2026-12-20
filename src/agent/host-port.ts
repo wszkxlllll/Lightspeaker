@@ -29,7 +29,7 @@ interface HostTaskView {
 
 interface HostBrowserPort {
   observeForAgent(task: HostTaskView, signal: AbortSignal): Promise<AgentObservation>;
-  capabilities(): GuiBackendCapabilities;
+  capabilities(taskId?: string): GuiBackendCapabilities;
 }
 
 interface HostAgentContext {
@@ -155,7 +155,7 @@ export class HostAgentPort {
       userRequest: task.userRequest ?? "",
       facts: (task.facts ?? []).map((fact) => ({ key: fact.key, value: toJson(fact.value), ...(fact.source ? { source: fact.source } : {}) })),
       observations: [modelObservation],
-      capabilities: this.browser.capabilities(),
+      capabilities: this.browser.capabilities(task.taskId),
       history: this.histories.get(task.taskId) ?? [],
       memory: this.memoryFor(task),
       ...(input.experienceHints === undefined ? {} : { experienceHints: input.experienceHints }),
@@ -639,22 +639,30 @@ function toHostProposal(taskId: string, revision: number, generation: number, de
   }
   if (decision.kind === "finish") {
     const evidence = observation === undefined ? undefined : observationEvidence(observation, decision.summary, taskId, revision, generation);
+    const performedDraft = hasPerformedDraft(task);
     const result = {
       status: decision.status,
       summary: decision.summary,
+      ...(decision.delivery === undefined ? {} : { delivery: decision.delivery }),
+      ...(decision.remaining === undefined || decision.remaining.length === 0 ? {} : { remaining: decision.remaining }),
       ...(evidence === undefined ? {} : { evidence }),
       ...(verifiedOperationId(task) === undefined ? {} : { operationId: verifiedOperationId(task) }),
     };
     if (decision.status === "partial" || decision.status === "blocked") {
       return { kind: "finish", taskId, revision, generation, result };
     }
-    if (isCommitTask(task) && verifiedOperationId(task) === undefined) {
+    if (isCommitTask(task) && verifiedOperationId(task) === undefined && (performedDraft || decision.delivery === "external_effect")) {
+      const draftReady = performedDraft && decision.delivery === "draft_ready" && (decision.remaining?.length ?? 0) === 0;
       return {
-        kind: "clarify",
+        kind: "finish",
         taskId,
         revision,
         generation,
-        question: SUBMISSION_NOT_SENT_MESSAGE,
+        result: {
+          ...result,
+          status: draftReady ? "success" : "partial",
+          summary: draftReady ? "草稿内容已经填写，尚未对外提交。" : "草稿内容已经填写，尚未核实对外提交。",
+        },
       };
     }
     if (evidence === undefined || evidence.relevant !== true) {
@@ -696,6 +704,8 @@ function toHostProposal(taskId: string, revision: number, generation: number, de
         // replay remains deduplicated by SerialExecutor.
         operationId: `${taskId}:${step.id}:${stableDigest({ action: step.action, effect: step.effect, target: step.target, arguments: step.arguments }).slice(0, 24)}`,
       })),
+      ...(decision.goals === undefined ? {} : { goals: decision.goals }),
+      ...(decision.remaining === undefined ? {} : { remaining: decision.remaining }),
     },
   };
 }
@@ -705,6 +715,18 @@ function isApprovalRequest(question: string): boolean {
   if (!text) return false;
   if (/(?:\bapprove(?:d|al)?\b|\breject(?:ed|ion)?\b|phone\s+approval|批准|审批|拒绝|授权)/iu.test(text)) return true;
   return /(?:\b(?:should|shall|can|may)\b|是否|要不要|可以不可以).{0,40}(?:\bsend\b|\bsubmit\b|\bsave\b|发送|提交|保存)/iu.test(text);
+}
+
+function hasPerformedDraft(task: HostTaskView | undefined): boolean {
+  if (task === undefined) return false;
+  for (const fact of task?.facts ?? []) {
+    if (fact.key !== "execution" || !fact.value || typeof fact.value !== "object" || Array.isArray(fact.value)) continue;
+    const value = fact.value as Record<string, unknown>;
+    if (value.executionStatus !== "executed" || value.revision !== task.revision || value.controlGeneration !== task.controlGeneration) continue;
+    if (value.effect === "draft") return true;
+    if (Array.isArray(value.effects) && value.effects.includes("draft")) return true;
+  }
+  return false;
 }
 
 function isCommitTask(task: HostTaskView | undefined): boolean {

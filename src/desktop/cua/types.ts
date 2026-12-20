@@ -5,6 +5,8 @@ export interface CuaWindowTarget {
   readonly pid: number;
   readonly windowId: number;
   readonly displayName?: string;
+  readonly kind?: "window" | "desktop";
+  readonly displayId?: string;
 }
 
 export interface CuaWindowRecord extends CuaWindowTarget {
@@ -39,7 +41,7 @@ export interface CuaScreenshot {
 export interface CuaViewport {
   readonly width: number;
   readonly height: number;
-  readonly coordinateSpace: "window-local-screenshot-pixels";
+  readonly coordinateSpace: "window-local-screenshot-pixels" | "screen-pixels";
   readonly deviceScaleFactor?: number;
 }
 
@@ -123,7 +125,9 @@ export interface CuaDesktopOptions {
   /** Absolute path to a Host-selected @trycua/cua-driver entrypoint matching the daemon binary. */
   readonly sdkEntryPath: string;
   /** Host-selected exact window. No desktop-wide fallback is permitted. */
-  readonly target: CuaWindowTarget;
+  readonly target?: CuaWindowTarget;
+  readonly desktopMode?: boolean;
+  readonly displayId?: string;
   readonly environmentId?: string;
   readonly sessionLabel?: string;
   readonly socketPath?: string;

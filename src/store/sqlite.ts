@@ -477,9 +477,10 @@ export class SqliteStore {
         return { accepted: false, reason: "task_already_terminal", state, events: [] };
       }
       if (input.status === "completed") {
+        const partialResult = input.result?.outcome === "partial";
         if (input.write && !taskEffectAllowed(state.scope, "commit")) return { accepted: false, reason: "task_scope_forbids_commit", state, events: [] };
-        if (input.evidence === undefined) return { accepted: false, reason: "completion_evidence_required", state, events: [] };
-        if (!input.write && !hasCurrentReadEvidence(state, input.evidence)) {
+        if (input.evidence === undefined && !partialResult) return { accepted: false, reason: "completion_evidence_required", state, events: [] };
+        if (!input.write && !partialResult && (input.evidence === undefined || !hasCurrentReadEvidence(state, input.evidence))) {
           return { accepted: false, reason: "verifiable_read_evidence_required", state, events: [] };
         }
         const unresolved = unresolvedWriteOperation(state);

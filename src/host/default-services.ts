@@ -11,6 +11,7 @@ import { UnconfiguredAgentPort } from "./agent-port.js";
 import { recoverOutstandingVerifications } from "./recovery.js";
 import type { TaskScopeInput, PublicTaskContinuation } from "../task/types.js";
 import { createTaskPort } from "../task/index.js";
+import { HostBackendManager } from "./backend-manager.js";
 
 /** Formal Host composition point. Runtime receives one selected backend session. */
 export async function createDefaultHostServices(config: HostConfig, options: HostServiceLoadOptions = {}): Promise<HostServices> {
@@ -43,22 +44,28 @@ export async function createDefaultHostServices(config: HostConfig, options: Hos
       ...(mailbox === undefined ? {} : { mailbox }),
       ...(options.learning === undefined ? {} : { learning: options.learning }),
     });
-    const agent = createAgent(config, session, task);
+    const manager = new HostBackendManager(registry, {
+      config,
+      task,
+      ...(mailbox === undefined ? {} : { mailbox }),
+      ...(options.learning === undefined ? {} : { learning: options.learning }),
+    }, backendId, session);
+    const agent = createAgent(config, manager, task);
     // Recovery is read-only reconciliation. It never creates a new dispatch
     // and does not hold the pause/stop path while a mailbox adapter waits.
     const recovered = await task.recover?.();
     const snapshot = recovered !== undefined && typeof recovered === "object" ? recovered : undefined;
-    void recoverOutstandingVerifications({ snapshot, task, verifier: session.verifier }).catch(() => undefined);
+    void recoverOutstandingVerifications({ snapshot, task, verifier: manager }).catch(() => undefined);
     return {
       task,
       agent,
-      review: session.review,
-      execution: session.execution,
-      verifier: session.verifier,
+      review: manager,
+      execution: manager,
+      verifier: manager,
       backend: {
-        descriptor: session.descriptor,
-        capabilities: session.capabilities,
-        close: session.close,
+        descriptor: manager.descriptor(),
+        capabilities: manager.capabilities(),
+        close: () => manager.close(),
       },
       ...(options.experience === undefined ? {} : { experience: options.experience }),
     };
@@ -81,17 +88,17 @@ function createTaskPortForHost(config: HostConfig): TaskPort {
   return decorateTaskPort(createTaskPort({ config }) as unknown as TaskPort);
 }
 
-function createAgent(config: HostConfig, session: HostBackendSession, task: TaskPort): AgentPort {
+function createAgent(config: HostConfig, manager: HostBackendManager, task: TaskPort): AgentPort {
   if (!config.apiKey) return new UnconfiguredAgentPort();
   if (!isOpenAiModel(config.model)) throw new Error(`Unsupported Host model: ${config.model}`);
-  const cachedBrowser = createCachedAgentBrowser(session.agentBrowser);
+  const cachedBrowser = createCachedAgentBrowser(manager);
   const provider = new OpenAiResponsesProvider({
     apiKey: config.apiKey,
     model: config.model,
     ...(config.baseUrl ? { endpoint: config.baseUrl } : {}),
     ...(config.modelUsageFile ? { usageFile: config.modelUsageFile } : {}),
     ...(process.env.LIGHTSPEAKER_MODEL_STREAM === "true" ? { streaming: true } : {}),
-    readOnlyPreparation: createReadOnlyPreparation(session.execution, task),
+    readOnlyPreparation: createReadOnlyPreparation(manager, task),
   });
   const hostAgent = createHostAgentPort({
     provider,
@@ -136,30 +143,32 @@ class ObservationCachingAgentPort implements AgentPort {
 }
 
 function createCachedAgentBrowser(browser: HostBackendAgentBrowser): CachedAgentBrowser {
-  const pending = new Map<string, AgentObservation>();
+  const pending = new Map<string, { observation: AgentObservation; epoch: string | undefined }>();
   const cachedBrowser: HostBackendAgentBrowser = {
-    capabilities: () => browser.capabilities(),
+    capabilities: (taskId?: string) => browser.capabilities(taskId),
     async observeForAgent(task, signal) {
       const cached = pending.get(task.taskId);
-      if (cached !== undefined) {
+      if (cached !== undefined && cached.epoch === browser.cacheEpoch?.(task.taskId)) {
         pending.delete(task.taskId);
-        return cached;
+        return cached.observation;
       }
+      if (cached !== undefined) pending.delete(task.taskId);
       return browser.observeForAgent(task, signal);
     },
+    ...(browser.cacheEpoch === undefined ? {} : { cacheEpoch: (taskId?: string) => browser.cacheEpoch!(taskId) }),
     ...(browser.rememberObservationForTaskId === undefined ? {} : {
       rememberObservationForTaskId: (taskId: string, observation: unknown) => browser.rememberObservationForTaskId?.(taskId, observation),
     }),
     ...(browser.projectObservation === undefined ? {} : {
-      projectObservation: (observation: unknown) => browser.projectObservation?.(observation),
+      projectObservation: (observation: unknown, taskId?: string) => browser.projectObservation?.(observation, taskId),
     }),
   };
   return {
     browser: cachedBrowser,
     cache(taskId, observation) {
       browser.rememberObservationForTaskId?.(taskId, observation);
-      const projected = browser.projectObservation?.(observation);
-      if (projected !== undefined) pending.set(taskId, projected);
+      const projected = browser.projectObservation?.(observation, taskId);
+      if (projected !== undefined) pending.set(taskId, { observation: projected, epoch: browser.cacheEpoch?.(taskId) });
     },
     clear(taskId) {
       pending.delete(taskId);
@@ -171,6 +180,7 @@ function observationFromAgentOutput(output: unknown): unknown {
   if (!isRecord(output)) return undefined;
   if (output.kind === "observe") return isRecord(output.observation) ? output.observation : undefined;
   if (output.kind !== "act" || !isRecord(output.execution) || !isRecord(output.execution.receipt)) return undefined;
+  if (isRecord(output.execution.observation)) return output.execution.observation;
   const receipts = output.execution.receipt.receipts;
   if (!Array.isArray(receipts)) return undefined;
   const last = receipts.at(-1);

@@ -26,4 +26,7 @@ assert.equal(applyLaunchOptions({}, e2b).e2bTemplate, "private-template");
 assert.equal(applyLaunchOptions({}, e2b).e2bInitialApplication, "libreoffice-writer");
 assert.throws(() => parseLaunchOptions(["--e2b-initial-application", "xterm"]), /--e2b-initial-application/);
 assert.throws(() => parseLaunchOptions(["--backend", "unknown"]), /--backend/);
+assert.equal(parseLaunchOptions(["--cua-desktop-mode", "true"]).cuaDesktopMode, true);
+assert.equal(parseLaunchOptions(["--cua-desktop-mode", "false"]).cuaDesktopMode, false);
+assert.throws(() => parseLaunchOptions(["--cua-desktop-mode", "maybe"]), /--cua-desktop-mode/);
 console.log("portable-launch-options mock: headless override is per-run and config remains unchanged");

@@ -366,7 +366,7 @@ export function createTaskPort(context: TaskPortContext = {}) {
       );
       const result = await this.finishTask({
         taskId,
-        status: status === "success" ? "completed" : "failed",
+        status: status === "success" || status === "partial" ? "completed" : "failed",
         reason: summary,
         ...(safeEvidence === undefined && persistedReadEvidence === undefined
           ? {}
@@ -457,7 +457,11 @@ export function createTaskPort(context: TaskPortContext = {}) {
     async recordExecution(taskId: string, result: unknown): Promise<void> {
       const state = store.getTaskState(asTaskId(taskId));
       if (!state) return;
-      const safe = redactExecutionFact(result);
+      const safe = {
+        ...redactExecutionFact(result),
+        revision: state.revision,
+        controlGeneration: state.controlGeneration,
+      };
       store.appendEvent(asTaskId(taskId), {
         type: "fact.recorded",
         payload: { factId: newId("fact"), kind: "execution", source: "host", payload: safe, revision: state.revision, controlGeneration: state.controlGeneration },
@@ -681,9 +685,14 @@ function redactExecutionFact(result: unknown, operationIdOverride?: string): Rec
     : verificationResult && typeof verificationResult === "object" && !Array.isArray(verificationResult)
       ? stringValue((verificationResult as Record<string, unknown>).summary) || stringValue((verificationResult as Record<string, unknown>).text)
       : "";
+  const steps = objectRecord(proposal.action).steps;
+  const effects = Array.isArray(steps)
+    ? [...new Set(steps.map((step) => stringValue(objectRecord(step).effect)).filter((effect) => effect === "read" || effect === "draft" || effect === "commit" || effect === "unknown"))]
+    : [];
   return {
     operationId: operationIdOverride || (typeof proposal.operationId === "string" ? proposal.operationId : undefined),
     executionStatus: typeof execution.status === "string" ? execution.status : undefined,
+    ...(effects.length === 1 ? { effect: effects[0] } : effects.length > 1 ? { effects } : {}),
     verificationStatus: typeof verification.status === "string" ? verification.status : undefined,
     ...(verificationText ? { verificationSummary: verificationText.slice(0, 1_000) } : {}),
     reason: typeof execution.reason === "string" ? execution.reason : undefined,

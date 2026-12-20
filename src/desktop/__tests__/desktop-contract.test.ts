@@ -303,7 +303,7 @@ test("desktop observations with screenshots reach the model provider as image co
   }
 });
 
-test("desktop refreshes the bound observation between same-task act steps when a driver omits after-state", async () => {
+test("desktop keeps the bound observation for ordinary actions when a driver omits after-state", async () => {
   const driver = new FakeDesktopDriver();
   driver.omitAfter = true;
   const task = taskPort(baseTask, [], []);
@@ -315,13 +315,13 @@ test("desktop refreshes the bound observation between same-task act steps when a
     const firstProposal = { kind: "act" as const, taskId: baseTask.taskId, revision: 0, generation: 0, action: { steps: [firstStep] } };
     const first = await session.execution.execute({ task: baseTask, proposal: firstProposal, signal: new AbortController().signal });
     assert.equal(first.status, "executed");
-    assert.equal(driver.observes, 2);
+    assert.equal(driver.observes, 1);
     const secondStep = { ...firstStep, id: "second" };
     const secondProposal = { ...firstProposal, action: { steps: [secondStep] } };
     const second = await session.execution.execute({ task: baseTask, proposal: secondProposal, signal: new AbortController().signal });
     assert.equal(second.status, "executed");
-    assert.deepEqual(driver.inspectionObservationIds, ["observation-1", "observation-2"]);
-    assert.equal(driver.observes, 3);
+    assert.deepEqual(driver.inspectionObservationIds, ["observation-1", "observation-1"]);
+    assert.equal(driver.observes, 1);
   } finally {
     await session.close();
   }

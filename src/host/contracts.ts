@@ -164,7 +164,7 @@ export interface ExecutionPort {
   }): Promise<ExecutionResult>;
   execute(context: ExecutionContext): Promise<ExecutionResult>;
   stop(taskId: string, generation: number): Promise<{ confirmed: boolean; reason?: string }>;
-  resume?(generation: number): void;
+  resume?(generation: number, taskId?: string): void;
   health(): Promise<Record<string, unknown>>;
   close(): Promise<void>;
 }

@@ -235,6 +235,25 @@ test("a model draft with an unknown live boundary asks for evidence despite a co
   if (result.kind === "observe") assert.match(result.reason, /effect|write boundary/iu);
 });
 
+test("a live commit boundary canonicalizes a mislabeled read before approval replay", async () => {
+  const current = commitEvidence();
+  const port = new BrowserReviewPort(fakeBrowser(() => current), config);
+  const mislabeled = action("read", "mislabeled-submit");
+  const first = await port.evaluate(context(baseTask, mislabeled));
+  assert.equal(first.kind, "approval");
+  if (first.kind !== "approval") return;
+  assert.equal((await decide(port, baseTask, first.approval.approvalId)).accepted, true);
+
+  // HostRuntime promotes the replayed step to the effect proven by Review.
+  // The original read-labelled step must not be treated as a changed action.
+  const canonicalBase = action("read", "mislabeled-submit");
+  const canonical = { ...canonicalBase, action: { steps: [{ ...canonicalBase.action.steps[0], effect: "commit" as const }] } };
+  const allowed = await port.evaluate(context(baseTask, canonical));
+  assert.equal(allowed.kind, "allow");
+  if (allowed.kind !== "allow") return;
+  assert.deepEqual(await port.authorize({ task: baseTask, step: stepFor(canonical), permit: allowed.permit, evidence: current }), { authorized: true });
+});
+
 test("legacy or unspecified task scope cannot inherit the Host write switch", async () => {
   const port = new BrowserReviewPort(fakeBrowser(() => commitEvidence()), config);
   const legacyTask: TaskView = { ...baseTask, scope: undefined };

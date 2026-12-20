@@ -83,7 +83,7 @@ test("uses non-streaming Terra Responses with only observe and act tools", async
   assert.equal(format.type, "json_schema");
   assert.equal(format.name, "lightspeaker_control_decision");
   assert.equal(format.strict, true);
-  assert.deepEqual(format.schema.required, ["kind", "question", "status", "summary"]);
+  assert.deepEqual(format.schema.required, ["kind", "question", "status", "summary", "delivery", "remaining"]);
   assert.deepEqual((body.tools as Array<{ name: string }>).map((tool) => tool.name), ["observe", "act"]);
   assert.deepEqual(result.usage, { inputTokens: 10, outputTokens: 4, totalTokens: 14 });
   assert.equal(result.rawResponse !== undefined, true);

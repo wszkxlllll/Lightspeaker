@@ -78,13 +78,14 @@ export class DesktopReviewPort implements ReviewPort {
     if (outcome.status === "allowed") return { kind: "allow", permit: undefined };
     if (outcome.status === "needs_evidence") return { kind: "observe", reason: outcome.reasons.map((item) => item.detail).join(" ") };
     if (outcome.status === "blocked") return { kind: "stop", reason: outcome.reasons.map((item) => item.detail).join(" ") };
+    const canonicalStep = outcome.effect === "commit" && step.effect !== "commit" ? { ...step, effect: "commit" as const } : step;
     this.pending.set(outcome.confirmation.approvalId, {
       taskId: context.task.taskId,
       operationId,
       revision: context.task.revision,
       controlGeneration: context.task.controlGeneration,
-      step,
-      stepFingerprint: stableDigest(step),
+      step: canonicalStep,
+      stepFingerprint: stableDigest(canonicalStep),
     });
     return {
       kind: "approval",

@@ -12,15 +12,19 @@ const PNG_100X80 = (() => {
   bytes.writeUInt32BE(80, 20);
   return bytes.toString("base64");
 })();
+const PNG_WHITE_100X80 = "iVBORw0KGgoAAAANSUhEUgAAAGQAAABQCAIAAABga0e4AAAAvUlEQVR4nO3QQQ0AIAzAwPk3DRbWFyG5U9B0DmvzOuAnZgVmBWYFZgVmBWYFZgVmBWYFZgVmBWYFZgVmBWYFZgVmBWYFZgVmBWYFZgVmBWYFZgVmBWYFZgVmBWYFZgVmBWYFZgVmBWYFZgVmBWYFZgVmBWYFZgVmBWYFZgVmBWYFZgVmBWYFZgVmBWYFZgVmBWYFZgVmBWYFZgVmBWYFZgVmBWYFZgVmBWYFZgVmBWYFZgVmBWYFZgVmBWYFZgVmBWYFF5Z6Z7T8fzcqAAAAAElFTkSuQmCC";
+const PNG_BLACK_100X80 = "iVBORw0KGgoAAAANSUhEUgAAAGQAAABQCAIAAABga0e4AAAALklEQVR4nO3BMQEAAADCoPVPbQo/oAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAeBheEAABpaEqHQAAAABJRU5ErkJggg==";
 
 class FakeCuaDriver implements CuaSdkDriver {
   readonly calls: { name: string; input: Record<string, unknown> }[] = [];
   failElementFocus = false;
   textValue = "before";
+  desktopImage = PNG_WHITE_100X80;
   started = 0;
   ended = 0;
   shutdowns = 0;
   destroyed = 0;
+  desktopRevision = 1;
 
   public async metadata(): Promise<Record<string, unknown>> { return { driverVersion: "0.76.2" }; }
   public async startSession(input: unknown): Promise<void> { this.started += 1; assert.deepEqual(input, { session: "test-cua" }); }
@@ -35,6 +39,10 @@ class FakeCuaDriver implements CuaSdkDriver {
       { pid: 1234, window_id: 5678, app_name: "OwnProbe.exe", title: "Own probe", is_on_screen: true, minimized: false, bounds: { x: 10, y: 20, width: 100, height: 80 } },
       { pid: 4321, window_id: 8765, app_name: "Other.exe", title: "Other", is_on_screen: true, minimized: false, bounds: { x: 0, y: 0, width: 20, height: 20 } },
     ] });
+    if (name === "get_desktop_state") {
+      assert.deepEqual(Object.keys(input).sort(), ["session"]);
+      return { ...result({ complete: true, display_id: "primary", desktop_revision: this.desktopRevision }, true), images: [{ mimeType: "image/png", dataBase64: this.desktopImage }] };
+    }
     if (name === "get_window_state") {
       assert.ok(input.pid === 1234 || input.pid === 4321);
       assert.equal(input.window_id, input.pid === 1234 ? 5678 : 8765);
@@ -74,6 +82,25 @@ function rig(allowCoordinateInput = true): { driver: CuaDesktopDriver; fake: Fak
   return { driver, fake };
 }
 
+function desktopRig(allowCoordinateInput = true): { driver: CuaDesktopDriver; fake: FakeCuaDriver } {
+  const fake = new FakeCuaDriver();
+  const sdk: CuaSdkModule = {
+    CuaDriver: { connect: () => fake },
+    StartSessionInput: { new: (value) => value },
+    EndSessionInput: { new: (value) => value },
+  };
+  const driver = new CuaDesktopDriver({
+    driverExecutablePath: "C:\\owned\\cua-driver.exe",
+    sdkEntryPath: "C:\\owned\\sdk.js",
+    desktopMode: true,
+    sessionLabel: "test-cua",
+    allowCoordinateInput,
+    sdkLoader: async () => sdk,
+    driverFactory: () => fake,
+  });
+  return { driver, fake };
+}
+
 const task: DesktopTaskIdentity = { taskId: "task-1", revision: 1, controlGeneration: 1 };
 
 function step(action: string, args: Record<string, unknown>, target: { coordinates?: readonly [number, number]; reference?: string; from?: { coordinates?: readonly [number, number] }; to?: { coordinates?: readonly [number, number] } } = {}): ActStepProposal {
@@ -85,6 +112,78 @@ test("CUA advertises the native pointer, keyboard, scroll, drag, focus, and swit
   validateDesktopDriverContract(driver);
   assert.deepEqual(driver.capabilities().actions.map((action) => action.name), ["click", "type", "press", "scroll", "drag", "focus", "switch"]);
   assert.equal(driver.safety.targeting, "explicit-single-target");
+});
+
+test("CUA desktop mode captures the primary display and sends desktop-targeted input", async () => {
+  const { driver, fake } = desktopRig();
+  assert.deepEqual(driver.capabilities().actions.map((action) => action.name), ["click", "type", "press", "scroll", "drag"]);
+  assert.equal(driver.capabilities().actions.find((action) => action.name === "drag")?.coordinateSpace, "screen-pixels");
+  const observation = await driver.observe({ task, scope: "workspace" }, new AbortController().signal);
+  assert.ok(observation.viewport);
+  assert.equal(observation.viewport.coordinateSpace, "screen-pixels");
+  assert.equal(observation.target.kind, "windows-cua-desktop");
+  assert.ok(observation.screenshot?.dataBase64);
+  const proposed = step("click", { x: 40, y: 50 }, { coordinates: [40, 50] });
+  const inspection = await driver.inspect({ task, step: proposed, observation }, new AbortController().signal);
+  assert.equal(inspection.live, true);
+  const execution = await driver.execute({ task, step: proposed, observation, inspection }, new AbortController().signal);
+  assert.equal(execution.status, "performed");
+  const click = fake.calls.find((call) => call.name === "click");
+  assert.deepEqual(click?.input.target, { kind: "desktop", display_id: "primary" });
+  assert.equal(click?.input.delivery_mode, "foreground");
+  await driver.close();
+});
+
+test("CUA reuses one fresh desktop frame for multiple coordinate inspections", async () => {
+  const { driver, fake } = desktopRig();
+  const observation = await driver.observe({ task, scope: "workspace" }, new AbortController().signal);
+  for (const [x, y] of [[20, 30], [40, 50], [60, 60]] as const) {
+    const proposed = step("click", { x, y }, { coordinates: [x, y] });
+    const inspection = await driver.inspect({ task, step: proposed, observation }, new AbortController().signal);
+    assert.equal(inspection.live, true, `${x},${y}:${inspection.reason ?? ""}`);
+  }
+  assert.equal(fake.calls.filter((call) => call.name === "get_desktop_state").length, 2);
+  await driver.close();
+});
+
+test("CUA invalidates the coordinate frame after an action and rejects a changed next target", async () => {
+  const { driver, fake } = desktopRig();
+  const signal = new AbortController().signal;
+  const observation = await driver.observe({ task, scope: "workspace" }, signal);
+  const first = step("click", { x: 20, y: 30 }, { coordinates: [20, 30] });
+  const firstInspection = await driver.inspect({ task, step: first, observation }, signal);
+  assert.equal(firstInspection.live, true);
+  const firstExecution = await driver.execute({ task, step: first, observation, inspection: firstInspection }, signal);
+  assert.equal(firstExecution.status, "performed");
+
+  fake.desktopImage = PNG_BLACK_100X80;
+  fake.desktopRevision = 2;
+  const second = step("click", { x: 40, y: 50 }, { coordinates: [40, 50] });
+  const secondInspection = await driver.inspect({ task, step: second, observation }, signal);
+  assert.equal(secondInspection.live, false);
+  assert.equal(secondInspection.reason, "CUA_COORDINATE_OBSERVATION_STALE");
+  assert.equal(fake.calls.filter((call) => call.name === "get_desktop_state").length, 3);
+  await driver.close();
+});
+
+test("CUA keeps a stable frame for serial draft typing through execute", async () => {
+  const { driver, fake } = desktopRig();
+  const signal = new AbortController().signal;
+  const observation = await driver.observe({ task, scope: "workspace" }, signal);
+  const first = step("type", { text: "first", x: 20, y: 30 }, { coordinates: [20, 30] });
+  const firstInspection = await driver.inspect({ task, step: first, observation }, signal);
+  assert.equal(firstInspection.live, true);
+  const firstExecution = await driver.execute({ task, step: first, observation, inspection: firstInspection }, signal);
+  assert.equal(firstExecution.status, "performed");
+
+  const second = step("type", { text: "second", x: 40, y: 50 }, { coordinates: [40, 50] });
+  const secondInspection = await driver.inspect({ task, step: second, observation }, signal);
+  assert.equal(secondInspection.live, true);
+  const secondExecution = await driver.execute({ task, step: second, observation, inspection: secondInspection }, signal);
+  assert.equal(secondExecution.status, "performed");
+  assert.equal(fake.calls.filter((call) => call.name === "get_desktop_state").length, 2);
+  assert.equal(fake.calls.filter((call) => call.name === "type_text").length, 2);
+  await driver.close();
 });
 
 test("CUA observes one exact window, dispatches full actions, and reads back independently", async () => {

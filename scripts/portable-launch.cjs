@@ -58,7 +58,9 @@ async function setup() {
     const nextConfig = await collectSetupConfig(input, current);
     writeConfig(nextConfig);
     console.log(`已保存首次设置: ${configPath}`);
-    console.log(`已选择执行后端：${nextConfig.backend}。CUA 窗口和坐标授权将在每次启动时选择，不会自动沿用上一轮窗口。`);
+    console.log(nextConfig.backend === "cua"
+      ? "已选择 CUA 前台全屏视觉。启动时直接观察当前桌面，不再要求选择窗口。"
+      : `已选择执行后端：${nextConfig.backend}。`);
     console.log("安全默认值：仅监听本机、不开启 commit；手机可信 HTTPS 入口需单独配置 secure-entry。");
   } finally {
     input.close();
@@ -76,6 +78,15 @@ async function collectSetupConfig(input, current = {}) {
   if (envFile && !fs.existsSync(path.resolve(envFile))) throw new Error(`找不到 .env 文件: ${path.resolve(envFile)}`);
   const backendAnswer = await input.question(`执行后端 edge/cua/e2b（默认 edge，当前 ${current.backend ?? "edge"}）：`);
   const backend = validateBackend(backendAnswer.trim() || current.backend || "edge");
+  const optionalBackend = backendRuntimeDefaults(backend);
+  const desktopAnswer = backend === "edge" && optionalBackend.cuaDriverPath !== undefined && optionalBackend.cuaSdkEntryPath !== undefined
+    ? await input.question("启用本机桌面视觉以支持 Edge 与 CUA 跨应用接续？输入 y 启用，直接 Enter 保持网页模式：")
+    : undefined;
+  const cuaDesktopMode = backend === "cua"
+    ? true
+    : desktopAnswer === undefined
+      ? current.backend === "edge" && current.cuaDesktopMode === true
+      : /^(?:y|yes|true)$/iu.test(desktopAnswer.trim());
   // E2B prompts are part of the same ordered interaction.  Do not let a
   // pending Promise race the target URL prompt or disappear when spread.
   const e2bSettings = backend === "e2b" ? await chooseE2bSettings(input, current) : {};
@@ -95,12 +106,13 @@ async function collectSetupConfig(input, current = {}) {
     model,
     port,
     browserMode,
-    optionalBackend: backendRuntimeDefaults(backend),
+    cuaDesktopMode,
+    optionalBackend,
     e2bSettings,
   });
 }
 
-function buildSetupConfig({ current = {}, envFile, backend, browserUrl, model, port, browserMode, optionalBackend = {}, e2bSettings = {} }) {
+function buildSetupConfig({ current = {}, envFile, backend, browserUrl, model, port, browserMode, cuaDesktopMode, optionalBackend = {}, e2bSettings = {} }) {
   const next = {
     ...current,
     backend,
@@ -109,6 +121,8 @@ function buildSetupConfig({ current = {}, envFile, backend, browserUrl, model, p
     host: "127.0.0.1",
     port,
     browserMode,
+    ...(cuaDesktopMode === undefined ? {} : { cuaDesktopMode }),
+    ...(cuaDesktopMode === true ? { cuaAllowCoordinateInput: true } : {}),
     allowCommit: false,
     dataDir: current.dataDir ?? "data",
     phoneOrigin: `http://127.0.0.1:${port}`,
@@ -204,7 +218,7 @@ async function start(coreOnly, options = {}) {
   const storedConfig = readConfig() ?? { dataDir: "data" };
   const effectiveStoredConfig = applyLaunchOptions(storedConfig, options);
   let config = resolveRuntimeConfig(effectiveStoredConfig);
-  if (!coreOnly && config.backend === "cua") {
+  if (!coreOnly && config.backend === "cua" && config.cuaDesktopMode === false) {
     const cuaTarget = chooseCuaTarget();
     config = {
       ...config,
@@ -242,6 +256,7 @@ async function start(coreOnly, options = {}) {
   if (config.backend) args.push("--backend", config.backend);
   if (config.cuaDriverPath) args.push("--cua-driver-path", config.cuaDriverPath);
   if (config.cuaSdkEntryPath) args.push("--cua-sdk-entry", config.cuaSdkEntryPath);
+  if (config.cuaDesktopMode !== undefined) args.push("--cua-desktop-mode", String(config.cuaDesktopMode));
   if (config.cuaTargetPid !== undefined) args.push("--cua-pid", String(config.cuaTargetPid));
   if (config.cuaTargetWindowId !== undefined) args.push("--cua-window-id", String(config.cuaTargetWindowId));
   if (config.cuaTargetDisplayName) args.push("--cua-target-name", config.cuaTargetDisplayName);
@@ -396,7 +411,7 @@ function validateE2bInitialApplication(value) {
 }
 
 function backendRuntimeDefaults(backend) {
-  if (backend === "cua") {
+  if (backend === "cua" || backend === "edge") {
     const driver = firstExisting([
       path.join(root, "runtime", "optional", "cua", "cua-driver.exe"),
       path.join(root, "runtime", "optional", "cua", "bin", "cua-driver.exe"),
@@ -405,7 +420,11 @@ function backendRuntimeDefaults(backend) {
       path.join(root, "runtime", "optional", "cua", "dist", "index.js"),
       path.join(root, "runtime", "optional", "cua", "node_modules", "@trycua", "cua-driver", "dist", "index.js"),
     ]);
-    return { ...(driver === undefined ? {} : { cuaDriverPath: driver }), ...(sdk === undefined ? {} : { cuaSdkEntryPath: sdk }) };
+    return {
+      ...(driver === undefined ? {} : { cuaDriverPath: driver }),
+      ...(sdk === undefined ? {} : { cuaSdkEntryPath: sdk }),
+      ...(backend === "cua" && driver !== undefined && sdk !== undefined ? { cuaDesktopMode: true } : {}),
+    };
   }
   if (backend === "e2b") {
     const modulePath = firstExisting([

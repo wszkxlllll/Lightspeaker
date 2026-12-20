@@ -393,8 +393,10 @@ function structuredDecisionFormat(): Record<string, unknown> {
         question: { type: "string", description: "Clarification question; use an empty string for finish." },
         status: { type: "string", enum: ["success", "partial", "blocked"], description: "Finish status; use blocked for clarify." },
         summary: { type: "string", description: "Finish summary; use an empty string for clarify." },
+        delivery: { type: "string", enum: ["none", "answer", "draft_ready", "external_effect"], description: "Finish category." },
+        remaining: { type: "array", items: { type: "string" }, maxItems: 8, description: "Unfinished goals, or []." },
       },
-      required: ["kind", "question", "status", "summary"],
+      required: ["kind", "question", "status", "summary", "delivery", "remaining"],
     },
   };
 }
@@ -696,7 +698,15 @@ function parseObserve(args: JsonObject): ObserveProposal {
 function parseAct(args: JsonObject): ActProposal {
   if (!Array.isArray(args.steps) || args.steps.length === 0) throw invalidResponse("act.steps must be a non-empty array.");
   const steps: ActStepProposal[] = args.steps.map((value, index) => parseActStep(value, index));
-  return { kind: "act", steps };
+  const goals = parseGoalList(args.goals, "act.goals");
+  const remaining = parseGoalList(args.remaining, "act.remaining");
+  return { kind: "act", steps, ...(goals === undefined ? {} : { goals }), ...(remaining === undefined ? {} : { remaining }) };
+}
+
+function parseGoalList(value: unknown, label: string): readonly string[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) throw invalidResponse(`${label} must be an array.`);
+  return value.filter((item) => typeof item === "string" && item.trim().length > 0).map((item) => String(item).trim().slice(0, 240)).slice(0, 8);
 }
 
 function parseActStep(value: unknown, index: number): ActStepProposal {
@@ -771,7 +781,19 @@ function parseStructuredDecision(text: string): ModelDecision {
   }
   if (value.kind === "finish") {
     if (value.status !== "success" && value.status !== "partial" && value.status !== "blocked") throw invalidResponse("finish.status is invalid.");
-    const result: FinishProposal = { kind: "finish", status: value.status, summary: requiredString(value.summary, "finish.summary") };
+    const delivery: FinishProposal["delivery"] = value.delivery === "none" || value.delivery === "answer" || value.delivery === "draft_ready" || value.delivery === "external_effect"
+      ? value.delivery as FinishProposal["delivery"]
+      : undefined;
+    const remaining = Array.isArray(value.remaining)
+      ? value.remaining.filter((item) => typeof item === "string" && item.trim().length > 0).map((item) => String(item).trim().slice(0, 240)).slice(0, 8)
+      : undefined;
+    const result: FinishProposal = {
+      kind: "finish",
+      status: value.status,
+      summary: requiredString(value.summary, "finish.summary"),
+      ...(delivery === undefined ? {} : { delivery }),
+      ...(remaining === undefined || remaining.length === 0 ? {} : { remaining }),
+    };
     return result;
   }
   throw invalidResponse("Decision text may only be clarify or finish; GUI actions must use observe or act.");

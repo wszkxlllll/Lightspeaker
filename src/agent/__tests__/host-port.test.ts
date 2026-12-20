@@ -222,8 +222,8 @@ test("Host agent preserves a factual partial write rejection instead of asking f
   assert.equal(JSON.stringify(result.proposal.result).includes("官网原文"), false);
 });
 
-test("Host agent keeps an unbound protected finish neutral without a second model request", async () => {
-  const provider = new QueueProvider([response("unbound-commit-finish", { kind: "finish", status: "success", summary: "已发送。" })]);
+test("Host agent does not turn an unverified submission claim into success", async () => {
+  const provider = new QueueProvider([response("unbound-commit-finish", { kind: "finish", status: "success", summary: "已发送。", delivery: "external_effect" })]);
   const browser = {
     capabilities: () => ({ ...capabilities, actions: [{ ...capabilities.actions[0], effects: ["read", "draft", "commit"] as const }] }),
     async observeForAgent() { return { id: "obs-unbound-commit", summary: "Compose page · https://example.test", complete: true, fields: { "page:text": { value: "draft send" } } }; },
@@ -231,11 +231,42 @@ test("Host agent keeps an unbound protected finish neutral without a second mode
   const port = createHostAgentPort({ provider, browser });
   const task = { taskId: "task-unbound-commit", revision: 1, controlGeneration: 1, scope: { maxEffect: "commit", allowCommit: true }, userRequest: "send the message", facts: [] };
   const result = await port.next({ task, signal: new AbortController().signal });
-  assert.equal(result.proposal.kind, "clarify");
-  if (result.proposal.kind !== "clarify") return;
-  assert.match(result.proposal.question, /不能确认提交结果|核对当前状态/u);
-  assert.doesNotMatch(result.proposal.question, /effect=commit|Review|草稿已准备/u);
+  assert.equal(result.proposal.kind, "finish");
+  if (result.proposal.kind !== "finish") return;
+  assert.equal((result.proposal.result as { status?: string }).status, "partial");
+  assert.match(String((result.proposal.result as { summary?: string }).summary), /尚未核实.*提交/u);
   assert.equal(provider.requests.length, 1);
+});
+
+test("Host agent reports a performed draft without claiming submission", async () => {
+  const provider = new QueueProvider([response("draft-finish", { kind: "finish", status: "success", summary: "草稿已准备。", delivery: "draft_ready" })]);
+  const browser = {
+    capabilities: () => ({ ...capabilities, actions: [{ ...capabilities.actions[0], effects: ["read", "draft", "commit"] as const }] }),
+    async observeForAgent() { return { id: "obs-draft-finish", summary: "Compose page · https://example.test", complete: true, fields: { "page:text": { value: "draft" } } }; },
+  };
+  const port = createHostAgentPort({ provider, browser });
+  const task = {
+    taskId: "task-draft-finish",
+    revision: 1,
+    controlGeneration: 1,
+    scope: { maxEffect: "commit", allowCommit: true },
+    userRequest: "prepare the message",
+    facts: [{
+      key: "execution",
+      source: "host",
+      value: {
+        executionStatus: "executed",
+        effect: "draft",
+        revision: 1,
+        controlGeneration: 1,
+      },
+    }],
+  };
+  const result = await port.next({ task, signal: new AbortController().signal });
+  assert.equal(result.proposal.kind, "finish");
+  if (result.proposal.kind !== "finish") return;
+  assert.equal((result.proposal.result as { status?: string }).status, "success");
+  assert.match(String((result.proposal.result as { summary?: string }).summary), /草稿.*提交/u);
 });
 
 test("Host evidence checks numeric, location, status, URL, and text claims independently", async () => {

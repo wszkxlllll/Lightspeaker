@@ -145,6 +145,8 @@ function actSchema(capabilities: GuiBackendCapabilities): JsonSchema {
     type: "object",
     additionalProperties: false,
     properties: {
+      goals: { type: "array", items: { type: "string" }, maxItems: 8, description: "Stable user goals." },
+      remaining: { type: "array", items: { type: "string" }, maxItems: 8, description: "Unfinished goals." },
       steps: {
         type: "array",
         minItems: 1,
