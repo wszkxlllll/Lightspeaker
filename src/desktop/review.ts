@@ -13,6 +13,7 @@ interface PendingReview {
   readonly controlGeneration: number;
   readonly step: ActStepProposal;
   readonly stepFingerprint: string;
+  readonly screenConfirmation?: boolean;
 }
 
 interface ApprovedReview extends PendingReview {
@@ -57,12 +58,17 @@ export class DesktopReviewPort implements ReviewPort {
     }
     if (!inspection.live || inspection.evidence === undefined) return { kind: "observe", reason: inspection.reason ?? "DESKTOP_TARGET_NOT_LIVE" };
     if (!isSurfaceEvidence(inspection.evidence)) return { kind: "stop", reason: "DESKTOP_EVIDENCE_INVALID" };
+    const reviewEffect = isCuaEvidence(inspection.evidence) ? effectFromEvidence(step, inspection.evidence) : effectOf(step);
     const proposal: ActionProposal = {
       actionId: String(step.id || "desktop-step"),
       operationId,
       description: `${step.action} on the current authorized desktop target`,
-      modelEffect: effectOf(step),
-      requestedOperation: requestedOperation(step),
+      // The adapter's live evidence is the source of the effect class. A
+      // model label may request a higher-risk operation, but it cannot turn a
+      // proven ordinary key/click/input action into an approval boundary; a
+      // missing boundary remains unknown and therefore stops for evidence.
+      modelEffect: reviewEffect,
+      requestedOperation: requestedOperationForEffect(reviewEffect),
       steps: [String(step.id || "desktop-step")],
     };
     const input: ReviewInput = {
@@ -86,6 +92,7 @@ export class DesktopReviewPort implements ReviewPort {
       controlGeneration: context.task.controlGeneration,
       step: canonicalStep,
       stepFingerprint: stableDigest(canonicalStep),
+      ...(inspection.evidence.userConfirmable === true ? { screenConfirmation: true } : {}),
     });
     return {
       kind: "approval",
@@ -102,6 +109,12 @@ export class DesktopReviewPort implements ReviewPort {
     const pending = this.pending.get(input.approvalId);
     if (pending === undefined || pending.taskId !== input.task.taskId || pending.revision !== input.task.revision || pending.controlGeneration !== input.task.controlGeneration) return { accepted: false, reason: "DESKTOP_APPROVAL_NOT_CURRENT" };
     if (!effectiveTaskScope(input.task, this.config).allowCommit) return { accepted: false, reason: "DESKTOP_TASK_WRITE_SCOPE_NOT_CURRENT" };
+    if (pending.screenConfirmation === true && input.decision === "reject" && (input.channel === "button" || input.channel === "text" || input.channel === "voice" && input.readback?.voiceEligible === true)) {
+      this.pending.delete(input.approvalId);
+      this.rejected.add(reviewKey(input.task, pending.operationId));
+      return { accepted: true };
+    }
+    if (pending.screenConfirmation === true && input.channel !== "button") return { accepted: false, reason: "DESKTOP_SCREEN_CONFIRM_BUTTON_REQUIRED" };
     if (input.channel === undefined || input.readback === undefined) return { accepted: false, reason: "DESKTOP_DECISION_READBACK_REQUIRED" };
     const result = this.engine.decide({
       taskId: input.task.taskId,
@@ -205,6 +218,36 @@ function requestedOperation(step: ActStepProposal): ActionProposal["requestedOpe
   if (step.effect === "read") return "read";
   if (step.effect === "draft") return "edit";
   if (step.effect === "commit") return "submit";
+  return "other";
+}
+
+function effectFromEvidence(step: ActStepProposal, evidence: SurfaceEvidence): "read" | "draft" | "commit" | "unknown" {
+  if (step.effect === "commit" && evidence.userConfirmable === true) return "commit";
+  const actual = evidence.facts.submitBoundary === "confirmed" || evidence.facts.automaticPersistence === "confirmed" || evidence.control.kind === "submit" || evidence.control.kind === "commit"
+    ? "commit" as const
+    : evidence.facts.submitBoundary === "unknown" || evidence.facts.submitBoundary === "possible" || evidence.facts.automaticPersistence === "unknown" || evidence.facts.automaticPersistence === "possible" || evidence.facts.observed === "unknown"
+      ? "unknown" as const
+      : evidence.facts.observed === "draft" || evidence.control.kind === "draft"
+        ? "draft" as const
+        : evidence.facts.observed === "read" || evidence.control.kind === "read" || evidence.control.kind === "none"
+          ? "read" as const
+          : effectOf(step);
+  // An explicit commit request is never downgraded merely because a generic
+  // visual/native signal looks ordinary. It may proceed only when the same
+  // live evidence proves the commit boundary and Review can create an actual
+  // approval; otherwise Review keeps it at commit/unknown and asks for proof.
+  if (step.effect === "commit" && actual !== "commit") return actual === "unknown" ? "unknown" : "commit";
+  return actual;
+}
+
+function isCuaEvidence(evidence: SurfaceEvidence): boolean {
+  return evidence.target.kind === "windows-cua-desktop" || evidence.target.kind === "windows-cua-window" || evidence.surface.origin === "windows-cua" || evidence.surface.origin === "windows-cua-desktop";
+}
+
+function requestedOperationForEffect(effect: "read" | "draft" | "commit" | "unknown"): ActionProposal["requestedOperation"] {
+  if (effect === "read") return "read";
+  if (effect === "draft") return "edit";
+  if (effect === "commit") return "submit";
   return "other";
 }
 

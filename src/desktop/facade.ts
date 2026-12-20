@@ -39,6 +39,7 @@ export class DesktopHostFacade {
     task: Pick<TaskView, "taskId" | "revision" | "controlGeneration">,
     request: unknown,
     signal: AbortSignal,
+    internal?: { readonly postAction?: boolean },
   ): Promise<DesktopObservation> {
     const parsed = parseObserveRequest(request);
     if (parsed.includeScreenshot === true && !this.capabilities().observe.supportsScreenshot) throw new Error("DESKTOP_SCREENSHOT_UNAVAILABLE");
@@ -49,6 +50,7 @@ export class DesktopHostFacade {
         controlGeneration: task.controlGeneration,
       },
       ...parsed,
+      ...(internal?.postAction === true ? { postAction: true } : {}),
     }, signal);
     if (!isDesktopObservation(observation)) throw new Error("DESKTOP_OBSERVATION_INVALID");
     if (observation.environmentId !== this.driver.environmentId) throw new Error("DESKTOP_OBSERVATION_ENVIRONMENT_MISMATCH");
@@ -96,16 +98,26 @@ export class DesktopHostFacade {
     task: Pick<TaskView, "taskId" | "revision" | "controlGeneration">,
     step: ActStepProposal,
     signal: AbortSignal,
+    options?: { readonly forceFresh?: boolean },
   ): Promise<DesktopInspection> {
-    const binding = this.observations.get(task.taskId);
+    let binding = this.observations.get(task.taskId);
     if (binding === undefined) return { observationId: "", live: false, reason: "DESKTOP_OBSERVATION_REQUIRED" };
     if (binding.revision !== task.revision || binding.controlGeneration !== task.controlGeneration) {
       return { observationId: binding.observation.observationId, live: false, reason: "DESKTOP_OBSERVATION_STALE_TASK" };
+    }
+    if (options?.forceFresh === true) {
+      const refreshed = await this.observeRaw(task, {
+        scope: binding.observation.scope,
+        includeScreenshot: true,
+      }, signal);
+      binding = this.observations.get(task.taskId);
+      if (binding === undefined || binding.observation.observationId !== refreshed.observationId) return { observationId: refreshed.observationId, live: false, reason: "DESKTOP_FRESH_OBSERVATION_BINDING_FAILED" };
     }
     const inspection = await this.driver.inspect({
       task: identityOf(task),
       step,
       observation: binding.observation,
+      ...(options?.forceFresh === true ? { forceFresh: true } : {}),
     }, signal);
     if (inspection.observationId !== binding.observation.observationId) {
       return { ...inspection, live: false, reason: inspection.reason ?? "DESKTOP_INSPECTION_OBSERVATION_MISMATCH" };
@@ -134,7 +146,7 @@ export class DesktopHostFacade {
         : supportedScopes.includes("workspace")
           ? "workspace"
           : "focused";
-    return this.observeRaw(task, { scope, includeScreenshot: includeScreenshot || binding.observation.screenshot !== undefined }, signal);
+    return this.observeRaw(task, { scope, includeScreenshot: includeScreenshot || binding.observation.screenshot !== undefined }, signal, { postAction: true });
   }
 
   public async execute(

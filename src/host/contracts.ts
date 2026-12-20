@@ -75,7 +75,8 @@ export interface TaskPort {
   resume?(input: { taskId: string; commandId: string; pairingId?: string; controlGeneration?: number }): Promise<{ accepted: boolean; view: TaskView; reason?: string }>;
   requestApproval?(taskId: string, approval: { approvalId: string; operationId?: string; summary: string; confirmation?: TaskApprovalCard; expiresAt?: number }): Promise<void>;
   recordExecution?(taskId: string, result: unknown): Promise<void>;
-  recordIntent?(taskId: string, intent: unknown): Promise<void>;
+  /** Protected dispatch reservation. A durable Task may reject the intent; callers must stop before driver input. */
+  recordIntent?(taskId: string, intent: unknown): Promise<{ accepted: boolean; reason?: string } | void>;
   recordReceipt?(taskId: string, receipt: unknown): Promise<void>;
   recordVerification?(taskId: string, verification: unknown): Promise<void>;
   recordFact?(taskId: string, fact: { kind: string; source: string; payload: unknown }): Promise<void>;

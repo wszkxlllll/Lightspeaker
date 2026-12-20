@@ -95,12 +95,16 @@ export interface DesktopObserveRequest {
   readonly offset?: number;
   readonly includeScreenshot?: boolean;
   readonly screenshotReason?: string;
+  /** Host-internal marker for the post-action refresh; model observe calls never set it. */
+  readonly postAction?: boolean;
 }
 
 export interface DesktopInspectRequest {
   readonly task: DesktopTaskIdentity;
   readonly step: ActStepProposal;
   readonly observation: DesktopObservation;
+  /** Host final gate: bypass short coordinate cache and reacquire the live surface. */
+  readonly forceFresh?: boolean;
 }
 
 /**
@@ -252,7 +256,7 @@ export function validateDesktopDriverContract(driver: DesktopDriver, expectedIso
     if ((DESKTOP_ACTION_NAMES as readonly string[]).includes(action.name) === false) throw new Error(`DESKTOP_ACTION_NOT_ALLOWED:${action.name}`);
     if (action.name === "press" && action.target === "none") throw new Error("DESKTOP_PRESS_TARGET_REQUIRED");
     if (["click", "press", "scroll", "hover", "focus", "select", "drag"].includes(action.name) && action.target === "none") throw new Error(`DESKTOP_ACTION_TARGET_REQUIRED:${action.name}`);
-    if (["type", "switch"].includes(action.name) && action.target === "none" && driver.safety.isolation !== "per-run-sandbox") throw new Error(`DESKTOP_ACTION_TARGET_REQUIRED:${action.name}`);
+    if (["type", "switch"].includes(action.name) && action.target === "none" && driver.safety.isolation !== "per-run-sandbox" && driver.safety.targeting !== "authorized-desktop") throw new Error(`DESKTOP_ACTION_TARGET_REQUIRED:${action.name}`);
     if (action.target === "coordinates" && driver.safety.coordinateSpace === undefined) throw new Error(`DESKTOP_COORDINATE_SPACE_REQUIRED:${action.name}`);
     if (action.coordinateSpace !== undefined && driver.safety.coordinateSpace !== undefined && !coordinateSpacesMatch(action.coordinateSpace, driver.safety.coordinateSpace)) throw new Error(`DESKTOP_COORDINATE_SPACE_MISMATCH:${action.name}`);
     if (action.coordinateSpace !== undefined && action.coordinateSpace.trim() === "") throw new Error(`DESKTOP_COORDINATE_SPACE_INVALID:${action.name}`);

@@ -24,12 +24,14 @@ export interface CuaPoint {
 
 export type CuaAction =
   | { readonly kind: "click"; readonly point: CuaPoint; readonly button?: "left" | "right" | "middle"; readonly count?: 1 | 2 | 3; readonly elementIndex?: number; readonly elementToken?: string; readonly snapshotId?: string; readonly uiTreeRevision?: number }
-  | { readonly kind: "type"; readonly text: string; readonly point?: CuaPoint; readonly elementIndex?: number; readonly elementToken?: string; readonly snapshotId?: string; readonly uiTreeRevision?: number; readonly delayMs?: number; readonly literal?: boolean }
+  | { readonly kind: "type"; readonly text: string; readonly point?: CuaPoint; readonly focusMode?: "point" | "current"; readonly elementIndex?: number; readonly elementToken?: string; readonly snapshotId?: string; readonly uiTreeRevision?: number; readonly delayMs?: number; readonly literal?: boolean }
   | { readonly kind: "press"; readonly key: string; readonly modifiers?: readonly string[]; readonly point?: CuaPoint; readonly elementIndex?: number; readonly elementToken?: string; readonly snapshotId?: string; readonly uiTreeRevision?: number }
   | { readonly kind: "scroll"; readonly point?: CuaPoint; readonly direction: "up" | "down" | "left" | "right"; readonly amount?: number; readonly by?: "line" | "page" }
+  | { readonly kind: "hover"; readonly point: CuaPoint }
   | { readonly kind: "drag"; readonly from: CuaPoint; readonly to: CuaPoint; readonly durationMs?: number; readonly steps?: number }
   | { readonly kind: "focus" }
-  | { readonly kind: "switch"; readonly target: CuaWindowTarget };
+  | { readonly kind: "switch"; readonly target: CuaWindowTarget }
+  | { readonly kind: "switch"; readonly direction: "next" | "previous" };
 
 export interface CuaScreenshot {
   readonly mediaType: "image/png" | "image/jpeg";

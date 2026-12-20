@@ -132,6 +132,10 @@ export interface SurfaceEvidence {
     readonly direct: boolean;
     readonly authoritative: boolean;
   };
+  /** The user can identify the current screen-bound action and approve one dispatch, but this is not business-result verification. */
+  readonly userConfirmable?: boolean;
+  /** Privacy-safe digest of the screen/focus frame used for a user confirmation. */
+  readonly userConfirmationBinding?: string;
 }
 
 export interface ActionProposal {

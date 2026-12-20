@@ -139,12 +139,12 @@ function evidence(effect: string) {
   });
 }
 
-function taskPort(current: TaskView, intents: unknown[], receipts: unknown[], failActionReceipts = false): TaskPort {
+function taskPort(current: TaskView, intents: unknown[], receipts: unknown[], failActionReceipts = false, intentResult?: { accepted: boolean; reason?: string }): TaskPort {
   return {
     async create() { return current; },
     async view() { return current; },
     async command() { return { accepted: true, view: current }; },
-    async recordIntent(_taskId, intent) { intents.push(intent); },
+    async recordIntent(_taskId, intent) { intents.push(intent); return intentResult; },
     async recordReceipt(_taskId, receipt) {
       if (failActionReceipts && typeof receipt === "object" && receipt !== null && (receipt as { kind?: unknown }).kind === "desktop-action") throw new Error("simulated SQLite receipt failure");
       receipts.push(receipt);
@@ -212,6 +212,35 @@ test("desktop protected writes keep the existing approval, intent, pre-dispatch 
     assert.equal(driver.executions, 1);
     const verification = await session.verifier.verify({ task: taskValue, proposal, execution: result });
     assert.equal(verification.status, "confirmed");
+  } finally {
+    await session.close();
+  }
+});
+
+test("desktop stops before driver input when the durable Task rejects the intent", async () => {
+  const driver = new FakeDesktopDriver();
+  const intents: unknown[] = [];
+  const receipts: unknown[] = [];
+  const taskValue = { ...baseTask, scope: { maxEffect: "commit" as const, allowCommit: true, explicit: true, allowedTargetKinds: ["editor"] } };
+  const task = taskPort(taskValue, intents, receipts, false, { accepted: false, reason: "approval already revoked" });
+  const factory = createDesktopBackendFactory({ id: "desktop-test", descriptor: { id: "lightspeaker-desktop-test", version: "v1", kind: "native" }, createDriver: async () => driver });
+  const session = await factory.create(context(task, driver, true));
+  try {
+    await session.execution.observe?.({ task: taskValue, proposal: { kind: "observe", taskId: taskValue.taskId, revision: 0, generation: 0, request: {} }, signal: new AbortController().signal });
+    const step = { id: "revoked-save", action: "click", arguments: { button: "left", clickCount: 1 }, effect: "commit" as const, target: { reference: "desktop-ref:editor-instance-1" } };
+    const proposal = { kind: "act" as const, taskId: taskValue.taskId, revision: 0, generation: 0, action: { steps: [step] } };
+    const pending = await session.review.evaluate({ task: taskValue, proposal, signal: new AbortController().signal });
+    assert.equal(pending.kind, "approval");
+    if (pending.kind !== "approval") return;
+    const decided = await session.review.decide?.({ task: taskValue, approvalId: pending.approval.approvalId, decision: "approve", channel: "button", readback: { completed: true } });
+    assert.equal(decided?.accepted, true);
+    const allowed = await session.review.evaluate({ task: taskValue, proposal, signal: new AbortController().signal });
+    assert.equal(allowed.kind, "allow");
+    const result = await session.execution.execute({ task: taskValue, proposal, permit: allowed.kind === "allow" ? allowed.permit : undefined, signal: new AbortController().signal });
+    assert.equal(result.status, "blocked");
+    assert.match(result.reason ?? "", /approval already revoked/u);
+    assert.equal(driver.executions, 0);
+    assert.equal(intents.length, 1);
   } finally {
     await session.close();
   }
@@ -303,7 +332,7 @@ test("desktop observations with screenshots reach the model provider as image co
   }
 });
 
-test("desktop keeps the bound observation for ordinary actions when a driver omits after-state", async () => {
+test("desktop never exposes before as after when a driver omits after-state", async () => {
   const driver = new FakeDesktopDriver();
   driver.omitAfter = true;
   const task = taskPort(baseTask, [], []);
@@ -315,13 +344,13 @@ test("desktop keeps the bound observation for ordinary actions when a driver omi
     const firstProposal = { kind: "act" as const, taskId: baseTask.taskId, revision: 0, generation: 0, action: { steps: [firstStep] } };
     const first = await session.execution.execute({ task: baseTask, proposal: firstProposal, signal: new AbortController().signal });
     assert.equal(first.status, "executed");
-    assert.equal(driver.observes, 1);
+    assert.equal(driver.observes, 2);
     const secondStep = { ...firstStep, id: "second" };
     const secondProposal = { ...firstProposal, action: { steps: [secondStep] } };
     const second = await session.execution.execute({ task: baseTask, proposal: secondProposal, signal: new AbortController().signal });
     assert.equal(second.status, "executed");
-    assert.deepEqual(driver.inspectionObservationIds, ["observation-1", "observation-1"]);
-    assert.equal(driver.observes, 1);
+    assert.deepEqual(driver.inspectionObservationIds, ["observation-1", "observation-2"]);
+    assert.equal(driver.observes, 3);
   } finally {
     await session.close();
   }

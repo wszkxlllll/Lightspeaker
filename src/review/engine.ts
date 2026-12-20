@@ -179,6 +179,8 @@ function businessProjection(evidence: SurfaceEvidence): unknown {
       })),
     },
     completeness: evidence.completeness,
+    userConfirmable: evidence.userConfirmable === true,
+    ...(evidence.userConfirmable === true ? { userConfirmationBinding: evidence.userConfirmationBinding } : {}),
   };
 }
 
@@ -430,8 +432,14 @@ function makeBinding(input: ReviewInput, approvalId: string): PrivateBinding {
 }
 
 function makeConfirmation(input: ReviewInput, binding: PrivateBinding): PublicConfirmation {
-  const differences = publicDifferences(input.previousEvidence, input.evidence);
-  const fields = input.evidence.fields.map((field) => {
+  const screenConfirmation = input.evidence.userConfirmable === true;
+  const visibleFields = screenConfirmation
+    ? input.evidence.fields.filter((field) => field.key === "cua.desktop" || field.key.startsWith("cua.confirmation."))
+    : input.evidence.fields;
+  const visibleKeys = new Set(visibleFields.map((field) => field.key));
+  const differences = publicDifferences(input.previousEvidence, input.evidence)
+    .filter((difference) => !screenConfirmation || visibleKeys.has(difference.key));
+  const fields = visibleFields.map((field) => {
     const value = safePublicValue(field);
     return {
       key: field.key,
@@ -496,7 +504,8 @@ export class ReviewEngine {
     this.invalidateOperation(input.taskId, proposal.operationId);
 
     const actual = observedEffect(input.evidence);
-    const effect = effectiveEffect(proposal.modelEffect, actual);
+    const userConfirmableCommit = input.evidence.userConfirmable === true && proposal.modelEffect === "commit";
+    const effect = userConfirmableCommit ? "commit" : effectiveEffect(proposal.modelEffect, actual);
     const maxEffect = input.scope.maxEffect ?? (input.scope.allowCommit ? "commit" : "draft");
     // An unknown live effect is an evidence gap, not a user-scope request for
     // an effect above the durable ceiling.  Do not turn `draft + unknown`
@@ -515,13 +524,13 @@ export class ReviewEngine {
       return blockedOutcome(input, effect, [reason("out_of_scope", "The target kind is outside the current user scope.")]);
     }
     const reasons: ReviewReason[] = [];
-    if (!input.evidence.source.direct || !input.evidence.source.authoritative) reasons.push(reason("unsupported_evidence", "The operation is not backed by direct authoritative interface evidence."));
+    if (!input.evidence.source.direct || (!input.evidence.source.authoritative && !input.evidence.userConfirmable)) reasons.push(reason("unsupported_evidence", "The operation is not backed by direct authoritative interface evidence."));
     // Reads and non-persisting drafts may operate on the current live control;
     // a stable business record is mandatory only once a write can take effect.
     if (effect === "commit" && (input.evidence.target.proof === "unknown" || input.evidence.target.identity === undefined || input.evidence.target.identity.length === 0)) reasons.push(reason("target_unproven", "The business target is not uniquely proven by a stable record, account-record pair, or form instance."));
     for (const field of missingRequiredFields(input.evidence)) reasons.push(reason("missing_required_field", "A required field is missing from the current evidence.", field));
     for (const field of input.evidence.completeness.uncertain) reasons.push(reason("uncertain_field", "A required field is present but its value or effect is uncertain.", field));
-    if (effect === "commit") {
+    if (effect === "commit" && input.evidence.userConfirmable !== true) {
       for (const field of publicPresentationIssues(input.evidence)) reasons.push(reason("uncertain_field", "A business value cannot be safely presented in full for confirmation.", field));
     }
     for (const consequence of input.evidence.facts.consequences) {
@@ -536,7 +545,7 @@ export class ReviewEngine {
       ));
     }
     if (input.evidence.facts.submitBoundary === "possible" || input.evidence.facts.automaticPersistence === "possible") reasons.push(reason("possible_commit", "The page may submit or persist automatically; a stronger observation is required."));
-    if (effect === "commit" && !hasCommitProof(input.evidence)) reasons.push(reason("control_not_ready", "The evidence does not prove the first point at which this operation can take effect."));
+    if (effect === "commit" && !hasCommitProof(input.evidence) && !input.evidence.userConfirmable) reasons.push(reason("control_not_ready", "The evidence does not prove the first point at which this operation can take effect."));
 
     if (effect === "read" || effect === "draft") {
       if (reasons.length > 0) return incompleteOutcome(input, effect, reasons);
@@ -545,7 +554,7 @@ export class ReviewEngine {
     if (effect !== "commit") return incompleteOutcome(input, effect, reasons);
     if (!input.scope.allowCommit) return blockedOutcome(input, effect, [reason("out_of_scope", "The current scope does not permit a business write.")]);
     if (reasons.length > 0) return incompleteOutcome(input, effect, reasons);
-    if (actual !== "commit") return incompleteOutcome(input, effect, [reason("unknown_effect", "The model proposed a write, but the current interface evidence does not prove the write boundary.")]);
+    if (actual !== "commit" && !input.evidence.userConfirmable) return incompleteOutcome(input, effect, [reason("unknown_effect", "The model proposed a write, but the current interface evidence does not prove the write boundary.")]);
     const approvalId = newId("approval");
     const binding = makeBinding(input, approvalId);
     const confirmation = makeConfirmation(input, binding);
@@ -599,12 +608,24 @@ export class ReviewEngine {
       return { status: "blocked", operationId: permit.operationId, reasons: [reason("binding_changed", "The account, target, fields, options, or effect changed after approval.")] };
     }
     const presentationIssues = publicPresentationIssues(currentEvidence);
-    if (presentationIssues.length > 0) {
+    if (presentationIssues.length > 0 && currentEvidence.userConfirmable !== true) {
       state.revoked = true;
       return { status: "blocked", operationId: permit.operationId, reasons: presentationIssues.map((field) => reason("uncertain_field", "A business value cannot be safely presented in full for confirmation.", field)) };
     }
     const actual = observedEffect(currentEvidence);
-    if (actual !== "commit" || !hasCommitProof(currentEvidence) || !currentEvidence.source.direct || !currentEvidence.source.authoritative || missingRequiredFields(currentEvidence).length > 0 || currentEvidence.completeness.uncertain.length > 0 || currentEvidence.target.proof === "unknown" || currentEvidence.target.identity === undefined || currentEvidence.target.identity.length === 0) {
+    const screenConfirmed = currentEvidence.userConfirmable === true
+      && currentEvidence.source.direct
+      && missingRequiredFields(currentEvidence).length === 0
+      && currentEvidence.completeness.uncertain.length === 0
+      && currentEvidence.target.proof !== "unknown"
+      && currentEvidence.target.identity !== undefined
+      && currentEvidence.target.identity.length > 0;
+    if ((!screenConfirmed && (actual !== "commit" || !hasCommitProof(currentEvidence) || !currentEvidence.source.direct || !currentEvidence.source.authoritative))
+      || missingRequiredFields(currentEvidence).length > 0
+      || currentEvidence.completeness.uncertain.length > 0
+      || currentEvidence.target.proof === "unknown"
+      || currentEvidence.target.identity === undefined
+      || currentEvidence.target.identity.length === 0) {
       state.revoked = true;
       return { status: "blocked", operationId: permit.operationId, reasons: [reason("binding_changed", "The final evidence no longer proves the approved write boundary and values.")] };
     }

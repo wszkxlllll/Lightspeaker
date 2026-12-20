@@ -25,6 +25,7 @@ class FakeCuaDriver implements CuaSdkDriver {
   shutdowns = 0;
   destroyed = 0;
   desktopRevision = 1;
+  desktopElements: readonly Record<string, unknown>[] = [];
 
   public async metadata(): Promise<Record<string, unknown>> { return { driverVersion: "0.76.2" }; }
   public async startSession(input: unknown): Promise<void> { this.started += 1; assert.deepEqual(input, { session: "test-cua" }); }
@@ -41,7 +42,7 @@ class FakeCuaDriver implements CuaSdkDriver {
     ] });
     if (name === "get_desktop_state") {
       assert.deepEqual(Object.keys(input).sort(), ["session"]);
-      return { ...result({ complete: true, display_id: "primary", desktop_revision: this.desktopRevision }, true), images: [{ mimeType: "image/png", dataBase64: this.desktopImage }] };
+      return { ...result({ complete: true, display_id: "primary", desktop_revision: this.desktopRevision, elements: this.desktopElements }, true), images: [{ mimeType: "image/png", dataBase64: this.desktopImage }] };
     }
     if (name === "get_window_state") {
       assert.ok(input.pid === 1234 || input.pid === 4321);
@@ -107,16 +108,16 @@ function step(action: string, args: Record<string, unknown>, target: { coordinat
   return { id: `step-${action}`, action, arguments: args, effect: "read", target } as unknown as ActStepProposal;
 }
 
-test("CUA advertises the native pointer, keyboard, scroll, drag, focus, and switch matrix", () => {
+test("CUA advertises the native pointer, keyboard, hover, scroll, drag, focus, and switch matrix", () => {
   const { driver } = rig();
   validateDesktopDriverContract(driver);
-  assert.deepEqual(driver.capabilities().actions.map((action) => action.name), ["click", "type", "press", "scroll", "drag", "focus", "switch"]);
+  assert.deepEqual(driver.capabilities().actions.map((action) => action.name), ["click", "type", "press", "scroll", "hover", "drag", "focus", "switch"]);
   assert.equal(driver.safety.targeting, "explicit-single-target");
 });
 
 test("CUA desktop mode captures the primary display and sends desktop-targeted input", async () => {
   const { driver, fake } = desktopRig();
-  assert.deepEqual(driver.capabilities().actions.map((action) => action.name), ["click", "type", "press", "scroll", "drag"]);
+  assert.deepEqual(driver.capabilities().actions.map((action) => action.name), ["click", "type", "press", "scroll", "hover", "drag", "switch"]);
   assert.equal(driver.capabilities().actions.find((action) => action.name === "drag")?.coordinateSpace, "screen-pixels");
   const observation = await driver.observe({ task, scope: "workspace" }, new AbortController().signal);
   assert.ok(observation.viewport);
@@ -131,6 +132,57 @@ test("CUA desktop mode captures the primary display and sends desktop-targeted i
   const click = fake.calls.find((call) => call.name === "click");
   assert.deepEqual(click?.input.target, { kind: "desktop", display_id: "primary" });
   assert.equal(click?.input.delivery_mode, "foreground");
+  await driver.close();
+});
+
+test("CUA desktop switch uses physical Alt+Tab and returns a fresh observation", async () => {
+  const { driver, fake } = desktopRig();
+  const signal = new AbortController().signal;
+  const observation = await driver.observe({ task, scope: "workspace" }, signal);
+  const proposed = step("switch", { direction: "next" });
+  const inspection = await driver.inspect({ task, step: proposed, observation }, signal);
+  assert.equal(inspection.live, true);
+  const execution = await driver.execute({ task, step: proposed, observation, inspection }, signal);
+  assert.equal(execution.status, "performed");
+  assert.notEqual(execution.after?.observationId, observation.observationId);
+  const hotkey = fake.calls.find((call) => call.name === "hotkey");
+  assert.deepEqual(hotkey?.input.keys, ["alt", "tab"]);
+  assert.equal(fake.calls.filter((call) => call.name === "get_desktop_state").length, 2);
+  await driver.close();
+});
+
+test("CUA desktop hover moves without clicking", async () => {
+  const { driver, fake } = desktopRig();
+  const signal = new AbortController().signal;
+  const observation = await driver.observe({ task, scope: "workspace" }, signal);
+  const proposed = step("hover", { x: 40, y: 50 }, { coordinates: [40, 50] });
+  const inspection = await driver.inspect({ task, step: proposed, observation }, signal);
+  assert.equal(inspection.live, true);
+  const execution = await driver.execute({ task, step: proposed, observation, inspection }, signal);
+  assert.equal(execution.status, "performed");
+  assert.ok(fake.calls.some((call) => call.name === "move_mouse" && call.input.x === 40 && call.input.y === 50));
+  assert.equal(fake.calls.some((call) => call.name === "click"), false);
+  await driver.close();
+});
+
+test("CUA current-focus typing does not inject an extra click after Ctrl+A", async () => {
+  const { driver, fake } = desktopRig();
+  const signal = new AbortController().signal;
+  const observation = await driver.observe({ task, scope: "workspace" }, signal);
+  const selectAll = step("press", { key: "a", modifiers: ["ctrl"] }, { reference: "current-focus" });
+  const selectInspection = await driver.inspect({ task, step: selectAll, observation }, signal);
+  assert.equal(selectInspection.live, true);
+  const selectExecution = await driver.execute({ task, step: selectAll, observation, inspection: selectInspection }, signal);
+  assert.equal(selectExecution.status, "performed");
+
+  const typeStep = step("type", { text: "replacement", focus: "current" }, { reference: "current-focus" });
+  const typeInspection = await driver.inspect({ task, step: typeStep, observation }, signal);
+  assert.equal(typeInspection.live, true);
+  const typeExecution = await driver.execute({ task, step: typeStep, observation, inspection: typeInspection }, signal);
+  assert.equal(typeExecution.status, "performed");
+  assert.equal(fake.calls.filter((call) => call.name === "click").length, 0);
+  assert.ok(fake.calls.some((call) => call.name === "hotkey" && JSON.stringify(call.input.keys) === JSON.stringify(["ctrl", "a"])));
+  assert.ok(fake.calls.some((call) => call.name === "type_text" && call.input.text === "replacement"));
   await driver.close();
 });
 
@@ -163,6 +215,30 @@ test("CUA invalidates the coordinate frame after an action and rejects a changed
   assert.equal(secondInspection.live, false);
   assert.equal(secondInspection.reason, "CUA_COORDINATE_OBSERVATION_STALE");
   assert.equal(fake.calls.filter((call) => call.name === "get_desktop_state").length, 3);
+  await driver.close();
+});
+
+test("CUA compares the planned coordinate against both pre-action A and refreshed B", async () => {
+  const { driver, fake } = desktopRig();
+  const signal = new AbortController().signal;
+  const beforeA = await driver.observe({ task, scope: "workspace" }, signal);
+  const first = step("click", { x: 20, y: 30 }, { coordinates: [20, 30] });
+  const firstInspection = await driver.inspect({ task, step: first, observation: beforeA }, signal);
+  assert.equal(firstInspection.live, true);
+  const firstExecution = await driver.execute({ task, step: first, observation: beforeA, inspection: firstInspection }, signal);
+  assert.equal(firstExecution.status, "performed");
+
+  // The first action produced B. The next point now lands on a different
+  // visible target, while the live recheck itself is still B; A-vs-B must
+  // invalidate the old planned coordinate before any second click.
+  fake.desktopImage = PNG_BLACK_100X80;
+  fake.desktopRevision = 2;
+  const afterB = await driver.observe({ task, scope: "workspace", postAction: true }, signal);
+  const second = step("click", { x: 40, y: 50 }, { coordinates: [40, 50] });
+  const secondInspection = await driver.inspect({ task, step: second, observation: afterB }, signal);
+  assert.equal(secondInspection.live, false);
+  assert.equal(secondInspection.reason, "CUA_COORDINATE_OBSERVATION_STALE");
+  assert.equal(fake.calls.filter((call) => call.name === "click").length, 1);
   await driver.close();
 });
 

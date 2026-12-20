@@ -59,11 +59,11 @@ export class DesktopExecutionPort implements ExecutionPort {
     const targetFailure = this.facade.validateTarget(context.task, step, capability);
     if (targetFailure !== undefined) return { status: "blocked", reason: targetFailure };
     try {
-      const inspection = await this.run(context.task.taskId, context.signal, (signal) => this.facade.inspect(current, step, signal));
+      const protectedStep = step.effect === "commit" || step.effect === "unknown";
+      const inspection = await this.run(context.task.taskId, context.signal, (signal) => this.facade.inspect(current, step, signal, { forceFresh: protectedStep }));
       if (!inspection.live || inspection.evidence === undefined) {
         return { status: "blocked", receipt: inspectionReceipt(this.descriptor, inspection), reason: inspection.reason ?? "desktop target is not live" };
       }
-      const protectedStep = step.effect === "commit" || step.effect === "unknown";
       if (protectedStep) {
         if (context.permit === undefined || this.review.authorize === undefined) {
           return { status: "blocked", receipt: inspectionReceipt(this.descriptor, inspection), reason: "desktop protected action lacks current review authorization" };
@@ -72,14 +72,19 @@ export class DesktopExecutionPort implements ExecutionPort {
         if (!authorized.authorized) return { status: "blocked", receipt: inspectionReceipt(this.descriptor, inspection), reason: authorized.reason ?? "desktop review authorization rejected live evidence" };
         if (this.task.recordIntent === undefined) return { status: "blocked", receipt: inspectionReceipt(this.descriptor, inspection), reason: "desktop protected action has no durable intent recorder" };
         try {
-          await this.task.recordIntent(context.task.taskId, {
+          const intentResult = await this.task.recordIntent(context.task.taskId, {
             operationId: operationIdFor(context.task, step),
+            approvalId: approvalIdFromPermit(context.permit),
+            effect: step.effect,
             taskId: context.task.taskId,
             revision: context.task.revision,
             controlGeneration: context.task.controlGeneration,
             action: step.action,
             target: step.target,
           });
+          if (intentResult !== undefined && intentResult.accepted === false) {
+            return { status: "blocked", receipt: inspectionReceipt(this.descriptor, inspection), reason: intentResult.reason ?? "desktop durable intent was rejected" };
+          }
         } catch (error) {
           return { status: "blocked", receipt: inspectionReceipt(this.descriptor, inspection), reason: `desktop intent registration failed: ${errorMessage(error)}` };
         }
@@ -113,14 +118,14 @@ export class DesktopExecutionPort implements ExecutionPort {
         const persistenceReason = `desktop receipt persistence failed after dispatch result: ${errorMessage(error)}`;
         const persistedReceipt = receiptPersistenceFailure(receipt, errorMessage(error));
         if (definitelyNotDispatched(result)) {
-          return { status: "blocked", observation: result.after ?? result.before, receipt: persistedReceipt, reason: persistenceReason };
+          return { status: "blocked", ...freshObservation(result), receipt: persistedReceipt, reason: persistenceReason };
         }
-        return { status: "uncertain", observation: result.after ?? result.before, receipt: persistedReceipt, reason: persistenceReason };
+        return { status: "uncertain", ...freshObservation(result), receipt: persistedReceipt, reason: persistenceReason };
       }
-      if (result.status === "performed") return { status: "executed", observation: result.after ?? result.before, receipt };
-      if (result.status === "possibly-dispatched") return { status: "uncertain", observation: result.after ?? result.before, receipt, reason: result.reason ?? refreshed.reason ?? "desktop action may have been dispatched" };
-      if (result.status === "failed") return { status: "uncertain", observation: result.after ?? result.before, receipt, reason: result.reason ?? "desktop action outcome is unknown" };
-      return { status: "blocked", observation: result.after ?? result.before, receipt, reason: result.reason ?? "desktop action was not dispatched" };
+      if (result.status === "performed") return { status: "executed", ...freshObservation(result), receipt };
+      if (result.status === "possibly-dispatched") return { status: "uncertain", ...freshObservation(result), receipt, reason: result.reason ?? refreshed.reason ?? "desktop action may have been dispatched" };
+      if (result.status === "failed") return { status: "uncertain", ...freshObservation(result), receipt, reason: result.reason ?? "desktop action outcome is unknown" };
+      return { status: "blocked", ...freshObservation(result), receipt, reason: result.reason ?? "desktop action was not dispatched" };
     } catch (error) {
       return { status: isAbortLike(error) ? "blocked" : "failed", reason: errorMessage(error) };
     }
@@ -225,12 +230,25 @@ function isStep(value: unknown): value is ActStepProposal {
 function requiresPostActionObservation(step: ActStepProposal | undefined): boolean {
   if (step === undefined) return true;
   if (step.effect === "commit" || step.effect === "unknown") return true;
+  if (step.action === "switch" || step.action === "click" || step.action === "scroll" || step.action === "drag") return true;
+  if (step.action === "press") {
+    const key = typeof step.arguments.key === "string" ? step.arguments.key.toLocaleLowerCase() : undefined;
+    const modifiers = Array.isArray(step.arguments.modifiers) ? step.arguments.modifiers.filter((value): value is string => typeof value === "string").map((value) => value.toLocaleLowerCase()) : [];
+    const chord = [...modifiers, ...(key === undefined ? [] : [key])].join("+");
+    return ["tab", "enter", "return", "escape", "esc", "left", "right", "up", "down", "home", "end", "pageup", "pagedown", "alt+tab", "alt+shift+tab"].includes(chord);
+  }
   return ["expectedText", "expectText", "expectedValue", "expectValue", "readback"].some((key) => typeof step.arguments[key] === "string" && String(step.arguments[key]).length > 0);
 }
 
 function operationIdFor(task: TaskView, step: ActStepProposal): string {
   const candidate = (step as ActStepProposal & { readonly operationId?: unknown }).operationId;
   return typeof candidate === "string" && candidate.trim() ? candidate.trim() : `${task.taskId}:${step.id}`;
+}
+
+function approvalIdFromPermit(value: unknown): string | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const approvalId = (value as { readonly approvalId?: unknown }).approvalId;
+  return typeof approvalId === "string" && approvalId.trim() ? approvalId : undefined;
 }
 
 function inspectionReceipt(descriptor: HostBackendDescriptor, inspection: DesktopInspection): JsonObject {
@@ -254,8 +272,13 @@ function actionReceipt(descriptor: HostBackendDescriptor, result: DesktopActionR
     driver: result.receipt as unknown as JsonValue,
     desktopAction: result as unknown as JsonValue,
     ...(result.reason === undefined ? {} : { reason: result.reason }),
+    ...(result.after === undefined ? { nextObservation: "required" } : { nextObservation: "provided" }),
     ...(refreshReason === undefined ? {} : { postActionObservation: refreshReason }),
   };
+}
+
+function freshObservation(result: DesktopActionResult): { readonly observation?: DesktopActionResult["after"] } {
+  return result.after === undefined ? {} : { observation: result.after };
 }
 
 function unknownActionReceipt(descriptor: HostBackendDescriptor, operationId: string, observationId: string, reason: string): JsonObject {
