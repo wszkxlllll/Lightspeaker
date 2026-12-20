@@ -12,7 +12,7 @@ const CREDENTIAL_LABEL_PATTERN = "(?:password|passwd|passcode|token|secret|api[_
 const QUOTED_CREDENTIAL_VALUE_PATTERN = `(?:\"[^\"\\r\\n]*\"|'[^'\\r\\n]*'|“[^”\\r\\n]*”|‘[^’\\r\\n]*’|[^\\r\\n,，;；。.!！?？]+)`;
 
 const SAFE_FACT_KEYS = new Set([
-  "kind", "status", "source", "taskId", "revision", "controlGeneration", "generation", "observationId", "pageId", "url", "sourceUrl", "title", "complete", "relevant", "fieldCount", "elementCount", "formCount", "text", "textLength", "goals", "remaining", "outcome", "executionStatus", "businessVerified", "operationId", "actionKind", "dispatched", "uncertain", "reason", "message", "scope", "query", "observationMode", "domMutationVersion", "fingerprint", "targetIsTopmost", "pageComplete", "sourceExcerpts", "excerpts", "objectiveClaims", "relatedFields", "fields", "receipt",
+  "kind", "status", "source", "taskId", "revision", "controlGeneration", "generation", "observationId", "pageId", "url", "sourceUrl", "title", "complete", "relevant", "fieldCount", "elementCount", "formCount", "textLength", "goals", "remaining", "outcome", "executionStatus", "businessVerified", "operationId", "actionKind", "dispatched", "uncertain", "reason", "message", "scope", "query", "observationMode", "domMutationVersion", "fingerprint", "targetIsTopmost", "pageComplete", "sourceExcerpts", "excerpts", "objectiveClaims", "relatedFields", "fields", "receipt",
 ]);
 
 /** Model-only fact projection. The durable Task fact remains untouched. */
@@ -38,9 +38,7 @@ export function projectFactsForModel(facts: readonly AgentFact[]): readonly Json
     if (fact.key === "verification.pending") continue;
     const key = safeString(fact.key, 120);
     if (!key || isSensitiveKey(key)) continue;
-    const value = /^read\.(?:observation|post_action)$/u.test(fact.key)
-      ? projectReadFactValue(fact.value)
-      : projectFactValue(fact.value);
+    const value = projectFactValue(fact.value);
     const identity = `${key}\u0000${factIdentity(fact.value)}\u0000${JSON.stringify(value)}`;
     if (seen.has(identity)) continue;
     seen.add(identity);
@@ -112,31 +110,6 @@ function redactAuthorizedAnswer(value: string): string {
 
 function isCriticalFact(fact: AgentFact): boolean {
   return /(?:error|fail|blocked|uncertain|clarif|completion|verification|execution|result|receipt|goal)/iu.test(fact.key) || fact.source === "task";
-}
-
-function projectReadFactValue(value: JsonValue): JsonObject {
-  if (!isJsonObject(value)) return {};
-  const result: JsonObject = {};
-  const publicPageFact = value.source === "browser-visible-page" || value.source === "public-page";
-  for (const key of ["source", "status", "url", "title", "complete", "text", "sourceExcerpts", "excerpts"] as const) {
-    const entry = value[key];
-    if (entry === undefined) continue;
-    if (key === "url") {
-      if (typeof entry === "string") {
-        const projected = safeUrl(entry);
-        if (projected !== undefined) result[key] = projected;
-      }
-    } else if (key === "text") {
-      if (publicPageFact && typeof entry === "string") result[key] = redactAndClip(entry, 1_200);
-    } else if (key === "sourceExcerpts" || key === "excerpts") {
-      result[key] = projectExcerpts(entry);
-    } else if (typeof entry === "string") {
-      result[key] = redactAndClip(entry, 240);
-    } else if (typeof entry === "boolean") {
-      result[key] = entry;
-    }
-  }
-  return result;
 }
 
 function projectFactValue(value: JsonValue): JsonValue {

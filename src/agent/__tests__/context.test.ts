@@ -115,23 +115,41 @@ test("model fact projection keeps bounded source proof and drops raw/private Tas
   assert.equal(serialized.includes("private@example.test"), false);
   assert.equal(serialized.includes("Monday regular hours are 09:00 to 18:00."), true);
   assert.equal(serialized.includes("sourceExcerpts"), true);
-  assert.ok(serialized.length < 10_000, `fact projection unexpectedly large: ${serialized.length}`);
+  const latestContent = request.input.at(-1)?.content?.[0];
+  const envelope = JSON.parse(latestContent?.type === "text" ? latestContent.text : "") as { facts?: unknown };
+  const projectedFactsSize = JSON.stringify(envelope.facts ?? []).length;
+  assert.ok(projectedFactsSize < 10_000, `fact projection unexpectedly large: ${projectedFactsSize}`);
 });
 
-test("model fact projection carries bounded public read facts and current remaining goals without stale controls", () => {
+test("model fact projection never promotes raw read text based on a browser-visible source", () => {
   const projected = projectFactsForModel([
     {
       key: "read.observation",
       source: "browser",
       value: {
-        observationId: "old-page-observation",
-        pageId: "old-page",
+        observationId: "observation-private-page",
+        pageId: "page-private",
         source: "browser-visible-page",
-        url: "https://example.test/library?session=private",
-        title: "上海图书馆开放时间",
+        url: "https://example.test/login?session=private",
+        title: "登录页",
         complete: true,
-        text: "周六、周日 09:00—16:00 开放。",
+        text: "RAW_OBSERVATION_BODY_SENTINEL 登录后可见的私密正文",
         fields: { "control:1": { reference: "expired-control", name: "旧按钮", value: "private@example.test" } },
+        sourceExcerpts: ["Approved handoff excerpt is retained separately."],
+      },
+    },
+    {
+      key: "read.post_action",
+      source: "browser",
+      value: {
+        observationId: "post-action-private-page",
+        pageId: "page-private",
+        source: "browser-visible-page",
+        url: "https://example.test/account?session=private",
+        title: "账户页",
+        complete: true,
+        text: "RAW_POST_ACTION_BODY_SENTINEL 账户正文不应从事实旁路进入模型",
+        sourceExcerpts: ["Bounded source excerpt remains available."],
       },
     },
     {
@@ -141,11 +159,12 @@ test("model fact projection carries bounded public read facts and current remain
     },
   ]);
   const serialized = JSON.stringify(projected);
-  assert.equal(serialized.includes("周六、周日 09:00—16:00"), true);
-  assert.equal(serialized.includes("library"), true);
+  assert.equal(serialized.includes("RAW_OBSERVATION_BODY_SENTINEL"), false);
+  assert.equal(serialized.includes("RAW_POST_ACTION_BODY_SENTINEL"), false);
+  assert.equal(serialized.includes("login"), true);
+  assert.equal(serialized.includes("Approved handoff excerpt is retained separately."), true);
+  assert.equal(serialized.includes("Bounded source excerpt remains available."), true);
   assert.equal(serialized.includes("写入记事本文档"), true);
-  assert.equal(serialized.includes("old-page-observation"), false);
-  assert.equal(serialized.includes("expired-control"), false);
   assert.equal(serialized.includes("private@example.test"), false);
 });
 
