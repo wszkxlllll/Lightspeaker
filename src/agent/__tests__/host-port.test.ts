@@ -701,6 +701,49 @@ test("Host trace serializes feedback and omits raw screenshots", async () => {
   }
 });
 
+test("Host tells the model when a fresh observation is actually unchanged without stopping the loop", async () => {
+  const act = { kind: "act" as const, steps: [{ id: "click", action: "click", arguments: {}, effect: "read" as const, target: { reference: "control:1" } }] };
+  const provider = new QueueProvider([response("same-one", act), response("same-two", act)]);
+  let observationCount = 0;
+  const browser = {
+    capabilities: () => ({ ...capabilities, observe: { ...capabilities.observe, supportsScreenshot: true } }),
+    async observeForAgent() {
+      observationCount += 1;
+      return { id: `same-observation-id-${observationCount}`, summary: "authorized desktop", complete: true, fields: { "backend.id": { value: "cua" }, "backend.environmentId": { value: "env" }, "backend.epoch": { value: 1 }, desktop: { width: 100, height: 80 } }, image: { mediaType: "image/png", dataBase64: "same-frame" } };
+    },
+  };
+  const port = createHostAgentPort({ provider, browser });
+  const task = { taskId: "task-unchanged-observation", revision: 0, controlGeneration: 0, userRequest: "继续查当前页面", facts: [] };
+  await port.next({ task, signal: new AbortController().signal });
+  port.record(task.taskId, { kind: "act", execution: { status: "executed", receipt: { status: "performed" } } });
+  const second = await port.next({ task, signal: new AbortController().signal });
+  assert.equal(second.proposal.kind, "act");
+  const content = provider.requests[1]?.input.at(-1)?.content?.[0];
+  const envelope = JSON.parse(content?.type === "text" ? content.text : "") as { memory?: { latestProgress?: string } };
+  assert.match(envelope.memory?.latestProgress ?? "", /当前观察与上一轮没有可见变化/u);
+});
+
+test("Host does not mark a changed CUA image as unchanged", async () => {
+  const act = { kind: "act" as const, steps: [{ id: "click", action: "click", arguments: {}, effect: "read" as const, target: { reference: "control:1" } }] };
+  const provider = new QueueProvider([response("changed-one", act), response("changed-two", act)]);
+  let observationCount = 0;
+  const browser = {
+    capabilities: () => ({ ...capabilities, observe: { ...capabilities.observe, supportsScreenshot: true } }),
+    async observeForAgent() {
+      observationCount += 1;
+      return { id: `changed-observation-id-${observationCount}`, summary: "authorized desktop", complete: true, fields: { "backend.id": { value: "cua" }, "backend.environmentId": { value: "env" }, "backend.epoch": { value: 1 }, desktop: { width: 100, height: 80 } }, image: { mediaType: "image/png", dataBase64: observationCount === 1 ? "frame-one" : "frame-two" } };
+    },
+  };
+  const port = createHostAgentPort({ provider, browser });
+  const task = { taskId: "task-changed-observation", revision: 0, controlGeneration: 0, userRequest: "继续查当前页面", facts: [] };
+  await port.next({ task, signal: new AbortController().signal });
+  port.record(task.taskId, { kind: "act", execution: { status: "executed", receipt: { status: "performed" } } });
+  await port.next({ task, signal: new AbortController().signal });
+  const content = provider.requests[1]?.input.at(-1)?.content?.[0];
+  const envelope = JSON.parse(content?.type === "text" ? content.text : "") as { memory?: { latestProgress?: string } };
+  assert.equal(envelope.memory?.latestProgress?.includes("当前观察与上一轮没有可见变化") ?? false, false);
+});
+
 class QueueProvider implements ModelProvider {
   public readonly id = "fixture";
   public readonly requests: ProviderRequest[] = [];

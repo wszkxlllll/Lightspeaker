@@ -1,5 +1,5 @@
 import { appendFile } from "node:fs/promises";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { buildProviderRequest, projectExperienceHints, projectObservationForModel } from "./context.js";
 import { checkStatusClaims } from "./evidence.js";
 import { validateActProposal } from "./tool-schema.js";
@@ -71,12 +71,22 @@ interface SentObservation {
   readonly observationId: string;
 }
 
+interface ObservationState {
+  readonly revision: number;
+  readonly generation: number;
+  readonly fingerprint: string;
+  readonly unchangedCount: number;
+  readonly imageBytes?: number;
+  readonly imageDigest?: string;
+}
+
 interface TaskMemoryState {
   originalRequest?: string;
   lastRequest?: string;
   previousRequests: string[];
   latestAnswer?: NonNullable<AgentTaskMemory["latestAnswer"]>;
   latestProgress?: string;
+  observationNotice?: string;
   progress?: AgentTaskProgress;
   revision: number;
 }
@@ -99,6 +109,7 @@ export class HostAgentPort {
   private readonly pending = new Map<string, PendingTurn>();
   private readonly progress = new Map<string, ProgressState>();
   private readonly sentObservations = new Map<string, SentObservation>();
+  private readonly observationStates = new Map<string, ObservationState>();
   /** Serialize diagnostic writes so a large observation cannot interleave with the next JSONL record. */
   private traceTail: Promise<void> = Promise.resolve();
   /** Compact continuation context; unlike pending proposals it survives a revise. */
@@ -166,6 +177,8 @@ export class HostAgentPort {
     // Every ordinary recovery turn obtains a fresh backend observation. A
     // stale target is never replayed merely because Review requested evidence.
     const observation = await this.browser.observeForAgent(task, input.signal);
+    const observationState = this.trackObservation(task, observation);
+    this.setObservationNotice(task, observationState);
     const sent = this.sentObservations.get(task.taskId);
     const repeatedObservation = sent?.revision === task.revision && sent.generation === task.controlGeneration && sent.observationId === observation.id;
     const modelObservation = repeatedObservation && observation.image === undefined
@@ -200,7 +213,19 @@ export class HostAgentPort {
       tools: request.tools.map((tool) => tool.name),
       experienceHintCount: projectedExperienceHints?.length ?? 0,
       experienceHintShape: projectedExperienceHints === undefined ? "none" : "intent-method-public-origin",
-      observation: { id: observation.id, summary: observation.summary, complete: observation.complete, fieldKeys: Object.keys(observation.fields ?? {}), textLength: observationTextLength(observation), imageAttached: modelObservation.image !== undefined, repeated: repeatedObservation },
+      observation: {
+        id: observation.id,
+        summary: observation.summary,
+        complete: observation.complete,
+        fieldKeys: Object.keys(observation.fields ?? {}),
+        textLength: observationTextLength(observation),
+        imageAttached: modelObservation.image !== undefined,
+        ...(observationState.imageBytes === undefined ? {} : { imageBytes: observationState.imageBytes }),
+        ...(observationState.imageDigest === undefined ? {} : { imageDigest: observationState.imageDigest }),
+        repeated: repeatedObservation,
+        unchanged: observationState.unchangedCount > 0,
+        unchangedCount: observationState.unchangedCount,
+      },
     });
     const response = await this.provider.decide(request, { signal: input.signal });
     this.sentObservations.set(task.taskId, { revision: task.revision, generation: task.controlGeneration, observationId: observation.id });
@@ -327,6 +352,7 @@ export class HostAgentPort {
     this.pending.delete(taskId);
     this.progress.delete(taskId);
     this.sentObservations.delete(taskId);
+    this.observationStates.delete(taskId);
   }
 
   /** Drop continuation state once the owning Task is terminal or discarded. */
@@ -336,6 +362,7 @@ export class HostAgentPort {
     this.pending.delete(taskId);
     this.progress.delete(taskId);
     this.sentObservations.delete(taskId);
+    this.observationStates.delete(taskId);
   }
 
   public resumeApproved(taskId: string): void {
@@ -349,6 +376,7 @@ export class HostAgentPort {
     this.pending.clear();
     this.progress.clear();
     this.sentObservations.clear();
+    this.observationStates.clear();
     await this.traceTail;
     await this.provider.close?.();
   }
@@ -393,13 +421,17 @@ export class HostAgentPort {
         ? undefined
         : { ...retained, ...(next === undefined ? {} : { next }) };
     }
-    const hasContinuation = state.previousRequests.length > 0 || state.latestAnswer !== undefined || state.latestProgress !== undefined || state.progress !== undefined || progressForModel !== undefined;
+    const combinedProgress = [state.latestProgress, state.observationNotice]
+      .map((value) => compactNoticeText(value, 500))
+      .filter((value): value is string => value !== undefined)
+      .join(" ") || undefined;
+    const hasContinuation = state.previousRequests.length > 0 || state.latestAnswer !== undefined || combinedProgress !== undefined || state.progress !== undefined || progressForModel !== undefined;
     if (!hasContinuation && state.originalRequest === currentRequest) return undefined;
     return {
       ...(state.originalRequest === undefined ? {} : { originalRequest: state.originalRequest }),
       ...(state.previousRequests.length ? { previousRequests: [...state.previousRequests] } : {}),
       ...(state.latestAnswer === undefined ? {} : { latestAnswer: { ...state.latestAnswer } }),
-      ...(state.latestProgress === undefined ? {} : { latestProgress: state.latestProgress }),
+      ...(combinedProgress === undefined ? {} : { latestProgress: combinedProgress }),
       ...(progressForModel === undefined ? {} : { progress: { ...progressForModel } }),
     };
   }
@@ -411,6 +443,42 @@ export class HostAgentPort {
     state.progress = mergeTaskProgress(state.progress, progress);
     state.revision = Math.max(state.revision, turn.revision);
     this.memories.set(taskId, state);
+  }
+
+  private trackObservation(task: HostTaskView, observation: AgentObservation): ObservationState {
+    const current = observationFingerprint(observation);
+    const previous = this.observationStates.get(task.taskId);
+    const unchangedCount = previous !== undefined
+      && previous.revision === task.revision
+      && previous.generation === task.controlGeneration
+      && previous.fingerprint === current.fingerprint
+      ? previous.unchangedCount + 1
+      : 0;
+    const next: ObservationState = {
+      revision: task.revision,
+      generation: task.controlGeneration,
+      fingerprint: current.fingerprint,
+      unchangedCount,
+      ...(current.imageBytes === undefined ? {} : { imageBytes: current.imageBytes }),
+      ...(current.imageDigest === undefined ? {} : { imageDigest: current.imageDigest }),
+    };
+    this.observationStates.set(task.taskId, next);
+    return next;
+  }
+
+  private setObservationNotice(task: HostTaskView, state: ObservationState): void {
+    const memory = this.memories.get(task.taskId) ?? {
+      ...(task.continuation?.originalRequest === undefined ? {} : { originalRequest: task.continuation.originalRequest }),
+      ...(task.continuation?.latestAnswer === undefined ? {} : { latestAnswer: task.continuation.latestAnswer }),
+      ...(task.continuation?.latestProgress === undefined ? {} : { latestProgress: task.continuation.latestProgress }),
+      ...(task.continuation?.progress === undefined ? {} : { progress: task.continuation.progress }),
+      previousRequests: [...(task.continuation?.previousRequests ?? [])].slice(-4),
+      revision: task.revision,
+    };
+    memory.observationNotice = state.unchangedCount > 0
+      ? `当前观察与上一轮没有可见变化（连续第 ${state.unchangedCount} 次）。不要重复刚才的动作；请改用其他当前可见策略，或如实说明已知与未知。`
+      : undefined;
+    this.memories.set(task.taskId, memory);
   }
 
   private rememberAnswer(task: HostTaskView, proposal: Extract<HostProposal, { kind: "finish" }>, observation: AgentObservation): void {
@@ -1048,6 +1116,59 @@ function observationTextLength(observation: AgentObservation): number {
   if (!page || typeof page !== "object" || Array.isArray(page)) return 0;
   const value = (page as JsonObject).value;
   return typeof value === "string" ? value.length : 0;
+}
+
+function observationFingerprint(observation: AgentObservation): { readonly fingerprint: string; readonly imageBytes?: number; readonly imageDigest?: string } {
+  const projected = projectObservationForModel(observation);
+  const imageDigest = observation.image === undefined
+    ? undefined
+    : createHash("sha256").update(observation.image.dataBase64).digest("hex");
+  // Summary may carry backend/epoch decoration that changes on the first
+  // routing observation without any visible UI change. Compare the projected
+  // page state and image digest, not that diagnostic label or observation id.
+  const { id: _observationId, summary: _summary, ...withoutIdentity } = projected;
+  const scope = observationScope(observation);
+  return {
+    fingerprint: stableDigest({ scope, ...withoutIdentity, ...(imageDigest === undefined ? {} : { imageDigest }) }),
+    ...(observation.image === undefined ? {} : { imageBytes: observation.image.dataBase64.length, imageDigest }),
+  };
+}
+
+function observationScope(observation: AgentObservation): JsonObject {
+  const fields = observation.fields ?? {};
+  const scalar = (key: string): string | number | undefined => {
+    const value = fields[key];
+    if (!value || typeof value !== "object" || Array.isArray(value)) return typeof value === "string" || typeof value === "number" ? value : undefined;
+    const candidate = (value as JsonObject).value;
+    return typeof candidate === "string" || typeof candidate === "number" ? candidate : undefined;
+  };
+  const sourceUrl = scalar("page:url") ?? extractSummaryUrl(observation.summary);
+  return {
+    ...(scalar("backend.id") === undefined ? {} : { backendId: scalar("backend.id")! }),
+    ...(scalar("backend.environmentId") === undefined ? {} : { environmentId: scalar("backend.environmentId")! }),
+    ...(scalar("backend.epoch") === undefined ? {} : { backendEpoch: scalar("backend.epoch")! }),
+    ...(sourceUrl === undefined ? {} : { sourceUrl: normalizeScopeUrl(String(sourceUrl)) }),
+  };
+}
+
+function extractSummaryUrl(summary: string): string | undefined {
+  const match = /https?:\/\/[^\s·\]]+/iu.exec(summary);
+  return match?.[0];
+}
+
+function normalizeScopeUrl(value: string): string {
+  try {
+    const url = new URL(value);
+    return `${url.origin}${url.pathname}`.slice(0, 500);
+  } catch {
+    return value.slice(0, 500);
+  }
+}
+
+function compactNoticeText(value: string | undefined, max: number): string | undefined {
+  if (typeof value !== "string" || !value.trim()) return undefined;
+  const clean = value.replace(/[\u0000-\u001f\u007f]/gu, " ").trim();
+  return clean.length > max ? `${clean.slice(0, max)}…` : clean;
 }
 
 /** Tool history carries a compact model result, never the raw CDP observation. */
