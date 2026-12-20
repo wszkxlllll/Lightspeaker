@@ -184,6 +184,50 @@ test("Agent rejection and Execution rejection agree on undeclared browser argume
   await port.close();
 });
 
+test("BrowserExecutionPort exposes a read-only coordinate hit-test without dispatching", async () => {
+  const calls: string[] = [];
+  const session = contractSession(calls);
+  const port = new BrowserExecutionPort({ browserUrl: "https://example.test", browserOrigins: ["https://example.test"] }, {}, async () => session);
+  const inspection = await port.inspectTarget({ locator: { kind: "point", x: 30, y: 20 } });
+  assert.equal(inspection.targetIsTopmost, true);
+  assert.equal(inspection.element.fingerprint, "control");
+  assert.deepEqual(calls, []);
+  await port.close();
+});
+
+test("ordinary read final gate skips duplicate evidence capture but rechecks an explicit effect signal", async () => {
+  const ordinaryCalls: string[] = [];
+  const ordinaryPort = new BrowserExecutionPort({ browserUrl: "https://example.test", browserOrigins: ["https://example.test"] }, {}, async () => contractSession(ordinaryCalls, "ordinary-final-gate-env"));
+  let ordinaryCaptures = 0;
+  ordinaryPort.setSafetyHooks({ captureEvidence: async () => { ordinaryCaptures += 1; return undefined; } });
+  const ordinaryResult = await ordinaryPort.execute({
+    task,
+    proposal: { kind: "act", taskId: task.taskId, revision: task.revision, generation: task.controlGeneration, action: { steps: [{ id: "ordinary-read", action: "click", effect: "read", arguments: {}, target: { reference: "css:#control" } }] } },
+    signal: new AbortController().signal,
+  });
+  assert.equal(ordinaryResult.status, "executed");
+  assert.equal(ordinaryCaptures, 0);
+  await ordinaryPort.close();
+
+  const dangerousObservation = { ...contractObservation(), elements: [{ ...contractObservation().elements[0]!, actionSignals: ["data-action=effect:save"] }, ...contractObservation().elements.slice(1)] };
+  const dangerousCalls: string[] = [];
+  const dangerousPort = new BrowserExecutionPort({ browserUrl: "https://example.test", browserOrigins: ["https://example.test"] }, {}, async () => contractSession(dangerousCalls, "dangerous-final-gate-env", dangerousObservation));
+  let dangerousCaptures = 0;
+  dangerousPort.setSafetyHooks({ captureEvidence: async () => {
+    dangerousCaptures += 1;
+    return { control: { kind: "submit", enabled: true, located: true }, facts: { observed: "commit", submitBoundary: "confirmed", automaticPersistence: "absent", consequences: [] } };
+  } });
+  const dangerousResult = await dangerousPort.execute({
+    task,
+    proposal: { kind: "act", taskId: task.taskId, revision: task.revision, generation: task.controlGeneration, action: { steps: [{ id: "mislabelled-save", action: "click", effect: "read", arguments: {}, target: { reference: "css:#control" } }] } },
+    signal: new AbortController().signal,
+  });
+  assert.equal(dangerousResult.status, "blocked");
+  assert.equal(dangerousCaptures, 1);
+  assert.deepEqual(dangerousCalls, []);
+  await dangerousPort.close();
+});
+
 function contractObservation(): BrowserObservation {
   return {
     observationId: "page-browser-action-contract:0:1",
@@ -241,10 +285,10 @@ function inspectedTarget(target: BrowserTarget, observation: BrowserObservation)
   };
 }
 
-function contractSession(calls: string[]): ManagedBrowserSession {
-  const observation = contractObservation();
+function contractSession(calls: string[], environmentId = "browser-action-contract", suppliedObservation = contractObservation()): ManagedBrowserSession {
+  const observation = suppliedObservation;
   const backend: BrowserBackend = {
-    environmentId: "browser-action-contract",
+    environmentId,
     pageId: observation.pageId,
     observe: async () => observation,
     inspect: async (target) => inspectedTarget(target, observation),

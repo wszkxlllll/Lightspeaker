@@ -112,7 +112,8 @@ function sanitizeActionSignal(signal: string, baseUrl: string): string {
   if (["command", "data-command", "data-action", "data-event", "onclick"].includes(name)) {
     const verbs = [...new Set(value.match(/\b(?:send|share|submit|save|publish|delete|post|upload|attach|download|approve|confirm|activate|deactivate|enable|disable|revoke|remove|create|update|logout|logoff|signout|list|compose|switch-task|navigate|redirect|route|location)\b/giu) ?? [])];
     const navigation = verbs.filter((verb) => /^(?:list|compose|switch-task|navigate|redirect|route|location)$/iu.test(verb));
-    return `${name}=${navigation.length ? `nav:${navigation.join("|")}` : verbs.length ? verbs.join("|") : "custom"}`;
+    const effects = verbs.filter((verb) => !navigation.includes(verb));
+    return `${name}=${effects.length ? `effect:${effects.join("|")}` : navigation.length ? `nav:${navigation.join("|")}` : "custom"}`;
   }
   return `${name}=present`;
 }

@@ -96,7 +96,7 @@ test("browser evidence keeps the full private value for Review segmentation", as
 
 test("a locally observed custom send control is a commit boundary even without a native submit type", async () => {
   const custom = observation();
-  const anchor = { ...custom.elements[1]!, tag: "a", type: "a", role: "button", actionSignals: ["data-content-button=send"] };
+  const anchor = { ...custom.elements[1]!, tag: "a", type: "a", role: "button", actionSignals: ["data-content-button=effect:send"] };
   const execution = { observe: async () => ({ status: "executed" as const, observation: { ...custom, elements: [custom.elements[0]!, anchor] } }) } as unknown as ExecutionPort;
   const evidence = await new HostBrowserFacade(execution).evidenceFor({ action: "click", effect: "read", target: { reference: "control:1" }, arguments: {} }, task);
   assert.equal(evidence.facts.observed, "commit");
@@ -104,7 +104,7 @@ test("a locally observed custom send control is a commit boundary even without a
   assert.equal(evidence.control.kind, "submit");
 });
 
-test("an ordinary editable control is a draft boundary, but a custom trigger remains unknown", async () => {
+test("an ordinary editable control is a draft boundary and non-commit custom triggers remain readable", async () => {
   const current = observation();
   const execution = { observe: async () => ({ status: "executed" as const, observation: current }) } as unknown as ExecutionPort;
   const facade = new HostBrowserFacade(execution);
@@ -115,16 +115,53 @@ test("an ordinary editable control is a draft boundary, but a custom trigger rem
 
   const customTrigger = { ...current.elements[1]!, tag: "button", type: "button", role: "button", name: "Custom action", actionSignals: ["onclick=custom"] };
   const customExecution = { observe: async () => ({ status: "executed" as const, observation: { ...current, elements: [current.elements[0]!, customTrigger] } }) } as unknown as ExecutionPort;
-  const unknown = await new HostBrowserFacade(customExecution).evidenceFor({ action: "click", effect: "draft", target: { reference: "control:1" }, arguments: {} }, task);
-  assert.equal(unknown.facts.observed, "unknown");
-  assert.equal(unknown.facts.submitBoundary, "unknown");
-  assert.equal(unknown.control.kind, "read");
+  const custom = await new HostBrowserFacade(customExecution).evidenceFor({ action: "click", effect: "read", target: { reference: "control:1" }, arguments: {} }, task);
+  assert.equal(custom.facts.observed, "read");
+  assert.equal(custom.facts.submitBoundary, "absent");
+  assert.equal(custom.control.kind, "read");
+
+  const dataAction = { ...customTrigger, actionSignals: ["data-action=expand"] };
+  const dataActionEvidence = await new HostBrowserFacade({ observe: async () => ({ status: "executed" as const, observation: { ...current, elements: [current.elements[0]!, dataAction] } }) } as unknown as ExecutionPort).evidenceFor({ action: "click", effect: "read", target: { reference: "control:1" }, arguments: {} }, task);
+  assert.equal(dataActionEvidence.facts.observed, "read");
+  assert.equal(dataActionEvidence.facts.submitBoundary, "absent");
 
   const ordinaryTrigger = { ...current.elements[1]!, tag: "button", type: "button", role: "button", name: "Open details", actionSignals: [] };
   const ordinaryExecution = { observe: async () => ({ status: "executed" as const, observation: { ...current, elements: [current.elements[0]!, ordinaryTrigger], forms: [] } }) } as unknown as ExecutionPort;
   const ordinary = await new HostBrowserFacade(ordinaryExecution).evidenceFor({ action: "click", effect: "read", target: { reference: "control:1" }, arguments: {} }, task);
   assert.equal(ordinary.facts.observed, "read");
   assert.equal(ordinary.facts.submitBoundary, "absent");
+});
+
+test("an explicitly non-submit button inside a POST form remains an ordinary read", async () => {
+  const current = observation();
+  const filter = { ...current.elements[1]!, type: "button", name: "Filter", actionSignals: ["data-action=filter"] };
+  const page = { ...current, elements: [current.elements[0]!, filter], forms: [{ index: 0, id: "search", action: "/search", method: "post", controls: [1] }] };
+  const evidence = await new HostBrowserFacade({ observe: async () => ({ status: "executed" as const, observation: page }) } as unknown as ExecutionPort).evidenceFor({ action: "click", effect: "read", target: { reference: "control:1" }, arguments: {} }, task);
+  assert.equal(evidence.facts.observed, "read");
+  assert.equal(evidence.facts.submitBoundary, "absent");
+});
+
+test("coordinate evidence uses the live hit-test for a non-semantic target and still upgrades a submit hit", async () => {
+  const current = observation();
+  const canvasHit = { ...current.elements[1]!, index: 20, tag: "div", role: "generic", name: undefined, id: undefined, type: "div", actionSignals: [], fingerprint: "canvas-hit" };
+  const inspect = async (element: BrowserObservation["elements"][number]) => ({
+    observationId: "page-1:1:2", pageId: "page-1", pageGeneration: 1, domMutationVersion: 0, url: current.url,
+    fingerprint: element.fingerprint, element, focused: false, targetIsTopmost: true, pageComplete: true,
+  });
+  const execution = {
+    observe: async () => ({ status: "executed" as const, observation: { ...current, elements: [] } }),
+    inspectTarget: async () => inspect(canvasHit),
+  } as unknown as ExecutionPort;
+  const ordinary = await new HostBrowserFacade(execution).evidenceFor({ action: "click", effect: "read", target: { coordinates: [250, 200] }, arguments: {} }, task);
+  assert.equal(ordinary.facts.observed, "read");
+  assert.equal(ordinary.control.enabled, true);
+  assert.equal(ordinary.target.identity, "canvas-hit");
+
+  const submit = { ...canvasHit, tag: "button", role: "button", name: "Submit", type: "submit", fingerprint: "submit-hit" };
+  const submitExecution = { ...execution, inspectTarget: async () => inspect(submit) } as unknown as ExecutionPort;
+  const protectedEvidence = await new HostBrowserFacade(submitExecution).evidenceFor({ action: "click", effect: "read", target: { coordinates: [250, 200] }, arguments: {} }, task);
+  assert.equal(protectedEvidence.facts.observed, "commit");
+  assert.equal(protectedEvidence.facts.submitBoundary, "confirmed");
 });
 
 test("read evidence ignores unrelated missing form fields while a structured disclosure remains read", async () => {
@@ -144,9 +181,9 @@ test("read evidence ignores unrelated missing form fields while a structured dis
 
   const evidenceFor = async (element: BrowserObservation["elements"][number]) => new HostBrowserFacade({ observe: async () => ({ status: "executed" as const, observation: { ...page, elements: [missingBody, current.elements[1]!, element] } }) } as unknown as ExecutionPort).evidenceFor({ action: "click", effect: "read", target: { reference: "control:2" }, arguments: {} }, task);
   const dangling = { ...disclosure, displayRelation: false };
-  assert.equal((await evidenceFor(dangling)).facts.observed, "unknown");
+  assert.equal((await evidenceFor(dangling)).facts.observed, "read");
   const businessAction = { ...disclosure, actionSignals: ["aria-controls=present", "aria-expanded=false", "data-action=custom"] };
-  assert.equal((await evidenceFor(businessAction)).facts.observed, "unknown");
+  assert.equal((await evidenceFor(businessAction)).facts.observed, "read");
 });
 
 test("draft evidence requires only the edited control, while a commit keeps the missing-field guard", async () => {
@@ -170,15 +207,25 @@ test("draft evidence requires only the edited control, while a commit keeps the 
   assert.ok(commit.completeness.missing.includes("control:0"));
 });
 
-test("observed write commands remain commit and opaque custom actions stay unknown", async () => {
+test("observed write commands remain commit while custom button actions stay ordinary reads", async () => {
   const custom = observation();
-  const share = { ...custom.elements[1]!, tag: "a", type: "a", role: "button", actionSignals: ["onclick=return app.share()"] };
-  const anchor = { ...custom.elements[1]!, tag: "a", type: "a", role: "link", actionSignals: ["href=/_action=send"] };
+  const share = { ...custom.elements[1]!, tag: "a", type: "a", role: "button", actionSignals: ["onclick=effect:share"] };
+  const anchor = { ...custom.elements[1]!, tag: "a", type: "a", role: "link", actionSignals: ["href=/_action=send", "data-action=effect:send"] };
   const opaqueCustom = { ...custom.elements[1]!, tag: "button", type: "button", role: "button", name: "Custom action", actionSignals: ["onclick=customWrite()"] };
   const evidenceFor = async (element: BrowserObservation["elements"][number]) => new HostBrowserFacade({ observe: async () => ({ status: "executed" as const, observation: { ...custom, elements: [custom.elements[0]!, element] } }) } as unknown as ExecutionPort).evidenceFor({ action: "click", effect: "read", target: { reference: "control:1" }, arguments: {} }, task);
   assert.equal((await evidenceFor(share)).facts.observed, "commit");
   assert.equal((await evidenceFor(anchor)).facts.observed, "commit");
-  assert.equal((await evidenceFor(opaqueCustom)).facts.observed, "unknown");
+  assert.equal((await evidenceFor(opaqueCustom)).facts.observed, "read");
+});
+
+test("all page-level explicit effect signals upgrade a mislabelled read", async () => {
+  const current = observation();
+  for (const signal of ["data-action=effect:disable", "onclick=effect:update", "data-event=effect:confirm"]) {
+    const element = { ...current.elements[1]!, tag: "button", type: "button", role: "button", actionSignals: [signal] };
+    const evidence = await new HostBrowserFacade({ observe: async () => ({ status: "executed" as const, observation: { ...current, elements: [current.elements[0]!, element] } }) } as unknown as ExecutionPort).evidenceFor({ action: "click", effect: "read", target: { reference: "control:1" }, arguments: {} }, task);
+    assert.equal(evidence.facts.observed, "commit", signal);
+    assert.equal(evidence.facts.submitBoundary, "confirmed", signal);
+  }
 });
 
 test("safe same-origin navigation is read, while exit, download, external, and arbitrary actions stay unknown", async () => {
@@ -466,7 +513,7 @@ function composeObservation(ambiguous = false): BrowserObservation {
     { index: 2, tag: "input", id: "_subject", fieldName: "_subject", name: "Subject", type: "text", value: "Subject", disabled: false, editable: true, rect: { x: 0, y: 50, width: 100, height: 20 }, visible: true, obstructed: false, fingerprint: "subject-0" },
     { index: 3, tag: "textarea", id: "_message", fieldName: "_message", name: "Message", type: "textarea", value: "Body", disabled: false, editable: true, rect: { x: 0, y: 75, width: 100, height: 20 }, visible: true, obstructed: false, fingerprint: "body-0" },
     { index: 4, tag: "div", role: "region", name: "Attachments", type: "div", disabled: false, editable: false, rect: { x: 0, y: 100, width: 100, height: 20 }, visible: true, obstructed: false, fingerprint: "attachments-region" },
-    { index: 5, tag: "button", id: "send-outside", role: "button", name: "Send", type: "button", actionSignals: ["onclick=app.command('send')"], disabled: false, editable: false, rect: { x: 0, y: 125, width: 100, height: 20 }, visible: true, obstructed: false, fingerprint: "send-outside" },
+    { index: 5, tag: "button", id: "send-outside", role: "button", name: "Send", type: "button", actionSignals: ["onclick=effect:send"], disabled: false, editable: false, rect: { x: 0, y: 125, width: 100, height: 20 }, visible: true, obstructed: false, fingerprint: "send-outside" },
   ];
   const forms = [{ index: 0, name: "compose", action: "/send", method: "post", controls: [0, 1, 2, 3] }];
   if (!ambiguous) return { ...observation(), elements, forms };

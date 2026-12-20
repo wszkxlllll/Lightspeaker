@@ -7,8 +7,8 @@ import { resetExecutionLanesForTests, SerialExecutor, type ExecutionAction, type
 import { BrowserReviewPort } from "../review-port.js";
 import type { HostConfig } from "../config.js";
 import { createSecureEntry } from "../secure-entry.js";
-import type { HostBrowserFacade } from "../browser-port.js";
-import type { ReviewContext, TaskView } from "../contracts.js";
+import { HostBrowserFacade } from "../browser-port.js";
+import type { ExecutionPort, ReviewContext, TaskView } from "../contracts.js";
 
 const config: HostConfig = {
   host: "127.0.0.1", port: 4780, model: "test", dataDir: "test-data", browserMode: "headless", maxTurns: 4,
@@ -109,4 +109,40 @@ test("formal Execution finalGate consumes one approved permit, blocks changed ev
   assert.equal(changed.status, "blocked");
   assert.deepEqual(changedBackend.calls, []);
   changedExecutor.clearLaneForTests();
+});
+
+test("ordinary custom browser controls reach dispatch while explicit save signals stop a read task", async () => {
+  resetExecutionLanesForTests();
+  const ordinaryElement = {
+    index: 0, tag: "button", role: "button", name: "Open details", type: "button", actionSignals: ["data-action=expand"],
+    disabled: false, editable: false, rect: { x: 10, y: 10, width: 100, height: 30 }, visible: true, inViewport: true, obstructed: false, fingerprint: "ordinary-expand",
+  };
+  const ordinaryPage: BrowserObservation = { ...observation(), elements: [ordinaryElement], forms: [] };
+  const ordinaryExecution = {
+    observe: async () => ({ status: "executed" as const, observation: ordinaryPage }),
+    inspectTarget: async () => ({ observationId: "page-1:1", pageId: "page-1", pageGeneration: 1, domMutationVersion: 0, url: ordinaryPage.url, fingerprint: ordinaryElement.fingerprint, element: ordinaryElement, focused: false, targetIsTopmost: true, pageComplete: true }),
+  } as unknown as ExecutionPort;
+  const browser = new HostBrowserFacade(ordinaryExecution);
+  const readReview = new BrowserReviewPort(browser, config);
+  const readTask: TaskView = { ...task, taskId: "task-ordinary-read", scope: { maxEffect: "read", allowCommit: false, explicit: true } };
+  const readStep = { id: "open-details", operationId: "open-details", action: "click", effect: "read" as const, arguments: {}, target: { reference: "control:0" } };
+  const readProposal: ReviewContext["proposal"] = { kind: "act", taskId: readTask.taskId, revision: readTask.revision, generation: readTask.controlGeneration, action: { steps: [readStep] } };
+  const allowed = await readReview.evaluate({ task: readTask, proposal: readProposal, signal: new AbortController().signal });
+  assert.equal(allowed.kind, "allow");
+  const backend = new Backend();
+  const executor = new SerialExecutor(backend);
+  const dispatched = await executor.dispatch({ kind: "click", operationId: readStep.operationId, effect: "read", target: { locator: { kind: "css", selector: "#open" } } }, { taskId: readTask.taskId, revision: readTask.revision, controlGeneration: readTask.controlGeneration, authorized: true });
+  assert.equal(dispatched.status, "performed");
+  assert.deepEqual(backend.calls, ["click"]);
+  executor.clearLaneForTests();
+
+  const saveElement = { ...ordinaryElement, name: "Save", actionSignals: ["data-action=effect:save"], fingerprint: "explicit-save" };
+  const savePage: BrowserObservation = { ...ordinaryPage, elements: [saveElement] };
+  const saveBrowser = new HostBrowserFacade({ observe: async () => ({ status: "executed" as const, observation: savePage }) } as unknown as ExecutionPort);
+  const saveReview = new BrowserReviewPort(saveBrowser, config);
+  const saveTask: TaskView = { ...readTask, taskId: "task-explicit-save" };
+  const saveStep = { ...readStep, id: "save", operationId: "save", target: { reference: "control:0" } };
+  const blocked = await saveReview.evaluate({ task: saveTask, proposal: { ...readProposal, taskId: saveTask.taskId, action: { steps: [saveStep] } }, signal: new AbortController().signal });
+  assert.equal(blocked.kind, "stop");
+  assert.match(blocked.reason, /scope|effect|permit|write/iu);
 });

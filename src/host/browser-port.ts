@@ -1,4 +1,4 @@
-import { BROWSER_NAMED_KEYS, decodeBrowserControlReference, encodeBrowserControlReference, type BrowserControlReference, type BrowserObservation, type BrowserElementSnapshot, type BrowserKeyModifier } from "../browser/types.js";
+import { BROWSER_NAMED_KEYS, browserActionSignalKind, decodeBrowserControlReference, encodeBrowserControlReference, type BrowserControlReference, type BrowserInspection, type BrowserObservation, type BrowserElementSnapshot, type BrowserKeyModifier, type BrowserTarget } from "../browser/types.js";
 import { BROWSER_ALLOWED_KEY_CHORDS, isAllowedBrowserKeyChord } from "../browser/actions.js";
 import { queryTerms } from "../browser/query-ranking.js";
 import { adaptEmailEvidence, adaptSurfaceEvidence } from "../review/adapters.js";
@@ -161,8 +161,26 @@ export class HostBrowserFacade {
       if (!source || !destination || isSensitiveField(source) || isSensitiveField(destination)) return targetRecoveryEvidence(observation);
       return dragEvidence(observation, source, destination);
     }
-    const element = resolveElement(step, observation);
-    if (!element || isSensitiveField(element)) return targetRecoveryEvidence(observation);
+    const coordinates = coordinatesForStep(step);
+    let element = resolveElement(step, observation);
+    if (coordinates !== undefined) {
+      // A coordinate is not required to correspond to one of the projected
+      // controls. Ask the live browser page for the real elementFromPoint
+      // result before classifying its consequence. The same hit-test is still
+      // repeated by SerialExecutor immediately before dispatch.
+      const hitTest = await inspectCoordinateTarget(this.execution, coordinates, observation, signal);
+      if (hitTest.attempted) {
+        if (hitTest.inspection === undefined) return targetRecoveryEvidence(observation);
+        observation = observationWithInspection(observation, hitTest.inspection);
+        element = hitTest.inspection.element;
+      }
+    }
+    if (!element || isSensitiveField(element)) {
+      // If the backend cannot expose a live hit-test, a coordinate with a
+      // projected control can retain the normal evidence path. A blank or
+      // non-semantic point remains unproven rather than being guessed.
+      return targetRecoveryEvidence(observation);
+    }
     // Some applications place a real submit button outside the native form
     // and invoke the form through an explicit command (Roundcube's Send is
     // `rcmail.command('send', ...)`).  When that command is observed and the
@@ -189,9 +207,10 @@ export class HostBrowserFacade {
     const readOnlyAid = step.action === "scroll" || step.action === "hover" || step.action === "focus" || step.action === "navigate";
     const ordinaryVisualRead = isOrdinaryVisualRead(step, element, form, observation, editing, submit, readOnlyAid, safeNavigation, displayInteraction);
     const customButton = !ordinaryVisualRead && !editing && !submit && !readOnlyAid && !safeNavigation && !displayInteraction && (element.role === "button" || element.tag === "button");
+    const unprovenInteractive = !ordinaryVisualRead && !editing && !submit && !readOnlyAid && !safeNavigation && !displayInteraction && hasUnprovenReadBoundary(element);
     const unknownPressChord = isUnknownPressChord(step);
     const controlKind = editing ? "draft" : submit ? "submit" : "read";
-    const observed = unknownPressChord ? "unknown" : submit ? "commit" : editing ? "draft" : readOnlyAid || ordinaryVisualRead ? "read" : customButton ? "unknown" : "read";
+    const observed = unknownPressChord ? "unknown" : submit ? "commit" : editing ? "draft" : readOnlyAid || ordinaryVisualRead ? "read" : customButton || unprovenInteractive ? "unknown" : "read";
     const automaticPersistence = editing && !isSensitiveField(element) ? automaticPersistenceFor(element, form, observation) : "absent";
     // A target scroll is the one read-only operation that intentionally starts
     // from a CSS-visible element outside the current viewport. It must still
@@ -232,7 +251,7 @@ export class HostBrowserFacade {
       requiredFields: requiredCandidates.map((candidate) => `control:${candidate.index}`),
       ...(step.action === "select" && (element.tag !== "select" || selectProposal(step.arguments) === undefined) ? { uncertainFields: [`control:${element.index}:proposed`] } : {}),
       control: { kind: controlKind, enabled: controlEnabled, located: scrollIntoView ? element.visible : !element.obstructed, activation: step.action === "press" ? "keypress" : step.action === "scroll" ? "programmatic" : "click" },
-      facts: { observed, submitBoundary: unknownPressChord ? "unknown" : submit ? "confirmed" : customButton ? "unknown" : "absent", automaticPersistence, consequences: [] },
+      facts: { observed, submitBoundary: unknownPressChord ? "unknown" : submit ? "confirmed" : customButton || unprovenInteractive ? "unknown" : "absent", automaticPersistence, consequences: [] },
       source: { kind: "accessibility", direct: true, authoritative: true },
     });
   }
@@ -605,10 +624,10 @@ function isDisplayInteraction(element: BrowserElementSnapshot): boolean {
   const signals = element.actionSignals ?? [];
   const controlsRegion = element.displayRelation === true;
   const stateRelation = signals.some((signal) => /^aria-(?:expanded|selected)=(?:true|false)$/iu.test(signal));
-  const conflictingSignal = signals.some((signal) => /^(?:command|data-command|data-action|data-event|onclick|formaction|href|download|data-content-button)=/iu.test(signal));
-  // These are structural disclosure/tab state markers from the live DOM. A
-  // native type, label, class, arbitrary script marker, or a dangling ID
-  // alone is never enough; custom script-backed buttons remain unknown.
+  const conflictingSignal = signals.some((signal) => /^(?:command|data-command|data-event|formaction|href|download|data-content-button)=/iu.test(signal));
+  // These are structural disclosure/tab state markers from the live DOM.
+  // `data-action`/`onclick` are not themselves proof of a write; an explicit
+  // commit signal is handled separately by hasCommitSignal().
   return controlsRegion && stateRelation && !conflictingSignal && (element.role === "button" || element.role === "tab" || element.tag === "button");
 }
 
@@ -626,11 +645,66 @@ function isOrdinaryVisualRead(
   if (step.effect !== "read" || editing || submit || readOnlyAid || safeNavigation || displayInteraction) return false;
   if (element.role !== "button" && element.tag !== "button") return false;
   if (!element.visible || !isInViewport(element) || element.obstructed || element.disabled) return false;
-  if (form?.method?.toLowerCase() === "post") return false;
+  // A type=button control inside a POST form is still an ordinary control.
+  // A missing type follows HTML's submit default and remains conservative.
+  if (form?.method?.toLowerCase() === "post" && element.type !== "button") return false;
   const signals = element.actionSignals ?? [];
-  if (signals.some((signal) => /^(?:command|data-command|data-action|data-event|onclick|formaction|download|data-content-button)=/iu.test(signal))) return false;
+  if (signals.some((signal) => /^(?:formaction|download|data-content-button)=/iu.test(signal))) return false;
   if (signals.some((signal) => /^href=/iu.test(signal) && !isSafeReadNavigation(element, observation))) return false;
+  if (element.opensNewContext === true) return false;
+  if ((element.autoSaveSignals?.length ?? 0) > 0) return false;
   return true;
+}
+
+function hasUnprovenReadBoundary(element: BrowserElementSnapshot): boolean {
+  const signals = element.actionSignals ?? [];
+  const anchorLike = element.tag === "a" || element.role === "link";
+  if (anchorLike && signals.length > 0) return true;
+  return signals.some((signal) => /^(?:formaction|download)=/iu.test(signal));
+}
+
+function coordinatesForStep(step: any): readonly [number, number] | undefined {
+  const coordinates = step?.target?.coordinates;
+  if (!Array.isArray(coordinates) || coordinates.length !== 2 || coordinates.some((value: unknown) => typeof value !== "number" || !Number.isFinite(value))) return undefined;
+  return [coordinates[0] as number, coordinates[1] as number];
+}
+
+type BrowserHitTestPort = ExecutionPort & {
+  inspectTarget?: (target: BrowserTarget, signal: AbortSignal) => Promise<BrowserInspection>;
+};
+
+async function inspectCoordinateTarget(
+  execution: ExecutionPort,
+  coordinates: readonly [number, number],
+  observation: BrowserObservation,
+  signal: AbortSignal,
+): Promise<{ readonly attempted: boolean; readonly inspection?: BrowserInspection }> {
+  const inspectTarget = (execution as BrowserHitTestPort).inspectTarget;
+  if (typeof inspectTarget !== "function") return { attempted: false };
+  const target: BrowserTarget = {
+    locator: { kind: "point", x: coordinates[0], y: coordinates[1] },
+    expectedPageId: observation.pageId,
+  };
+  try {
+    return { attempted: true, inspection: await inspectTarget.call(execution, target, signal) };
+  } catch {
+    return { attempted: true };
+  }
+}
+
+function observationWithInspection(observation: BrowserObservation, inspection: BrowserInspection): BrowserObservation {
+  const element = inspection.targetIsTopmost || inspection.element.obstructed
+    ? inspection.element
+    : { ...inspection.element, obstructed: true };
+  return {
+    ...observation,
+    observationId: inspection.observationId,
+    pageId: inspection.pageId,
+    url: inspection.url,
+    domMutationVersion: inspection.domMutationVersion ?? observation.domMutationVersion,
+    elements: [...observation.elements.filter((candidate) => candidate.index !== element.index), element],
+    complete: inspection.pageComplete,
+  };
 }
 
 function formForElement(element: BrowserElementSnapshot, observation: BrowserObservation): BrowserObservation["forms"][number] | undefined {
@@ -786,18 +860,9 @@ function attachmentList(element: BrowserElementSnapshot | undefined, observation
 }
 
 function hasCommitSignal(element: BrowserElementSnapshot): boolean {
-  // This is an observed application command/form action, not a label-only
-  // guess. Review still owns approval; the signal only prevents a real send,
-  // save, publish, or submit control from being treated as an ordinary read.
-  const signals = element.actionSignals ?? [];
-  const commitVerb = /(?:^|[=:\s.'"/])(?:send|share|submit|save|publish|delete|post)(?:$|[\s'"/?#(])/iu;
-  if (signals
-    .filter((signal) => /^(?:command|data-command|data-action|data-event|onclick|formaction|data-content-button)=/iu.test(signal))
-    .some((signal) => commitVerb.test(signal))) return true;
-  // An anchor can be the application's send/share control without a native
-  // submit type. Only an explicit observed href whose path/query names a
-  // write action qualifies; visible text, id, or a generic class never does.
-  return signals.some((signal) => /^href=/iu.test(signal) && /(?:^|[/?#&=_-])(?:send|share|submit|save|publish|delete|post)(?:$|[/?#&=_-])/iu.test(signal.slice("href=".length)));
+  // BrowserPage already extracted the explicit application effect. Review
+  // consumes that classification rather than maintaining a second verb list.
+  return (element.actionSignals ?? []).some((signal) => browserActionSignalKind(signal) === "effect");
 }
 
 function isSafeReadNavigation(element: BrowserElementSnapshot, observation: BrowserObservation): boolean {

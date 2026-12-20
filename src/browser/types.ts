@@ -1,5 +1,22 @@
 export type BrowserEffect = "read" | "draft" | "commit" | "unknown";
 
+/**
+ * Sanitized action-signal classes emitted by BrowserPage. The page adapter is
+ * the single owner of the verb extraction; Host/Execution consume only this
+ * stable class and never maintain a second danger-word list.
+ */
+export type BrowserActionSignalKind = "effect" | "navigation" | "custom" | "other";
+
+export function browserActionSignalKind(signal: string): BrowserActionSignalKind {
+  const separator = signal.indexOf("=");
+  if (separator < 1) return "other";
+  const value = signal.slice(separator + 1).toLowerCase();
+  if (value.startsWith("effect:")) return "effect";
+  if (value.startsWith("nav:")) return "navigation";
+  if (value === "custom") return "custom";
+  return "other";
+}
+
 /** Named single-key values shared by the Browser executor and Host model contract. */
 export const BROWSER_NAMED_KEYS = [
   "ENTER", "RETURN", "TAB", "ESC", "ESCAPE", "BACKSPACE", "DELETE", "SPACE",

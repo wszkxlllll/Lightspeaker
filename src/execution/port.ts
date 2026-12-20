@@ -1,6 +1,6 @@
 import { createBrowserSession, type BrowserBackendKind, type BrowserSessionStartOptions } from "../browser/session-factory.js";
 import type { BrowserSession } from "../browser/session.js";
-import { decodeBrowserControlReference, isCommitEffect, type BrowserEffect, type BrowserKeyModifier, type BrowserLocator, type BrowserNavigationMode, type BrowserObserveOptions, type BrowserTarget } from "../browser/types.js";
+import { browserActionSignalKind, decodeBrowserControlReference, isCommitEffect, type BrowserEffect, type BrowserInspection, type BrowserKeyModifier, type BrowserLocator, type BrowserNavigationMode, type BrowserObserveOptions, type BrowserTarget } from "../browser/types.js";
 import { SerialExecutor, type ClickButton, type ClickCount, type ExecutionAction, type ExecutionApproval, type ExecutionIntent, type ExecutionReceipt, type InputTextMode, type SelectOption } from "./serial-executor.js";
 
 export interface ExecutionTaskView {
@@ -188,6 +188,19 @@ export class BrowserExecutionPort implements ExecutionPort {
    */
   public async prepareRead(input: { readonly taskId: string; readonly revision: number; readonly controlGeneration: number; readonly request?: BrowserReadRequest; readonly signal: AbortSignal }): Promise<ExecutionResult> {
     return this.observe({ task: { taskId: input.taskId, status: "running", revision: input.revision, controlGeneration: input.controlGeneration }, proposal: { kind: "observe", taskId: input.taskId, revision: input.revision, generation: input.controlGeneration, request: input.request }, signal: input.signal });
+  }
+
+  /**
+   * Host review's read-only coordinate hit-test. It does not dispatch input;
+   * BrowserPage.inspect performs the live elementFromPoint/ownership check.
+   * Kept as an optional structural surface so existing Host ExecutionPort
+   * embedders remain source-compatible.
+   */
+  public async inspectTarget(target: BrowserTarget, signal: AbortSignal = new AbortController().signal): Promise<import("../browser/types.js").BrowserInspection> {
+    if (this.closed) throw new Error("execution port is closed");
+    const session = await this.ensureSession(signal);
+    if (session === undefined) throw new Error("browser authorization requires an explicit browserUrl and browserOrigins");
+    return session.page.inspect(target, signal);
   }
 
   public async execute(context: BrowserExecutionContext): Promise<ExecutionResult> {
@@ -390,17 +403,42 @@ export class BrowserExecutionPort implements ExecutionPort {
     return undefined;
   }
 
-  private async finalGate(action: ExecutionAction, context: import("./serial-executor.js").ExecutionContext, _inspection: unknown, signal: AbortSignal): Promise<{ readonly allowed: boolean; readonly reason?: string }> {
+  private async finalGate(action: ExecutionAction, context: import("./serial-executor.js").ExecutionContext, inspection: BrowserInspection, signal: AbortSignal): Promise<{ readonly allowed: boolean; readonly reason?: string }> {
     const selected = this.steps.get(action.operationId);
     if (selected === undefined) return { allowed: false, reason: "missing final step binding" };
+    const needsLiveEvidence = action.effect === "commit" || action.effect === "unknown"
+      || this.hooks.captureEvidence !== undefined && inspectionNeedsLiveEvidence(action, inspection);
+    if (!needsLiveEvidence) return { allowed: true };
     const evidence = await this.hooks.captureEvidence?.({ task: selected.task, step: selected.step, signal });
-    if (evidence === undefined && (action.effect === "commit" || action.effect === "unknown")) return { allowed: false, reason: "protected action has no final live evidence" };
+    if (evidence === undefined) return { allowed: false, reason: "protected action has no final live evidence" };
     if (action.effect === "commit" || action.effect === "unknown") {
       if (context.authorized !== true || action.approval === undefined || this.hooks.authorize === undefined || evidence === undefined) return { allowed: false, reason: "protected action lacks a current review authorization" };
       return this.hooks.authorize({ task: selected.task, step: selected.step, permit: selected.permit, evidence, signal }).then((result) => result.authorized ? { allowed: true } : { allowed: false, reason: result.reason ?? "review authorization rejected the live evidence" });
     }
+    if (evidenceRequiresProtection(evidence)) return { allowed: false, reason: "live evidence upgraded the ordinary action to a protected boundary" };
     return { allowed: true };
   }
+}
+
+function inspectionNeedsLiveEvidence(action: ExecutionAction, inspection: BrowserInspection): boolean {
+  if (action.kind === "drag") return true;
+  const element = inspection.element;
+  if (element.type === "submit" || (element.actionSignals ?? []).some((signal) => browserActionSignalKind(signal) === "effect")) return true;
+  if ((element.autoSaveSignals?.length ?? 0) > 0) return true;
+  return (element.actionSignals ?? []).some((signal) => /^(?:formaction|download|data-content-button)=/iu.test(signal));
+}
+
+function evidenceRequiresProtection(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return true;
+  const record = value as { readonly facts?: unknown; readonly control?: unknown };
+  const facts = record.facts && typeof record.facts === "object" && !Array.isArray(record.facts) ? record.facts as { readonly observed?: unknown; readonly submitBoundary?: unknown; readonly automaticPersistence?: unknown; readonly consequences?: unknown } : undefined;
+  const control = record.control && typeof record.control === "object" && !Array.isArray(record.control) ? record.control as { readonly kind?: unknown; readonly enabled?: unknown; readonly located?: unknown } : undefined;
+  if (control === undefined || control.enabled !== true || control.located !== true) return true;
+  if (facts === undefined) return true;
+  if (facts.observed === "commit" || facts.observed === "unknown") return true;
+  if (facts.submitBoundary !== "absent" || facts.automaticPersistence !== "absent") return true;
+  if (control.kind === "submit" || control.kind === "commit") return true;
+  return Array.isArray(facts.consequences) && facts.consequences.length > 0;
 }
 
 function extractSteps(action: unknown): readonly ExecutionStep[] {
