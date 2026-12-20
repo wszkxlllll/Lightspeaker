@@ -417,6 +417,13 @@ export class HostRuntime {
       }
       this.emit("agent.budget.exhausted", taskId);
       await this.failTask(taskId, "MODEL_TURN_BUDGET_EXHAUSTED");
+    } catch (error) {
+      // `agent.next()` has its local transport guard above, but Review,
+      // Execution, Task persistence, and interaction publication can also
+      // throw.  `requestRun()` is intentionally fire-and-forget, so without
+      // this boundary a technical exception would only remove the controller
+      // in `finally` and leave the phone showing an endless working state.
+      if (!controller.signal.aborted) await this.handleRuntimeFailure(taskId, error);
     } finally {
       this.controllers.delete(taskId);
       if (!this.closed && this.pendingRuns.delete(taskId)) this.requestRun(taskId);
@@ -981,6 +988,33 @@ export class HostRuntime {
     if (view) {
       await this.publish(view);
       if (terminalTask(view.status)) this.taskExperience.terminal(view);
+    }
+  }
+
+  private async handleRuntimeFailure(taskId: string, error: unknown): Promise<void> {
+    const reason = safeError(error).slice(0, 1_000) || "Host 执行链出现未处理错误";
+    try { this.emit("agent.failed", taskId, { message: reason, source: "host-runtime" }); } catch { /* failure reporting must not create another detached rejection */ }
+    try {
+      const current = await this.services.task.view(taskId);
+      // A protected uncertain write remains an active reconciliation boundary;
+      // a secondary technical failure must not turn it into a false failure or
+      // permit a retry.  Re-publish the durable waiting state only.
+      if (current?.status === "waiting_verification") {
+        await this.publish(current);
+        return;
+      }
+      await this.failTask(taskId, reason);
+    } catch (failure) {
+      // Failure reporting is best effort. Never let a second persistence or
+      // UI exception become an unhandled rejection from the detached run.
+      try { this.emit("agent.failed", taskId, { message: reason, source: "host-runtime", reportError: safeError(failure).slice(0, 500) }); } catch { /* best effort only */ }
+      try {
+        const view = await this.services.task.view(taskId);
+        if (view) await this.publish(view);
+      } catch {
+        // There is no safe public state to publish after both the task and
+        // interaction ports failed; the durable store remains authoritative.
+      }
     }
   }
 

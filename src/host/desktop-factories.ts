@@ -24,7 +24,14 @@ export function createCuaBackendFactory(options: CuaDesktopOptions): HostBackend
   // Host production never dispatches through a background window.  Keep this
   // invariant here as well as at the configured call site so an embedder
   // cannot accidentally weaken the selected-window authorization contract.
-  const productionOptions: CuaDesktopOptions = { ...options, windowDeliveryMode: "foreground" };
+  const productionOptions: CuaDesktopOptions = {
+    ...options,
+    // Full 2560x1600 CUA frames can exceed 5 MB and make the next model
+    // request time out. CUA maps coordinates from this bounded frame back to
+    // the physical desktop, so the cap changes transport size, not targeting.
+    maxImageDimension: options.maxImageDimension ?? 1_600,
+    windowDeliveryMode: "foreground",
+  };
   return createDesktopBackendFactory({
     id: "cua",
     descriptor: { id: CUA_BACKEND_ID, version: CUA_BACKEND_VERSION, kind: "native" },

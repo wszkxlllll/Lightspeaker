@@ -140,6 +140,8 @@ export interface CuaDesktopOptions {
   readonly cleanupTimeoutMs?: number;
   readonly maxElements?: number;
   readonly maxDepth?: number;
+  /** Optional long-edge cap for screenshots returned to the model. Coordinates from the scaled frame remain mapped by CUA. */
+  readonly maxImageDimension?: number;
   readonly authorize?: CuaAuthorizer;
   readonly sdkLoader?: CuaSdkLoader;
   readonly driverFactory?: CuaDriverFactory;

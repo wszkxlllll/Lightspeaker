@@ -355,6 +355,42 @@ test("uncertain protected dispatch keeps reconciliation pending but allows a fre
   await runtime.close();
 });
 
+test("an execution-chain exception becomes a durable failure instead of leaving the task working", async () => {
+  let current: TaskView = { taskId: "task-runtime-exception", status: "active", revision: 0, controlGeneration: 0, userRequest: "read once" };
+  let failCalls = 0;
+  const published: TaskView[] = [];
+  const services = {
+    task: {
+      async create() { return current; },
+      async view() { return current; },
+      async fail(_taskId: string, reason: string) { failCalls += 1; current = { ...current, status: "failed", lastResult: { outcome: "failed", text: reason, checkedAt: Date.now(), source: "task" } }; },
+      async close() {},
+    },
+    agent: {
+      async next(input: { task: TaskView }) {
+        return { requestId: "runtime-exception", proposal: { kind: "act" as const, taskId: input.task.taskId, revision: input.task.revision, generation: input.task.controlGeneration, action: { steps: [{ id: "read", action: "click", effect: "read", arguments: {}, target: { reference: "control:read" } }] } } };
+      },
+      cancel() {},
+      async close() {},
+    },
+    review: { async evaluate() { return { kind: "allow" as const, permit: undefined }; } },
+    execution: {
+      async stop() { return { confirmed: true }; },
+      async execute() { throw new Error("execution transport broke"); },
+      async health() { return {}; },
+      async close() {},
+    },
+    verifier: { async verify() { return { status: "confirmed" as const }; } },
+    interaction: { async publish(view: TaskView) { published.push(view); }, async close() {} },
+  } as unknown as HostServices;
+  const runtime = new HostRuntime(services, { maxTurns: 1 });
+  await runtime.createTask({ text: "read once", pairingId: "runtime-exception" });
+  await waitFor(() => current.status === "failed");
+  assert.equal(failCalls, 1);
+  assert.equal(published.at(-1)?.status, "failed");
+  await runtime.close();
+});
+
 test("an explicit cancel aborts the batch without starting a new model turn", async () => {
   let current: TaskView = { taskId: "task-cancel-no-replay", status: "active", revision: 0, controlGeneration: 0, userRequest: "read once" };
   let modelCalls = 0;

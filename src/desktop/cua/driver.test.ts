@@ -41,7 +41,7 @@ class FakeCuaDriver implements CuaSdkDriver {
       { pid: 4321, window_id: 8765, app_name: "Other.exe", title: "Other", is_on_screen: true, minimized: false, bounds: { x: 0, y: 0, width: 20, height: 20 } },
     ] });
     if (name === "get_desktop_state") {
-      assert.deepEqual(Object.keys(input).sort(), ["session"]);
+      assert.deepEqual(Object.keys(input).sort(), input.max_image_dimension === undefined ? ["session"] : ["max_image_dimension", "session"]);
       return { ...result({ complete: true, display_id: "primary", desktop_revision: this.desktopRevision, elements: this.desktopElements }, true), images: [{ mimeType: "image/png", dataBase64: this.desktopImage }] };
     }
     if (name === "get_window_state") {
@@ -83,7 +83,7 @@ function rig(allowCoordinateInput = true): { driver: CuaDesktopDriver; fake: Fak
   return { driver, fake };
 }
 
-function desktopRig(allowCoordinateInput = true): { driver: CuaDesktopDriver; fake: FakeCuaDriver } {
+function desktopRig(allowCoordinateInput = true, maxImageDimension?: number): { driver: CuaDesktopDriver; fake: FakeCuaDriver } {
   const fake = new FakeCuaDriver();
   const sdk: CuaSdkModule = {
     CuaDriver: { connect: () => fake },
@@ -96,6 +96,7 @@ function desktopRig(allowCoordinateInput = true): { driver: CuaDesktopDriver; fa
     desktopMode: true,
     sessionLabel: "test-cua",
     allowCoordinateInput,
+    ...(maxImageDimension === undefined ? {} : { maxImageDimension }),
     sdkLoader: async () => sdk,
     driverFactory: () => fake,
   });
@@ -132,6 +133,16 @@ test("CUA desktop mode captures the primary display and sends desktop-targeted i
   const click = fake.calls.find((call) => call.name === "click");
   assert.deepEqual(click?.input.target, { kind: "desktop", display_id: "primary" });
   assert.equal(click?.input.delivery_mode, "foreground");
+  await driver.close();
+});
+
+test("CUA can cap desktop screenshots while keeping the scaled coordinate frame", async () => {
+  const { driver, fake } = desktopRig(true, 1_600);
+  const observation = await driver.observe({ task, scope: "workspace" }, new AbortController().signal);
+  const capture = fake.calls.find((call) => call.name === "get_desktop_state");
+  assert.equal(capture?.input.max_image_dimension, 1_600);
+  assert.ok(observation.viewport);
+  assert.equal(observation.viewport.coordinateSpace, "screen-pixels");
   await driver.close();
 });
 

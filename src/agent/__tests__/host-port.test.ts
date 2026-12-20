@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { createHostAgentPort } from "../host-port.js";
 import type { GuiBackendCapabilities, ModelProvider, ProviderRequest, ProviderResponse } from "../../provider/contracts.js";
@@ -671,6 +674,31 @@ test("Host agent reports a concrete gap when no body, controls, or authorized sc
   if (result.proposal.kind !== "finish") return;
   assert.equal((result.proposal.result as { status?: string }).status, "partial");
   assert.match(String((result.proposal.result as { summary?: string }).summary), /没有足够/u);
+});
+
+test("Host trace serializes feedback and omits raw screenshots", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "lightspeaker-host-trace-"));
+  const tracePath = join(directory, "agent-trace.jsonl");
+  try {
+    const provider = new QueueProvider([response("trace", { kind: "act", steps: [{ id: "read", action: "click", arguments: {}, effect: "read", target: { reference: "control:read" } }] })]);
+    const browser = {
+      capabilities: () => capabilities,
+      async observeForAgent() { return { id: "obs-trace", summary: "screen", complete: true, fields: {}, image: { mediaType: "image/png", dataBase64: "x".repeat(800_000) } }; },
+    };
+    const port = createHostAgentPort({ provider, browser, config: { agentTraceFile: tracePath } });
+    const task = { taskId: "task-trace-redaction", revision: 0, controlGeneration: 0, userRequest: "read", facts: [] };
+    await port.next({ task, signal: new AbortController().signal });
+    port.record(task.taskId, { kind: "act", execution: { status: "executed", observation: { image: { dataBase64: "x".repeat(800_000) } }, receipt: { status: "performed" } } });
+    await port.close();
+    const trace = readFileSync(tracePath, "utf8");
+    const lines = trace.split(/\r?\n/u).filter(Boolean);
+    assert.equal(lines.length, 3);
+    for (const line of lines) assert.doesNotThrow(() => JSON.parse(line));
+    assert.equal(trace.includes("dataBase64"), false);
+    assert.equal(trace.length < 20_000, true);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });
 
 class QueueProvider implements ModelProvider {

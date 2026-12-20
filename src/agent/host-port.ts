@@ -99,6 +99,8 @@ export class HostAgentPort {
   private readonly pending = new Map<string, PendingTurn>();
   private readonly progress = new Map<string, ProgressState>();
   private readonly sentObservations = new Map<string, SentObservation>();
+  /** Serialize diagnostic writes so a large observation cannot interleave with the next JSONL record. */
+  private traceTail: Promise<void> = Promise.resolve();
   /** Compact continuation context; unlike pending proposals it survives a revise. */
   private readonly memories = new Map<string, TaskMemoryState>();
 
@@ -347,6 +349,7 @@ export class HostAgentPort {
     this.pending.clear();
     this.progress.clear();
     this.sentObservations.clear();
+    await this.traceTail;
     await this.provider.close?.();
   }
 
@@ -430,7 +433,11 @@ export class HostAgentPort {
 
   private async trace(entry: Record<string, unknown>): Promise<void> {
     if (!this.traceFile) return;
-    try { await appendFile(this.traceFile, `${JSON.stringify({ recordedAt: new Date().toISOString(), ...entry })}\n`, { encoding: "utf8" }); } catch { /* diagnostic only */ }
+    const line = `${JSON.stringify({ recordedAt: new Date().toISOString(), ...entry })}\n`;
+    this.traceTail = this.traceTail
+      .then(() => appendFile(this.traceFile!, line, { encoding: "utf8" }))
+      .catch(() => undefined);
+    await this.traceTail;
   }
 }
 
@@ -1184,16 +1191,23 @@ function compactRawObservation(value: JsonObject): JsonObject {
 }
 
 function normalizeProgress(value: JsonValue): JsonValue {
-  if (Array.isArray(value)) return value.map(normalizeProgress);
+  if (Array.isArray(value)) return value.slice(-16).map(normalizeProgress);
   if (value && typeof value === "object") {
     const result: JsonObject = {};
     for (const [key, entry] of Object.entries(value)) {
-      if (/^(?:observationId|pageGeneration|intentId|requestId|eventId|createdAt|updatedAt|recordedAt|capturedAt|checkedAt)$/iu.test(key)) continue;
+      if (/^(?:observation|before|after)$/iu.test(key)) {
+        // Feedback is used for bounded progress accounting, not evidence
+        // storage. Keep only presence so screenshots, DOM and private
+        // post-action state never enter the diagnostic JSONL.
+        result[`${key}Present`] = true;
+        continue;
+      }
+      if (/^(?:observationId|pageGeneration|intentId|requestId|eventId|createdAt|updatedAt|recordedAt|capturedAt|checkedAt|image|screenshot|audio|cookie|authorization|token|password|secret|dataBase64|base64|html|dom|elements|forms|rawStructured)$/iu.test(key)) continue;
       result[key] = normalizeProgress(entry);
     }
     return result;
   }
-  return value;
+  return typeof value === "string" && value.length > 2_000 ? `${value.slice(0, 2_000)}…` : value;
 }
 
 function stableJson(value: unknown): string {

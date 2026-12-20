@@ -40,6 +40,7 @@ const MAX_KEY_LENGTH = 32;
 const MAX_SCROLL_AMOUNT = 50;
 const MAX_COORDINATE = 16_000;
 const GEOMETRY_TOLERANCE_PX = 8;
+const DEFAULT_MAX_IMAGE_DIMENSION = 1_600;
 const DESKTOP_TARGET: CuaWindowTarget = Object.freeze({ pid: 1, windowId: 1, displayName: "Primary desktop", kind: "desktop", displayId: "primary" });
 
 export const CUA_BACKEND_ID = "lightspeaker-cua";
@@ -67,6 +68,7 @@ export class CuaDesktopDriver implements DesktopDriver {
   private readonly authorizer: CuaAuthorizer;
   private readonly maxElements: number;
   private readonly maxDepth: number;
+  private readonly maxImageDimension: number | undefined;
   private handle: CuaDaemonHandle | undefined;
   private opening: Promise<CuaDaemonHandle> | undefined;
   private operationTail: Promise<void> = Promise.resolve();
@@ -87,6 +89,9 @@ export class CuaDesktopDriver implements DesktopDriver {
     this.authorizer = options.authorize ?? (() => true);
     this.maxElements = boundedInteger(options.maxElements, 1, 256, DEFAULT_MAX_ELEMENTS);
     this.maxDepth = boundedInteger(options.maxDepth, 1, 32, DEFAULT_MAX_DEPTH);
+    this.maxImageDimension = options.maxImageDimension === undefined
+      ? undefined
+      : boundedInteger(options.maxImageDimension, 640, 4_096, DEFAULT_MAX_IMAGE_DIMENSION);
     this.safety = {
       targeting: this.desktopMode ? "authorized-desktop" : "explicit-single-target",
       isolation: "authorized-host-target",
@@ -424,7 +429,10 @@ export class CuaDesktopDriver implements DesktopDriver {
     const includeScreenshot = this.desktopMode || input.includeScreenshot === true;
     const query = typeof input.query === "string" && input.query.trim().length > 0 ? input.query.slice(0, MAX_QUERY_LENGTH) : undefined;
     const result = this.desktopMode
-      ? await this.callTool("get_desktop_state", { session: handle.session }, signal)
+      ? await this.callTool("get_desktop_state", {
+        session: handle.session,
+        ...(this.maxImageDimension === undefined ? {} : { max_image_dimension: this.maxImageDimension }),
+      }, signal)
       : await this.callTool("get_window_state", {
         session: handle.session,
         pid: this.currentTarget.pid,
@@ -432,6 +440,7 @@ export class CuaDesktopDriver implements DesktopDriver {
         include_screenshot: includeScreenshot,
         max_elements: this.maxElements,
         max_depth: this.maxDepth,
+        ...(this.maxImageDimension === undefined ? {} : { max_image_dimension: this.maxImageDimension }),
         ...(query === undefined ? {} : { query }),
       }, signal);
     if (result.isError === true) throw new CuaError(result.errorCode ?? "CUA_OBSERVE_FAILED", resultErrorMessage(result));
