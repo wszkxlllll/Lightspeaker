@@ -1247,8 +1247,14 @@ function canApplyTaskPayload(command, payload) {
   if (!command || state.taskId !== command.taskId) return false;
   const responseTaskId = payload?.snapshot?.taskId;
   if (!responseTaskId || responseTaskId === command.taskId) return true;
-  return command.kind === "text"
-    && (state.pendingTask || isTerminalSnapshot(state.snapshot) || command.taskId === "default" && state.snapshot?.status === "idle");
+  const createsCanonicalTask = command.kind === "text" || command.kind === "speech_final";
+  if (!createsCanonicalTask) return false;
+  // The first bootstrap often has no default snapshot at all (the default
+  // slot is a command entry point, not a durable task).  Keep the current
+  // task-id binding, but accept the canonical Host id for the three normal
+  // transitions that can create a task: default, pending reservation, and a
+  // terminal follow-up.
+  return command.taskId === "default" || state.pendingTask || isTerminalSnapshot(state.snapshot);
 }
 
 function handleNetworkError(error) {
