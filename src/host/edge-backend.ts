@@ -153,12 +153,16 @@ function createEdgeExecutionHooks(context: EdgeExecutionHookContext): BrowserExe
         ? { prepared: true }
         : await context.mailbox.prepare({ task: current, step, evidence });
       if (!prepared.prepared) return { authorized: false, reason: prepared.reason ?? "MAILBOX_BASELINE_UNAVAILABLE" };
-      const authorize = context.getReview().authorize;
-      if (authorize === undefined) {
+      const review = context.getReview();
+      if (review.authorize === undefined) {
         context.mailbox?.discard({ task: current, step, evidence });
         return { authorized: false, reason: "REVIEW_FINAL_AUTHORIZATION_UNAVAILABLE" };
       }
-      const result = await authorize({ task: current, step, permit, evidence });
+      // BrowserReviewPort.authorize owns mutable approval state and calls
+      // syncTask through `this`; invoke it from the instance rather than as a
+      // detached callback or the final gate turns every approved write into a
+      // pre-intent blocked result.
+      const result = await review.authorize({ task: current, step, permit, evidence });
       if (!result.authorized) context.mailbox?.discard({ task: current, step, evidence });
       return result;
     },

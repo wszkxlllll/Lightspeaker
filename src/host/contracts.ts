@@ -61,6 +61,8 @@ export interface TaskPort {
   create(input: { text: string; pairingId?: string; scope?: TaskScopeInput; continuation?: PublicTaskContinuation }): Promise<TaskView>;
   view(taskId: string): Promise<TaskView | undefined>;
   command(command: HostCommand): Promise<{ accepted: boolean; view: TaskView; reason?: string }>;
+  /** Revoke an unconsumed Task approval when Review did not accept the same decision. */
+  revokeApproval?(input: { taskId: string; approvalId: string; reason: string; outcome?: "not_dispatched" | "unknown" }): Promise<{ accepted: boolean; view: TaskView; reason?: string }>;
   requestClarification?(taskId: string, question: string): Promise<TaskView>;
   /** Persist an answer to the current Host-owned clarification question. */
   answerClarification?(input: {

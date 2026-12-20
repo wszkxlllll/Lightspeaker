@@ -258,6 +258,38 @@ export class SqliteStore {
     });
   }
 
+  /**
+   * Compensate a Task approval when the in-memory Review decision did not
+   * accept the same current confirmation.  The approval is never executable
+   * after this event, and the reducer cancels its planned operation/work item.
+   */
+  revokeApproval(input: {
+    taskId: TaskId;
+    approvalId: ApprovalId;
+    reason: string;
+    outcome?: "not_dispatched" | "unknown";
+  }): { accepted: boolean; reason?: string; state: TaskState; events: TaskEvent[] } {
+    return this.withTransaction(() => {
+      const state = this.requireTask(input.taskId);
+      const approval = state.approvals[input.approvalId];
+      if (!approval) return { accepted: false, reason: "unknown_approval", state, events: [] };
+      if (!(approval.status === "pending" || approval.status === "approved") || approval.consumedAt !== undefined) {
+        return { accepted: false, reason: "approval_not_revisable", state, events: [] };
+      }
+      const appended = this.appendEventTx(input.taskId, {
+        type: "approval.revoked",
+        payload: {
+          approvalId: input.approvalId,
+          reason: input.reason.trim() || "review decision was not accepted",
+          ...(input.outcome === undefined ? {} : { outcome: input.outcome }),
+        },
+        occurredAt: this.clock.now(),
+        eventId: asEventId(newId("evt")),
+      });
+      return { accepted: true, state: appended.state, events: [appended.event] };
+    });
+  }
+
   createOperation(input: {
     taskId: TaskId;
     operationId: OperationId;
@@ -734,6 +766,17 @@ export class SqliteStore {
       }
     }
 
+    if (event.type === "approval.revoked") {
+      const approval = state.approvals[event.payload.approvalId];
+      const operation = approval === undefined ? undefined : state.operations[approval.operationId];
+      if (operation !== undefined) this.syncOperationRow(operation);
+      if (operation !== undefined) {
+        for (const work of Object.values(state.work)) {
+          if (work.operationId === operation.operationId) this.syncWorkRow(work);
+        }
+      }
+    }
+
     if (
       event.type === "operation.created" ||
       event.type === "operation.intent.registered" ||
@@ -743,14 +786,7 @@ export class SqliteStore {
     ) {
       const operationId = event.payload.operationId;
       const operation = state.operations[operationId];
-      this.db
-        .prepare(
-          `INSERT INTO operations(operation_id, task_id, status, attempt, operation_json)
-           VALUES (?, ?, ?, ?, ?)
-           ON CONFLICT(operation_id) DO UPDATE SET status = excluded.status,
-           attempt = excluded.attempt, operation_json = excluded.operation_json`,
-        )
-        .run(operation.operationId, operation.taskId, operation.status, operation.attempt, stableJson(operation));
+      this.syncOperationRow(operation);
       if (event.type === "operation.intent.registered") {
         this.db
           .prepare(
@@ -777,24 +813,39 @@ export class SqliteStore {
     ) {
       const workItemId = event.payload.workItemId;
       const work = state.work[workItemId];
-      this.db
-        .prepare(
-          `INSERT INTO work_items(work_item_id, task_id, status, wake_at, claimed_by, claimed_at, work_item_json)
-           VALUES (?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(work_item_id) DO UPDATE SET status = excluded.status,
-           wake_at = excluded.wake_at, claimed_by = excluded.claimed_by,
-           claimed_at = excluded.claimed_at, work_item_json = excluded.work_item_json`,
-        )
-        .run(
-          work.workItemId,
-          work.taskId,
-          work.status,
-          work.wakeAt ?? null,
-          work.claimedBy ?? null,
-          work.claimedAt ?? null,
-          stableJson(work),
-        );
+      this.syncWorkRow(work);
     }
+  }
+
+  private syncOperationRow(operation: OperationRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO operations(operation_id, task_id, status, attempt, operation_json)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(operation_id) DO UPDATE SET status = excluded.status,
+         attempt = excluded.attempt, operation_json = excluded.operation_json`,
+      )
+      .run(operation.operationId, operation.taskId, operation.status, operation.attempt, stableJson(operation));
+  }
+
+  private syncWorkRow(work: WorkItem): void {
+    this.db
+      .prepare(
+        `INSERT INTO work_items(work_item_id, task_id, status, wake_at, claimed_by, claimed_at, work_item_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(work_item_id) DO UPDATE SET status = excluded.status,
+         wake_at = excluded.wake_at, claimed_by = excluded.claimed_by,
+         claimed_at = excluded.claimed_at, work_item_json = excluded.work_item_json`,
+      )
+      .run(
+        work.workItemId,
+        work.taskId,
+        work.status,
+        work.wakeAt ?? null,
+        work.claimedBy ?? null,
+        work.claimedAt ?? null,
+        stableJson(work),
+      );
   }
 
   private eventForCommand(state: TaskState, command: TaskCommand): TaskEventInput {

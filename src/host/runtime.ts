@@ -222,8 +222,15 @@ export class HostRuntime {
       accepted: result.accepted,
       reason: result.reason,
     });
-    await this.publish(result.view);
-    if (terminalTask(result.view.status)) this.taskExperience.terminal(result.view);
+    const decisionCommand = command.type === "approve" || command.type === "reject";
+    // For a decision, do not project the Task transition until Review has
+    // accepted the same current card.  Otherwise the phone can clear the card
+    // while Task is already `approved`, even when Review rejects the stale or
+    // incomplete readback a moment later.
+    if (!decisionCommand || !result.accepted) {
+      await this.publish(result.view);
+      if (terminalTask(result.view.status)) this.taskExperience.terminal(result.view);
+    }
     if (result.accepted && (isStop || command.type === "reject")) this.pendingBatches.delete(command.taskId);
     if (result.accepted && command.type === "revise") {
       this.taskExperience.revise(command.taskId, result.view);
@@ -237,6 +244,21 @@ export class HostRuntime {
         readback: command.readback,
       });
       if (decided) this.emit("review.decision", command.taskId, { accepted: decided.accepted, reason: decided.reason });
+      if (command.type === "approve" && decided?.accepted !== true) {
+        const reason = decided?.reason ?? "REVIEW_DECISION_UNAVAILABLE";
+        this.pendingBatches.delete(command.taskId);
+        // Task.command runs first so pairing and command id checks remain the
+        // authority. If Review then refuses the same decision, compensate the
+        // unconsumed durable approval in one reducer transition; never leave a
+        // ready work item that looks approved but has no executable permit.
+        const revoked = await this.services.task.revokeApproval?.({ taskId: command.taskId, approvalId: command.approvalId, reason });
+        const view = revoked?.view ?? await this.services.task.view(command.taskId) ?? result.view;
+        await this.publish(view);
+        if (terminalTask(view.status)) this.taskExperience.terminal(view);
+        return { accepted: false, view, reason };
+      }
+      await this.publish(result.view);
+      if (terminalTask(result.view.status)) this.taskExperience.terminal(result.view);
       if (command.type === "approve" && decided?.accepted) {
         // Approval is bound to the proposal that produced the card. Let the
         // Agent adapter replay that exact proposal once; asking the model for
@@ -244,11 +266,6 @@ export class HostRuntime {
         // second confirmation for the same user decision.
         this.services.agent.resumeApproved?.(command.taskId);
         this.requestRun(command.taskId);
-      } else if (command.type === "approve" && result.accepted) {
-        // Task may have accepted the command before Review accepted the
-        // current readback. Do not retain a batch cursor that could skip into
-        // a later step without a current permit.
-        this.pendingBatches.delete(command.taskId);
       }
     }
     if (result.accepted && command.type === "revise") {
@@ -636,8 +653,78 @@ export class HostRuntime {
         payload: readFact({ ...result, observation: postObservation }, taskId),
       });
     }
-    const verification = await this.services.verifier.verify({ task, proposal: single, execution: result });
     const stage = proposalStage(single);
+    const operationId = operationIdForExecution(single, result);
+    const durableProposal = operationId === undefined ? single : { ...single, operationId };
+    const notDispatched = executionDidNotDispatch(result);
+    if (result.status !== "executed" && result.status !== "uncertain") {
+      // A non-executed action has no business result to verify.  A definite
+      // blocked/not-started receipt can revoke an unconsumed approval; an
+      // opaque failed result stays visible as unresolved and is never replayed.
+      // Calling recordVerification for the blocked case used to throw against
+      // a still-planned operation and silently killed the Host run immediately
+      // after approval.
+      const verification = { status: "unconfirmed" as const, missing: [result.reason ?? "execution did not dispatch"] };
+      await this.services.task.recordExecution?.(taskId, {
+        proposal: durableProposal,
+        result,
+        verification,
+        ...(operationId === undefined ? {} : { operationId }),
+      });
+      if (stage !== undefined) this.taskExperience.appendStage(task, actualStageEvidence(stage, result, verification.status));
+      let updated = await this.services.task.view(taskId);
+      if (protectedStep && proposalHasCommit(single) && notDispatched) {
+        const approvalId = approvalIdFromPermit(decision.permit);
+        if (approvalId !== undefined) {
+          const revoked = await this.services.task.revokeApproval?.({
+            taskId,
+            approvalId,
+            reason: result.reason ?? "execution did not dispatch",
+          });
+          updated = revoked?.view ?? await this.services.task.view(taskId) ?? updated;
+        }
+      } else if (protectedStep && proposalHasCommit(single)) {
+        // An opaque blocked/failed result is not proof of non-dispatch. Mark
+        // the operation unknown, invalidate the approval, and never replay it
+        // automatically; a possible in-flight side effect must remain visible.
+        if (operationId !== undefined) {
+          // If the driver crossed the intent boundary but omitted a receipt,
+          // normalize that gap as possibly dispatched before reconciliation.
+          // The Task adapter ignores this for a still-planned operation.
+          await this.services.task.recordReceipt?.(taskId, {
+            proposal: durableProposal,
+            result: {
+              status: "uncertain",
+              receipt: { receipts: [{ operationId, status: "possibly-dispatched" }] },
+            },
+          });
+        }
+        const approvalId = approvalIdFromPermit(decision.permit);
+        if (approvalId !== undefined) {
+          const revoked = await this.services.task.revokeApproval?.({
+            taskId,
+            approvalId,
+            reason: result.reason ?? "execution outcome is unresolved",
+            outcome: "unknown",
+          });
+          updated = revoked?.view ?? await this.services.task.view(taskId) ?? updated;
+        }
+        await this.services.task.recordFact?.(taskId, {
+          kind: "execution.blocked",
+          source: "execution",
+          payload: { status: result.status, reason: result.reason ?? "execution outcome is unresolved", next: "verify_or_revise", automaticRetry: false, outcome: "unknown" },
+        });
+        updated = await this.services.task.view(taskId) ?? updated;
+      }
+      if (updated) await this.publish(updated);
+      return {
+        status: protectedStep ? "wait" : notDispatched ? "continue" : "wait",
+        protected: protectedStep,
+        recoverWithFreshModel: !protectedStep && notDispatched,
+        agentOutput: { kind: "act", execution: result, verification },
+      };
+    }
+    const verification = await this.services.verifier.verify({ task, proposal: single, execution: result });
     if (!proposalHasCommit(single)) {
       // Read/draft progress has no durable write operation. Never pass a
       // receipt-generated id to Task verification: those ids are local driver
@@ -659,16 +746,13 @@ export class HostRuntime {
       }
       const updated = await this.services.task.view(taskId);
       if (updated) await this.publish(updated);
-      const notDispatched = definitelyNotDispatched(result);
       return {
-        status: notDispatched || (result.status === "executed" && verification.status === "confirmed") ? "continue" : "wait",
+        status: notDispatched || result.status === "executed" ? "continue" : "wait",
         protected: false,
         recoverWithFreshModel: notDispatched,
         agentOutput: { kind: "act", execution: result, verification },
       };
     }
-    const operationId = operationIdForExecution(single, result);
-    const durableProposal = operationId === undefined ? single : { ...single, operationId };
     const durableVerification = operationId === undefined ? verification : { ...verification, operationId };
     this.emit("verification.finished", taskId, {
       ...durableVerification,
@@ -913,7 +997,20 @@ function definitelyNotDispatched(result: { readonly status: string; readonly rec
   if (last?.dispatched === true) return false;
   const status = String(last?.status ?? receipt.status ?? "").trim().toLowerCase();
   if (["possibly-dispatched", "possibly_dispatched", "uncertain", "unknown"].includes(status)) return false;
-  return last?.dispatched === false || ["blocked", "not-dispatched", "not_dispatched", "not-sent", "not_sent", "rejected"].includes(status);
+  return receipt.dispatched === false
+    || last?.dispatched === false
+    || ["not-dispatched", "not_dispatched", "not-sent", "not_sent", "rejected"].includes(status);
+}
+
+function executionDidNotDispatch(result: { readonly status: string; readonly receipt?: unknown }): boolean {
+  return result.status === "not_started"
+    || definitelyNotDispatched(result);
+}
+
+function approvalIdFromPermit(value: unknown): string | undefined {
+  const record = asRecord(value);
+  const approvalId = record?.approvalId;
+  return typeof approvalId === "string" && approvalId.trim() ? approvalId.trim() : undefined;
 }
 
 function stale(proposal: AgentProposal, task: TaskView): boolean {

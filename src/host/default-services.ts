@@ -202,6 +202,7 @@ function decorateTaskPort(base: TaskPort): TaskPort {
       if (command.type === "revise" && typeof command.text === "string") requests.set(command.taskId, command.text);
       return result;
     },
+    ...(base.revokeApproval === undefined ? {} : { revokeApproval: (input: Parameters<NonNullable<TaskPort["revokeApproval"]>>[0]) => base.revokeApproval!(input) }),
     ...(base.requestClarification === undefined ? {} : { requestClarification: (taskId: string, question: string) => base.requestClarification!(taskId, question) }),
     ...(base.answerClarification === undefined ? {} : { answerClarification: (input: Parameters<NonNullable<TaskPort["answerClarification"]>>[0]) => base.answerClarification!(input) }),
     ...(base.resume === undefined ? {} : { resume: (input: Parameters<NonNullable<TaskPort["resume"]>>[0]) => base.resume!(input) }),

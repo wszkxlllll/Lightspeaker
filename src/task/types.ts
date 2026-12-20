@@ -304,7 +304,7 @@ export type TaskEventInput =
         channel: "button" | "voice" | "text" | "system";
       }
     >
-  | TaskEventBase<"approval.revoked", { approvalId: ApprovalId; reason: string }>
+  | TaskEventBase<"approval.revoked", { approvalId: ApprovalId; reason: string; outcome?: "not_dispatched" | "unknown" }>
   | TaskEventBase<
       "operation.created",
       {

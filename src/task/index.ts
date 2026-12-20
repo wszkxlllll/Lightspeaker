@@ -171,6 +171,16 @@ export function createTaskPort(context: TaskPortContext = {}) {
       return { accepted: result.accepted, reason: result.reason, view: toView(result.state) };
     },
 
+    async revokeApproval(input: { taskId: string; approvalId: string; reason: string; outcome?: "not_dispatched" | "unknown" }): Promise<{ accepted: boolean; view: TaskView; reason?: string }> {
+      const result = store.revokeApproval({
+        taskId: asTaskId(input.taskId),
+        approvalId: asApprovalId(input.approvalId),
+        reason: input.reason,
+        ...(input.outcome === undefined ? {} : { outcome: input.outcome }),
+      });
+      return { accepted: result.accepted, reason: result.reason, view: toView(result.state) };
+    },
+
     async registerWriteIntent(input: {
       taskId: string;
       operationId: string;

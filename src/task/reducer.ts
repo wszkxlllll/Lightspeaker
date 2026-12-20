@@ -225,11 +225,19 @@ export function reduceTask(state: TaskState, event: TaskEvent): TaskState {
       const approval = requireApproval(next, event.payload.approvalId);
       if ((approval.status === "pending" || approval.status === "approved") && approval.consumedAt === undefined) {
         approval.status = "revoked";
+        const outcomeUnknown = event.payload.outcome === "unknown";
+        next.status = outcomeUnknown ? "waiting_verification" : "paused";
+        next.lastOutcome = event.payload.reason;
         const operation = next.operations[approval.operationId];
         if (operation) {
-          operation.status = operation.status === "planned" ? "cancelled" : operation.status;
+          operation.status = outcomeUnknown && operation.status === "planned" ? "unknown" : operation.status === "planned" ? "cancelled" : operation.status;
           for (const work of Object.values(next.work)) {
-            if (work.operationId === operation.operationId && ["ready", "claimed", "waiting"].includes(work.status)) work.status = "cancelled";
+            if (work.operationId !== operation.operationId || !["ready", "claimed", "waiting"].includes(work.status)) continue;
+            work.status = outcomeUnknown ? "waiting" : "cancelled";
+            if (outcomeUnknown) {
+              delete work.claimedBy;
+              delete work.claimedAt;
+            }
           }
         }
       }
