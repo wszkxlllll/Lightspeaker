@@ -6,13 +6,17 @@ import { test } from "node:test";
 import type { ManagedBrowserSession } from "../../browser/managed-browser-host.js";
 import { ManagedBrowserHost } from "../../browser/managed-browser-host.js";
 import type { BrowserInspection, BrowserObservation, BrowserOperationResult } from "../../browser/types.js";
+import { adaptFormResult } from "../../verify/adapters.js";
 import type { HostConfig } from "../config.js";
 import { createDefaultHostServices } from "../default-services.js";
+import { GenericVerifierPort } from "../verify-port.js";
+import { HostRuntime } from "../runtime.js";
 import type { AgentProposal, HostServices, TaskView } from "../contracts.js";
 
 interface PageState {
   readonly environmentId: string;
   value: string;
+  committedValue: string;
   targetFingerprint: string;
   clicks: number;
 }
@@ -128,6 +132,8 @@ function fakeSession(state: PageState): ManagedBrowserSession {
     async inspect() { return inspection(state); },
     async click() {
       state.clicks += 1;
+      state.committedValue = "saved";
+      state.value = state.committedValue;
       return operationResult(state);
     },
   } as unknown as ManagedBrowserSession["page"];
@@ -149,6 +155,7 @@ async function withEdgeServices(run: (services: HostServices, state: PageState) 
   const state: PageState = {
     environmentId: `edge-wiring-${++runNumber}`,
     value: "before",
+    committedValue: "before",
     targetFingerprint: "commit-before",
     clicks: 0,
   };
@@ -219,6 +226,15 @@ async function trackTaskWrites(services: HostServices): Promise<{ readonly inten
   return { intents: () => intentCount, receipts: () => receiptCount };
 }
 
+async function waitFor(read: () => Promise<boolean>, timeout = 5_000): Promise<void> {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    if (await read()) return;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  throw new Error("timed out waiting for Host task state");
+}
+
 test("the production Edge adapter consumes one approval through Review, intent, and the real driver once", async () => {
   await withEdgeServices(async (services, state) => {
     const writes = await trackTaskWrites(services);
@@ -258,4 +274,80 @@ test("the production Edge adapter stops before intent when live evidence or targ
       assert.equal(state.clicks, 0);
     });
   }
+});
+
+test("Host approval reads the independent committed state after one dispatch and never re-proposes after a reader failure", async () => {
+  await withEdgeServices(async (services, state) => {
+    const writes = await trackTaskWrites(services);
+    let agentCalls = 0;
+    let resumeCalls = 0;
+    let readerCalls = 0;
+    services.agent = {
+      async next(input: { task: TaskView }) {
+        agentCalls += 1;
+        return { requestId: `edge-readback-${agentCalls}`, proposal: proposal(input.task) };
+      },
+      cancel() {},
+      resumeApproved() { resumeCalls += 1; },
+      async close() {},
+    };
+    services.verifier = new GenericVerifierPort({
+      async read(input) {
+        readerCalls += 1;
+        if (readerCalls === 1) throw new Error("independent reader temporarily unavailable");
+        assert.equal(state.committedValue, "saved");
+        const target = { kind: "record", identity: `${state.environmentId}-record`, proof: "stable-record" as const, publicName: "record" };
+        const expected = {
+          operationId: "commit-record",
+          action: "save",
+          target,
+          fields: [{ key: "state", value: "saved", publicValue: "saved", required: true }],
+        };
+        const evidence = adaptFormResult({
+          operationId: expected.operationId,
+          target,
+          channel: "application",
+          authoritative: true,
+          independent: true,
+          fields: [{ key: "state", value: state.committedValue, publicValue: state.committedValue, required: true, source: "application" }],
+        });
+        return {
+          expected,
+          evidence,
+          dispatch: input.execution.status === "uncertain" ? { status: "possibly_dispatched" as const } : { status: "accepted" as const },
+        };
+      },
+    });
+    const runtime = new HostRuntime(services, { maxTurns: 4 });
+    try {
+      const task = await runtime.createTask({ text: "save the current record", pairingId: "edge-readback-owner", scope: { maxEffect: "commit" } });
+      await waitFor(async () => (await services.task.view(task.taskId))?.status === "waiting_approval");
+      const waiting = await services.task.view(task.taskId);
+      const approvalId = waiting?.pendingApproval?.approvalId;
+      if (typeof approvalId !== "string") throw new Error("test setup did not persist an approval card");
+      const decision = await runtime.command({
+        type: "approve",
+        taskId: task.taskId,
+        commandId: "edge-readback-approve",
+        pairingId: "edge-readback-owner",
+        approvalId,
+        decisionChannel: "button",
+        readback: { completed: true },
+      });
+      assert.equal(decision.accepted, true);
+      await waitFor(async () => (await services.task.view(task.taskId))?.status === "succeeded");
+      const completed = await services.task.view(task.taskId);
+      const result = completed?.lastResult as { readonly source?: string; readonly verified?: boolean } | undefined;
+      assert.equal(state.committedValue, "saved");
+      assert.equal(state.clicks, 1);
+      assert.equal(writes.intents(), 1);
+      assert.equal(resumeCalls, 1);
+      assert.equal(agentCalls, 2);
+      assert.equal(readerCalls, 2);
+      assert.equal(result?.source, "verifier");
+      assert.equal(result?.verified, true);
+    } finally {
+      await runtime.close();
+    }
+  });
 });
