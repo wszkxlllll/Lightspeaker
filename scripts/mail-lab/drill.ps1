@@ -9,6 +9,7 @@ param(
   [string] $EnvFile,
   [switch] $RequireVoice,
   [switch] $NoOpen,
+  [switch] $Open,
   [int] $HostPort = 14890,
   [int] $SmtpPort = 15125,
   [int] $ImapPort = 15143,
@@ -102,5 +103,6 @@ if ($env:MAIL_LAB_JAVA) { $arguments += @('--java', $env:MAIL_LAB_JAVA) }
 if ($EnvFile) { $arguments += @('--env-file', $EnvFile, '--mode', 'smart') }
 if ($RequireVoice) { $arguments += '--require-voice' }
 if ($NoOpen) { $arguments += '--no-open' }
+elseif ($Open) { $arguments += '--open' }
 & $node @arguments
 exit $LASTEXITCODE

@@ -2,7 +2,7 @@ import { strict as assert } from "node:assert";
 import { EventEmitter } from "node:events";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
-import { createHostControl, hostProcessBelongsToRound, requestGracefulHostShutdown, sendHostShutdown, waitForHost } from "./portable-drill.mjs";
+import { createHostControl, hostProcessBelongsToRound, requestGracefulHostShutdown, resolveOpenManage, sendHostShutdown, waitForHost } from "./portable-drill.mjs";
 
 const hostInfo = {
   ExecutablePath: "E:\\portable\\runtime\\node\\node.exe",
@@ -119,4 +119,21 @@ test("portable drill no longer contains the process-tree taskkill path", async (
   assert.equal(source.includes("taskkill.exe"), false);
   assert.equal(source.includes("terminateProcess("), false);
   assert.equal(source.includes("child.kill("), false);
+});
+
+test("smart mail entry opens the existing management and execution browsers by default", () => {
+  assert.equal(resolveOpenManage({ intelligent: true }), false);
+  assert.equal(resolveOpenManage({ intelligent: true, open: true }), true);
+  assert.equal(resolveOpenManage({ intelligent: true, noOpen: true }), false);
+  assert.equal(resolveOpenManage({ intelligent: false }), false);
+});
+
+test("portable-entry keeps offline mail and explicit no-open rounds headless", async () => {
+  const source = await readFile(new URL("../../scripts/mail-lab/portable-entry.ps1", import.meta.url), "utf8");
+  assert.match(source, /\[switch\] \$NoOpen/u);
+  assert.match(source, /if \(\$MailCommand\s*-eq\s*'start'\s*-or\s*\$NoOpen\)/u);
+  assert.match(source, /elseif \(\$MailCommand\s*-eq\s*'smart-start'\) \{ \$drillParameters\.Open = \$true \}/u);
+  assert.doesNotMatch(source, /NoOpen\s*=\s*\$true\s*\r?\n/u);
+  const advanced = await readFile(new URL("../../scripts/mail-lab/smart-start.cmd", import.meta.url), "utf8");
+  assert.doesNotMatch(advanced, /-Command smart-start\s+-Open/u);
 });

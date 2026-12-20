@@ -61,7 +61,7 @@ function loadConfig() {
   const java = String(args.java ?? process.env.MAIL_LAB_JAVA ?? "java");
   const intelligent = args.mode === "smart" || args.mode === "intelligent" || command === "smart-start" || command === "smart-reset";
   const envProfile = intelligent ? inspectModelEnv(args["env-file"] ?? process.env.LIGHTSPEAKER_ENV_FILE, args["require-voice"] === true) : { model: undefined, voiceConfigured: false, envFile: undefined };
-  const openManage = args.open === true;
+  const openManage = resolveOpenManage({ intelligent, open: args.open === true, noOpen: args["no-open"] === true });
   const hostPort = numberArg(args["host-port"], process.env.LIGHTSPEAKER_DRILL_HOST_PORT, 14890);
   const smtpPort = numberArg(args["smtp-port"], process.env.MAIL_LAB_SMTP_PORT, 15125);
   const imapPort = numberArg(args["imap-port"], process.env.MAIL_LAB_IMAP_PORT, 15143);
@@ -201,6 +201,11 @@ function hostArgs(config, dataDir) {
   if (config.intelligent) values.push("--env-file", config.envFile, "--model", config.model, "--model-usage-file", path.join(config.runRoot, "model-usage.jsonl"), "--agent-trace-file", path.join(config.runRoot, "agent-trace.jsonl"), "--browser-url", `http://127.0.0.1:${config.httpPort}/`, "--approved-origin", `http://127.0.0.1:${config.httpPort}`, ...(config.openManage ? ["--visible", "--open"] : ["--no-open"]), "--allow-commit", "--allow-sensitive-fields");
   else values.push("--browser-url", "about:blank", "--no-open");
   return values;
+}
+
+export function resolveOpenManage({ intelligent = false, open = false, noOpen = false } = {}) {
+  if (noOpen === true) return false;
+  return open === true;
 }
 
 function createHostControl(runRoot) {

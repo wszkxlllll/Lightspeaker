@@ -9,6 +9,7 @@ param(
   [int] $SmtpPort = 0,
   [int] $ImapPort = 0,
   [int] $HttpPort = 0,
+  [switch] $NoOpen,
   [switch] $RequireVoice
 )
 
@@ -137,8 +138,9 @@ $drillParameters = @{
   SmtpPort = $SmtpPort
   ImapPort = $ImapPort
   HttpPort = $HttpPort
-  NoOpen = $true
 }
+if ($MailCommand -eq 'start' -or $NoOpen) { $drillParameters.NoOpen = $true }
+elseif ($MailCommand -eq 'smart-start') { $drillParameters.Open = $true }
 if ($EnvFile) { $drillParameters.EnvFile = $EnvFile }
 if ($RequireVoice) { $drillParameters.RequireVoice = $true }
 
