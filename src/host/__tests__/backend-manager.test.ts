@@ -160,6 +160,11 @@ test("application intent only routes to CUA and leaves foreground activation to 
   assert.equal((result.receipt as any).foregroundChanged, "unknown");
   assert.equal((result.receipt as any).applicationActivation, "visual-required");
   assert.equal((result.observation as any).fields["backend.id"].value, "cua");
+  const routedVerification = await manager.verify({ task, proposal: { kind: "act", taskId: task.taskId, revision: 0, generation: 0, action: { steps: [{ id: "app-route-verify", action: "switch_app", effect: "read", arguments: { app: "notepad" }, target: {} }] } }, execution: result, signal: new AbortController().signal } as any);
+  assert.equal(routedVerification.status, "confirmed");
+  assert.equal((routedVerification.result as any).routeChanged, true);
+  assert.equal((routedVerification.result as any).foregroundChanged, "unknown");
+  assert.equal((routedVerification.result as any).applicationIntent, "notepad");
 
   const repeated = await manager.execute({ task, proposal: { kind: "act", taskId: task.taskId, revision: 0, generation: 0, action: { steps: [{ id: "app-again", action: "switch_app", effect: "read", arguments: { app: "notepad" }, target: {} }] } }, signal: new AbortController().signal });
   assert.equal(repeated.status, "executed");

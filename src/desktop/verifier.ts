@@ -20,12 +20,14 @@ export class DesktopVerifierPort implements VerifierPort {
     if (input.proposal.taskId !== input.task.taskId || input.proposal.revision !== input.task.revision || input.proposal.generation !== input.task.controlGeneration) {
       return { status: "unconfirmed", missing: ["desktop task revision or control generation is stale"] };
     }
+    if (input.execution.status !== "executed") {
+      return { status: "unconfirmed", missing: [input.execution.reason ?? `desktop execution status is ${input.execution.status}`] };
+    }
     const steps = (input.proposal.action as ActProposal).steps;
     if (!Array.isArray(steps) || steps.length !== 1) return { status: "unconfirmed", missing: ["desktop verification requires one Host-bound step"] };
     const step = steps[0]!;
     const action = desktopActionFromReceipt(input.execution.receipt);
     if (action === undefined) {
-      if (input.execution.status === "blocked" || input.execution.status === "not_started") return { status: "unconfirmed", missing: [input.execution.reason ?? "desktop action was not dispatched"] };
       return { status: "unconfirmed", missing: ["desktop action receipt is unavailable for post-action verification"] };
     }
     if (action.status === "not-dispatched" || action.status === "failed") return { status: "unconfirmed", result: { verified: false }, missing: [action.reason ?? "desktop action was not successfully dispatched"] };

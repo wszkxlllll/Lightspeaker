@@ -91,4 +91,14 @@ test("desktop focused typing exposes one coordinate rung and rejects ambiguous d
   if (!duplicatePoint.ok) assert.match(duplicatePoint.reason, /not both/u);
   const point = validateActProposal({ kind: "act", steps: [{ id: "point", action: "type", arguments: { text: "hello", focus: "point" }, effect: "draft", target: { coordinates: [10, 20] } }] }, desktopCapabilities);
   assert.deepEqual(point, { ok: true });
+
+  const desktopDrag: GuiBackendCapabilities = {
+    observe: desktopCapabilities.observe,
+    actions: [{ name: "drag", description: "physical drag", inputSchema: { type: "object", additionalProperties: false, required: ["fromX", "fromY", "toX", "toY"], properties: { fromX: { type: "number" }, fromY: { type: "number" }, toX: { type: "number" }, toY: { type: "number" } } }, effects: ["draft"], target: "dual", coordinateSpace: "screen-pixels" }],
+  };
+  const dragTool = buildGuiToolDefinitions(desktopDrag).find((tool) => tool.name === "act");
+  const dragParameters = dragTool?.parameters as { readonly properties?: { readonly steps?: { readonly items?: { readonly anyOf?: readonly { readonly properties?: { readonly target?: { readonly properties?: { readonly from?: { readonly required?: readonly string[] }; readonly to?: { readonly required?: readonly string[] } } } } }[] } } } };
+  assert.deepEqual(dragParameters.properties?.steps?.items?.anyOf?.[0]?.properties?.target?.properties?.from?.required, ["coordinates"]);
+  const dragByTargets = validateActProposal({ kind: "act", steps: [{ id: "drag", action: "drag", arguments: {}, effect: "draft", target: { from: { coordinates: [1, 2] }, to: { coordinates: [3, 4] } } }] }, desktopDrag);
+  assert.deepEqual(dragByTargets, { ok: true });
 });

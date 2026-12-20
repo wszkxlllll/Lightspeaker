@@ -241,6 +241,8 @@ test("desktop stops before driver input when the durable Task rejects the intent
     assert.match(result.reason ?? "", /approval already revoked/u);
     assert.equal(driver.executions, 0);
     assert.equal(intents.length, 1);
+    const verification = await session.verifier.verify({ task: taskValue, proposal, execution: { status: "uncertain", receipt: { status: "failed" }, reason: "foreground changed" } });
+    assert.equal(verification.status, "unconfirmed");
   } finally {
     await session.close();
   }

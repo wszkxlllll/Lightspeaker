@@ -517,9 +517,14 @@ export class CuaDesktopDriver implements DesktopDriver {
         const physicalAction = { ...action, elementIndex: undefined, elementToken: undefined, snapshotId: undefined, uiTreeRevision: undefined };
         result = await this.callTool("type_text", actionArguments(physicalAction, this.requireHandle().session, this.currentTarget, this.options.windowDeliveryMode ?? "foreground"), signal);
       }
-      const receipt = receiptFromResult(result, operationId, action, this.currentTarget);
-      const status = result.isError === true ? classifyError(result.errorCode) : "performed";
-      return { status, operationId, observationId, receipt: receipt as unknown as JsonObject, ...(status === "failed" ? { reason: receipt.message ?? "CUA action failed" } : {}) };
+      const receipt = receiptFromResult(result, operationId, action, this.currentTarget, this.desktopMode);
+      return {
+        status: receipt.status,
+        operationId,
+        observationId,
+        receipt: receipt as unknown as JsonObject,
+        ...(receipt.status === "performed" ? {} : { reason: receipt.message ?? "CUA action outcome is not confirmed" }),
+      };
     } catch (error) {
       const dispatched = signal.aborted ? "possibly-dispatched" : "possibly-dispatched";
       const receipt: CuaActionReceipt = { status: dispatched, operationId, action: action.kind, target: cloneTarget(this.currentTarget), driverCode: errorCode(error), message: errorMessage(error) };
@@ -1209,9 +1214,9 @@ function actionArguments(action: Exclude<CuaAction, { kind: "switch" }>, session
   }
 }
 
-function receiptFromResult(result: CuaSdkToolResult, operationId: string, action: Exclude<CuaAction, { kind: "switch" }>, target: CuaWindowTarget): CuaActionReceipt {
+function receiptFromResult(result: CuaSdkToolResult, operationId: string, action: Exclude<CuaAction, { kind: "switch" }>, target: CuaWindowTarget, desktopMode: boolean): CuaActionReceipt {
   return {
-    status: result.isError === true ? classifyError(result.errorCode) : "performed",
+    status: classifyNativeResult(result, desktopMode),
     operationId,
     action: action.kind,
     target: cloneTarget(target),
@@ -1231,6 +1236,46 @@ function shouldFallbackToPhysicalType(action: Exclude<CuaAction, { kind: "switch
 function classifyError(code: string | undefined): CuaActionReceipt["status"] {
   if (code === undefined) return "failed";
   return /(?:TARGET|WINDOW|PERMISSION|AUTH|FOCUS|BACKGROUND_UNAVAILABLE|INVALID|STALE|SESSION)/iu.test(code) ? "not-dispatched" : "failed";
+}
+
+function classifyNativeResult(result: CuaSdkToolResult, desktopMode: boolean): CuaActionReceipt["status"] {
+  if (result.isError !== true) return "performed";
+
+  // CUA 0.76 exposes a structured ActionResult on ToolResult.  Prefer its
+  // delivery/effect evidence over error text: a failed envelope can still
+  // mean that input crossed the native boundary, while an explicit refusal
+  // proves that it did not.  This keeps the full-desktop path honest without
+  // binding behavior to one driver's English diagnostic.
+  const action = nativeActionRecord(result);
+  if (action !== undefined) {
+    const effect = actionEffectName(action.effect);
+    if (effect === "refused") return "not-dispatched";
+    const delivery = isRecord(action.delivery) ? action.delivery : undefined;
+    const deliveredCount = delivery === undefined ? undefined : finiteNumber(delivery.delivered_count ?? delivery.deliveredCount);
+    if (deliveredCount !== undefined) return deliveredCount > 0 ? "possibly-dispatched" : "not-dispatched";
+    if (effect === "partial" || effect === "unverifiable" || effect === "suspected_noop") return "possibly-dispatched";
+  }
+
+  // A desktop-targeted call has already crossed the SDK boundary, but the
+  // SDK did not provide a structured refusal/completion result.  Preserve the
+  // uncertainty and let Host return a fresh frame; never relabel it as a
+  // successful action and never replay it automatically.
+  if (desktopMode) return "possibly-dispatched";
+  return classifyError(result.errorCode);
+}
+
+function nativeActionRecord(result: CuaSdkToolResult): Record<string, unknown> | undefined {
+  if (isRecord(result.action)) return result.action;
+  const structured = parseStructuredJson(result);
+  if (structured === undefined) return undefined;
+  if (isRecord(structured.action)) return structured.action;
+  return "effect" in structured || "route" in structured || "delivery" in structured ? structured : undefined;
+}
+
+function actionEffectName(value: unknown): string | undefined {
+  if (typeof value === "string") return value.toLocaleLowerCase().replace(/[ -]/gu, "_");
+  if (typeof value !== "number" || !Number.isSafeInteger(value)) return undefined;
+  return ["confirmed", "partial", "unverifiable", "suspected_noop", "refused"][value];
 }
 
 function notDispatched(operationId: string, observationId: string, reason: string, actionName: string): DesktopActionResult {

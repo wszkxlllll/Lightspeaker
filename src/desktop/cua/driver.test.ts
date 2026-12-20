@@ -135,6 +135,53 @@ test("CUA desktop mode captures the primary display and sends desktop-targeted i
   await driver.close();
 });
 
+test("CUA desktop preserves an unstructured native action error as uncertain", async () => {
+  const { driver, fake } = desktopRig();
+  const original = fake.callTool.bind(fake);
+  fake.callTool = async (name, argumentsJson) => {
+    if (name === "click") {
+      fake.calls.push({ name, input: JSON.parse(argumentsJson) as Record<string, unknown> });
+      return { isError: true, errorCode: "foreground_unavailable", text: "native action outcome is unavailable" };
+    }
+    return original(name, argumentsJson);
+  };
+  const signal = new AbortController().signal;
+  const observation = await driver.observe({ task, scope: "workspace" }, signal);
+  const proposed = step("click", { x: 40, y: 50 }, { coordinates: [40, 50] });
+  const inspection = await driver.inspect({ task, step: proposed, observation }, signal);
+  assert.equal(inspection.live, true);
+  const execution = await driver.execute({ task, step: proposed, observation, inspection }, signal);
+  assert.equal(execution.status, "possibly-dispatched");
+  assert.equal((execution.receipt as { status?: string }).status, "possibly-dispatched");
+  assert.equal(fake.calls.filter((call) => call.name === "click").length, 1);
+  await driver.close();
+});
+
+test("CUA desktop honors structured native refusal and delivery evidence", async () => {
+  const { driver, fake } = desktopRig();
+  const original = fake.callTool.bind(fake);
+  let mode: "refused" | "delivered" = "refused";
+  fake.callTool = async (name, argumentsJson) => {
+    if (name === "click") {
+      return mode === "refused"
+        ? { isError: true, errorCode: "foreground_unavailable", action: { effect: 4, delivery: { mode: 1, deliveredCount: 0 } } }
+        : { isError: true, errorCode: "driver_outcome_unknown", action: { effect: 2, delivery: { mode: 1, deliveredCount: 1 } } };
+    }
+    return original(name, argumentsJson);
+  };
+  const signal = new AbortController().signal;
+  const observation = await driver.observe({ task, scope: "workspace" }, signal);
+  const proposed = step("click", { x: 40, y: 50 }, { coordinates: [40, 50] });
+  const inspection = await driver.inspect({ task, step: proposed, observation }, signal);
+  assert.equal((await driver.execute({ task, step: proposed, observation, inspection }, signal)).status, "not-dispatched");
+  mode = "delivered";
+  const next = await driver.observe({ task, scope: "workspace" }, signal);
+  const nextInspection = await driver.inspect({ task, step: proposed, observation: next }, signal);
+  const delivered = await driver.execute({ task, step: proposed, observation: next, inspection: nextInspection }, signal);
+  assert.equal(delivered.status, "possibly-dispatched");
+  await driver.close();
+});
+
 test("CUA desktop switch uses physical Alt+Tab and returns a fresh observation", async () => {
   const { driver, fake } = desktopRig();
   const signal = new AbortController().signal;

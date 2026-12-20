@@ -827,20 +827,31 @@ export class HostRuntime {
       }
       if (updated) await this.publish(updated);
       return {
-        status: protectedStep ? "wait" : notDispatched ? "continue" : "wait",
+        // Ordinary dispatch failures are recoverable through a fresh model
+        // turn; protected writes stay waiting because an opaque outcome can
+        // represent an external side effect and must never be replayed.
+        status: protectedStep ? "wait" : "continue",
         protected: protectedStep,
-        recoverWithFreshModel: !protectedStep && notDispatched,
+        recoverWithFreshModel: !protectedStep,
         agentOutput: { kind: "act", execution: result, verification },
       };
     }
-    const verification = proposalHasCommit(single)
-      ? await this.services.verifier.verify({ task, proposal: single, execution: result })
-      : {
-          // A routine receipt confirms that the driver completed this step.
-          // It does not claim an external business side effect was verified.
-          status: "confirmed" as const,
-          result: { status: "performed", businessVerified: false, receipt: result.receipt },
-        };
+    const verification = result.status !== "executed"
+      ? {
+          // An uncertain/blocked/failed dispatch is never a confirmed step,
+          // even if a verifier can read a coincidentally matching screen.
+          // The dispatch boundary must be resolved before any confirmation.
+          status: "unconfirmed" as const,
+          missing: [result.reason ?? `execution status is ${result.status}`],
+        }
+      : proposalHasCommit(single)
+        ? await this.services.verifier.verify({ task, proposal: single, execution: result })
+        : {
+            // A routine receipt confirms that the driver completed this step.
+            // It does not claim an external business side effect was verified.
+            status: "confirmed" as const,
+            result: { status: "performed", businessVerified: false, receipt: result.receipt },
+          };
     if (!proposalHasCommit(single)) {
       // Read/draft progress has no durable write operation. Never pass a
       // receipt-generated id to Task verification: those ids are local driver
@@ -863,9 +874,12 @@ export class HostRuntime {
       const updated = await this.services.task.view(taskId);
       if (updated) await this.publish(updated);
       return {
-        status: notDispatched || result.status === "executed" ? "continue" : "wait",
+        // Ordinary uncertain/failed steps may get a fresh current observation
+        // and a new model decision. The old action is never replayed; only a
+        // protected external effect remains waiting for reconciliation.
+        status: "continue",
         protected: false,
-        recoverWithFreshModel: notDispatched,
+        recoverWithFreshModel: result.status !== "executed",
         agentOutput: { kind: "act", execution: result, verification },
       };
     }
@@ -911,8 +925,14 @@ export class HostRuntime {
     }
     const updated = await this.services.task.view(taskId);
     if (updated) await this.publish(updated);
+    const protectedUncertain = result.status === "uncertain";
     return {
-      status: result.status === "executed" && durableVerification.status === "confirmed" ? "continue" : "wait",
+      // An uncertain protected dispatch keeps its ledger/approval boundary,
+      // but lets the same Agent turn obtain a fresh read-only observation or
+      // report the unresolved state. `act()` will still refuse another
+      // protected dispatch while the Task is waiting for reconciliation.
+      status: protectedUncertain ? "continue" : result.status === "executed" && durableVerification.status === "confirmed" ? "continue" : "wait",
+      ...(protectedUncertain ? { stopBatch: true } : {}),
       protected: true,
       agentOutput: { kind: "act", execution: result, verification: durableVerification },
     };
@@ -966,8 +986,17 @@ export class HostRuntime {
 
   private async handleFinishRejection(taskId: string, reason: string | undefined, suppliedView?: TaskView): Promise<void> {
     const bounded = (reason?.trim() || "结案证据不足，未把模型回答当作已完成").slice(0, 1_000);
-    this.emit("task.finish.rejected", taskId, { reason: bounded, automaticRetry: false });
     const verificationWait = bounded.startsWith("operation_requires_verification:") || bounded === "write_requires_verified_operation";
+    // A protected uncertain operation is still waiting for reconciliation. The
+    // finish rejection itself must remain visible on the existing progress
+    // channel; otherwise a partial model report disappears after SQLite keeps
+    // the task in waiting_verification. Only the bounded classification is
+    // projected, never the model's claimed summary or private evidence.
+    this.emit("task.finish.rejected", taskId, {
+      reason: bounded,
+      automaticRetry: false,
+      verificationWait,
+    });
     if (!verificationWait) {
       // A read answer without a current observation is a visible, recoverable
       // failure, not an active task that silently waits forever.  Task.fail
@@ -1063,6 +1092,10 @@ function unfinishedExecutionFacts(task: TaskView): readonly { readonly label: st
     const executionStatus = typeof value.executionStatus === "string" ? value.executionStatus.toLowerCase() : "";
     const verificationStatus = typeof value.verificationStatus === "string" ? value.verificationStatus.toLowerCase() : "";
     const effect = typeof value.effect === "string" ? value.effect : undefined;
+    // A normal read/draft dispatch that later reports uncertainty is resolved
+    // by the next fresh observation; it must not permanently block a truthful
+    // finish. Protected commit effects remain pending until reconciliation.
+    if (effect !== "commit") continue;
     const dispatchUnknown = ["blocked", "failed", "not_started", "not-dispatched", "not_dispatched", "rejected", "cancelled", "canceled", "unknown", "uncertain", "possibly-dispatched", "possibly_dispatched"].includes(executionStatus);
     const verificationUnknown = ["unconfirmed", "unknown", "uncertain", "pending", "verification_pending"].includes(verificationStatus);
     const commitUnverified = effect === "commit" && executionStatus === "executed" && verificationStatus !== "confirmed" && verificationStatus !== "verified";
@@ -1293,6 +1326,10 @@ function progressForEvent(event: HostEvent): ProgressInput | undefined {
         : { phase: "waiting_verification", text: "结果还缺少独立核验，正在等待查证。", waitingReason: "查证未完成，不会重复提交。" };
     case "verification.recheck.updated":
       return { phase: "waiting_verification", text: "正在核实上一项操作的结果。", waitingReason: "只读查证仍在进行，不会自动重发。" };
+    case "task.finish.rejected":
+      return data?.verificationWait === true
+        ? { phase: "waiting_verification", text: "提交结果尚未核实，未再次执行。", waitingReason: "当前只保留已记录的执行状态，不能把模型自称成功当作已完成。" }
+        : undefined;
     case "agent.failed":
       return { phase: "error", text: "模型暂时没有给出可用结果，任务停在这里。", waitingReason: "可以修改要求或稍后重试。" };
     case "agent.budget.exhausted":

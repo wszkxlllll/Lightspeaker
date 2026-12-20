@@ -99,7 +99,7 @@ export function validateActProposal(proposal: ActProposal, capabilities: GuiBack
     // it, never the model.
     if (step.effect !== "unknown" && !capability.effects.includes(step.effect)) return { ok: false, reason: `effect ${step.effect} is not offered for ${step.action}` };
     if (!isJsonObject(step.arguments)) return { ok: false, reason: `step ${index + 1} arguments must be an object` };
-    const argumentFailure = validateJsonSchema(step.arguments, capability.inputSchema, `step ${index + 1} arguments`);
+    const argumentFailure = validateJsonSchema(step.arguments, inputSchemaForValidation(capability), `step ${index + 1} arguments`);
     if (argumentFailure) return { ok: false, reason: argumentFailure };
     const focusFailure = validateFocusTarget(step, capability, index);
     if (focusFailure) return { ok: false, reason: focusFailure };
@@ -138,7 +138,7 @@ function actSchema(capabilities: GuiBackendCapabilities): JsonSchema {
       action: { const: capability.name },
       arguments: inputSchemaForAgent(capability),
       effect: { type: "string", enum: [...new Set(["unknown", ...capability.effects])] },
-      target: targetSchema(capability.target),
+      target: targetSchema(capability.target, capability.coordinateSpace),
       expected: { type: "array", items: { type: "object", additionalProperties: false, properties: { description: { type: "string" } }, required: ["description"] } },
     },
     required: ["action", "arguments", "effect", "target"],
@@ -160,7 +160,7 @@ function actSchema(capabilities: GuiBackendCapabilities): JsonSchema {
   };
 }
 
-function targetSchema(mode: GuiActionCapability["target"]): JsonSchema {
+function targetSchema(mode: GuiActionCapability["target"], coordinateSpace?: string): JsonSchema {
   const properties = {
     description: { type: "string" },
     reference: { type: "string" },
@@ -176,10 +176,20 @@ function targetSchema(mode: GuiActionCapability["target"]): JsonSchema {
     };
   }
   if (mode === "dual") {
-    const endpoint = { type: "object", additionalProperties: false, properties, required: [] };
+    const endpoint: JsonSchema = coordinateSpace === undefined
+      ? { type: "object", additionalProperties: false, properties, required: [] }
+      : {
+          type: "object",
+          additionalProperties: false,
+          properties: { description: properties.description, coordinates: properties.coordinates },
+          required: ["coordinates"],
+          description: `Current endpoint in ${coordinateSpace}; provide coordinates once here.`,
+        };
     return {
       type: "object",
-      description: "Two current targets from the latest observation; both endpoints are checked before dispatch.",
+      description: coordinateSpace === undefined
+        ? "Two current targets from the latest observation; both endpoints are checked before dispatch."
+        : `Two current physical endpoints in ${coordinateSpace}; do not duplicate them in action arguments.`,
       additionalProperties: false,
       properties: { from: endpoint, to: endpoint },
       required: ["from", "to"],
@@ -235,7 +245,7 @@ function describeAction(action: GuiActionCapability): string {
  */
 function focusModeDescription(action: GuiActionCapability): string {
   if (!hasFocusMode(action)) return "";
-  return " For focus=current use target.reference=current-focus and omit x/y or target.coordinates; for focus=point provide one point in target.coordinates or arguments.x/y, not both.";
+  return " For focus=current use target.reference=current-focus and omit coordinates; for focus=point provide one point in target.coordinates.";
 }
 
 function hasFocusMode(action: GuiActionCapability): boolean {
@@ -248,11 +258,12 @@ function hasFocusMode(action: GuiActionCapability): boolean {
 
 /** Make focused desktop input alternatives explicit in the model schema. */
 function inputSchemaForAgent(action: GuiActionCapability): JsonSchema {
-  if (!hasFocusMode(action)) return action.inputSchema;
-  const properties = isJsonObject(action.inputSchema.properties) ? action.inputSchema.properties : {};
+  const inputSchema = inputSchemaForValidation(action);
+  if (!hasFocusMode(action)) return inputSchema;
+  const properties = isJsonObject(inputSchema.properties) ? inputSchema.properties : {};
   const baseProperties = Object.fromEntries(Object.entries(properties).filter(([key]) => key !== "focus" && key !== "x" && key !== "y"));
-  const baseRequired = Array.isArray(action.inputSchema.required)
-    ? action.inputSchema.required.filter((key): key is string => typeof key === "string" && key !== "focus" && key !== "x" && key !== "y")
+  const baseRequired = Array.isArray(inputSchema.required)
+    ? inputSchema.required.filter((key): key is string => typeof key === "string" && key !== "focus" && key !== "x" && key !== "y")
     : [];
   return {
     oneOf: [
@@ -265,12 +276,20 @@ function inputSchemaForAgent(action: GuiActionCapability): JsonSchema {
       {
         type: "object",
         additionalProperties: false,
-        properties: { ...baseProperties, focus: { const: "point" }, x: { type: "number" }, y: { type: "number" } },
+        properties: { ...baseProperties, focus: { const: "point" } },
         required: [...baseRequired, "focus"],
       },
     ],
     description: "Use focus=current with target.reference=current-focus, or focus=point with one coordinate source.",
   };
+}
+
+function inputSchemaForValidation(action: GuiActionCapability): JsonSchema {
+  if (action.target !== "dual" || action.coordinateSpace === undefined || !isJsonObject(action.inputSchema)) return action.inputSchema;
+  const required = Array.isArray(action.inputSchema.required)
+    ? action.inputSchema.required.filter((key): key is string => typeof key === "string" && !["fromX", "fromY", "toX", "toY"].includes(key))
+    : undefined;
+  return required === undefined ? action.inputSchema : { ...action.inputSchema, required };
 }
 
 function validateFocusTarget(step: ActProposal["steps"][number], capability: GuiActionCapability, index: number): string | undefined {
@@ -319,7 +338,9 @@ function validateTarget(target: ActProposal["steps"][number]["target"], capabili
   if (capability.target === "dual") {
     const from = target.from;
     const to = target.to;
-    const validEndpoint = (value: unknown): boolean => isJsonObject(value) && (typeof value.reference === "string" && Boolean(value.reference.trim()) || Array.isArray(value.coordinates) && value.coordinates.length === 2 && value.coordinates.every((entry) => typeof entry === "number" && Number.isFinite(entry)));
+    const validEndpoint = (value: unknown): boolean => isJsonObject(value) && (capability.coordinateSpace !== undefined
+      ? Array.isArray(value.coordinates) && value.coordinates.length === 2 && value.coordinates.every((entry) => typeof entry === "number" && Number.isFinite(entry))
+      : typeof value.reference === "string" && Boolean(value.reference.trim()) || Array.isArray(value.coordinates) && value.coordinates.length === 2 && value.coordinates.every((entry) => typeof entry === "number" && Number.isFinite(entry)));
     if (!validEndpoint(from) || !validEndpoint(to) || hasReference || hasCoordinates) return `step ${index + 1} needs two reference or coordinate endpoints for ${capability.name}`;
     return undefined;
   }

@@ -163,6 +163,19 @@ export class HostBackendManager {
             result: { kind: "backend-switch", noOp: true, routeChanged: false, foregroundChanged: false, applicationIntent: receipt.applicationRequested },
           };
         }
+        if (receipt.routeChanged) {
+          return {
+            status: "confirmed",
+            result: {
+              kind: "backend-switch",
+              routeChanged: true,
+              foregroundChanged: receipt.foregroundChanged,
+              backendId: receipt.to,
+              epoch: receipt.epoch,
+              applicationIntent: receipt.applicationRequested,
+            },
+          };
+        }
         return { status: "unconfirmed", result: { kind: "backend-switch", routeChanged: receipt.routeChanged, application: receipt.applicationRequested }, missing: ["application foreground must be located and changed through visual observe/act"] };
       }
       if (!receipt.routeChanged) return { status: "unconfirmed", missing: ["backend target did not change"] };

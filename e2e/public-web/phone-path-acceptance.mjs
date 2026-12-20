@@ -427,7 +427,7 @@ async function runInitialAndRevision({ page, cdp, text, revision, timeoutMs: lim
   return {
     taskId: taskIdAfterInitial,
     resultText: completed.resultText,
-    sources: extractSources(completed.resultText),
+    sources: extractSources(`${completed.resultText}\n${completed.resultSourceUrl || ""}`),
     phaseEvidence: {
       label,
       submittedThrough: "phone DOM #taskInput + #sendTaskButton",
@@ -461,7 +461,7 @@ async function submitAndWait({ page, cdp, text, timeoutMs: limit, label, screens
     taskId: afterTaskId,
     beforeTaskId,
     resultText: completed.resultText,
-    sources: extractSources(completed.resultText),
+    sources: extractSources(`${completed.resultText}\n${completed.resultSourceUrl || ""}`),
     phaseEvidence: { label, firstVisibleFeedback: redactUi(progress), completed: redactUi(completed), beforeTaskId, afterTaskId, submittedThrough: "phone DOM #taskInput + #sendTaskButton" },
   };
 }
@@ -521,6 +521,12 @@ async function enterTextAndSubmit(page, cdp, text) {
 
 async function readUi(cdp) {
   const value = await cdp.evaluate(`(() => {
+    const configuration = window.LIGHTSPEAKER_CONFIG || {};
+    const apiBase = String(configuration.apiBase || "").replace(/\\/$/u, "");
+    const storageNamespace = String(configuration.storageNamespace || apiBase || "loopback")
+      .replace(/[^A-Za-z0-9._/-]/gu, "_")
+      .replace(/^\\/+|\\/+$/gu, "") || "loopback";
+    const taskKey = "lightspeaker.phone.task.v1:" + storageNamespace;
     const text = (selector) => document.querySelector(selector)?.textContent?.replace(/\\s+/gu, " ").trim() || "";
     const visible = (selector) => { const item = document.querySelector(selector); if (!item) return false; const style = getComputedStyle(item); const rect = item.getBoundingClientRect(); return !item.classList.contains("hidden") && style.display !== "none" && style.visibility !== "hidden" && rect.width > 0 && rect.height > 0; };
     const disabled = (selector) => Boolean(document.querySelector(selector)?.disabled);
@@ -531,7 +537,7 @@ async function readUi(cdp) {
       url,
       urlOrigin: location.origin,
       title: document.title,
-      taskId: sessionStorage.getItem("lightspeaker.phone.task.v1") || "",
+      taskId: sessionStorage.getItem(taskKey) || "",
       managePage: Boolean(document.querySelector("#newChallengeButton")),
       pairingVisible: visible("#pairingCard"),
       taskCardVisible: visible("#taskCard"),
@@ -540,6 +546,7 @@ async function readUi(cdp) {
       manageButtons: Array.from(document.querySelectorAll("button")).map((button) => { const style = getComputedStyle(button); const rect = button.getBoundingClientRect(); return { aria: button.getAttribute("aria-label") || "", text: button.textContent?.replace(/\\s+/gu, " ").trim() || "", visible: !button.classList.contains("hidden") && style.display !== "none" && style.visibility !== "hidden" && rect.width > 0 && rect.height > 0 }; }).filter((button) => button.aria || /允许|拒绝|生成|刷新/iu.test(button.text)).slice(-20),
       taskStatus: text("#taskStatus"),
       resultText: text("#resultText"),
+      resultSourceUrl: (() => { const link = document.querySelector("#resultSourceLink"); return link instanceof HTMLAnchorElement ? link.href : ""; })(),
       resultVisible: visible("#resultCard"),
       timeline: Array.from(document.querySelectorAll("#timeline li")).map((item) => item.textContent?.replace(/\\s+/gu, " ").trim() || ""),
       nextDisabled: disabled("#nextTaskButton"),
@@ -560,6 +567,7 @@ function redactUi(value) {
   if (typeof copy.challengeUrl === "string" && copy.challengeUrl) copy.challengeUrl = "[redacted-pairing-url]";
   if (typeof copy.bodyText === "string") copy.bodyText = redactText(copy.bodyText);
   if (typeof copy.resultText === "string") copy.resultText = redactText(copy.resultText);
+  if (typeof copy.resultSourceUrl === "string" && copy.resultSourceUrl) copy.resultSourceUrl = redactUrl(copy.resultSourceUrl);
   if (Array.isArray(copy.timeline)) copy.timeline = copy.timeline.map((item) => redactText(String(item)));
   return copy;
 }
@@ -578,11 +586,29 @@ async function attachPageCdp(session) {
 }
 
 async function readTaskId(cdp) {
-  return cdp.evaluate(`sessionStorage.getItem("lightspeaker.phone.task.v1") || ""`);
+  return cdp.evaluate(`(() => {
+    const configuration = window.LIGHTSPEAKER_CONFIG || {};
+    const apiBase = String(configuration.apiBase || "").replace(/\\/$/u, "");
+    const storageNamespace = String(configuration.storageNamespace || apiBase || "loopback")
+      .replace(/[^A-Za-z0-9._/-]/gu, "_")
+      .replace(/^\\/+|\\/+$/gu, "") || "loopback";
+    return sessionStorage.getItem("lightspeaker.phone.task.v1:" + storageNamespace) || "";
+  })()`);
 }
 
 async function readDeviceIdHash(cdp) {
-  const deviceId = await cdp.evaluate(`(() => { try { return JSON.parse(sessionStorage.getItem("lightspeaker.phone.session.v1") || "{}").deviceId || ""; } catch { return ""; } })()`);
+  const deviceId = await cdp.evaluate(`(() => {
+    try {
+      const configuration = window.LIGHTSPEAKER_CONFIG || {};
+      const apiBase = String(configuration.apiBase || "").replace(/\\/$/u, "");
+      const storageNamespace = String(configuration.storageNamespace || apiBase || "loopback")
+        .replace(/[^A-Za-z0-9._/-]/gu, "_")
+        .replace(/^\\/+|\\/+$/gu, "") || "loopback";
+      return JSON.parse(sessionStorage.getItem("lightspeaker.phone.session.v1:" + storageNamespace) || "{}").deviceId || "";
+    } catch {
+      return "";
+    }
+  })()`);
   return typeof deviceId === "string" && deviceId ? createHash("sha256").update(deviceId, "utf8").digest("hex") : "";
 }
 

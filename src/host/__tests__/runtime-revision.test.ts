@@ -254,18 +254,21 @@ test("uncertain result and cancellation never replay an old batch step", async (
   let current: TaskView = { taskId: "task-uncertain-no-replay", status: "active", revision: 0, controlGeneration: 0, userRequest: "read once" };
   let modelCalls = 0;
   let driverCalls = 0;
+  let recordedVerification: string | undefined;
   const services = {
     task: {
       async create() { return current; },
       async view() { return current; },
       async recordReceipt() {},
-      async recordExecution() {},
+      async recordExecution(_taskId: string, value: { verification?: { status?: string } }) { recordedVerification = value.verification?.status; },
+      async finish() { current = { ...current, status: "succeeded" }; },
       async close() {},
     },
     agent: {
       async next(input: { task: TaskView }) {
         modelCalls += 1;
-        return { requestId: "uncertain", proposal: { kind: "act" as const, taskId: input.task.taskId, revision: input.task.revision, generation: input.task.controlGeneration, action: { steps: [{ id: "once", action: "click", effect: "read", arguments: {}, target: { reference: "css:#once" } }, { id: "tail", action: "click", effect: "read", arguments: {}, target: { reference: "css:#tail" } }] } } };
+        if (modelCalls === 1) return { requestId: "uncertain", proposal: { kind: "act" as const, taskId: input.task.taskId, revision: input.task.revision, generation: input.task.controlGeneration, action: { steps: [{ id: "once", action: "click", effect: "read", arguments: {}, target: { reference: "css:#once" } }, { id: "tail", action: "click", effect: "read", arguments: {}, target: { reference: "css:#tail" } }] } } };
+        return { requestId: "uncertain-recovery", proposal: { kind: "finish" as const, taskId: input.task.taskId, revision: input.task.revision, generation: input.task.controlGeneration, result: { status: "success", summary: "已根据当前画面恢复。" } } };
       },
       cancel() {},
       async close() {},
@@ -277,14 +280,78 @@ test("uncertain result and cancellation never replay an old batch step", async (
       async health() { return {}; },
       async close() {},
     },
-    verifier: { async verify() { return { status: "unconfirmed" as const, missing: ["delivery result"] }; } },
+    verifier: { async verify() { return { status: "confirmed" as const }; } },
     interaction: { async publish() {}, async close() {} },
   } as unknown as HostServices;
   const runtime = new HostRuntime(services, { maxTurns: 2 });
   await runtime.createTask({ text: "read once", pairingId: "device-uncertain-no-replay" });
-  await new Promise((resolve) => setTimeout(resolve, 30));
-  assert.equal(modelCalls, 1);
+  await waitFor(() => current.status === "succeeded");
+  assert.equal(modelCalls, 2);
   assert.equal(driverCalls, 1);
+  assert.equal(recordedVerification, "unconfirmed");
+  await runtime.close();
+});
+
+test("uncertain protected dispatch keeps reconciliation pending but allows a fresh read-only turn", async () => {
+  let current: TaskView = { taskId: "task-protected-uncertain-read", status: "active", revision: 0, controlGeneration: 0, userRequest: "send once", scope: { maxEffect: "commit", allowCommit: true, explicit: true } };
+  let modelCalls = 0;
+  let executionCalls = 0;
+  let observeCalls = 0;
+  let verifierCalls = 0;
+  let finishCalls = 0;
+  let failCalls = 0;
+  const progress: Array<{ phase: string; text: string }> = [];
+  const services = {
+    task: {
+      async create() { return current; },
+      async view() { return current; },
+      async recordReceipt() {},
+      async recordVerification() { current = { ...current, status: "waiting_verification" }; },
+      async recordExecution() {},
+      async recordFact() {},
+      async finish() {
+        finishCalls += 1;
+        return { accepted: false, reason: "operation_requires_verification:operation-uncertain", view: current };
+      },
+      async fail() { failCalls += 1; },
+      async close() {},
+    },
+    agent: {
+      async next(input: { task: TaskView }) {
+        modelCalls += 1;
+        if (modelCalls === 1) return { requestId: "protected-uncertain", proposal: { kind: "act" as const, taskId: input.task.taskId, revision: input.task.revision, generation: input.task.controlGeneration, action: { steps: [{ id: "send", action: "click", effect: "commit", arguments: {}, target: { reference: "css:#send" } }] } } };
+        if (modelCalls === 2) return { requestId: "protected-readback", proposal: { kind: "observe" as const, taskId: input.task.taskId, revision: input.task.revision, generation: input.task.controlGeneration, request: { scope: "focused" } } };
+        return { requestId: "protected-finish", proposal: { kind: "finish" as const, taskId: input.task.taskId, revision: input.task.revision, generation: input.task.controlGeneration, result: { status: "partial", summary: "提交结果仍待核对。" } } };
+      },
+      cancel() {},
+      async close() {},
+    },
+    review: { async evaluate() { return { kind: "allow" as const, permit: { approvalId: "permit-uncertain" } }; } },
+    execution: {
+      async stop() { return { confirmed: true }; },
+      async execute() { executionCalls += 1; return { status: "uncertain" as const, receipt: { status: "possibly-dispatched", dispatched: true } }; },
+      async observe() { observeCalls += 1; return { status: "executed" as const, observation: { observationId: "fresh-readback", text: "当前页面" }, receipt: { status: "performed" } }; },
+      async health() { return {}; },
+      async close() {},
+    },
+    verifier: { async verify() { verifierCalls += 1; return { status: "confirmed" as const }; } },
+    interaction: {
+      async publish() {},
+      publishProgress(_taskId: string, value: { phase: string; text: string }) { progress.push({ phase: value.phase, text: value.text }); },
+      async close() {},
+    },
+  } as unknown as HostServices;
+  const runtime = new HostRuntime(services, { maxTurns: 3 });
+  await runtime.createTask({ text: "send once", pairingId: "protected-uncertain-read" });
+  await waitFor(() => finishCalls === 1);
+  assert.equal(executionCalls, 1);
+  assert.equal(observeCalls, 1);
+  assert.equal(verifierCalls, 0);
+  assert.equal(modelCalls >= 2, true);
+  assert.equal(current.status, "waiting_verification");
+  assert.equal(failCalls, 0);
+  assert.equal(progress.some((entry) => entry.phase === "waiting_verification" && entry.text.includes("尚未核实")), true);
+  assert.equal(progress.some((entry) => entry.text.includes("提交结果仍待核对")), false);
   await runtime.close();
 });
 
