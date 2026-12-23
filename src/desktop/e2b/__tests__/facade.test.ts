@@ -25,6 +25,20 @@ test("E2B construction is lazy and the advertised capabilities stay within the s
   assert.equal(fake.disposeCalls, 1);
 });
 
+test("E2B model schema publishes only dispatchable click and press effects", async () => {
+  const fake = new FakeComputer();
+  const driver = new E2bDesktopDriverImpl({ computer: fake, environmentId: "e2b-schema-grant", authorizeCoordinateClick: () => "allow" });
+  const click = driver.capabilities().actions.find(action => action.name === "click");
+  const press = driver.capabilities().actions.find(action => action.name === "press");
+  assert.deepEqual(click?.effects, ["read", "draft"]);
+  assert.equal(click?.effects.includes("commit"), false);
+  assert.match(click?.description ?? "", /commit is not a model capability/iu);
+  assert.deepEqual(press?.effects, ["read", "draft"]);
+  assert.equal(press?.effects.includes("commit"), false);
+  assert.match(press?.description ?? "", /Ctrl\+S/u);
+  assert.match(press?.description ?? "", /unknown.*not directly dispatched/iu);
+});
+
 test("observe opens one isolated session, projects only a screenshot, and does not expose sandbox identity", async () => {
   const fake = new FakeComputer();
   const driver = new E2bDesktopDriverImpl({ computer: fake, environmentId: "e2b-test-environment", observationIdFactory: sequence("obs-1", "obs-2") });
@@ -235,6 +249,21 @@ test("E2B inspection evidence admits safe read/draft through Host Review and kee
   const unsafePress = pressStep("review-unsafe-press", "s", ["CTRL"]);
   const unsafePressDecision = await review.evaluate({ task: hostTask, proposal: proposalFor(hostTask, unsafePress), signal: new AbortController().signal });
   assert.notEqual(unsafePressDecision.kind, "allow");
+  const enterPress = pressStep("review-enter-press", "ENTER", []);
+  const enterPressDecision = await review.evaluate({ task: hostTask, proposal: proposalFor(hostTask, enterPress), signal: new AbortController().signal });
+  assert.equal(enterPressDecision.kind, "allow");
+  const draftEnter = { ...enterPress, effect: "draft" as const, id: "review-draft-enter" };
+  const draftEnterDecision = await review.evaluate({ task: hostTask, proposal: proposalFor(hostTask, draftEnter), signal: new AbortController().signal });
+  assert.equal(draftEnterDecision.kind, "allow");
+  const commitEnter = { ...enterPress, effect: "commit" as const, id: "review-commit-enter" };
+  const commitEnterDecision = await review.evaluate({ task: hostTask, proposal: proposalFor(hostTask, commitEnter), signal: new AbortController().signal });
+  assert.notEqual(commitEnterDecision.kind, "allow");
+  const ctrlEnter = pressStep("review-ctrl-enter", "ENTER", ["CTRL"]);
+  const ctrlEnterDecision = await review.evaluate({ task: hostTask, proposal: proposalFor(hostTask, ctrlEnter), signal: new AbortController().signal });
+  assert.notEqual(ctrlEnterDecision.kind, "allow");
+  const commitType = { ...typeStepForReview("review-commit-type", "must not downgrade"), effect: "commit" as const };
+  const commitTypeDecision = await review.evaluate({ task: hostTask, proposal: proposalFor(hostTask, commitType), signal: new AbortController().signal });
+  assert.notEqual(commitTypeDecision.kind, "allow");
 });
 
 test("formal DesktopReview allows a Host-authorized coordinate focus click", async () => {
@@ -247,7 +276,7 @@ test("formal DesktopReview allows a Host-authorized coordinate focus click", asy
       && point.y === 80
       && button === "left"
       && clickCount === 1
-      ? "read" as const
+      ? "allow" as const
       : "deny" as const;
   const driver = new E2bDesktopDriverImpl({ computer: fake, environmentId: "e2b-click-allow", observationIdFactory: sequence("click-observation") , authorizeCoordinateClick: authorizer });
   assert.ok(driver.capabilities().actions.some(action => action.name === "click"));
@@ -276,7 +305,7 @@ test("coordinate click authorization rejects occluded, stale, out-of-viewport, a
       && point.y === 80
       && button === "left"
       && clickCount === 1
-      ? "read" as const
+      ? "allow" as const
       : "deny" as const;
   const driver = new E2bDesktopDriverImpl({ computer: fake, environmentId: "e2b-click-negative", observationIdFactory: sequence("click-observation-1", "click-observation-2", "click-observation-3"), authorizeCoordinateClick: authorizer });
   const facade = new DesktopHostFacade(driver);

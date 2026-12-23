@@ -17,6 +17,8 @@ interface SwitchTransition {
   readonly routeChanged: boolean;
   readonly applicationRequested?: string;
   readonly foregroundChanged: boolean | "unknown" | "not-requested";
+  readonly managedWindow?: { readonly action: "minimized" | "restored" | "unchanged"; readonly changed: boolean; readonly activated?: boolean; readonly reason?: string };
+  readonly recoveryRequired?: boolean;
 }
 
 type SwitchReceipt = {
@@ -30,6 +32,7 @@ type SwitchReceipt = {
   readonly applicationActivation?: "not-requested" | "visual-required";
   readonly environmentId: string;
   readonly epoch: number;
+  readonly managedWindow?: { readonly action: "minimized" | "restored" | "unchanged"; readonly changed: boolean; readonly activated?: boolean; readonly reason?: string };
 };
 
 export class HostBackendManager {
@@ -77,7 +80,20 @@ export class HostBackendManager {
     const binding = taskId === undefined ? undefined : this.binding(taskId);
     const session = taskId === undefined ? this.active() : this.sessions.get(binding!.id)!;
     if (isAgentObservation(observation)) return binding === undefined || agentObservationMatchesBinding(observation, session.descriptor, binding.epoch) ? observation : undefined;
-    return session.agentBrowser.projectObservation?.(observation, taskId);
+    const projected = session.agentBrowser.projectObservation?.(observation, taskId);
+    if (projected === undefined) return undefined;
+    const epoch = binding?.epoch ?? this.epoch;
+    if (!agentObservationMatchesBinding(projected, session.descriptor, epoch)) return undefined;
+    // Raw desktop/browser observations can enter this path through the
+    // one-shot cache before observeForAgent has added Host identity.  Never
+    // expose an unbound observation to Agent: backend identity and epoch are
+    // required to distinguish retained task context from stale GUI targets.
+    const fields = projected.fields ?? {};
+    return fieldScalar(fields["backend.id"]) === session.descriptor.id
+      && fieldScalar(fields["backend.environmentId"]) === session.descriptor.environmentId
+      && fieldScalar(fields["backend.epoch"]) === epoch
+      ? projected
+      : addContext(projected, session.descriptor, epoch);
   }
   public handoffObservation(observation: AgentObservation): AgentHandoff | undefined {
     const backendId = fieldScalar(observation.fields?.["backend.id"]);
@@ -93,7 +109,7 @@ export class HostBackendManager {
       if (request === undefined) return { kind: "stop", reason: "switch_app requires a backend or application target" };
       const target = this.resolveSwitchTarget(context.task.taskId, request);
       if (!target.ok) return { kind: "stop", reason: target.reason };
-      return { kind: "allow", permit: { kind: BACKEND_SWITCH_ACTION, epoch: this.epochId(context.task.taskId), target: request } };
+      return { kind: "allow", effect: "read", permit: { kind: BACKEND_SWITCH_ACTION, epoch: this.epochId(context.task.taskId), target: request } };
     }
     return this.sessions.get(this.binding(context.task.taskId).id)!.review.evaluate(context);
   }
@@ -128,20 +144,26 @@ export class HostBackendManager {
     if (request === undefined) return { status: "blocked", reason: "switch_app requires a backend or application target" };
     try {
       const transition = await this.switchTo(context.task.taskId, request, context.signal);
-      // A route switch and an application foreground switch are intentionally
-      // separate facts. The returned frame is always fresh for the new route;
-      // an app name is only an intent hint for the model's next visual action.
-      const observation = await this.observeForAgent(context.task, context.signal);
+      // The normal Agent turn obtains exactly one fresh observation after this
+      // execution result. Do not prefetch a second frame here: Runtime records
+      // the receipt and HostAgentPort observes once on the next model turn.
+      const receipt = switchReceipt(transition, this.descriptor(), this.binding(context.task.taskId).epoch);
+      if (transition.recoveryRequired) {
+        return {
+          status: "uncertain",
+          receipt,
+          reason: "managed Edge could not be restored and activated; route remains on the current backend; re-observe before choosing the next route",
+        };
+      }
       return {
         status: "executed",
-        observation,
-        receipt: switchReceipt(transition, this.descriptor(), this.binding(context.task.taskId).epoch),
+        receipt,
         ...(transition.applicationRequested === undefined
           ? {}
           : {
               reason: transition.foregroundChanged === false
-                ? "Current CUA remains selected; use the returned full-desktop observation and normal visual act steps."
-                : "Host did not activate the named application; use the returned full-desktop observation and normal visual act steps.",
+                ? "Current CUA remains selected; use the next fresh full-desktop observation and normal visual act steps."
+                : "Host did not activate the named application; use the next fresh full-desktop observation and normal visual act steps.",
             }),
       };
     } catch (error) {
@@ -247,41 +269,96 @@ export class HostBackendManager {
     const id = resolved.id;
     const applicationRequested = request.app;
     if (id === current.id && applicationRequested === undefined) throw new Error("HOST_BACKEND_ALREADY_ACTIVE");
-    let session = this.sessions.get(id);
-    if (session === undefined) {
-      session = await this.registry.create(id, this.context);
-      if (signal.aborted) {
-        await session.close().catch(() => undefined);
-        throw new Error("backend switch cancelled");
+    let managedWindow: SwitchTransition["managedWindow"];
+    try {
+      if (current.id === "edge" && id === "cua") {
+        managedWindow = await this.edgeWindowHandoff("prepareForDesktopSwitch", signal);
+        if (signal.aborted) {
+          if (managedWindow?.changed) await this.edgeWindowHandoff("restoreAfterDesktopSwitch");
+          else await this.edgeWindowCancel();
+          throw new Error("backend switch cancelled");
+        }
       }
-      this.sessions.set(id, session);
+      let session = this.sessions.get(id);
+      if (session === undefined) {
+        session = await this.registry.create(id, this.context);
+        if (signal.aborted) {
+          await session.close().catch(() => undefined);
+          if (managedWindow?.changed) await this.edgeWindowHandoff("restoreAfterDesktopSwitch");
+          else if (managedWindow !== undefined) await this.edgeWindowCancel();
+          throw new Error("backend switch cancelled");
+        }
+        this.sessions.set(id, session);
+      }
+      // Do not publish an Edge route until its owned visible window has been
+      // restored and activated. A real failure stays on CUA and is returned as
+      // an ordinary recoverable result; the next model turn obtains one fresh
+      // observation and may retry or choose another route.
+      if (current.id === "cua" && id === "edge") {
+        managedWindow = await this.edgeWindowHandoff("restoreAfterDesktopSwitch", signal);
+        if (managedWindow.activated === false) {
+          return {
+            from: current.id,
+            to: current.id,
+            routeChanged: false,
+            foregroundChanged: "not-requested",
+            managedWindow,
+            recoveryRequired: true,
+          };
+        }
+      }
+      const routeChanged = id !== current.id;
+      if (routeChanged) {
+        this.activeId = id;
+        this.epoch += 1;
+        this.taskBindings.set(taskId, { id, epoch: current.epoch + 1 });
+      } else if (applicationRequested !== undefined) {
+        // Re-observation is a new target-binding generation, but does not imply
+        // that Windows foreground changed. This only invalidates old image/point
+        // references before the model uses the returned frame.
+        this.epoch += 1;
+        this.taskBindings.set(taskId, { id, epoch: current.epoch + 1 });
+      }
+      const foregroundChanged = applicationRequested === undefined
+        ? "not-requested"
+        : routeChanged
+          ? "unknown"
+          : id === "cua"
+            ? false
+            : "unknown";
+      return {
+        from: current.id,
+        to: id,
+        routeChanged,
+        ...(applicationRequested === undefined ? {} : { applicationRequested }),
+        foregroundChanged,
+        ...(managedWindow === undefined ? {} : { managedWindow }),
+      };
+    } catch (error) {
+      if (managedWindow?.changed && current.id === "edge" && id === "cua") await this.edgeWindowHandoff("restoreAfterDesktopSwitch");
+      else if (managedWindow !== undefined && current.id === "edge" && id === "cua") await this.edgeWindowCancel();
+      throw error;
     }
-    const routeChanged = id !== current.id;
-    if (routeChanged) {
-      this.activeId = id;
-      this.epoch += 1;
-      this.taskBindings.set(taskId, { id, epoch: current.epoch + 1 });
-    } else if (applicationRequested !== undefined) {
-      // Re-observation is a new target-binding generation, but does not imply
-      // that Windows foreground changed. This only invalidates old image/point
-      // references before the model uses the returned frame.
-      this.epoch += 1;
-      this.taskBindings.set(taskId, { id, epoch: current.epoch + 1 });
+  }
+
+  private async edgeWindowHandoff(method: "prepareForDesktopSwitch" | "restoreAfterDesktopSwitch", signal?: AbortSignal): Promise<NonNullable<SwitchTransition["managedWindow"]>> {
+    const execution = this.sessions.get("edge")?.execution;
+    const handoff = execution?.[method];
+    if (handoff === undefined) return { action: "unchanged", changed: false, reason: "managed visible Edge handoff is unavailable" };
+    try { return await handoff.call(execution, signal); }
+    catch (error) {
+      return {
+        action: "unchanged",
+        changed: false,
+        ...(method === "restoreAfterDesktopSwitch" ? { activated: false } : {}),
+        reason: error instanceof Error ? error.message : String(error),
+      };
     }
-    const foregroundChanged = applicationRequested === undefined
-      ? "not-requested"
-      : routeChanged
-        ? "unknown"
-        : id === "cua"
-          ? false
-          : "unknown";
-    return {
-      from: current.id,
-      to: id,
-      routeChanged,
-      ...(applicationRequested === undefined ? {} : { applicationRequested }),
-      foregroundChanged,
-    };
+  }
+  private async edgeWindowCancel(): Promise<void> {
+    const execution = this.sessions.get("edge")?.execution;
+    try { await execution?.cancelForDesktopSwitch?.(); }
+    catch { /* cancellation cleanup is best effort and must not block routing */ }
   }
   private resolveSwitchTarget(taskId: string, request: SwitchRequest): { ok: true; id: string } | { ok: false; reason: string } {
     const current = this.binding(taskId);
@@ -298,7 +375,7 @@ export class HostBackendManager {
 export function backendManagerAction(capabilities: GuiBackendCapabilities, available: readonly string[] = []): GuiActionCapability {
   return {
     name: BACKEND_SWITCH_ACTION,
-    description: "Route to an available GUI environment and return a fresh observation. `app` is an intent hint only; the Host never matches a window name or launches a command. The receipt separates route change from foreground evidence. Available backends: " + (available.join(", ") || "none") + ".",
+    description: "Route to an available GUI environment; the next model turn receives one fresh observation. `app` is an intent hint only; the Host never matches a window name or launches a command. The receipt separates route change from foreground evidence. Available backends: " + (available.join(", ") || "none") + ".",
     effects: ["read"], target: "none",
     inputSchema: {
       type: "object",
@@ -373,6 +450,7 @@ function switchReceipt(transition: SwitchTransition, descriptor: HostBackendDesc
     ...(transition.applicationRequested === undefined ? {} : { applicationRequested: transition.applicationRequested, applicationActivation: "visual-required" as const }),
     environmentId: descriptor.environmentId,
     epoch,
+    ...(transition.managedWindow === undefined ? {} : { managedWindow: transition.managedWindow }),
   };
 }
 function switchReceiptFrom(value: unknown): SwitchReceipt | undefined {
@@ -380,6 +458,19 @@ function switchReceiptFrom(value: unknown): SwitchReceipt | undefined {
   const receipt = value as Record<string, unknown>;
   if (receipt.kind !== "backend-switch" || typeof receipt.from !== "string" || typeof receipt.to !== "string" || typeof receipt.routeChanged !== "boolean" || typeof receipt.environmentChanged !== "boolean" || (typeof receipt.foregroundChanged !== "boolean" && receipt.foregroundChanged !== "unknown" && receipt.foregroundChanged !== "not-requested") || typeof receipt.environmentId !== "string" || !Number.isSafeInteger(receipt.epoch)) return undefined;
   const applicationRequested = stringTarget(receipt.applicationRequested);
+  const managedWindowRecord = receipt.managedWindow && typeof receipt.managedWindow === "object" && !Array.isArray(receipt.managedWindow)
+    ? receipt.managedWindow as Record<string, unknown>
+    : undefined;
+  const managedWindow = managedWindowRecord !== undefined
+    && (managedWindowRecord.action === "minimized" || managedWindowRecord.action === "restored" || managedWindowRecord.action === "unchanged")
+    && typeof managedWindowRecord.changed === "boolean"
+    ? {
+        action: managedWindowRecord.action,
+        changed: managedWindowRecord.changed,
+        ...(typeof managedWindowRecord.activated === "boolean" ? { activated: managedWindowRecord.activated } : {}),
+        ...(typeof managedWindowRecord.reason === "string" ? { reason: managedWindowRecord.reason } : {}),
+      } as SwitchReceipt["managedWindow"]
+    : undefined;
   return {
     kind: "backend-switch",
     from: receipt.from,
@@ -390,6 +481,7 @@ function switchReceiptFrom(value: unknown): SwitchReceipt | undefined {
     ...(applicationRequested === undefined ? {} : { applicationRequested, applicationActivation: "visual-required" as const }),
     environmentId: receipt.environmentId,
     epoch: receipt.epoch as number,
+    ...(managedWindow === undefined ? {} : { managedWindow }),
   };
 }
 function addContext(observation: AgentObservation, descriptor: HostBackendDescriptor, epoch: number): AgentObservation {

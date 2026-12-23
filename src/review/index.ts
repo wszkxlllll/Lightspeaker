@@ -54,7 +54,7 @@ function actionProposal(context: PortRecord): ActionProposal | undefined {
  * Host's user-command path; they are not model-visible actions.
  */
 export function createReviewPort(_context: unknown = {}): {
-  evaluate(context: unknown): Promise<{ kind: "allow" | "approval" | "observe" | "stop"; permit?: unknown; approval?: { approvalId: string; summary: string; operationId?: string; revision?: number; title?: string; consequence?: string; fields?: readonly { label: string; value: string; changed?: boolean; redacted?: boolean; truncated?: boolean }[]; speakText?: string; voiceAvailable?: boolean; confirmation?: PublicConfirmation }; reason?: string }>;
+  evaluate(context: unknown): Promise<{ kind: "allow" | "approval" | "observe" | "stop"; effect?: "read" | "draft" | "commit" | "unknown"; permit?: unknown; approval?: { approvalId: string; summary: string; operationId?: string; revision?: number; title?: string; consequence?: string; fields?: readonly { label: string; value: string; changed?: boolean; redacted?: boolean; truncated?: boolean }[]; speakText?: string; voiceAvailable?: boolean; confirmation?: PublicConfirmation }; reason?: string }>;
   decide(input: DecisionInput): ReturnType<ReviewEngine["decide"]>;
   authorize: ReviewEngine["authorize"];
   engine: ReviewEngine;
@@ -75,9 +75,10 @@ export function createReviewPort(_context: unknown = {}): {
         ...(maxEffect === undefined ? {} : { maxEffect }),
         ...(Array.isArray(scope?.allowedTargetKinds) ? { allowedTargetKinds: scope.allowedTargetKinds.filter((item): item is string => typeof item === "string") } : {}),
       } });
-      if (result.status === "allowed") return { kind: "allow", permit: result };
+      if (result.status === "allowed") return { kind: "allow", effect: result.effect, permit: result };
       if (result.status === "approval_required") return {
         kind: "approval",
+        effect: "commit",
         approval: {
           approvalId: result.confirmation.approvalId,
           summary: result.confirmation.speech.text,
@@ -91,7 +92,7 @@ export function createReviewPort(_context: unknown = {}): {
           confirmation: result.confirmation,
         },
       };
-      return { kind: result.status === "needs_evidence" ? "observe" : "stop", reason: result.reasons.map((item) => item.detail).join(" ") };
+      return { kind: result.status === "needs_evidence" ? "observe" : "stop", effect: result.effect, reason: result.reasons.map((item) => item.detail).join(" ") };
     },
     decide(input: DecisionInput) { return engine.decide(input); },
     authorize(permit, revision, evidence) { return engine.authorize(permit, revision, evidence); },

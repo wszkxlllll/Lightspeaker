@@ -22,7 +22,7 @@ export class BrowserReviewPort implements ReviewPort {
     const step = firstStep(context.proposal);
     const operationId = operationIdOf(context.task, step);
     this.syncTask(context.task.taskId, context.task.revision, context.task.controlGeneration);
-    if (step.action === "navigate" && step.effect === "read") return { kind: "allow", permit: undefined };
+    if (step.action === "navigate" && step.effect === "read") return { kind: "allow", effect: "read", permit: undefined };
     const scope = effectiveTaskScope(context.task, this.config);
     const reviewKey = keyFor(context.task.taskId, context.task.revision, context.task.controlGeneration, operationId);
     const accepted = this.permits.get(reviewKey);
@@ -30,16 +30,16 @@ export class BrowserReviewPort implements ReviewPort {
       if (effectOf(step) === "commit" && !scope.allowCommit) {
         this.permits.delete(reviewKey);
         this.engine.revoke(accepted.permit);
-        return { kind: "stop", reason: "TASK_WRITE_SCOPE_NOT_CURRENT" };
+        return { kind: "stop", effect: "commit", reason: "TASK_WRITE_SCOPE_NOT_CURRENT" };
       }
       // The approval callback only records a decision. Execution owns the
       // final gate; it will call authorize() after its own live re-read.
       if (accepted.stepFingerprint !== stableDigest(step)) {
         this.engine.revoke(accepted.permit);
         this.permits.delete(reviewKey);
-        return { kind: "stop", reason: "APPROVED_STEP_CHANGED" };
+        return { kind: "stop", effect: "commit", reason: "APPROVED_STEP_CHANGED" };
       }
-      return { kind: "allow", permit: accepted.permit };
+      return { kind: "allow", effect: "commit", permit: accepted.permit };
     }
     if (this.rejected.has(reviewKey)) return { kind: "stop", reason: "USER_REJECTED_APPROVAL" };
 
@@ -69,12 +69,13 @@ export class BrowserReviewPort implements ReviewPort {
     };
     this.evidenceHistory.set(historyKey(context.task.taskId, operationId), evidence);
     const outcome = this.engine.prepare(input);
-    if (outcome.status === "allowed") return { kind: "allow", permit: undefined };
+    if (outcome.status === "allowed") return { kind: "allow", effect: outcome.effect, permit: undefined };
     if (outcome.status === "approval_required") {
       const canonicalStep = outcome.effect === "commit" && step.effect !== "commit" ? { ...step, effect: "commit" as const } : step;
       this.pending.set(outcome.confirmation.approvalId, { taskId: context.task.taskId, operationId, revision: context.task.revision, controlGeneration: context.task.controlGeneration, step: canonicalStep, stepFingerprint: stableDigest(canonicalStep) });
       return {
         kind: "approval",
+        effect: "commit",
         approval: {
           approvalId: outcome.confirmation.approvalId,
           operationId,
@@ -83,8 +84,8 @@ export class BrowserReviewPort implements ReviewPort {
         },
       };
     }
-    if (outcome.status === "needs_evidence") return { kind: "observe", reason: outcome.reasons.map((item) => item.detail).join(" ") };
-    return { kind: "stop", reason: outcome.reasons.map((item) => item.detail).join(" ") };
+    if (outcome.status === "needs_evidence") return { kind: "observe", effect: outcome.effect, reason: outcome.reasons.map((item) => item.detail).join(" ") };
+    return { kind: "stop", effect: outcome.effect, reason: outcome.reasons.map((item) => item.detail).join(" ") };
   }
 
   public async decide(input: { task: TaskView; approvalId: string; decision: "approve" | "reject"; channel?: "button" | "voice" | "text"; readback?: DecisionReadback }): Promise<{ accepted: boolean; permit?: unknown; reason?: string }> {

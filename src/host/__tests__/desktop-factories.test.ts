@@ -37,3 +37,17 @@ test("legacy CUA backend defaults to desktop mode and does not require a window 
   const factories = createConfiguredDesktopFactories(config({ backend: "cua", cuaDesktopMode: true }));
   assert.deepEqual(factories.map((factory) => factory.id), ["cua"]);
 });
+
+test("configured E2B exposes coordinate click only after the explicit Host grant", async () => {
+  const task = { async view() { return undefined; } } as any;
+  const deniedFactory = createConfiguredDesktopFactories(config({ backend: "e2b", e2bApiKey: "fixture" }))[0]!;
+  const denied = await deniedFactory.create({ config: config({ backend: "e2b", e2bApiKey: "fixture" }), task });
+  assert.equal(denied.capabilities.actions.some((action) => action.name === "click"), false);
+  await denied.close();
+
+  const enabledConfig = config({ backend: "e2b", e2bApiKey: "fixture", e2bAllowCoordinateInput: true });
+  const enabledFactory = createConfiguredDesktopFactories(enabledConfig)[0]!;
+  const enabled = await enabledFactory.create({ config: enabledConfig, task });
+  assert.equal(enabled.capabilities.actions.some((action) => action.name === "click"), true);
+  await enabled.close();
+});

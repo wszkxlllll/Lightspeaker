@@ -282,6 +282,16 @@ test("Host-persisted initial text does not create a phone-only revision", async 
   assert.deepEqual(texts, ["只查官网安排", "改查下午场"]);
 });
 
+test("an ordinary revision without a pending approval does not claim an old confirmation was invalidated", async () => {
+  const controller = new InteractionController("task-ordinary-revision", { onUserText: () => undefined });
+  const revised = await controller.handle(command("task-ordinary-revision", "ordinary-revision", "text", { text: "改查下午场" }));
+  assert.equal(revised.status, "applied");
+  assert.equal(revised.message, "已按你最新的要求继续。");
+  assert.equal(controller.snapshot().latestNotice, "已按你最新的要求继续。");
+  const event = controller.events().find((item) => item.type === "revision.changed");
+  assert.equal((event?.data as { approvalInvalidated?: unknown } | undefined)?.approvalInvalidated, false);
+});
+
 test("decision classifier does not treat a short acknowledgement as approval", () => {
   assert.equal(classifyDecision("嗯"), "ambiguous");
   assert.equal(classifyDecision("同意"), "approve");
@@ -445,8 +455,20 @@ test("standard model timeout category is projected as a short unfinished status"
     lastResult: { outcome: "failed", text: "MODEL_TIMEOUT", category: "model_timeout", source: "host-runtime" },
   });
   assert.equal(controller.snapshot().status, "error");
-  assert.equal(controller.snapshot().result?.text, "这次等待时间太长，任务还没完成。");
+  assert.equal(controller.snapshot().result?.text, "这次处理有点久，任务还没完成。");
   assert.doesNotMatch(controller.snapshot().result?.text ?? "", /MODEL_TIMEOUT|OpenAI|重试|提交/u);
+});
+
+test("standard model network category is projected without exposing transport details", () => {
+  const controller = new InteractionController("task-provider-network");
+  controller.syncTaskView({
+    taskId: "task-provider-network",
+    status: "failed",
+    lastResult: { outcome: "failed", text: "OpenAI network request failed.", category: "model_network", source: "host-runtime" },
+  });
+  assert.equal(controller.snapshot().status, "error");
+  assert.equal(controller.snapshot().result?.text, "连接没有恢复，任务已停下；已保留当前进展。");
+  assert.doesNotMatch(controller.snapshot().result?.text ?? "", /OpenAI|https?:|API|key/iu);
 });
 
 test("public continuation and current progress project into one recap without exposing private facts", () => {

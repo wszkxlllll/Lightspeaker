@@ -1,10 +1,11 @@
 const { existsSync } = require("node:fs");
 const { join, sep } = require("node:path");
 const { spawnSync, spawn } = require("node:child_process");
+const { applyNodeProxyEnv } = require("./proxy-env.cjs");
 
 const root = join(__dirname, "..");
 const runtime = process.env.npm_node_execpath || process.env.NODE || process.execPath;
-const runtimeEnv = { ...process.env, NODE_USE_ENV_PROXY: process.env.NODE_USE_ENV_PROXY ?? "1" };
+const runtimeEnv = applyNodeProxyEnv(process.env);
 const compiler = join(root, "node_modules", "typescript", "bin", "tsc");
 if (!existsSync(compiler)) {
   console.error("Lightspeaker is not installed. Run npm install in this product directory first.");

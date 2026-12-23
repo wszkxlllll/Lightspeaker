@@ -1,4 +1,4 @@
-import { buildProviderRequest } from "./context.js";
+import { applyModelState, buildProviderRequest, compactModelCallForHistory, compactModelContinuationForHistory } from "./context.js";
 import {
   type AgentEvent,
   type AgentLoopOptions,
@@ -170,6 +170,11 @@ export class AgentLoop {
         appendModelTurn(run.history, response, output);
         continue;
       }
+      // Model-owned Plan/Memory writes travel with the ordinary GUI call. They
+      // become available on the next turn, but never enter the executor or
+      // alter its permission/evidence boundary.
+      const modelMemory = applyModelState(input.memory, decision.plan, decision.memory);
+      if (modelMemory !== input.memory) input = { ...input, ...(modelMemory === undefined ? {} : { memory: modelMemory }) };
       let execution: ProposalExecutionResult;
       try {
         execution = await this.executor.execute(decision, {
@@ -272,7 +277,7 @@ function appendModelTurn(history: ProviderInputItem[], response: ProviderRespons
   const call = response.toolCall;
   history.push({
     role: "assistant",
-    ...(response.continuation?.length ? { continuation: response.continuation } : call ? { calls: [call] } : {}),
+    ...(response.continuation?.length ? { continuation: compactModelContinuationForHistory(response.continuation) } : call ? { calls: [compactModelCallForHistory(call)] } : {}),
   });
   const result: ProviderToolResult = { callId: call?.id ?? `decision-${history.length}`, output };
   history.push({ role: "tool", content: [{ type: "tool_result", result }] });

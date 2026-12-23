@@ -60,6 +60,11 @@ type RawResolution = {
   readonly pageComplete: boolean;
 };
 
+type RawLightInspection = RawResolution & {
+  readonly url: string;
+  readonly domMutationVersion: number;
+};
+
 const SENSITIVE_FIELD_PATTERN = /password|passcode|secret|token|credential|authorization|cookie|csrf|session(?:id)?|api[_-]?key|private[_-]?key|密码/iu;
 
 function isSensitiveSnapshot(element: Pick<BrowserElementSnapshot, "type" | "id" | "fieldName" | "name" | "sensitive">): boolean {
@@ -180,6 +185,11 @@ function fail(code: string, message: string): Error & { readonly code: string } 
 function locatorExpression(locator: BrowserLocator): string {
   const encoded = JSON.stringify(locator);
   return `(${resolveLocator.toString()})(${encoded})`;
+}
+
+function lightweightLocatorExpression(locator: BrowserLocator): string {
+  const encoded = JSON.stringify(locator);
+  return `(() => { const result = (${resolveLocator.toString()})(${encoded}); return { ...result, url: location.href, domMutationVersion: Number(window.__lightspeakerDomMutationVersion ?? 0) }; })()`;
 }
 
 /** This function is serialized into the authorized page; it never receives arbitrary code. */
@@ -527,6 +537,7 @@ export class BrowserPage implements BrowserBackend {
   private readonly unsubscribe: () => void;
   private observationSequence = 0;
   private pageGeneration = 0;
+  private latestObservation: BrowserObservation | undefined;
   private modal: { readonly type: string; readonly message?: string } | undefined;
   private mainFrameId: string | undefined;
   private readonly navigationMethods = new Map<string, NavigationMethodEvidence>();
@@ -690,10 +701,16 @@ export class BrowserPage implements BrowserBackend {
     // it must not become model-visible page content or be lost to query
     // projection. screenshot() reads it from the same capture.
     Object.defineProperty(observation, SCREENSHOT_SENSITIVE_VISIBLE, { value: publicRaw.screenshotSensitiveVisible === true, enumerable: false });
+    this.latestObservation = observation;
     return observation;
   }
 
   public async inspect(target: BrowserTarget, signal?: AbortSignal): Promise<BrowserInspection> {
+    const cached = this.latestObservation;
+    if (cached !== undefined && sameObservationGeneration(cached.observationId, `${this.pageId}:${this.pageGeneration}:0`)) {
+      const lightweight = await this.inspectFromCachedObservation(target, cached, signal);
+      if (lightweight !== undefined) return lightweight;
+    }
     const observation = await this.observe(signal);
     this.assertTargetContext(target, observation);
     const raw = await this.options.cdp.evaluate<RawResolution>(locatorExpression(target.locator), signal);
@@ -707,6 +724,33 @@ export class BrowserPage implements BrowserBackend {
       pageGeneration: this.pageGeneration,
       domMutationVersion: observation.domMutationVersion,
       url: observation.url,
+      fingerprint: raw.element.fingerprint,
+      element,
+      focused: raw.focused,
+      targetIsTopmost: raw.targetIsTopmost,
+      pageComplete: raw.pageComplete,
+    };
+  }
+
+  /** Re-check one cached target without taking another full page snapshot. */
+  private async inspectFromCachedObservation(target: BrowserTarget, cached: BrowserObservation, signal?: AbortSignal): Promise<BrowserInspection | undefined> {
+    this.assertTargetContext(target, cached);
+    const raw = await this.options.cdp.evaluate<RawLightInspection>(lightweightLocatorExpression(target.locator), signal);
+    this.assertAuthorizedUrl(raw.url);
+    if (raw.domMutationVersion !== cached.domMutationVersion) {
+      if (target.expectedDomMutationVersion !== undefined && raw.domMutationVersion !== target.expectedDomMutationVersion) throw fail("TARGET_STALE", "the observed control was rebuilt; refresh the browser observation");
+      return undefined;
+    }
+    if (raw.error !== undefined || raw.element === undefined) throw fail("TARGET_NOT_FOUND", raw.error ?? "browser target not found");
+    if (target.fingerprint !== undefined && target.fingerprint !== raw.element.fingerprint) throw fail("TARGET_STALE", "browser target identity changed");
+    if (target.expectedFocused === true && !raw.focused) throw fail("TARGET_STALE", "the observed control lost focus; refresh the browser observation");
+    const element = sanitizeElementSnapshot(raw.element, raw.url);
+    return {
+      observationId: cached.observationId,
+      pageId: this.pageId,
+      pageGeneration: this.pageGeneration,
+      domMutationVersion: raw.domMutationVersion,
+      url: cached.url,
       fingerprint: raw.element.fingerprint,
       element,
       focused: raw.focused,
@@ -1042,6 +1086,7 @@ export class BrowserPage implements BrowserBackend {
   public close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.latestObservation = undefined;
     this.unsubscribe();
     this.options.cdp.close();
   }

@@ -11,7 +11,7 @@ import {
 import {
   E2bDesktopDriverImpl,
 } from "../desktop/e2b/facade.js";
-import { E2B_DESKTOP_BACKEND_ID, E2B_DESKTOP_BACKEND_VERSION, type E2bDesktopDriverOptions } from "../desktop/e2b/contracts.js";
+import { E2B_DESKTOP_BACKEND_ID, E2B_DESKTOP_BACKEND_VERSION, type E2bCoordinateClickAuthorizer, type E2bDesktopDriverOptions } from "../desktop/e2b/contracts.js";
 import { createE2bDesktopDriver } from "../desktop/e2b/sdk.js";
 
 /**
@@ -87,8 +87,29 @@ export function createConfiguredDesktopFactories(config: HostConfig): readonly H
       id: "e2b",
       descriptor: { id: E2B_DESKTOP_BACKEND_ID, version: E2B_DESKTOP_BACKEND_VERSION, kind: "cloud" },
       expectedIsolation: "per-run-sandbox",
-      createDriver: async () => createE2bDesktopDriver({ computerOptions, ...(config.e2bInitialApplication === undefined ? {} : { initialApplication: config.e2bInitialApplication }), ...(config.e2bModulePath === undefined ? {} : { computerCloudModule: config.e2bModulePath }) }),
+      createDriver: async () => createE2bDesktopDriver({
+        computerOptions,
+        ...(config.e2bInitialApplication === undefined ? {} : { initialApplication: config.e2bInitialApplication }),
+        ...(config.e2bModulePath === undefined ? {} : { computerCloudModule: config.e2bModulePath }),
+        ...(config.e2bAllowCoordinateInput === true ? { authorizeCoordinateClick: e2bCoordinateClickAuthorizer } : {}),
+      }),
     })];
   }
   return [];
 }
+
+/**
+ * Explicit opt-in grant for the configured E2B session. The driver binds the
+ * point to the latest screenshot; this callback only admits that bounded
+ * coordinate input after the operator enabled the Host flag. Review remains
+ * responsible for deriving the read/draft/commit effect.
+ */
+const e2bCoordinateClickAuthorizer: E2bCoordinateClickAuthorizer = ({ observation, point }) => {
+  if (observation.screenshot === undefined) return "deny";
+  const viewport = observation.viewport;
+  if (viewport === undefined) return "deny";
+  if (!Number.isFinite(point.x) || !Number.isFinite(point.y) || point.x < 0 || point.y < 0 || point.x >= viewport.width || point.y >= viewport.height) return "deny";
+  // This is admission, not a safety downgrade: Review still classifies the
+  // requested effect and the facade hard-refuses commit/unknown clicks.
+  return "allow";
+};

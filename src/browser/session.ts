@@ -1,6 +1,14 @@
 import type { BrowserObservation } from "./types.js";
 import type { BrowserPage } from "./page.js";
 
+export interface BrowserWindowHandoffResult {
+  readonly action: "minimized" | "restored" | "unchanged";
+  readonly changed: boolean;
+  /** True only after the trusted managed target accepted an activation command. */
+  readonly activated?: boolean;
+  readonly reason?: string;
+}
+
 /**
  * The browser session surface shared by every execution backend.
  *
@@ -15,5 +23,10 @@ export interface BrowserSession {
   readonly visible: boolean;
   navigate(url: string, signal?: AbortSignal): Promise<BrowserObservation>;
   observe(signal?: AbortSignal): Promise<BrowserObservation>;
+  /** Optional only for a self-owned, visible managed browser window. */
+  prepareForDesktopSwitch?(signal?: AbortSignal): Promise<BrowserWindowHandoffResult>;
+  restoreAfterDesktopSwitch?(signal?: AbortSignal): Promise<BrowserWindowHandoffResult>;
+  /** Drop an in-progress handoff without changing the user's window state. */
+  cancelForDesktopSwitch?(): Promise<void>;
   close(): Promise<void>;
 }

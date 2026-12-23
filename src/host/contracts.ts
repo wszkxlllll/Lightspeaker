@@ -1,5 +1,5 @@
 import type { Clock } from "../shared/clock.js";
-import type { PublicConfirmation } from "../review/contracts.js";
+import type { EffectClass, PublicConfirmation } from "../review/contracts.js";
 import type { PublicTaskContinuation, TaskApprovalCard, TaskRecoverySnapshot, TaskScope, TaskScopeInput } from "../task/types.js";
 import type { ProgressInput } from "../interaction/protocol.js";
 import type { ExperienceHint } from "../shared/experience.js";
@@ -124,10 +124,17 @@ export interface ReviewContext {
 }
 
 export type ReviewDecision =
-  | { kind: "allow"; permit: unknown }
-  | { kind: "approval"; approval: { approvalId: string; operationId?: string; summary: string; confirmation?: PublicConfirmation; expiresAt?: number } }
-  | { kind: "observe"; reason: string }
-  | { kind: "stop"; reason: string };
+  /**
+   * `effect` is the Review-owned classification of the live operation.  It is
+   * deliberately separate from the model's step.effect: an adapter may prove
+   * that an `unknown` declaration is an ordinary read/draft, or promote a
+   * mislabeled ordinary step to a commit boundary.  Older embedders may omit
+   * it while they migrate; production Review ports always provide it.
+   */
+  | { kind: "allow"; permit: unknown; effect?: EffectClass }
+  | { kind: "approval"; effect?: "commit"; approval: { approvalId: string; operationId?: string; summary: string; confirmation?: PublicConfirmation; expiresAt?: number } }
+  | { kind: "observe"; effect?: EffectClass; reason: string }
+  | { kind: "stop"; effect?: EffectClass; reason: string };
 
 export interface ReviewPort {
   evaluate(context: ReviewContext): Promise<ReviewDecision>;
@@ -166,6 +173,10 @@ export interface ExecutionPort {
   execute(context: ExecutionContext): Promise<ExecutionResult>;
   stop(taskId: string, generation: number): Promise<{ confirmed: boolean; reason?: string }>;
   resume?(generation: number, taskId?: string): void;
+  /** Optional self-owned visible Edge handoff; remote/headless backends omit it. */
+  prepareForDesktopSwitch?(signal?: AbortSignal): Promise<{ action: "minimized" | "restored" | "unchanged"; changed: boolean; activated?: boolean; reason?: string }>;
+  restoreAfterDesktopSwitch?(signal?: AbortSignal): Promise<{ action: "minimized" | "restored" | "unchanged"; changed: boolean; activated?: boolean; reason?: string }>;
+  cancelForDesktopSwitch?(): Promise<void>;
   health(): Promise<Record<string, unknown>>;
   close(): Promise<void>;
 }

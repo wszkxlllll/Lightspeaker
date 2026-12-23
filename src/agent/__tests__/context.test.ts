@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { buildProviderRequest, projectTaskMemory } from "../context.js";
+import { applyModelState, buildProviderRequest, compactModelCallForHistory, compactModelContinuationForHistory, projectTaskMemory } from "../context.js";
 import { projectFactsForModel } from "../fact-projection.js";
 import type { AgentTaskInput } from "../contracts.js";
 
@@ -350,6 +350,86 @@ test("task memory projects step outcomes without targets, receipts, or permissio
   assert.equal(serialized.includes("reference"), false);
   assert.equal(serialized.includes("approval"), false);
   assert.equal(serialized.includes("coordinates"), false);
+});
+
+test("model can update a bounded plan and memory in one GUI turn", () => {
+  const state = applyModelState(undefined, {
+    mode: "replace",
+    goal: "查资料并整理到桌面文档",
+    current: "读取公开来源",
+    steps: [{ id: "read", label: "读取来源", status: "active" }, { id: "write", label: "整理草稿", status: "pending" }],
+    remaining: ["整理草稿"],
+  }, {
+    entries: [
+      { id: "hours", kind: "excerpt", text: "周末 09:00—16:00", source: "https://example.test/hours?private=session", sourceKind: "approved" },
+      { id: "credential", kind: "note", text: "password=MODEL_MEMORY_SECRET", sourceKind: "model" },
+    ],
+  });
+  const projected = projectTaskMemory(state, "继续整理");
+  assert.equal(projected?.plan && typeof projected.plan === "object", true);
+  assert.equal(JSON.stringify(projected).includes("周末 09:00—16:00"), true);
+  assert.equal(JSON.stringify(projected).includes("MODEL_MEMORY_SECRET"), false);
+  assert.equal(JSON.stringify(projected).includes("private=session"), false);
+
+  const request = buildProviderRequest({
+    taskId: "task-model-state",
+    revision: 2,
+    controlGeneration: 3,
+    userRequest: "继续整理",
+    facts: [],
+    observations: [{ id: "obs-model-state", summary: "Desktop", complete: true, fields: {} }],
+    capabilities,
+    memory: state,
+  }, [], "request-model-state");
+  const content = request.input.at(-1)?.content?.[0];
+  const envelope = JSON.parse(content?.type === "text" ? content.text : "") as { memory?: { plan?: { current?: string }; entries?: readonly { id?: string }[] } };
+  assert.equal(envelope.memory?.plan?.current, "读取公开来源");
+  assert.equal(envelope.memory?.entries?.some((entry) => entry.id === "hours"), true);
+});
+
+test("model replacement can clear stale plan and memory without touching task history", () => {
+  const replaced = applyModelState({
+    originalRequest: "collect details",
+    plan: { goal: "old", steps: [{ id: "old", label: "stale" }] },
+    entries: [{ id: "old", text: "stale note" }],
+  }, { mode: "replace" }, { mode: "replace" });
+  assert.deepEqual(replaced, { originalRequest: "collect details" });
+});
+
+test("old GUI history keeps action/effect facts but drops private values, controls, and coordinates", () => {
+  const compacted = compactModelCallForHistory({
+    id: "call-private-history",
+    name: "act",
+    arguments: {
+      steps: [{ id: "old-private-control", action: "type", effect: "draft", arguments: { text: "private@example.test", token: "PRIVATE_TOKEN_SENTINEL" }, target: { reference: "expired-control", coordinates: [91, 37] } }],
+    },
+  });
+  const serialized = JSON.stringify(compacted);
+  const step = (compacted.arguments.steps as readonly { action?: string; effect?: string }[])[0];
+  assert.equal(step?.action, "type");
+  assert.equal(step?.effect, "draft");
+  assert.equal(serialized.includes("private@example.test"), false);
+  assert.equal(serialized.includes("PRIVATE_TOKEN_SENTINEL"), false);
+  assert.equal(serialized.includes("expired-control"), false);
+  assert.equal(serialized.includes("91"), false);
+  assert.equal(serialized.includes("old-private-control"), false);
+});
+
+test("continuation history keeps tool pairing and opaque reasoning but drops old plaintext output", () => {
+  const compacted = compactModelContinuationForHistory([
+    { type: "function_call", id: "fc-1", call_id: "call-1", name: "act", arguments: JSON.stringify({ steps: [{ id: "old", action: "type", effect: "draft", arguments: { text: "PRIVATE_CONTINUATION_SENTINEL" }, target: { reference: "expired-control", coordinates: [3, 4] } }] }) },
+    { type: "message", content: [{ type: "output_text", text: "PRIVATE_OUTPUT_TEXT_SENTINEL" }] },
+    { type: "reasoning", id: "reason-plain", summary: [{ type: "summary_text", text: "PRIVATE_REASONING_SUMMARY_SENTINEL" }] },
+    { type: "reasoning", id: "reason-opaque", summary: [{ type: "summary_text", text: "PRIVATE_REASONING_SUMMARY_SENTINEL" }], encrypted_content: "opaque-reasoning-token" },
+  ]);
+  const serialized = JSON.stringify(compacted);
+  assert.equal(compacted.length, 2);
+  assert.equal(compacted[0]?.type, "function_call");
+  assert.equal(compacted[1]?.type, "reasoning");
+  assert.equal(serialized.includes("PRIVATE_CONTINUATION_SENTINEL"), false);
+  assert.equal(serialized.includes("PRIVATE_OUTPUT_TEXT_SENTINEL"), false);
+  assert.equal(serialized.includes("PRIVATE_REASONING_SUMMARY_SENTINEL"), false);
+  assert.equal(serialized.includes("opaque-reasoning-token"), true);
 });
 
 test("current screenshot is attached as model content and coordinate actions stay capability-bound", () => {

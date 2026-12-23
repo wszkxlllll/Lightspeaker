@@ -1,12 +1,18 @@
-import { type AgentExperienceHint, type AgentObservation, type AgentProgressItem, type AgentTaskInput, type AgentTaskMemory, type AgentTaskProgress } from "./contracts.js";
+import { type AgentExperienceHint, type AgentHandoff, type AgentObservation, type AgentProgressItem, type AgentTaskInput, type AgentTaskMemory, type AgentTaskPlan, type AgentTaskProgress } from "./contracts.js";
 import { projectFactsForModel } from "./fact-projection.js";
 import { buildCapabilityInstructions, buildGuiToolDefinitions } from "./tool-schema.js";
 import {
   type JsonObject,
   type JsonValue,
   isJsonObject,
+  type ModelMemoryEntry,
+  type ModelMemoryUpdate,
+  type ModelPlan,
+  type ModelPlanStep,
+  type ModelPlanUpdate,
   type ProviderContent,
   type ProviderInputItem,
+  type ProviderToolCall,
   type ProviderRequest,
 } from "../provider/contracts.js";
 
@@ -23,7 +29,7 @@ const BASE_INSTRUCTIONS = [
   "Never repeat an identical observe request after an unchanged tool result. If another observation would add no new evidence, finish with the verified/uncertain facts or ask one focused clarification.",
   "Use one act call for an ordered set of related steps when the current live observation supports them. Each step must state its target and effect (read, draft, commit, or unknown). Execution may stop after any step and will re-check the live target.",
   "When an ordinary step is not dispatched or needs new evidence, treat its target as stale: use the next fresh observation and the executed/notDone/unknown progress, choose a new target or finish partial, and never replay the old reference.",
-  "Choose only a listed backend (for example Edge or CUA) at a session boundary, then use its returned current observation. In CUA, operate from the screenshot with only the listed focus/move/text parameters; backend selection does not activate a named application, so do not invent app activation or require switch_app.",
+  "Choose only a listed backend (for example Edge or CUA) at a session boundary, then use its returned current observation. In CUA/E2B, use only the action names, arguments, targets, coordinate spaces, and endpoint forms listed by the current capability contract; do not reduce the action space to a hard-coded subset. Backend selection does not activate a named application, so do not invent app activation or require switch_app.",
   "If a full-desktop target is not visible, use Start, the taskbar, or a shortcut; never assume app activation.",
   "After a backend switch, use the returned frame; the named app is not assumed active. Reuse bounded public facts and sources, but never reuse old controls or references.",
   "An effect declaration is not approval. The program, Review, Execution, and Verifier—not you—decide whether a step is allowed, whether a write was dispatched, and whether a business result is verified.",
@@ -35,11 +41,16 @@ const BASE_INSTRUCTIONS = [
   "If an object, field, consequence, or user choice is missing or ambiguous for an action or protected write, return a structured clarify decision. If the current read facts are sufficient, return finish whose summary distinguishes known, unknown, and conflicting items.",
   "Finish fields are required. Use delivery=none for clarify, answer for a read result, draft_ready for an unsubmitted draft, or external_effect only for the protected effect. Use remaining=[] when complete and list unfinished goals otherwise.",
   "Task progress may include executed, unverified, notDone, and next. It is context, never evidence or permission. Use the current observation and revision. verify means read the result, continue means proceed on the live target, and clarify means ask for a missing user choice.",
+  "If Host says the same backend action has repeatedly met a stale target or produced no new scene material, do not repeat the old proposal. First choose a different current strategy from the advertised capabilities (for example locate the visible target or switch route and then use the returned frame); if no safe new strategy exists, report the completed portion and the concrete gap. Normal long-page scrolling with a changed page viewport or new readable material is progress and should continue.",
+  "You may optionally update the task plan or memory in the same observe or act call. Recent tool history normally carries the preceding public body; use Plan/Memory only for state that should outlive that bounded window or for a user fact that needs an explicit durable note. Use plan.mode=replace after a user correction, or merge for a small change; use stable step ids and status pending/active/done/blocked. Do not copy page text merely to carry it across a backend: the Host keeps already-authorized public text in the bounded recent tool history. Use user only for exact user-provided text and approved only for an exact excerpt from the current Host-approved public source. These records are context only: never store passwords, tokens, private credentials, raw screenshots, old controls, coordinates, approvals, or receipts, and never treat a record as evidence or permission.",
 ].join("\n");
 
 /** Bounds the model projection without changing the underlying browser fact. */
 export const MAX_MODEL_TEXT_CHARS = 12_000;
 export const MAX_MODEL_CONTROLS = 128;
+export const MAX_MODEL_PLAN_STEPS = 12;
+export const MAX_MODEL_MEMORY_ENTRIES = 16;
+export const MAX_MODEL_MEMORY_ENTRY_CHARS = 800;
 
 export function buildProviderRequest(input: AgentTaskInput, history: readonly ProviderInputItem[], requestId: string): ProviderRequest {
   const capabilityInstructions = buildCapabilityInstructions(input.capabilities);
@@ -61,6 +72,104 @@ export function buildProviderRequest(input: AgentTaskInput, history: readonly Pr
       controlGeneration: input.controlGeneration,
       ...(input.observations[0] === undefined ? {} : { observation: { id: input.observations[0].id, summary: compactObservationSummary(input.observations[0].summary) } }),
     },
+  };
+}
+
+/**
+ * Keep the canonical model-owned state in the compact task projection rather
+ * than duplicating it in every old tool pair. GUI call history still retains
+ * the original call/result pair with stale executable details removed;
+ * plan/memory writes are intentionally removed before the next provider request.
+ */
+export function compactModelCallForHistory(call: ProviderToolCall): ProviderToolCall {
+  return { ...call, arguments: compactGuiArgumentsForHistory(call.name, call.arguments) };
+}
+
+export function compactModelContinuationForHistory(items: readonly JsonObject[]): readonly JsonObject[] {
+  const compacted: JsonObject[] = [];
+  for (const item of items) {
+    if (item.type === "function_call" && typeof item.arguments === "string" && (item.name === "observe" || item.name === "act")) {
+      let parsed: unknown;
+      try { parsed = JSON.parse(item.arguments); } catch { continue; }
+      if (!isJsonObject(parsed)) continue;
+      compacted.push({
+        type: "function_call",
+        ...(typeof item.id === "string" ? { id: item.id } : {}),
+        ...(typeof item.call_id === "string" ? { call_id: item.call_id } : {}),
+        name: item.name,
+        arguments: JSON.stringify(compactModelCallForHistory({ id: typeof item.call_id === "string" ? item.call_id : "history", name: item.name, arguments: parsed }).arguments),
+        ...(item.status === "completed" ? { status: "completed" } : {}),
+      });
+      continue;
+    }
+    // Responses may require opaque encrypted reasoning to remain attached to
+    // a continuation. Keep only that opaque token; drop summaries, messages,
+    // output_text, and every other old plaintext item.
+    if (item.type === "reasoning" && typeof item.encrypted_content === "string" && item.encrypted_content.length > 0) {
+      compacted.push({
+        type: "reasoning",
+        ...(typeof item.id === "string" ? { id: item.id } : {}),
+        encrypted_content: item.encrypted_content,
+      });
+    }
+  }
+  return compacted;
+}
+
+/**
+ * Add only an already Host-authorized public body to an existing tool result.
+ * The recent history window is the generic cross-backend carrier; controls,
+ * coordinates, screenshots, and observation ids remain intentionally absent.
+ */
+export function projectObservationForHistory(observation: AgentObservation, approved: AgentHandoff | undefined): JsonObject | undefined {
+  if (approved?.sourceKind !== "approved-public-body") return undefined;
+  const projected = projectObservationForModel(observation);
+  const text = typeof projected.text === "string" ? compactMemoryText(projected.text, MAX_MODEL_TEXT_CHARS) : undefined;
+  if (text === undefined) return undefined;
+  const sourceUrl = safeMemoryUrl(approved.sourceUrl);
+  return {
+    summary: compactObservationSummary(typeof projected.summary === "string" ? projected.summary : "browser observation"),
+    complete: projected.complete === true,
+    text,
+    ...(sourceUrl === undefined ? {} : { sourceUrl }),
+  };
+}
+
+function compactGuiArgumentsForHistory(name: ProviderToolCall["name"], value: JsonObject): JsonObject {
+  if (name === "observe") {
+    return {
+      ...(value.scope === "focused" || value.scope === "page" || value.scope === "window" || value.scope === "workspace" ? { scope: value.scope } : {}),
+      ...(typeof value.query === "string" ? { query: compactMemoryText(value.query, 240) } : {}),
+      ...(Number.isSafeInteger(value.offset) && (value.offset as number) >= 0 ? { offset: value.offset } : {}),
+      ...(value.includeScreenshot === true ? { includeScreenshot: true } : {}),
+    };
+  }
+  const steps: JsonValue[] = Array.isArray(value.steps) ? value.steps.map((step, index): JsonObject => {
+    if (!isJsonObject(step)) return { id: `step-${index + 1}` };
+    const action = typeof step.action === "string" ? compactMemoryText(step.action, 120) : undefined;
+    const effect = step.effect === "read" || step.effect === "draft" || step.effect === "commit" || step.effect === "unknown" ? step.effect : undefined;
+    const expected = Array.isArray(step.expected)
+      ? step.expected.slice(0, 2).map((item): JsonObject => {
+        if (!isJsonObject(item) || typeof item.description !== "string") return {};
+        const description = compactMemoryText(item.description, 180);
+        return description === undefined ? {} : { description };
+      })
+      : undefined;
+    return {
+      id: `step-${index + 1}`,
+      ...(action === undefined ? {} : { action }),
+      ...(effect === undefined ? {} : { effect }),
+      arguments: {},
+      target: {},
+      ...(expected === undefined ? {} : { expected }),
+    };
+  }).slice(0, 16) : [];
+  const goals = Array.isArray(value.goals) ? value.goals.slice(0, 8).map((goal) => typeof goal === "string" ? compactMemoryText(goal, 240) : undefined).filter((goal): goal is string => goal !== undefined) : undefined;
+  const remaining = Array.isArray(value.remaining) ? value.remaining.slice(0, 8).map((goal) => typeof goal === "string" ? compactMemoryText(goal, 240) : undefined).filter((goal): goal is string => goal !== undefined) : undefined;
+  return {
+    ...(goals === undefined ? {} : { goals }),
+    ...(remaining === undefined ? {} : { remaining }),
+    steps,
   };
 }
 function buildTaskEnvelope(input: AgentTaskInput, experienceHints = projectExperienceHints(input.experienceHints)): JsonObject {
@@ -112,8 +221,10 @@ function safeExperienceOrigin(value: string): string | undefined {
 
 /**
  * Keep only the compact part of Agent memory that helps answer a follow-up.
- * Full browser bodies, screenshots, receipts, and approval bindings remain at
- * their owning boundaries; this projection is never a source of permission.
+ * Full browser bodies stay out of task memory (the recent tool history may
+ * carry one Host-authorized public body per complete call/result pair), while
+ * screenshots, receipts, and approval bindings remain at their owning
+ * boundaries; this projection is never a source of permission.
  */
 export function projectTaskMemory(memory: AgentTaskMemory | undefined, currentRequest = ""): JsonObject | undefined {
   if (memory === undefined) return undefined;
@@ -142,16 +253,17 @@ export function projectTaskMemory(memory: AgentTaskMemory | undefined, currentRe
   const handoff = memory.handoff === undefined || handoffSourceUrl === undefined ? undefined : {
     sourceUrl: handoffSourceUrl,
     ...(memory.handoff.title === undefined ? {} : { title: compactMemoryText(memory.handoff.title, 240) }),
-    text: compactMemoryText(memory.handoff.text, 1_200) ?? "",
     sourceKind: memory.handoff.sourceKind,
     ...(memory.handoff.sourceBackend === undefined ? {} : { sourceBackend: safeMemoryId(memory.handoff.sourceBackend) }),
   };
   const stepProgress = projectTaskProgress(memory.progress);
+  const plan = projectTaskPlan(memory.plan);
+  const entries = projectModelMemoryEntries(memory.entries);
   // On the first turn the current request is already present.  Do not charge
   // the model for a duplicate copy; retain the original only once a revision
   // makes the current utterance shorter or otherwise different.
   const includeOriginal = originalRequest !== undefined && originalRequest !== current;
-  if (!includeOriginal && previousRequests.length === 0 && answer === undefined && progress === undefined && remainingGoals === undefined && handoff === undefined && stepProgress === undefined) return undefined;
+  if (!includeOriginal && previousRequests.length === 0 && answer === undefined && progress === undefined && remainingGoals === undefined && handoff === undefined && stepProgress === undefined && plan === undefined && entries === undefined) return undefined;
   return {
     ...(includeOriginal ? { originalRequest } : {}),
     ...(previousRequests.length ? { previousRequests } : {}),
@@ -160,7 +272,167 @@ export function projectTaskMemory(memory: AgentTaskMemory | undefined, currentRe
     ...(remainingGoals === undefined ? {} : { remainingGoals }),
     ...(handoff === undefined ? {} : { handoff }),
     ...(stepProgress === undefined ? {} : { progress: stepProgress }),
+    ...(plan === undefined ? {} : { plan }),
+    ...(entries === undefined ? {} : { entries }),
   };
+}
+
+/**
+ * Apply an optional model-owned plan/memory write to the compact task view.
+ * This is intentionally a pure reducer: it does not inspect a backend, grant
+ * permission, or infer whether a fact is true.
+ */
+export function applyModelState(
+  memory: AgentTaskMemory | undefined,
+  planUpdate: ModelPlanUpdate | undefined,
+  memoryUpdate: ModelMemoryUpdate | undefined,
+): AgentTaskMemory | undefined {
+  if (planUpdate === undefined && memoryUpdate === undefined) return memory;
+  const current: AgentTaskMemory = memory === undefined ? {} : memory;
+  const plan = planUpdate === undefined ? current.plan : applyModelPlan(current.plan, planUpdate);
+  const entries = memoryUpdate === undefined ? current.entries : applyModelMemory(current.entries, memoryUpdate);
+  const withoutPlan = planUpdate === undefined
+    ? current
+    : (({ plan: _discarded, ...rest }) => rest)(current);
+  const withoutEntries = memoryUpdate === undefined
+    ? withoutPlan
+    : (({ entries: _discarded, ...rest }) => rest)(withoutPlan);
+  return {
+    ...withoutEntries,
+    ...(plan === undefined ? {} : { plan }),
+    ...(entries === undefined ? {} : { entries }),
+  };
+}
+
+/** Merge or replace a bounded plan without retaining executable targets. */
+export function applyModelPlan(current: AgentTaskPlan | undefined, update: ModelPlanUpdate): AgentTaskPlan | undefined {
+  const replace = update.mode === "replace";
+  const currentSteps = replace ? [] : [...(current?.steps ?? [])];
+  const removed = new Set((update.remove ?? []).map((id) => safeMemoryId(id)));
+  const steps = currentSteps.filter((step) => !removed.has(step.id));
+  const byId = new Map(steps.map((step) => [step.id, step] as const));
+  for (const raw of update.steps ?? []) {
+    const step = normalizePlanStep(raw);
+    if (step === undefined) continue;
+    const previous = byId.get(step.id);
+    const next = previous === undefined ? step : { ...previous, ...step };
+    byId.set(step.id, next);
+    const index = steps.findIndex((entry) => entry.id === step.id);
+    if (index >= 0) steps[index] = next;
+    else steps.push(next);
+  }
+  const goal = normalizeModelText(update.goal, 600);
+  const currentStep = normalizeModelText(update.current, 240);
+  const remaining = normalizeStringList(update.remaining, 8, 240);
+  const result: ModelPlan = {
+    ...(replace ? {} : current?.goal === undefined ? {} : { goal: current.goal }),
+    ...(replace ? {} : current?.current === undefined ? {} : { current: current.current }),
+    steps: steps.slice(-MAX_MODEL_PLAN_STEPS),
+    ...(replace ? {} : current?.remaining === undefined ? {} : { remaining: [...current.remaining] }),
+    ...(goal === undefined ? {} : { goal }),
+    ...(currentStep === undefined ? {} : { current: currentStep }),
+    ...(remaining === undefined ? {} : { remaining }),
+  };
+  return result.goal === undefined && result.current === undefined && result.steps.length === 0 && result.remaining === undefined
+    ? undefined
+    : result;
+}
+
+/** Merge or replace bounded model notes/facts by their stable entry id. */
+export function applyModelMemory(current: readonly ModelMemoryEntry[] | undefined, update: ModelMemoryUpdate): readonly ModelMemoryEntry[] | undefined {
+  const entries = new Map<string, ModelMemoryEntry>();
+  if (update.mode !== "replace") for (const entry of current ?? []) {
+    const normalized = normalizeMemoryEntry(entry);
+    if (normalized !== undefined) entries.set(normalized.id, normalized);
+  }
+  for (const id of update.remove ?? []) entries.delete(safeMemoryId(id));
+  for (const entry of update.entries ?? []) {
+    const normalized = normalizeMemoryEntry(entry);
+    if (normalized !== undefined) entries.set(normalized.id, normalized);
+  }
+  const result = [...entries.values()].slice(-MAX_MODEL_MEMORY_ENTRIES);
+  return result.length ? result : undefined;
+}
+
+function projectTaskPlan(plan: AgentTaskPlan | undefined): JsonObject | undefined {
+  if (plan === undefined) return undefined;
+  const steps = (Array.isArray(plan.steps) ? plan.steps : []).map(projectPlanStep).filter((step): step is JsonObject => step !== undefined).slice(-MAX_MODEL_PLAN_STEPS);
+  const goal = normalizeModelText(plan.goal, 600);
+  const current = normalizeModelText(plan.current, 240);
+  const remaining = normalizeStringList(plan.remaining, 8, 240);
+  if (goal === undefined && current === undefined && steps.length === 0 && remaining === undefined) return undefined;
+  return {
+    ...(goal === undefined ? {} : { goal }),
+    ...(current === undefined ? {} : { current }),
+    ...(steps.length ? { steps } : {}),
+    ...(remaining === undefined ? {} : { remaining }),
+  };
+}
+
+function projectModelMemoryEntries(entries: readonly ModelMemoryEntry[] | undefined): readonly JsonObject[] | undefined {
+  if (!Array.isArray(entries) || entries.length === 0) return undefined;
+  const projected = entries.map(projectMemoryEntry).filter((entry): entry is JsonObject => entry !== undefined).slice(-MAX_MODEL_MEMORY_ENTRIES);
+  return projected.length ? projected : undefined;
+}
+
+function projectPlanStep(step: ModelPlanStep): JsonObject | undefined {
+  const normalized = normalizePlanStep(step);
+  if (normalized === undefined) return undefined;
+  return {
+    id: normalized.id,
+    label: normalized.label,
+    ...(normalized.status === undefined ? {} : { status: normalized.status }),
+    ...(normalized.note === undefined ? {} : { note: normalized.note }),
+  };
+}
+
+function projectMemoryEntry(entry: ModelMemoryEntry): JsonObject | undefined {
+  const normalized = normalizeMemoryEntry(entry);
+  if (normalized === undefined) return undefined;
+  return {
+    id: normalized.id,
+    text: normalized.text,
+    ...(normalized.kind === undefined ? {} : { kind: normalized.kind }),
+    ...(normalized.source === undefined ? {} : { source: normalized.source }),
+    ...(normalized.sourceKind === undefined ? {} : { sourceKind: normalized.sourceKind }),
+  };
+}
+
+function normalizePlanStep(step: ModelPlanStep | undefined): ModelPlanStep | undefined {
+  if (step === undefined || typeof step.id !== "string" || typeof step.label !== "string") return undefined;
+  const id = safeMemoryId(step.id);
+  const label = normalizeModelText(step.label, 240);
+  if (!id || label === undefined) return undefined;
+  const status = step.status === "pending" || step.status === "active" || step.status === "done" || step.status === "blocked" ? step.status : undefined;
+  const note = normalizeModelText(step.note, 320);
+  return { id, label, ...(status === undefined ? {} : { status }), ...(note === undefined ? {} : { note }) };
+}
+
+function normalizeMemoryEntry(entry: ModelMemoryEntry | undefined): ModelMemoryEntry | undefined {
+  if (entry === undefined || typeof entry.id !== "string" || typeof entry.text !== "string") return undefined;
+  const id = safeMemoryId(entry.id);
+  const text = normalizeModelText(entry.text, MAX_MODEL_MEMORY_ENTRY_CHARS);
+  if (!id || text === undefined) return undefined;
+  const kind = entry.kind === "fact" || entry.kind === "excerpt" || entry.kind === "material" || entry.kind === "source" || entry.kind === "note" ? entry.kind : undefined;
+  const sourceKind = entry.sourceKind === "user" || entry.sourceKind === "approved" || entry.sourceKind === "current-observation" || entry.sourceKind === "authorized-screen" || entry.sourceKind === "model" ? entry.sourceKind : undefined;
+  const source = normalizeMemorySource(entry.source);
+  return { id, text, ...(kind === undefined ? {} : { kind }), ...(source === undefined ? {} : { source }), ...(sourceKind === undefined ? {} : { sourceKind }) };
+}
+
+function normalizeMemorySource(value: string | undefined): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const url = safeMemoryUrl(value);
+  return url ?? normalizeModelText(value, 300);
+}
+
+function normalizeStringList(value: readonly string[] | undefined, maxItems: number, maxChars: number): readonly string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const list = value.map((entry) => normalizeModelText(entry, maxChars)).filter((entry): entry is string => entry !== undefined).slice(0, maxItems);
+  return list.length ? list : [];
+}
+
+function normalizeModelText(value: string | undefined, max: number): string | undefined {
+  return compactMemoryText(value, max);
 }
 
 /**

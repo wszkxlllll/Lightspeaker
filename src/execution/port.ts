@@ -1,5 +1,5 @@
 import { createBrowserSession, type BrowserBackendKind, type BrowserSessionStartOptions } from "../browser/session-factory.js";
-import type { BrowserSession } from "../browser/session.js";
+import type { BrowserSession, BrowserWindowHandoffResult } from "../browser/session.js";
 import { browserActionSignalKind, decodeBrowserControlReference, isCommitEffect, type BrowserEffect, type BrowserInspection, type BrowserKeyModifier, type BrowserLocator, type BrowserNavigationMode, type BrowserObserveOptions, type BrowserTarget } from "../browser/types.js";
 import { SerialExecutor, type ClickButton, type ClickCount, type ExecutionAction, type ExecutionApproval, type ExecutionIntent, type ExecutionReceipt, type InputTextMode, type SelectOption } from "./serial-executor.js";
 
@@ -65,6 +65,10 @@ export interface ExecutionPort {
   stop(taskId: string, generation: number): Promise<{ readonly confirmed: boolean; readonly reason?: string }>;
   resume?(generation: number): void;
   health(): Promise<Record<string, unknown>>;
+  /** Optional managed-visible-Edge handoff; remote/headless sessions omit it. */
+  prepareForDesktopSwitch?(signal?: AbortSignal): Promise<BrowserWindowHandoffResult>;
+  restoreAfterDesktopSwitch?(signal?: AbortSignal): Promise<BrowserWindowHandoffResult>;
+  cancelForDesktopSwitch?(): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -292,6 +296,24 @@ export class BrowserExecutionPort implements ExecutionPort {
     if (this.session === undefined) return { available: false, started: false, authorizationRequired: true };
     const status = await this.session.observe().then((observation) => ({ pageId: observation.pageId, url: observation.url, observationId: observation.observationId })).catch((error: unknown) => ({ error: safeError(error) }));
     return { available: true, started: this.started, visible: this.session.visible, ...status };
+  }
+
+  public async prepareForDesktopSwitch(signal?: AbortSignal): Promise<BrowserWindowHandoffResult> {
+    const session = this.session;
+    if (session === undefined || session.visible !== true || session.prepareForDesktopSwitch === undefined) return { action: "unchanged", changed: false, reason: "browser session is not a visible managed Edge window" };
+    return session.prepareForDesktopSwitch(signal);
+  }
+
+  public async restoreAfterDesktopSwitch(signal?: AbortSignal): Promise<BrowserWindowHandoffResult> {
+    const session = this.session;
+    if (session === undefined || session.visible !== true || session.restoreAfterDesktopSwitch === undefined) return { action: "unchanged", changed: false, reason: "browser session is not a visible managed Edge window" };
+    return session.restoreAfterDesktopSwitch(signal);
+  }
+
+  public async cancelForDesktopSwitch(): Promise<void> {
+    const session = this.session;
+    if (session === undefined || session.visible !== true || session.cancelForDesktopSwitch === undefined) return;
+    await session.cancelForDesktopSwitch();
   }
 
   public async close(): Promise<void> {

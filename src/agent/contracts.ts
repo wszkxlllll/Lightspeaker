@@ -6,6 +6,8 @@ import type {
   JsonObject,
   JsonValue,
   ModelDecision,
+  ModelMemoryEntry,
+  ModelPlan,
   ModelProvider,
   ProviderInputItem,
   ProviderResponse,
@@ -61,6 +63,9 @@ export interface AgentTaskProgress {
   readonly next?: "verify" | "continue" | "clarify";
 }
 
+/** Stable model-maintained plan retained as task context only. */
+export type AgentTaskPlan = ModelPlan;
+
 /**
  * Small, model-safe state carried across ordinary follow-up turns.  This is
  * deliberately not a second task state machine: Task remains the durable
@@ -82,6 +87,10 @@ export interface AgentTaskMemory {
   readonly remainingGoals?: readonly string[];
   readonly handoff?: AgentHandoff;
   readonly progress?: AgentTaskProgress;
+  /** Optional plan explicitly written or revised by the model. */
+  readonly plan?: AgentTaskPlan;
+  /** Optional bounded notes/facts explicitly written by the model. */
+  readonly entries?: readonly ModelMemoryEntry[];
 }
 
 export interface AgentTaskInput {

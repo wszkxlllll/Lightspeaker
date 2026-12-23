@@ -142,14 +142,43 @@ class DirectE2bComputer implements E2bComputerLike {
     signal.throwIfAborted();
     const sandbox = this.require(session);
     try {
-      if (action.kind === "click") await sandbox.leftClick(action.point.x, action.point.y);
-      else if (action.kind === "double_click") await sandbox.doubleClick(action.point.x, action.point.y);
-      else if (action.kind === "right_click") await sandbox.rightClick(action.point.x, action.point.y);
-      else if (action.kind === "middle_click") await sandbox.middleClick(action.point.x, action.point.y);
+      // The official SDK's positional click helpers only move when both
+      // coordinates are truthy (`if (x && y)` in @e2b/desktop@2.5.0).  Move
+      // explicitly and invoke the no-argument click so screenshot coordinates
+      // on the top/left edge are not silently sent to the previous pointer
+      // position.  This also makes the action boundary consistent with the
+      // hover and scroll implementations below.
+      if (action.kind === "click") {
+        await sandbox.moveMouse(action.point.x, action.point.y);
+        signal.throwIfAborted();
+        await sandbox.leftClick();
+      }
+      else if (action.kind === "double_click") {
+        await sandbox.moveMouse(action.point.x, action.point.y);
+        signal.throwIfAborted();
+        await sandbox.doubleClick();
+      }
+      else if (action.kind === "right_click") {
+        await sandbox.moveMouse(action.point.x, action.point.y);
+        signal.throwIfAborted();
+        await sandbox.rightClick();
+      }
+      else if (action.kind === "middle_click") {
+        await sandbox.moveMouse(action.point.x, action.point.y);
+        signal.throwIfAborted();
+        await sandbox.middleClick();
+      }
       else if (action.kind === "hover") await sandbox.moveMouse(action.point.x, action.point.y);
       else if (action.kind === "type") await sandbox.write(action.text);
       else if (action.kind === "keypress") await sandbox.press(action.keys as string[]);
-      else if (action.kind === "scroll") await sandbox.scroll(action.direction, action.ticks);
+      else if (action.kind === "scroll") {
+        // E2B scrolls at the current pointer position; unlike the model-facing
+        // action, the SDK has no coordinate parameter.  Bind the wheel event
+        // to the observed point before sending it.
+        await sandbox.moveMouse(action.point.x, action.point.y);
+        signal.throwIfAborted();
+        await sandbox.scroll(action.direction, action.ticks);
+      }
       else if (action.kind === "drag") await sandbox.drag([action.from.x, action.from.y], [action.to.x, action.to.y]);
       else if (action.kind === "wait") await sandbox.wait(action.durationMs);
       else return { actionId: (action as { readonly actionId?: string }).actionId ?? "e2b-unsupported", status: "refused", driverCode: "E2B_ACTION_UNSUPPORTED" };

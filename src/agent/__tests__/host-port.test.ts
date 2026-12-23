@@ -332,6 +332,36 @@ test("Host agent reports a performed draft without claiming submission", async (
   assert.match(String((result.proposal.result as { summary?: string }).summary), /草稿.*提交/u);
 });
 
+test("a read answer after a draft is not overwritten by the historical draft fact", async () => {
+  const provider = new QueueProvider([response("answer-after-draft", { kind: "finish", status: "success", summary: "查询结果：找到 3 项。", delivery: "answer" })]);
+  const browser = {
+    capabilities: () => ({ ...capabilities, actions: [{ ...capabilities.actions[0], effects: ["read", "draft", "commit"] as const }] }),
+    async observeForAgent() { return { id: "obs-answer-after-draft", summary: "current page", complete: true, fields: { "page:text": { value: "找到 3 项。" } } }; },
+  };
+  const port = createHostAgentPort({ provider, browser });
+  const task = { taskId: "task-answer-after-draft", revision: 1, controlGeneration: 1, scope: { maxEffect: "commit", allowCommit: true }, userRequest: "在检索框输入条件并查询结果", facts: [{ key: "execution", source: "host", value: { executionStatus: "executed", effect: "draft", revision: 1, controlGeneration: 1 } }] };
+  const result = await port.next({ task, signal: new AbortController().signal });
+  assert.equal(result.proposal.kind, "finish");
+  if (result.proposal.kind !== "finish") return;
+  assert.equal((result.proposal.result as { status?: string }).status, "success");
+  assert.equal((result.proposal.result as { summary?: string }).summary, "查询结果：找到 3 项。");
+});
+
+test("an unverified key write still blocks a read answer from being reported as complete", async () => {
+  const provider = new QueueProvider([response("answer-after-unverified-write", { kind: "finish", status: "success", summary: "查询结果可见。", delivery: "answer" })]);
+  const browser = {
+    capabilities: () => ({ ...capabilities, actions: [{ ...capabilities.actions[0], effects: ["read", "draft", "commit"] as const }] }),
+    async observeForAgent() { return { id: "obs-answer-after-unverified", summary: "current page", complete: true, fields: { "page:text": { value: "查询结果可见。" } } }; },
+  };
+  const port = createHostAgentPort({ provider, browser });
+  const task = { taskId: "task-answer-after-unverified", revision: 2, controlGeneration: 1, scope: { maxEffect: "commit", allowCommit: true }, userRequest: "查询并保留当前结果", facts: [{ key: "execution", source: "host", value: { executionStatus: "executed", verificationStatus: "unconfirmed", effects: ["commit"], revision: 2, controlGeneration: 1 } }] };
+  const result = await port.next({ task, signal: new AbortController().signal });
+  assert.equal(result.proposal.kind, "finish");
+  if (result.proposal.kind !== "finish") return;
+  assert.equal((result.proposal.result as { status?: string }).status, "partial");
+  assert.match(String((result.proposal.result as { summary?: string }).summary), /关键外部操作仍未核实/u);
+});
+
 test("Host evidence checks numeric, location, status, URL, and text claims independently", async () => {
   const source = "Monday regular hours are 9:00 A.M. to 6:00 P.M. The museum is open. Address: 75001 Paris. Admission: €22,50.";
   const provider = new QueueProvider([response("finish-objective", { kind: "finish", status: "success", summary: "Monday 09:00–18:00; open. Address: 75001 Paris. Admission: €22.50. Source: https://example.test" })]);
@@ -755,7 +785,22 @@ test("Host carries bounded public facts and remaining goals into the first post-
     ],
   };
   const provider = new QueueProvider([
-    response("route-to-cua", { kind: "act", goals: ["查开放时间", "写入新记事本文档"], remaining: ["写入新记事本文档"], steps: [{ id: "route", action: "switch_app", arguments: { backend: "cua", app: "document" }, effect: "read", target: {} }] }),
+    response("route-to-cua", {
+      kind: "act",
+      goals: ["查开放时间", "写入新记事本文档"],
+      remaining: ["写入新记事本文档"],
+      plan: { mode: "replace", goal: "查资料并写入文档", current: "切换到桌面", steps: [{ id: "lookup", label: "读取公开来源", status: "done" }, { id: "draft", label: "整理文档", status: "active" }] },
+      memory: { entries: [
+        { id: "public-hours", text: "周六、周日 09:00—16:00", kind: "excerpt", source: "https://example.test/library", sourceKind: "approved" },
+        { id: "edge-screen", text: "旧网页局部内容", kind: "excerpt", sourceKind: "current-observation" },
+        { id: "fake-approved", text: "私密账户正文", kind: "excerpt", sourceKind: "approved" },
+        { id: "fake-user", text: "屏幕私密用户内容", kind: "material", sourceKind: "user" },
+        { id: "fake-model-paraphrase", text: "私密屏幕内容的同义概括", kind: "note", sourceKind: "model" },
+        { id: "generic-fact", text: "本机文档标题是项目记录", kind: "fact", sourceKind: "user" },
+        { id: "trusted-user", text: "用户指定材料：本机文档标题", kind: "material", sourceKind: "user" },
+      ] },
+      steps: [{ id: "route", action: "switch_app", arguments: { backend: "cua", app: "document" }, effect: "read", target: {} }],
+    }),
     response("use-current-cua-frame", { kind: "act", steps: [{ id: "scroll", action: "scroll", arguments: { direction: "down" }, effect: "read", target: { coordinates: [10, 10] } }] }),
   ]);
   let observationCount = 0;
@@ -785,7 +830,7 @@ test("Host carries bounded public facts and remaining goals into the first post-
     taskId: "task-cross-backend-handoff",
     revision: 0,
     controlGeneration: 0,
-    userRequest: "查上海图书馆周末开放时间并写入新记事本文档，保留草稿不外发",
+    userRequest: "查上海图书馆周末开放时间并写入新记事本文档，保留草稿不外发；用户指定材料：本机文档标题；本机文档标题是项目记录",
     facts: [],
   };
   await port.next({ task, signal: new AbortController().signal });
@@ -793,7 +838,7 @@ test("Host carries bounded public facts and remaining goals into the first post-
   const second = await port.next({ task, signal: new AbortController().signal });
   assert.equal(second.proposal.kind, "act");
   const content = provider.requests[1]?.input.at(-1)?.content?.[0];
-  const envelope = JSON.parse(content?.type === "text" ? content.text : "") as { userRequest?: string; facts?: unknown; observations?: readonly { fields?: Record<string, unknown> }[] };
+  const envelope = JSON.parse(content?.type === "text" ? content.text : "") as { userRequest?: string; facts?: unknown; memory?: { plan?: { current?: string }; entries?: readonly { id?: string; text?: string }[] }; observations?: readonly { fields?: Record<string, unknown> }[] };
   const serialized = JSON.stringify(envelope);
   assert.equal(envelope.userRequest, task.userRequest);
   assert.equal(serialized.includes("周六、周日 09:00—16:00"), true);
@@ -804,6 +849,320 @@ test("Host carries bounded public facts and remaining goals into the first post-
   assert.equal(serialized.includes("approved-public-body"), true);
   assert.equal(serialized.includes("sourceUrl"), true);
   assert.equal(JSON.stringify(envelope.observations?.[0]?.fields).includes("cua"), true);
+  assert.equal(envelope.memory?.plan?.current, "切换到桌面");
+  assert.equal(envelope.memory?.entries?.some((entry) => entry.id === "public-hours"), true);
+  assert.equal(envelope.memory?.entries?.some((entry) => entry.id === "edge-screen"), false);
+  assert.equal(envelope.memory?.entries?.some((entry) => entry.id === "fake-approved"), false);
+  assert.equal(envelope.memory?.entries?.some((entry) => entry.id === "fake-user"), false);
+  assert.equal(envelope.memory?.entries?.some((entry) => entry.id === "fake-model-paraphrase"), false);
+  assert.equal(envelope.memory?.entries?.some((entry) => entry.id === "generic-fact"), true);
+  assert.equal(envelope.memory?.entries?.some((entry) => entry.id === "trusted-user"), true);
+  assert.equal(JSON.stringify(provider.requests[1]?.input ?? []).includes("旧网页局部内容"), false);
+});
+
+test("Host keeps model memory task-local and accepts a replacement after a user correction", async () => {
+  const provider = new QueueProvider([
+    response("memory-old", { kind: "act", plan: { mode: "replace", goal: "旧目标", steps: [{ id: "old", label: "旧阶段" }] }, memory: { entries: [{ id: "old-note", text: "旧材料", sourceKind: "model" }] }, steps: [{ id: "read", action: "click", arguments: {}, effect: "read", target: { reference: "control:1" } }] }),
+    response("memory-new", { kind: "act", plan: { mode: "replace", goal: "改口后的目标", current: "新阶段", steps: [{ id: "new", label: "新阶段", status: "active" }] }, memory: { mode: "replace", entries: [{ id: "new-note", text: "新材料", sourceKind: "user" }] }, steps: [{ id: "read-new", action: "click", arguments: {}, effect: "read", target: { reference: "control:2" } }] }),
+    response("memory-next", { kind: "act", steps: [{ id: "next", action: "click", arguments: {}, effect: "read", target: { reference: "control:3" } }] }),
+  ]);
+  let observation = 0;
+  const browser = {
+    capabilities: () => capabilities,
+    async observeForAgent() {
+      observation += 1;
+      return { id: `memory-observation-${observation}`, summary: "current", complete: true, fields: { "page:text": { value: "current" } } };
+    },
+  };
+  const port = createHostAgentPort({ provider, browser });
+  const base = { taskId: "task-memory-correction", revision: 0, controlGeneration: 0, userRequest: "旧目标", facts: [] } as const;
+  await port.next({ task: base, signal: new AbortController().signal });
+  port.record(base.taskId, { kind: "act", execution: { status: "executed", receipt: { status: "performed" } } });
+  const corrected = { ...base, revision: 1, controlGeneration: 1, userRequest: "改口后的目标" };
+  await port.next({ task: corrected, signal: new AbortController().signal });
+  port.record(base.taskId, { kind: "act", execution: { status: "executed", receipt: { status: "performed" } } });
+  await port.next({ task: corrected, signal: new AbortController().signal });
+  const secondContent = provider.requests[1]?.input.at(-1)?.content?.[0];
+  const thirdContent = provider.requests[2]?.input.at(-1)?.content?.[0];
+  const secondEnvelope = JSON.parse(secondContent?.type === "text" ? secondContent.text : "") as { memory?: { plan?: { goal?: string }; entries?: readonly { id?: string }[] } };
+  const thirdEnvelope = JSON.parse(thirdContent?.type === "text" ? thirdContent.text : "") as { memory?: { plan?: { goal?: string }; entries?: readonly { id?: string }[] } };
+  assert.equal(secondEnvelope.memory?.plan?.goal, undefined);
+  assert.equal(secondEnvelope.memory?.entries?.some((entry) => entry.id === "old-note") ?? false, false);
+  assert.equal(thirdEnvelope.memory?.plan?.goal, "改口后的目标");
+  assert.equal(thirdEnvelope.memory?.entries?.some((entry) => entry.id === "old-note") ?? false, false);
+  assert.equal(thirdEnvelope.memory?.entries?.some((entry) => entry.id === "new-note") ?? false, true);
+});
+
+test("a model-selected excerpt after the first 1200 characters of an approved page crosses without replaying the page prefix", async () => {
+  const posterior = "LONG_PUBLIC_POSTERIOR_SENTINEL · 周末交通安排";
+  const fullText = "前段公开内容。".repeat(180) + posterior;
+  const facade = new HostBrowserFacade({} as unknown as ExecutionPort, { approvedOrigins: ["https://example.test"] });
+  const provider = new QueueProvider([
+    response("long-edge", { kind: "act", memory: { entries: [{ id: "posterior", text: posterior, kind: "excerpt", source: "https://example.test/long", sourceKind: "approved" }] }, steps: [{ id: "read", action: "click", arguments: {}, effect: "read", target: { reference: "control:1" } }] }),
+    response("long-cua", { kind: "act", steps: [{ id: "next", action: "click", arguments: {}, effect: "read", target: { reference: "control:2" } }] }),
+  ]);
+  let count = 0;
+  const browser = {
+    capabilities: () => capabilities,
+    handoffObservation: (observation: Parameters<HostBrowserFacade["handoffObservation"]>[0]) => facade.handoffObservation(observation),
+    async observeForAgent() {
+      count += 1;
+      return count === 1
+        ? { id: "long-edge-observation", summary: "Public page · https://example.test/long", complete: true, fields: { "backend.id": { value: "edge" }, "backend.environmentId": { value: "edge-env" }, "backend.epoch": { value: 0 }, "page:text": { value: fullText } } }
+        : { id: "long-cua-observation", summary: "Desktop", complete: true, fields: { "backend.id": { value: "cua" }, "backend.environmentId": { value: "cua-env" }, "backend.epoch": { value: 1 } } };
+    },
+  };
+  const port = createHostAgentPort({ provider, browser });
+  const task = { taskId: "task-long-handoff", revision: 0, controlGeneration: 0, userRequest: "查公开页面并把后段交通安排带到桌面", facts: [] };
+  await port.next({ task, signal: new AbortController().signal });
+  port.record(task.taskId, { kind: "act", execution: { status: "executed", receipt: { status: "performed" } } });
+  await port.next({ task, signal: new AbortController().signal });
+  const content = provider.requests[1]?.input.at(-1)?.content?.[0];
+  const serialized = content?.type === "text" ? content.text : "";
+  const envelope = JSON.parse(serialized) as { memory?: { entries?: readonly { id?: string; text?: string }[] } };
+  assert.equal(envelope.memory?.entries?.some((entry) => entry.id === "posterior" && entry.text === posterior), true);
+  assert.equal(serialized.includes("LONG_PUBLIC_POSTERIOR_SENTINEL"), true);
+  assert.equal(serialized.includes("前段公开内容。".repeat(20)), false);
+});
+
+test("a late model response from the old revision cannot overwrite the corrected Plan/Memory", async () => {
+  let releaseOld: ((response: ProviderResponse) => void) | undefined;
+  let calls = 0;
+  const requests: ProviderRequest[] = [];
+  const provider: ModelProvider = {
+    id: "late-memory-provider",
+    async decide(request) {
+      requests.push(request);
+      calls += 1;
+      if (calls === 1) return new Promise<ProviderResponse>((resolve) => { releaseOld = resolve; });
+      return {
+        responseId: "new-response",
+        decision: { kind: "act", plan: { mode: "replace", goal: "新计划", steps: [{ id: "new", label: "新步骤" }] }, memory: { mode: "replace", entries: [{ id: "new", text: "新材料", sourceKind: "model" }] }, steps: [{ id: "new-step", action: "click", arguments: {}, effect: "read", target: { reference: "new" } }] },
+        toolCall: { id: "new-call", name: "act", arguments: { steps: [] } },
+        rawResponse: {},
+      };
+    },
+  };
+  const browser = {
+    capabilities: () => capabilities,
+    async observeForAgent(task: { revision: number }) { return { id: `late-observation-${task.revision}`, summary: "current", complete: true, fields: { "page:text": { value: "current" } } }; },
+  };
+  const port = createHostAgentPort({ provider, browser });
+  const oldTask = { taskId: "task-late-memory", revision: 0, controlGeneration: 0, userRequest: "旧", facts: [] };
+  const newTask = { ...oldTask, revision: 1, controlGeneration: 1, userRequest: "新" };
+  const oldTurn = port.next({ task: oldTask, signal: new AbortController().signal });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await port.next({ task: newTask, signal: new AbortController().signal });
+  releaseOld?.({ responseId: "old-response", decision: { kind: "act", plan: { mode: "replace", goal: "旧计划", steps: [{ id: "old", label: "旧步骤" }] }, memory: { mode: "replace", entries: [{ id: "old", text: "旧材料", sourceKind: "model" }] }, steps: [{ id: "old-step", action: "click", arguments: {}, effect: "read", target: { reference: "old" } }] }, toolCall: { id: "old-call", name: "act", arguments: { steps: [] } }, rawResponse: {} });
+  await oldTurn;
+  const next = await port.next({ task: newTask, signal: new AbortController().signal });
+  assert.equal(next.proposal.kind, "act");
+  const latest = requests.at(-1);
+  const content = latest?.input.at(-1)?.content?.[0];
+  const envelope = JSON.parse(content?.type === "text" ? content.text : "") as { memory?: { plan?: { goal?: string }; entries?: readonly { id?: string }[] } };
+  assert.equal(envelope.memory?.plan?.goal, "新计划");
+  assert.equal(envelope.memory?.entries?.some((entry) => entry.id === "old"), false);
+});
+
+test("invalid observe proposals do not commit their model Plan/Memory update", async () => {
+  const provider = new QueueProvider([
+    response("invalid-observe", { kind: "observe", request: { scope: "workspace" }, plan: { mode: "replace", goal: "不应保存", steps: [{ id: "bad", label: "bad" }] }, memory: { entries: [{ id: "bad", text: "不应保存", sourceKind: "model" }] } }),
+    response("valid-observe", { kind: "observe", request: { scope: "page" } }),
+  ]);
+  const browser = {
+    capabilities: () => capabilities,
+    async observeForAgent() { return { id: "invalid-observe-frame", summary: "current", complete: true, fields: { "page:text": { value: "current" } } }; },
+  };
+  const port = createHostAgentPort({ provider, browser });
+  const task = { taskId: "task-invalid-observe-memory", revision: 0, controlGeneration: 0, userRequest: "read", facts: [] };
+  const invalid = await port.next({ task, signal: new AbortController().signal });
+  assert.equal(invalid.proposal.kind, "clarify");
+  const valid = await port.next({ task, signal: new AbortController().signal });
+  assert.equal(valid.proposal.kind, "observe");
+  const content = provider.requests[1]?.input.at(-1)?.content?.[0];
+  const envelope = JSON.parse(content?.type === "text" ? content.text : "") as { memory?: { plan?: unknown; entries?: unknown } };
+  assert.equal(envelope.memory?.plan, undefined);
+  assert.equal(envelope.memory?.entries, undefined);
+});
+
+test("repeated stale same-class actions get one strategy hint then stop, while a changed scene resets the guard", async () => {
+  const repeatCapabilities: GuiBackendCapabilities = {
+    observe: { scopes: ["workspace"], supportsText: false, supportsStructured: true, supportsScreenshot: true },
+    actions: [{ name: "scroll", description: "scroll current desktop", inputSchema: { type: "object", additionalProperties: false, properties: { direction: { type: "string" } } }, effects: ["read"], target: "coordinates" }],
+  };
+  const provider = new QueueProvider([
+    response("repeat-1", { kind: "act", steps: [{ id: "scroll-1", action: "scroll", arguments: { direction: "down" }, effect: "read", target: { coordinates: [10, 10] } }] }),
+    response("repeat-2", { kind: "act", steps: [{ id: "scroll-2", action: "scroll", arguments: { direction: "down" }, effect: "read", target: { coordinates: [11, 11] } }] }),
+    response("repeat-3", { kind: "act", steps: [{ id: "scroll-3", action: "scroll", arguments: { direction: "down" }, effect: "read", target: { coordinates: [12, 12] } }] }),
+    response("repeat-4", { kind: "act", steps: [{ id: "scroll-4", action: "scroll", arguments: { direction: "down" }, effect: "read", target: { coordinates: [13, 13] } }] }),
+  ]);
+  const browser = {
+    capabilities: () => repeatCapabilities,
+    async observeForAgent() { return { id: "same-frame", summary: "CUA desktop", complete: true, fields: { "backend.id": { value: "cua" }, "backend.environmentId": { value: "cua-env" }, "backend.epoch": { value: 1 }, desktop: { width: 100, height: 80 } } }; },
+  };
+  const port = createHostAgentPort({ provider, browser });
+  const task = { taskId: "task-repeat-stale", revision: 0, controlGeneration: 0, userRequest: "locate the visible target", facts: [] };
+  for (let index = 0; index < 3; index += 1) {
+    const result = await port.next({ task, signal: new AbortController().signal });
+    assert.equal(result.proposal.kind, "act");
+    port.record(task.taskId, { kind: "review", status: "needs_evidence", reason: "CUA_COORDINATE_OBSERVATION_STALE" });
+  }
+  const hintedRequest = provider.requests[2]?.input.at(-1)?.content?.[0];
+  const hintedEnvelope = JSON.parse(hintedRequest?.type === "text" ? hintedRequest.text : "") as { memory?: { latestProgress?: string } };
+  assert.match(hintedEnvelope.memory?.latestProgress ?? "", /同一后端的同类 GUI 动作/u);
+  const continued = await port.next({ task, signal: new AbortController().signal });
+  assert.equal(continued.proposal.kind, "act");
+  assert.equal(provider.requests.length, 4);
+
+  const changedProvider = new QueueProvider([
+    response("changed-1", { kind: "act", steps: [{ id: "scroll-1", action: "scroll", arguments: { direction: "down" }, effect: "read", target: { coordinates: [10, 10] } }] }),
+    response("changed-2", { kind: "act", steps: [{ id: "scroll-2", action: "scroll", arguments: { direction: "down" }, effect: "read", target: { coordinates: [11, 11] } }] }),
+    response("changed-3", { kind: "act", steps: [{ id: "scroll-3", action: "scroll", arguments: { direction: "down" }, effect: "read", target: { coordinates: [12, 12] } }] }),
+  ]);
+  let frame = 0;
+  const changedBrowser = {
+    capabilities: () => repeatCapabilities,
+    async observeForAgent() { frame += 1; return { id: `changed-frame-${frame}`, summary: "CUA desktop", complete: true, fields: { "backend.id": { value: "cua" }, "backend.environmentId": { value: "cua-env" }, "backend.epoch": { value: 1 }, desktop: { width: 100 + frame, height: 80 } } }; },
+  };
+  const changedPort = createHostAgentPort({ provider: changedProvider, browser: changedBrowser });
+  const changedTask = { ...task, taskId: "task-repeat-changed-scene" };
+  for (let index = 0; index < 3; index += 1) {
+    const result = await changedPort.next({ task: changedTask, signal: new AbortController().signal });
+    assert.equal(result.proposal.kind, "act");
+    changedPort.record(changedTask.taskId, { kind: "review", status: "needs_evidence", reason: "CUA_COORDINATE_OBSERVATION_STALE" });
+  }
+  assert.equal(changedProvider.requests.length, 3);
+});
+
+test("ordinary unknown actions keep returning to the model after repeated needs_evidence", async () => {
+  const unknownCapabilities: GuiBackendCapabilities = {
+    observe: { scopes: ["page"], supportsText: true, supportsStructured: true, supportsScreenshot: false },
+    actions: [{ name: "click", description: "ordinary click", inputSchema: { type: "object" }, effects: ["read"], target: "reference" }],
+  };
+  const provider = new QueueProvider([
+    response("unknown-1", { kind: "act", steps: [{ id: "u1", action: "click", arguments: {}, effect: "unknown", target: { reference: "control:1" } }] }),
+    response("unknown-2", { kind: "act", steps: [{ id: "u2", action: "click", arguments: {}, effect: "unknown", target: { reference: "control:1" } }] }),
+    response("unknown-3", { kind: "act", steps: [{ id: "u3", action: "click", arguments: {}, effect: "unknown", target: { reference: "control:2" } }] }),
+  ]);
+  const browser = { capabilities: () => unknownCapabilities, async observeForAgent() { return { id: "unknown-frame", summary: "current", complete: true, fields: { "page:text": { value: "current" } } }; } };
+  const port = createHostAgentPort({ provider, browser });
+  const task = { taskId: "task-ordinary-unknown", revision: 0, controlGeneration: 0, userRequest: "inspect the current page", facts: [] };
+  for (let index = 0; index < 3; index += 1) {
+    const proposal = await port.next({ task, signal: new AbortController().signal });
+    assert.equal(proposal.proposal.kind, "act");
+    port.record(task.taskId, { kind: "review", status: "needs_evidence", reason: "ordinary target is not clear" });
+  }
+  assert.equal(provider.requests.length, 3);
+});
+
+test("possibly dispatched unknown work remains a critical no-replay boundary", async () => {
+  const unknownCapabilities: GuiBackendCapabilities = {
+    observe: { scopes: ["page"], supportsText: true, supportsStructured: true, supportsScreenshot: false },
+    actions: [{ name: "click", description: "ordinary click", inputSchema: { type: "object" }, effects: ["read"], target: "reference" }],
+  };
+  const responseValue = { kind: "act", steps: [{ id: "critical", action: "click", arguments: {}, effect: "unknown", target: { reference: "control:critical" } }] } as const;
+  const provider = new QueueProvider([response("critical-1", responseValue), response("critical-2", responseValue), response("critical-3", responseValue)]);
+  const browser = { capabilities: () => unknownCapabilities, async observeForAgent() { return { id: "critical-frame", summary: "current", complete: true, fields: { "page:text": { value: "current" } } }; } };
+  const port = createHostAgentPort({ provider, browser });
+  const task = { taskId: "task-critical-unknown", revision: 0, controlGeneration: 0, userRequest: "perform the uncertain action once", facts: [] };
+  const possible = { kind: "act", execution: { status: "possibly-dispatched", receipt: { status: "possibly-dispatched" } } };
+  for (let index = 0; index < 3; index += 1) {
+    const proposal = await port.next({ task, signal: new AbortController().signal });
+    if (index < 2) assert.equal(proposal.proposal.kind, "act");
+    port.record(task.taskId, possible);
+  }
+  const stopped = await port.next({ task, signal: new AbortController().signal });
+  assert.equal(stopped.proposal.kind, "finish");
+  if (stopped.proposal.kind === "finish") assert.equal((stopped.proposal.result as { status?: string }).status, "partial");
+});
+
+test("recent tool history carries one authorized initial observation across a backend switch without model memory", async () => {
+  const facade = new HostBrowserFacade({} as unknown as ExecutionPort, { approvedOrigins: ["https://history.example"] });
+  const provider = new QueueProvider([
+    response("history-edge", { kind: "act", steps: [{ id: "read", action: "click", arguments: {}, effect: "read", target: { reference: "control:old" } }] }),
+    response("history-cua", { kind: "act", steps: [{ id: "continue", action: "click", arguments: {}, effect: "read", target: { coordinates: [4, 5] } }] }),
+  ]);
+  let count = 0;
+  const browser = {
+    capabilities: () => count < 2
+      ? capabilities
+      : { ...capabilities, observe: { ...capabilities.observe, scopes: ["workspace"] as const }, actions: [{ ...capabilities.actions[0], target: "coordinates" as const }] },
+    handoffObservation: (observation: Parameters<HostBrowserFacade["handoffObservation"]>[0]) => facade.handoffObservation(observation),
+    async observeForAgent() {
+      count += 1;
+      if (count === 1) return {
+        id: "history-edge-frame",
+        summary: "Public results · https://history.example/article",
+        complete: true,
+        fields: {
+          "backend.id": { value: "edge" },
+          "backend.environmentId": { value: "edge-env" },
+          "page:text": { value: "PUBLIC_HISTORY_BODY_SENTINEL · 后端切换后仍可复用的普通网页文字。" },
+          "control:old": { reference: "expired-old-control", role: "button", name: "Old" },
+        },
+        image: { mediaType: "image/png", dataBase64: "PRIVATE_SCREENSHOT_HISTORY_SENTINEL" },
+      };
+      return {
+        id: "history-cua-frame",
+        summary: "Authorized desktop",
+        complete: true,
+        fields: { "backend.id": { value: "cua" }, "backend.environmentId": { value: "cua-env" }, desktop: { width: 100, height: 80 } },
+      };
+    },
+  };
+  const port = createHostAgentPort({ provider, browser });
+  const task = { taskId: "task-history-switch", revision: 0, controlGeneration: 0, userRequest: "读公开页面并继续处理", facts: [] };
+  const first = await port.next({ task, signal: new AbortController().signal });
+  assert.equal(first.proposal.kind, "act");
+  port.record(task.taskId, { kind: "act", execution: { status: "executed", receipt: { status: "performed" } } });
+  await port.next({ task, signal: new AbortController().signal });
+
+  const secondRequest = provider.requests[1];
+  const serialized = JSON.stringify(secondRequest);
+  assert.equal(serialized.includes("PUBLIC_HISTORY_BODY_SENTINEL"), true);
+  assert.equal(serialized.includes("expired-old-control"), false);
+  assert.equal(serialized.includes("PRIVATE_SCREENSHOT_HISTORY_SENTINEL"), false);
+  assert.equal(secondRequest.input.filter((item) => item.role === "assistant").length, 1);
+  assert.equal(secondRequest.input.filter((item) => item.role === "tool").length, 1);
+  const secondContent = secondRequest.input.at(-1)?.content?.[0];
+  const envelope = JSON.parse(secondContent?.type === "text" ? secondContent.text : "") as { observations?: readonly { fields?: { "backend.id"?: { value?: unknown } } }[]; memory?: { entries?: unknown } };
+  assert.equal(envelope.observations?.[0]?.fields?.["backend.id"]?.value, "cua");
+  assert.equal(envelope.memory?.entries, undefined);
+});
+
+test("an explicit observe and its following act share the same bounded history window", async () => {
+  const facade = new HostBrowserFacade({} as unknown as ExecutionPort, { approvedOrigins: ["https://query.example"] });
+  const provider = new QueueProvider([
+    response("query-observe", { kind: "observe", request: { scope: "page" } }),
+    response("query-act", { kind: "act", steps: [{ id: "read", action: "click", arguments: {}, effect: "read", target: { reference: "control:query" } }] }),
+    response("query-next", { kind: "act", steps: [{ id: "continue", action: "click", arguments: {}, effect: "read", target: { coordinates: [7, 8] } }] }),
+  ]);
+  let count = 0;
+  const browser = {
+    capabilities: () => capabilities,
+    handoffObservation: (observation: Parameters<HostBrowserFacade["handoffObservation"]>[0]) => facade.handoffObservation(observation),
+    async observeForAgent() {
+      count += 1;
+      const text = count === 1 ? "PUBLIC_INITIAL_AUTO_OBSERVATION" : "PUBLIC_EXPLICIT_QUERY_RESULT";
+      return { id: `query-frame-${count}`, summary: "Public query · https://query.example/page", complete: true, fields: { "backend.id": { value: count < 3 ? "edge" : "cua" }, "page:text": { value: text } } };
+    },
+  };
+  const port = createHostAgentPort({ provider, browser });
+  const task = { taskId: "task-explicit-query-history", revision: 0, controlGeneration: 0, userRequest: "查询公开页面", facts: [] };
+  const observed = await port.next({ task, signal: new AbortController().signal });
+  assert.equal(observed.proposal.kind, "observe");
+  port.record(task.taskId, { kind: "observe", status: "executed" });
+  const acted = await port.next({ task, signal: new AbortController().signal });
+  assert.equal(acted.proposal.kind, "act");
+  port.record(task.taskId, { kind: "act", execution: { status: "executed", receipt: { status: "performed" } } });
+  await port.next({ task, signal: new AbortController().signal });
+
+  const thirdRequest = provider.requests[2];
+  const serialized = JSON.stringify(thirdRequest);
+  assert.equal(serialized.includes("PUBLIC_INITIAL_AUTO_OBSERVATION"), true);
+  assert.equal(serialized.includes("PUBLIC_EXPLICIT_QUERY_RESULT"), true);
+  assert.equal(thirdRequest.input.filter((item) => item.role === "assistant").length, 2);
+  assert.equal(thirdRequest.input.filter((item) => item.role === "tool").length, 2);
 });
 
 class QueueProvider implements ModelProvider {

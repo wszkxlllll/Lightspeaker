@@ -21,9 +21,10 @@ const publicReverse = parseLaunchOptions(["--backend", "cua", "--env-file", "C:/
 assert.equal(publicReverse.backend, "cua");
 assert.equal(publicReverse.phoneMode, "public-reverse");
 assert.equal(applyLaunchOptions({}, publicReverse).port, 4790);
-const e2b = parseLaunchOptions(["--backend", "e2b", "--e2b-template", "private-template", "--e2b-initial-application", "libreoffice-writer"]);
+const e2b = parseLaunchOptions(["--backend", "e2b", "--e2b-template", "private-template", "--e2b-initial-application", "libreoffice-writer", "--e2b-allow-coordinate", "true"]);
 assert.equal(applyLaunchOptions({}, e2b).e2bTemplate, "private-template");
 assert.equal(applyLaunchOptions({}, e2b).e2bInitialApplication, "libreoffice-writer");
+assert.equal(applyLaunchOptions({}, e2b).e2bAllowCoordinateInput, true);
 assert.throws(() => parseLaunchOptions(["--e2b-initial-application", "xterm"]), /--e2b-initial-application/);
 assert.throws(() => parseLaunchOptions(["--backend", "unknown"]), /--backend/);
 assert.equal(parseLaunchOptions(["--cua-desktop-mode", "true"]).cuaDesktopMode, true);

@@ -1113,6 +1113,7 @@ export class InteractionController {
 
   private async applyRevision(command: InteractionCommand, text: string, source: "text" | "speech" = "text"): Promise<CommandReceipt> {
     if (!this.callbacks.onUserText) return this.unknown(command.commandId, "Host 尚未接入任务输入入口，最新要求没有提交。" );
+    const invalidatesApproval = this.approvalValue !== undefined;
     const nextRevision = this.revisionValue + 1;
     // A revise closes the old Host/Execution turn before Task accepts it. The
     // durable generation therefore advances with the revision; otherwise the
@@ -1157,10 +1158,10 @@ export class InteractionController {
       transcript: this.transcriptValue,
       controlPending: false,
       progress: undefined,
-      latestNotice: "已按你最新的要求继续，之前的确认作废。",
+      latestNotice: invalidatesApproval ? "已按你最新的要求继续，之前的确认作废。" : "已按你最新的要求继续。",
     };
-    this.emit("revision.changed", { text, source });
-    return this.accepted(command.commandId, "已按你最新的要求继续，之前的确认作废。");
+    this.emit("revision.changed", { text, source, approvalInvalidated: invalidatesApproval });
+    return this.accepted(command.commandId, invalidatesApproval ? "已按你最新的要求继续，之前的确认作废。" : "已按你最新的要求继续。");
   }
 
   private async applyDecision(kind: "approve" | "reject", command: InteractionCommand, source: "button" | "voice" | "text", text?: string): Promise<CommandReceipt> {
@@ -1363,7 +1364,8 @@ function publicResultText(value: unknown, result: Record<string, unknown>): stri
   if (typeof value !== "string") return undefined;
   const text = value.trim();
   const category = result.category ?? result.errorCategory ?? result.code;
-  if (category === "model_timeout" || text === "MODEL_TIMEOUT") return "这次等待时间太长，任务还没完成。";
+  if (category === "model_timeout" || text === "MODEL_TIMEOUT") return "这次处理有点久，任务还没完成。";
+  if (category === "model_network" || category === "OPENAI_NETWORK_ERROR" || category === "OPENAI_STREAM_NETWORK_ERROR") return "连接没有恢复，任务已停下；已保留当前进展。";
   return text;
 }
 

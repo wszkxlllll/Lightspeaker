@@ -36,6 +36,17 @@ test("observe schema exposes the real query offset contract", () => {
   assert.deepEqual(schema.properties.offset, { type: "integer", minimum: 0, description: "Zero-based offset for the current narrow query; use only to continue a real result window." });
 });
 
+test("both GUI tools expose optional model plan and memory writes", () => {
+  const tools = buildGuiToolDefinitions(capabilities);
+  for (const name of ["observe", "act"] as const) {
+    const tool = tools.find((entry) => entry.name === name);
+    const properties = (tool?.parameters as { readonly properties?: Record<string, unknown> }).properties ?? {};
+    assert.ok(properties.plan);
+    assert.ok(properties.memory);
+  }
+  assert.match(tools.find((entry) => entry.name === "act")?.description ?? "", /dynamic/iu);
+});
+
 test("GUI act validation rejects targets that exceed the capability target mode", () => {
   const noTargetCapabilities: GuiBackendCapabilities = {
     observe: capabilities.observe,

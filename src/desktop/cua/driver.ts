@@ -105,6 +105,15 @@ export class CuaDesktopDriver implements DesktopDriver {
   }
 
   public capabilities(): CuaCapabilities {
+    // Full-desktop observations are intentionally visual-only.  Native
+    // element tokens are advertised only for the exact-window mode where the
+    // observation contract actually returns a bounded UIA element snapshot.
+    const elementActionProperties = this.desktopMode ? {} : {
+      elementIndex: { type: "integer", minimum: 0 },
+      elementToken: { type: "string", maxLength: 512 },
+      snapshotId: { type: "string", maxLength: 128 },
+      uiTreeRevision: { type: "integer", minimum: 0 },
+    } satisfies JsonObject;
     return {
       backendId: CUA_BACKEND_ID,
       version: CUA_BACKEND_VERSION,
@@ -119,18 +128,22 @@ export class CuaDesktopDriver implements DesktopDriver {
       actions: ([
         {
           name: "click",
-          description: this.desktopMode ? "Click one point on the authorized primary display. Supports left, right, middle, single, double, and triple clicks." : "Click one point in the selected window. Supports left, right, middle, single, double, and triple clicks.",
+          description: this.desktopMode ? "Click one current screenshot point on the authorized primary display. Supports left, right, middle, single, double, and triple clicks." : "Click an observed window point or element token. Supports left, right, middle, single, double, and triple clicks.",
           effects: ["read", "draft", "commit", "unknown"],
-          target: "coordinates",
+          target: this.desktopMode ? "coordinates" : "either",
           coordinateSpace: this.desktopMode ? "screen-pixels" : "window-local-screenshot-pixels",
           inputSchema: {
             type: "object",
             additionalProperties: false,
-            required: ["x", "y"],
+            // Coordinates are carried by the generic target for visual
+            // actions; x/y remain accepted for native callers but are not
+            // needlessly duplicated in the model proposal.
+            required: [],
             properties: {
               x: { type: "number" }, y: { type: "number" },
               button: { type: "string", enum: ["left", "right", "middle"] },
               count: { type: "integer", minimum: 1, maximum: 3 },
+              ...elementActionProperties,
             },
           },
         },
@@ -140,7 +153,7 @@ export class CuaDesktopDriver implements DesktopDriver {
           effects: ["draft", "commit", "unknown"],
           target: "either",
           coordinateSpace: this.desktopMode ? "screen-pixels" : "window-local-screenshot-pixels",
-          inputSchema: { type: "object", additionalProperties: false, required: ["text"], properties: { text: { type: "string", maxLength: MAX_TEXT_LENGTH }, x: { type: "number" }, y: { type: "number" }, focus: { type: "string", enum: ["point", "current"] } } },
+          inputSchema: { type: "object", additionalProperties: false, required: ["text"], properties: { text: { type: "string", maxLength: MAX_TEXT_LENGTH }, x: { type: "number" }, y: { type: "number" }, focus: { type: "string", enum: ["point", "current"] }, delayMs: { type: "integer", minimum: 0, maximum: 10_000 }, literal: { type: "boolean" } } },
         },
         {
           name: "press",
@@ -252,9 +265,13 @@ export class CuaDesktopDriver implements DesktopDriver {
       }
       try {
         if (this.desktopMode && input.step.action === "focus") return { observationId: input.observation.observationId, live: false, reason: "CUA_DESKTOP_WINDOW_ACTION_UNSUPPORTED" };
+        if (this.desktopMode && stepHasElementIdentity(input.step)) return { observationId: input.observation.observationId, live: false, reason: "CUA_DESKTOP_ELEMENT_REFERENCE_UNSUPPORTED" };
         await this.authorize({ operation: "observe", target: this.currentTarget }, operationSignal);
         if (input.step.action === "focus" && !this.desktopMode) await this.assertSpecificTargetLive(this.currentTarget, operationSignal, false);
         else await this.ensureInspectionForeground(operationSignal);
+        if (this.desktopMode && !(await this.desktopForegroundStillBound(cached, operationSignal))) {
+          return { observationId: input.observation.observationId, live: false, reason: "CUA_CURRENT_FOREGROUND_UNVERIFIED" };
+        }
         if (this.desktopMode && input.step.action === "type" && input.step.target.reference === "current-focus" && !(await this.desktopForegroundStillBound(this.desktopCoordinateObservations.get(cached.observationId) ?? cached, operationSignal))) {
           return { observationId: input.observation.observationId, live: false, reason: "CUA_CURRENT_FOCUS_UNVERIFIED" };
         }
@@ -262,21 +279,16 @@ export class CuaDesktopDriver implements DesktopDriver {
         if (coordinatePoints.length > 0 && !stepHasElementIdentity(input.step)) {
           if (this.options.allowCoordinateInput !== true) return { observationId: input.observation.observationId, live: false, reason: "CUA_COORDINATE_AUTHORIZATION_REQUIRED" };
           if (cached.screenshot === undefined) return { observationId: input.observation.observationId, live: false, reason: "CUA_COORDINATE_SCREENSHOT_REQUIRED" };
+          // A successful full-desktop action can change every pixel in the
+          // next frame (scrolling is the obvious case). The Host has already
+          // returned that new observation to the model, so do not compare it
+          // with the action-before frame or take a second complete screenshot
+          // merely to re-prove ordinary visual input. Reusing the old
+          // observation without a post-action observe remains stale.
           const coordinateKey = coordinateInspectionKey(cached.observationId, coordinatePoints);
-          const previousCoordinateCheck = input.forceFresh ? undefined : this.coordinateInspectionCache.get(coordinateKey);
-          // Review and execution both inspect the same Host-bound step. The
-          // native screenshot/foreground round trip is comparatively slow;
-          // reuse the just-checked binding for that immediate second inspect,
-          // while a later model/user turn (over this short window) forces a
-          // fresh local-state check.
-          const reusableCoordinateCheck = previousCoordinateCheck !== undefined
-            && Date.now() - previousCoordinateCheck.checkedAt <= 10_000
-            && (this.desktopMode
-              ? await this.desktopForegroundStillBound(this.desktopCoordinateObservations.get(cached.observationId) ?? cached, operationSignal)
-              : true);
-          const coordinateCurrent = reusableCoordinateCheck
-            ? previousCoordinateCheck.current
-            : await this.captureCoordinateInspection(cached, coordinatePoints, operationSignal);
+          const coordinateCurrent = this.desktopMode
+            ? await this.currentDesktopCoordinateBinding(cached, operationSignal)
+            : await this.captureWindowCoordinateInspection(cached, coordinatePoints, input.forceFresh, operationSignal);
           this.coordinateInspectionCache.set(coordinateKey, { checkedAt: Date.now(), current: coordinateCurrent });
           if (!coordinateCurrent) return { observationId: input.observation.observationId, live: false, reason: "CUA_COORDINATE_OBSERVATION_STALE" };
         }
@@ -303,6 +315,7 @@ export class CuaDesktopDriver implements DesktopDriver {
         return notDispatched(operationId, input.observation.observationId, "CUA_OBSERVATION_TARGET_MISMATCH", input.step.action);
       }
       const action = this.actionFromStep(input.step);
+      if (this.desktopMode && stepHasElementIdentity(input.step)) return notDispatched(operationId, input.observation.observationId, "CUA_DESKTOP_ELEMENT_REFERENCE_UNSUPPORTED", input.step.action);
       if (action === undefined) return notDispatched(operationId, input.observation.observationId, "CUA_ACTION_UNSUPPORTED", input.step.action);
       if (this.desktopMode && action.kind === "focus") return notDispatched(operationId, input.observation.observationId, "CUA_DESKTOP_WINDOW_ACTION_UNSUPPORTED", action.kind);
       if (isCoordinateOnlyAction(action) && this.options.allowCoordinateInput !== true) return notDispatched(operationId, input.observation.observationId, "CUA_COORDINATE_AUTHORIZATION_REQUIRED", input.step.action);
@@ -319,6 +332,12 @@ export class CuaDesktopDriver implements DesktopDriver {
         await this.authorize({ operation: action.kind === "focus" ? "focus" : "act", action, target: this.currentTarget }, operationSignal);
         if (action.kind === "focus" && !this.desktopMode) await this.assertSpecificTargetLive(this.currentTarget, operationSignal, false);
         else await this.assertTargetLive(operationSignal);
+        if (this.desktopMode) {
+          const boundObservation = this.observations.get(input.observation.observationId);
+          if (boundObservation === undefined || !(await this.desktopForegroundStillBound(boundObservation, operationSignal))) {
+            return notDispatched(operationId, input.observation.observationId, "CUA_CURRENT_FOREGROUND_UNVERIFIED", action.kind);
+          }
+        }
       } catch (error) {
         return notDispatched(operationId, input.observation.observationId, errorCode(error), action.kind);
       }
@@ -460,7 +479,12 @@ export class CuaDesktopDriver implements DesktopDriver {
     const height = dimensions?.height ?? bounds?.height ?? 1;
     if (!validDimension(width) || !validDimension(height)) throw new CuaError("CUA_VIEWPORT_INVALID", "CUA did not return a valid window viewport");
     const observationId = `${this.environmentId}:o${++this.sequence}`;
-    const elements = projectElements(structured, this.maxElements);
+    // Full-desktop CUA is intentionally screenshot + coordinate + key/mouse
+    // only. Some native drivers may include incidental element data in their
+    // desktop-state envelope; never project that UIA/control payload into the
+    // model-visible observation. Exact-window compatibility may still expose
+    // its bounded UIA snapshot.
+    const elements = this.desktopMode ? [] : projectElements(structured, this.maxElements);
     const desktopRevision = this.desktopMode && structured !== undefined
       ? stringValue(structured.desktop_revision ?? structured.desktopRevision ?? structured.screen_revision ?? structured.screenRevision)
         ?? integerValue(structured.desktop_revision ?? structured.desktopRevision ?? structured.screen_revision ?? structured.screenRevision)
@@ -473,17 +497,17 @@ export class CuaDesktopDriver implements DesktopDriver {
       viewport: { width, height, coordinateSpace: this.desktopMode ? "screen-pixels" : "window-local-screenshot-pixels" },
       complete: structured?.complete !== false && structured?.truncated !== true && structured?.degraded !== true,
       summary: this.desktopMode
-        ? `CUA authorized desktop observation (${elements.length} bounded controls${includeScreenshot ? ", screenshot" : ""})`
+        ? `CUA authorized desktop observation (screenshot${desktopForegroundWindow === undefined ? "" : ", foreground bound"})`
         : `CUA exact-window observation (${elements.length} bounded controls${includeScreenshot ? ", screenshot" : ""})`,
       fields: {
         ...(this.desktopMode
           ? { desktop: { displayId: this.options.displayId ?? "primary", width, height, ...(desktopForegroundWindow === undefined ? {} : { foregroundWindowId: desktopForegroundWindow }) } }
           : { window: { bounds: bounds === undefined ? {} : { width: bounds.width, height: bounds.height } } }),
         ...(desktopRevision === undefined ? {} : { desktopRevision }),
-        ...(stringValue(structured?.snapshot_id ?? structured?.snapshotId) === undefined ? {} : { snapshotId: stringValue(structured?.snapshot_id ?? structured?.snapshotId)! }),
-        ...(integerValue(structured?.ui_tree_revision ?? structured?.uiTreeRevision) === undefined ? {} : { uiTreeRevision: integerValue(structured?.ui_tree_revision ?? structured?.uiTreeRevision)! }),
-        ...(typeof structured?.tree_markdown === "string" ? { treeMarkdown: structured.tree_markdown.slice(0, 16_384) } : {}),
-        elements,
+        ...(this.desktopMode ? {} : (stringValue(structured?.snapshot_id ?? structured?.snapshotId) === undefined ? {} : { snapshotId: stringValue(structured?.snapshot_id ?? structured?.snapshotId)! })),
+        ...(this.desktopMode ? {} : (integerValue(structured?.ui_tree_revision ?? structured?.uiTreeRevision) === undefined ? {} : { uiTreeRevision: integerValue(structured?.ui_tree_revision ?? structured?.uiTreeRevision)! })),
+        ...(this.desktopMode ? {} : (typeof structured?.tree_markdown === "string" ? { treeMarkdown: structured.tree_markdown.slice(0, 16_384) } : {})),
+        ...(this.desktopMode ? {} : { elements }),
       },
       ...(screenshot === undefined ? {} : { screenshot: { ...screenshot, ...(dimensions === undefined ? {} : dimensions) } }),
     };
@@ -591,33 +615,39 @@ export class CuaDesktopDriver implements DesktopDriver {
     const args = step.arguments;
     switch (step.action) {
       case "click": {
-        const point = pointFromStep(step);
-        if (point === undefined) return undefined;
+        const explicitPoint = pointFromStep(step);
         const button = stringValue(args.button);
         const count = integerValue(args.count);
         if (button !== undefined && button !== "left" && button !== "right" && button !== "middle") return undefined;
         if (count !== undefined && (count < 1 || count > 3)) return undefined;
-        const elementIndex = integerValue(args.elementIndex);
-        const elementToken = stringValue(args.elementToken);
-        const snapshotId = elementIndex === undefined && elementToken === undefined ? undefined : stringValue(args.snapshotId);
-        const uiTreeRevision = integerValue(args.uiTreeRevision);
+        const identity = this.elementIdentityForStep(step);
+        if (identity.requested && identity.element === undefined && explicitPoint === undefined && step.target.reference !== undefined && step.target.reference !== "current-focus") return undefined;
+        const elementIndex = identity.elementIndex;
+        const elementToken = identity.elementToken;
+        const point = explicitPoint ?? elementCenter(identity.element) ?? (elementIndex === undefined && elementToken === undefined ? undefined : { x: 0, y: 0 });
+        if (point === undefined) return undefined;
+        const snapshotId = stringValue(args.snapshotId) ?? stringValue(identity.element?.snapshotId);
+        const uiTreeRevision = integerValue(args.uiTreeRevision) ?? integerValue(this.latestObservation?.fields.uiTreeRevision);
         return { kind: "click", point, ...(button === undefined ? {} : { button }), ...(count === undefined ? {} : { count: count as 1 | 2 | 3 }), ...(elementIndex === undefined ? {} : { elementIndex }), ...(elementToken === undefined ? {} : { elementToken }), ...(snapshotId === undefined ? {} : { snapshotId }), ...(uiTreeRevision === undefined ? {} : { uiTreeRevision }) };
       }
       case "type": {
         const text = stringValue(args.text);
         if (text === undefined || text.length > MAX_TEXT_LENGTH) return undefined;
-        const point = pointFromStep(step);
+        const explicitPoint = pointFromStep(step);
+        const identity = this.elementIdentityForStep(step);
+        if (identity.requested && identity.element === undefined && explicitPoint === undefined && step.target.reference !== undefined && step.target.reference !== "current-focus") return undefined;
+        const point = explicitPoint ?? elementCenter(identity.element);
         const requestedFocus = stringValue(args.focus ?? args.focusMode)?.toLocaleLowerCase();
         const focusMode = requestedFocus === undefined
           ? (point === undefined && step.target.reference === "current-focus" ? "current" : point === undefined ? undefined : "point")
           : requestedFocus === "current" || requestedFocus === "point" ? requestedFocus : undefined;
-        if (focusMode === undefined && requestedFocus !== undefined) return undefined;
+        if (focusMode === undefined && requestedFocus !== undefined || focusMode === undefined && !identity.requested) return undefined;
         if (focusMode === "current" && point !== undefined) return undefined;
         if (focusMode === "point" && point === undefined) return undefined;
-        const elementIndex = integerValue(args.elementIndex);
-        const elementToken = stringValue(args.elementToken);
-        const snapshotId = elementIndex === undefined && elementToken === undefined ? undefined : stringValue(args.snapshotId);
-        const uiTreeRevision = integerValue(args.uiTreeRevision);
+        const elementIndex = identity.elementIndex;
+        const elementToken = identity.elementToken;
+        const snapshotId = stringValue(args.snapshotId) ?? stringValue(identity.element?.snapshotId);
+        const uiTreeRevision = integerValue(args.uiTreeRevision) ?? integerValue(this.latestObservation?.fields.uiTreeRevision);
         const delayMs = integerValue(args.delayMs);
         const literal = typeof args.literal === "boolean" ? args.literal : undefined;
         return { kind: "type", text, ...(point === undefined ? {} : { point }), ...(focusMode === undefined ? {} : { focusMode }), ...(elementIndex === undefined ? {} : { elementIndex }), ...(elementToken === undefined ? {} : { elementToken }), ...(snapshotId === undefined ? {} : { snapshotId }), ...(uiTreeRevision === undefined ? {} : { uiTreeRevision }), ...(delayMs === undefined ? {} : { delayMs }), ...(literal === undefined ? {} : { literal }) };
@@ -626,11 +656,14 @@ export class CuaDesktopDriver implements DesktopDriver {
         const key = stringValue(args.key);
         const modifiers = args.modifiers;
         if (key === undefined || !isAllowedKeyCombo(key, modifiers, this.desktopMode)) return undefined;
-        const point = pointFromStep(step);
-        const elementIndex = integerValue(args.elementIndex);
-        const elementToken = stringValue(args.elementToken);
-        const snapshotId = elementIndex === undefined && elementToken === undefined ? undefined : stringValue(args.snapshotId);
-        const uiTreeRevision = integerValue(args.uiTreeRevision);
+        const identity = this.elementIdentityForStep(step);
+        const explicitPoint = pointFromStep(step);
+        if (identity.requested && identity.element === undefined && explicitPoint === undefined && step.target.reference !== undefined && step.target.reference !== "current-focus") return undefined;
+        const point = explicitPoint ?? elementCenter(identity.element);
+        const elementIndex = identity.elementIndex;
+        const elementToken = identity.elementToken;
+        const snapshotId = stringValue(args.snapshotId) ?? stringValue(identity.element?.snapshotId);
+        const uiTreeRevision = integerValue(args.uiTreeRevision) ?? integerValue(this.latestObservation?.fields.uiTreeRevision);
         return { kind: "press", key, ...(Array.isArray(modifiers) ? { modifiers } : {}), ...(point === undefined ? {} : { point }), ...(elementIndex === undefined ? {} : { elementIndex }), ...(elementToken === undefined ? {} : { elementToken }), ...(snapshotId === undefined ? {} : { snapshotId }), ...(uiTreeRevision === undefined ? {} : { uiTreeRevision }) };
       }
       case "scroll": {
@@ -667,6 +700,27 @@ export class CuaDesktopDriver implements DesktopDriver {
       }
       default: return undefined;
     }
+  }
+
+  private elementIdentityForStep(step: ActStepProposal): {
+    readonly requested: boolean;
+    readonly element?: Record<string, unknown>;
+    readonly elementIndex?: number;
+    readonly elementToken?: string;
+  } {
+    const hasArgumentIdentity = integerValue(step.arguments.elementIndex) !== undefined || stringValue(step.arguments.elementToken) !== undefined;
+    const hasReferenceIdentity = typeof step.target.reference === "string" && step.target.reference !== "current-focus";
+    const requested = hasArgumentIdentity || hasReferenceIdentity;
+    if (!requested) return { requested: false };
+    const element = this.latestObservation === undefined ? undefined : elementForStep(this.latestObservation, step);
+    const elementIndex = integerValue(step.arguments.elementIndex) ?? integerValue(element?.elementIndex);
+    const elementToken = stringValue(step.arguments.elementToken) ?? stringValue(element?.elementToken);
+    return {
+      requested: true,
+      ...(element === undefined ? {} : { element }),
+      ...(elementIndex === undefined ? {} : { elementIndex }),
+      ...(elementToken === undefined ? {} : { elementToken }),
+    };
   }
 
   private async assertTargetLive(signal?: AbortSignal): Promise<void> {
@@ -715,26 +769,31 @@ export class CuaDesktopDriver implements DesktopDriver {
     throw lastError instanceof Error ? lastError : new CuaError("CUA_TARGET_NOT_FOREGROUND", "CUA target is not foreground");
   }
 
-  private async captureCoordinateInspection(cached: CuaObservation, points: readonly CuaPoint[], signal: AbortSignal): Promise<boolean> {
-    const existingDesktopFrame = this.desktopMode ? this.desktopCoordinateObservations.get(cached.observationId) : undefined;
-    const previousDesktopFrame = this.desktopMode ? this.desktopPreviousObservations.get(cached.observationId) : undefined;
-    if (existingDesktopFrame !== undefined) {
-      if (previousDesktopFrame !== undefined && coordinateBindingChanged(previousDesktopFrame, cached, points)) return false;
-      if (!(await this.desktopForegroundStillBound(existingDesktopFrame, signal))) return false;
-      return !coordinateBindingChanged(cached, existingDesktopFrame, points);
+  private async currentDesktopCoordinateBinding(cached: CuaObservation, signal: AbortSignal): Promise<boolean> {
+    if (this.pendingDesktopPreviousObservation?.observationId === cached.observationId) return false;
+    if (!await this.desktopForegroundStillBound(cached, signal)) return false;
+    return cached.viewport !== undefined
+      && cached.viewport.width > 0
+      && cached.viewport.height > 0;
+  }
+
+  private async captureWindowCoordinateInspection(cached: CuaObservation, points: readonly CuaPoint[], forceFresh: boolean | undefined, signal: AbortSignal): Promise<boolean> {
+    const existingWindowFrame = this.desktopCoordinateObservations.get(cached.observationId);
+    const previousWindowFrame = this.desktopPreviousObservations.get(cached.observationId);
+    if (existingWindowFrame !== undefined) {
+      if (previousWindowFrame !== undefined && coordinateBindingChanged(previousWindowFrame, cached, points)) return false;
+      return !coordinateBindingChanged(cached, existingWindowFrame, points);
     }
-    const fresh = this.desktopMode
-      ? await this.captureObservation({ task: { taskId: "coordinate-inspection" }, scope: "workspace", includeScreenshot: true }, signal)
-      : await this.captureObservation({ task: { taskId: "coordinate-inspection" }, scope: "window", includeScreenshot: true }, signal);
-    if (this.desktopMode) this.desktopCoordinateObservations.set(cached.observationId, fresh);
+    const coordinateKey = coordinateInspectionKey(cached.observationId, points);
+    const cachedCheck = forceFresh ? undefined : this.coordinateInspectionCache.get(coordinateKey);
+    if (cachedCheck !== undefined && Date.now() - cachedCheck.checkedAt <= 10_000) return cachedCheck.current;
+    const fresh = await this.captureObservation({ task: { taskId: "coordinate-inspection" }, scope: "window", includeScreenshot: true }, signal);
     try {
-      return (previousDesktopFrame === undefined || !coordinateBindingChanged(previousDesktopFrame, cached, points))
+      return (previousWindowFrame === undefined || !coordinateBindingChanged(previousWindowFrame, cached, points))
         && !coordinateBindingChanged(cached, fresh, points);
     } finally {
       this.latestObservation = cached;
-      if (!this.desktopMode) {
-        this.observations.delete(fresh.observationId);
-      }
+      this.observations.delete(fresh.observationId);
     }
   }
 
@@ -929,7 +988,9 @@ function coordinateInspectionKey(observationId: string, points: readonly CuaPoin
 }
 
 function stepHasElementIdentity(step: ActStepProposal): boolean {
-  return integerValue(step.arguments.elementIndex) !== undefined || stringValue(step.arguments.elementToken) !== undefined;
+  return integerValue(step.arguments.elementIndex) !== undefined
+    || stringValue(step.arguments.elementToken) !== undefined
+    || typeof step.target.reference === "string" && step.target.reference !== "current-focus";
 }
 
 function isCoordinateOnlyAction(action: CuaAction): boolean {
@@ -1402,9 +1463,10 @@ function buildInspectionEvidence(environmentId: string, observation: CuaObservat
   const nativeEffect = nativeElement === undefined ? undefined : normalizeEffect(nativeElement.effect ?? nativeElement.observedEffect);
   const nativeBoundary = nativeElement === undefined ? undefined : normalizeBoundary(nativeElement.submitBoundary);
   const nativePersistence = nativeElement === undefined ? undefined : normalizeBoundary(nativeElement.automaticPersistence);
-  const knownActionEffect = knownCuaActionEffect(step, riskDeclared);
+  const knownActionEffect = mergeDeclaredCuaEffect(step, knownCuaActionEffect(step, riskDeclared));
+  const fallbackEffect = riskDeclared ? "unknown" : step?.action === "press" ? "unknown" : step?.effect === "draft" ? "draft" : "read";
   const observedEffect = nativeEffect
-    ?? (nativeBoundary === "confirmed" ? "commit" : nativeBoundary === "possible" || nativeBoundary === "unknown" ? "unknown" : knownActionEffect ?? (riskDeclared ? "unknown" : "read"));
+    ?? (nativeBoundary === "confirmed" ? "commit" : nativeBoundary === "possible" || nativeBoundary === "unknown" ? "unknown" : knownActionEffect ?? fallbackEffect);
   const controlKind = observedEffect === "commit" ? "submit" : observedEffect === "draft" ? "draft" : observedEffect === "read" ? "read" : "none";
   const boundary = nativeBoundary ?? (nativeEffect === "commit" ? "confirmed" : knownActionEffect === undefined ? (riskDeclared ? "unknown" : "absent") : "absent");
   const automaticPersistence = nativePersistence ?? boundary;
@@ -1507,11 +1569,16 @@ function elementForStep(observation: CuaObservation, step: ActStepProposal): Rec
   const index = integerValue(step.arguments.elementIndex);
   if (token !== undefined) {
     const match = values.find((value) => isRecord(value) && value.elementToken === token);
-    if (isRecord(match)) return match;
+    return isRecord(match) ? match : undefined;
   }
   if (index !== undefined) {
     const match = values.find((value) => isRecord(value) && value.elementIndex === index);
-    if (isRecord(match)) return match;
+    return isRecord(match) ? match : undefined;
+  }
+  const reference = stringValue(step.target.reference);
+  if (reference !== undefined && reference !== "current-focus") {
+    const match = values.find((value) => isRecord(value) && value.elementToken === reference);
+    return isRecord(match) ? match : undefined;
   }
   const point = pointFromStep(step);
   if (point === undefined) return undefined;
@@ -1525,6 +1592,17 @@ function elementForStep(observation: CuaObservation, step: ActStepProposal): Rec
     return point.x >= left && point.y >= top && point.x < left + width && point.y < top + height;
   });
   return isRecord(match) ? match : undefined;
+}
+
+function elementCenter(element: Record<string, unknown> | undefined): CuaPoint | undefined {
+  if (element === undefined || !isRecord(element.frame)) return undefined;
+  const x = finiteNumber(element.frame.x);
+  const y = finiteNumber(element.frame.y);
+  const width = finiteNumber(element.frame.width ?? element.frame.w);
+  const height = finiteNumber(element.frame.height ?? element.frame.h);
+  return x === undefined || y === undefined || width === undefined || height === undefined
+    ? undefined
+    : point(x + width / 2, y + height / 2);
 }
 
 function knownCuaActionEffect(step: ActStepProposal | undefined, riskDeclared: boolean): "read" | "draft" | undefined {
@@ -1547,6 +1625,13 @@ function knownCuaActionEffect(step: ActStepProposal | undefined, riskDeclared: b
     }
     default: return undefined;
   }
+}
+
+function mergeDeclaredCuaEffect(step: ActStepProposal | undefined, inferred: "read" | "draft" | undefined): "read" | "draft" | undefined {
+  if (step === undefined) return inferred;
+  if (step.effect === "commit" || step.effect === "unknown") return undefined;
+  if (step.effect === "draft" && inferred === "read") return "draft";
+  return inferred;
 }
 
 function expectedReadback(step: ActStepProposal): string | undefined {

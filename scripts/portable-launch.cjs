@@ -10,6 +10,7 @@ const { createConnection, createServer } = require("node:net");
 const { browserEndpointMatches, browserIdentityMatches, hostIdentityMatches } = require("./portable-stop-policy.cjs");
 const { acquireLifecycleLock } = require("./portable-lifecycle-lock.cjs");
 const { applyLaunchOptions, chooseBrowserMode, parseLaunchOptions } = require("./portable-launch-options.cjs");
+const { applyNodeProxyEnv } = require("./proxy-env.cjs");
 
 const root = path.resolve(__dirname, "..");
 const runtimePath = path.join(root, "runtime", "node", "node.exe");
@@ -136,6 +137,9 @@ function buildSetupConfig({ current = {}, envFile, backend, browserUrl, model, p
     if (Object.prototype.hasOwnProperty.call(e2bSettings, "e2bTemplate")) next.e2bTemplate = e2bSettings.e2bTemplate;
     if (Object.prototype.hasOwnProperty.call(e2bSettings, "e2bInitialApplication")) next.e2bInitialApplication = e2bSettings.e2bInitialApplication;
     else delete next.e2bInitialApplication;
+    if (Object.prototype.hasOwnProperty.call(e2bSettings, "e2bAllowCoordinateInput")) next.e2bAllowCoordinateInput = e2bSettings.e2bAllowCoordinateInput === true;
+  } else {
+    delete next.e2bAllowCoordinateInput;
   }
   return next;
 }
@@ -263,6 +267,7 @@ async function start(coreOnly, options = {}) {
   if (config.cuaAllowCoordinateInput !== undefined) args.push("--cua-allow-coordinate", String(config.cuaAllowCoordinateInput));
   if (config.e2bTemplate) args.push("--e2b-template", config.e2bTemplate);
   if (config.e2bInitialApplication) args.push("--e2b-initial-application", config.e2bInitialApplication);
+  if (config.e2bAllowCoordinateInput !== undefined) args.push("--e2b-allow-coordinate", String(config.e2bAllowCoordinateInput));
   if (config.e2bModulePath) args.push("--e2b-module", config.e2bModulePath);
   if (config.browserUrl) args.push("--browser-url", config.browserUrl);
   for (const origin of config.approvedOrigins ?? []) args.push("--approved-origin", origin);
@@ -272,7 +277,7 @@ async function start(coreOnly, options = {}) {
   if (config.host) args.push("--bind-host", config.host);
   if (config.allowCommit === true) args.push("--allow-commit");
   const logFd = fs.openSync(logPath, "a");
-  const childEnv = { ...process.env, NODE_USE_ENV_PROXY: process.env.NODE_USE_ENV_PROXY ?? "1", LIGHTSPEAKER_HOST_CONTROL_PIPE: controlPipe, LIGHTSPEAKER_HOST_CONTROL_ID: controlId };
+  const childEnv = applyNodeProxyEnv({ ...process.env, LIGHTSPEAKER_HOST_CONTROL_PIPE: controlPipe, LIGHTSPEAKER_HOST_CONTROL_ID: controlId });
   const child = spawn(runtimePath, args, { cwd: root, env: childEnv, detached: true, windowsHide: true, stdio: ["ignore", logFd, logFd] });
   fs.closeSync(logFd);
   child.unref();
@@ -350,7 +355,7 @@ async function stop() {
 }
 
 function runForeground(args) {
-  const result = spawnSync(runtimePath, args, { cwd: root, env: { ...process.env, NODE_USE_ENV_PROXY: process.env.NODE_USE_ENV_PROXY ?? "1" }, stdio: "inherit" });
+  const result = spawnSync(runtimePath, args, { cwd: root, env: applyNodeProxyEnv(process.env), stdio: "inherit" });
   process.exitCode = result.status ?? 1;
 }
 
@@ -396,7 +401,9 @@ async function chooseE2bSettings(input, current) {
   const applicationAnswer = await input.question(`E2B 初始应用（默认 libreoffice-writer；输入 desktop 不初始化；当前 ${current.e2bInitialApplication ?? "默认 Writer"}）：`);
   const applicationValue = applicationAnswer.trim() || current.e2bInitialApplication || "libreoffice-writer";
   const e2bInitialApplication = /^(?:desktop|none)$/iu.test(applicationValue) ? undefined : validateE2bInitialApplication(applicationValue);
-  return { ...(e2bTemplate === undefined ? {} : { e2bTemplate }), ...(e2bInitialApplication === undefined ? {} : { e2bInitialApplication }) };
+  const coordinateAnswer = await input.question(`启用云桌面坐标点击（仅当前截图绑定，仍经过 Review；输入 y 开启，直接 Enter 关闭；当前 ${current.e2bAllowCoordinateInput === true ? "开启" : "关闭"}）：`);
+  const e2bAllowCoordinateInput = /^(?:y|yes|true)$/iu.test(coordinateAnswer.trim());
+  return { ...(e2bTemplate === undefined ? {} : { e2bTemplate }), ...(e2bInitialApplication === undefined ? {} : { e2bInitialApplication }), e2bAllowCoordinateInput };
 }
 
 function validateE2bTemplate(value) {

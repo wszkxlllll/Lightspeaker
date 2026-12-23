@@ -20,6 +20,9 @@ interface PendingBatch {
   readonly signature: string;
   readonly nextIndex: number;
   readonly promoteToCommit?: boolean;
+  /** Preserve the original Host operation id when Review promotes an
+   * unknown/read-labelled step to the same approved commit boundary. */
+  readonly operationId?: string;
 }
 
 interface ObservationFailure {
@@ -29,6 +32,14 @@ interface ObservationFailure {
   readonly count: number;
   /** One fresh model recovery turn is allowed before a bounded partial result. */
   readonly recoveryIssued?: boolean;
+}
+
+interface ModelRecoveryState {
+  readonly revision: number;
+  readonly controlGeneration: number;
+  recoveryCount: number;
+  waitNoticeIssued: boolean;
+  waitReminderIssued: boolean;
 }
 
 interface StepActResult {
@@ -63,6 +74,8 @@ export class HostRuntime {
   private readonly pendingBatches = new Map<string, PendingBatch>();
   private readonly finishCorrections = new Set<string>();
   private readonly observationFailures = new Map<string, ObservationFailure>();
+  /** One pure model-request recovery per task revision; never an action replay. */
+  private readonly modelRecoveries = new Map<string, ModelRecoveryState>();
   private readonly verificationRechecks = new Map<string, VerificationRecheckHandle>();
   private readonly taskExperience: TaskExperienceCoordinator;
   private readonly listeners = new Set<Listener>();
@@ -71,7 +84,7 @@ export class HostRuntime {
 
   constructor(
     private readonly services: HostServices,
-    private readonly options: { maxTurns?: number } = {},
+    private readonly options: { maxTurns?: number; modelWaitFeedbackMs?: number; modelWaitReminderMs?: number; modelSoftDeadlineMs?: number } = {},
   ) {
     this.taskExperience = new TaskExperienceCoordinator({
       experience: services.experience,
@@ -237,7 +250,10 @@ export class HostRuntime {
       await this.publish(result.view);
       if (terminalTask(result.view.status)) this.taskExperience.terminal(result.view);
     }
-    if (result.accepted && (isStop || command.type === "reject")) this.pendingBatches.delete(command.taskId);
+    if (result.accepted && (isStop || command.type === "reject")) {
+      this.pendingBatches.delete(command.taskId);
+      if (isStop) this.modelRecoveries.delete(command.taskId);
+    }
     if (result.accepted && command.type === "revise") {
       this.taskExperience.revise(command.taskId, result.view);
     }
@@ -293,6 +309,7 @@ export class HostRuntime {
     this.pendingRuns.clear();
     this.pendingBatches.clear();
     this.observationFailures.clear();
+    this.modelRecoveries.clear();
     this.taskExperience.close();
     for (const handle of this.verificationRechecks.values()) handle.cancel();
     this.verificationRechecks.clear();
@@ -314,6 +331,7 @@ export class HostRuntime {
         if (!task) return;
         if (terminalTask(task.status)) {
           this.taskExperience.terminal(task);
+          this.modelRecoveries.delete(taskId);
           return;
         }
         this.emit("agent.turn.started", taskId, {
@@ -324,16 +342,30 @@ export class HostRuntime {
         let response;
         try {
           const experienceHints = await this.taskExperience.hintsFor(task, controller.signal);
-          response = await this.services.agent.next({
-            task,
-            signal: controller.signal,
-            ...(experienceHints === undefined ? {} : { experienceHints }),
-          });
+          response = await this.nextModelTurn(task, turn, controller.signal, experienceHints);
         } catch (error) {
           if (controller.signal.aborted) return;
+          if (await this.tryModelRecovery(task, turn, error, controller.signal)) continue;
+          let failureView: TaskView | undefined;
+          try { failureView = await this.services.task.view(taskId); } catch { return; }
+          if (controller.signal.aborted || failureView === undefined || failureView.revision !== task.revision || failureView.controlGeneration !== task.controlGeneration) return;
           const message = safeError(error);
           const category = failureCategory(error);
-          this.emit("agent.failed", taskId, { turn, message, ...(category === undefined ? {} : { category }) });
+          this.emit("agent.failed", taskId, {
+            turn,
+            message,
+            ...(category === undefined ? {} : { category }),
+            ...failureTelemetry(error),
+          });
+          try {
+            await this.services.task.recordFact?.(taskId, {
+              kind: "agent.model.failure",
+              source: "host",
+              payload: { turn, ...(category === undefined ? {} : { category }), ...failureTelemetry(error) },
+            });
+          } catch {
+            // Diagnostic persistence is best effort and cannot alter the failure boundary.
+          }
           await this.failTask(taskId, publicFailureReason(error, message));
           return;
         }
@@ -440,6 +472,144 @@ export class HostRuntime {
       return;
     }
     void this.run(taskId);
+  }
+
+  private async nextModelTurn(
+    task: TaskView,
+    turn: number,
+    signal: AbortSignal,
+    experienceHints: Parameters<HostServices["agent"]["next"]>[0]["experienceHints"],
+  ): ReturnType<HostServices["agent"]["next"]> {
+    const state = this.modelRecoveryState(task);
+    const waitMs = this.options.modelWaitFeedbackMs ?? 8_000;
+    const softDeadlineMs = this.options.modelSoftDeadlineMs;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let reminderTimer: ReturnType<typeof setTimeout> | undefined;
+    let softTimer: ReturnType<typeof setTimeout> | undefined;
+    let softDeadlineReached = false;
+    const requestController = new AbortController();
+    const onAbort = () => requestController.abort(signal.reason ?? new DOMException("The operation was aborted", "AbortError"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    if (Number.isSafeInteger(waitMs) && waitMs > 0 && !state.waitNoticeIssued) {
+      timer = setTimeout(() => {
+        if (signal.aborted || state.waitNoticeIssued) return;
+        state.waitNoticeIssued = true;
+        try {
+          this.emit("agent.model.waiting", task.taskId, {
+            turn,
+            revision: task.revision,
+            controlGeneration: task.controlGeneration,
+            waitMs,
+          });
+        } catch {
+          // A feedback listener is optional and must never cancel the model request.
+        }
+      }, waitMs);
+    }
+    const reminderMs = this.options.modelWaitReminderMs ?? 30_000;
+    if (Number.isSafeInteger(reminderMs) && reminderMs > waitMs && !state.waitReminderIssued) {
+      reminderTimer = setTimeout(() => {
+        if (signal.aborted || state.waitReminderIssued) return;
+        state.waitReminderIssued = true;
+        try {
+          this.emit("agent.model.waiting", task.taskId, {
+            turn,
+            revision: task.revision,
+            controlGeneration: task.controlGeneration,
+            waitMs: reminderMs,
+            reminder: true,
+          });
+        } catch {
+          // A feedback listener is optional and must never cancel the model request.
+        }
+      }, reminderMs);
+    }
+    try {
+      const request = this.services.agent.next({
+        task,
+        signal: requestController.signal,
+        ...(experienceHints === undefined ? {} : { experienceHints }),
+      });
+      const boundedRequest = softDeadlineMs !== undefined && Number.isSafeInteger(softDeadlineMs) && softDeadlineMs > 0
+        ? Promise.race([
+            request,
+            new Promise<never>((_, reject) => {
+              softTimer = setTimeout(() => {
+                softDeadlineReached = true;
+                requestController.abort(new Error("model soft deadline"));
+                reject(modelSoftDeadlineError(softDeadlineMs));
+              }, softDeadlineMs);
+            }),
+          ])
+        : request;
+      try {
+        return await boundedRequest;
+      } catch (error) {
+        if (softDeadlineReached && !signal.aborted) throw modelSoftDeadlineError(softDeadlineMs!);
+        throw error;
+      }
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      if (reminderTimer !== undefined) clearTimeout(reminderTimer);
+      if (softTimer !== undefined) clearTimeout(softTimer);
+      requestController.abort(new Error("model request finished"));
+      signal.removeEventListener("abort", onAbort);
+    }
+  }
+
+  private modelRecoveryState(task: TaskView): ModelRecoveryState {
+    const existing = this.modelRecoveries.get(task.taskId);
+    if (existing?.revision === task.revision && existing.controlGeneration === task.controlGeneration) return existing;
+    const next: ModelRecoveryState = {
+      revision: task.revision,
+      controlGeneration: task.controlGeneration,
+      recoveryCount: 0,
+      waitNoticeIssued: false,
+      waitReminderIssued: false,
+    };
+    this.modelRecoveries.set(task.taskId, next);
+    return next;
+  }
+
+  private async tryModelRecovery(task: TaskView, turn: number, error: unknown, signal: AbortSignal): Promise<boolean> {
+    if (signal.aborted || !isRecoverableModelFailure(error)) return false;
+    try {
+      const current = await this.services.task.view(task.taskId);
+      if (!current || current.revision !== task.revision || current.controlGeneration !== task.controlGeneration) return false;
+      if (!modelRecoveryAllowed(current)) return false;
+      const state = this.modelRecoveryState(current);
+      if (state.recoveryCount >= 1) return false;
+      state.recoveryCount += 1;
+      const telemetry = failureTelemetry(error);
+      this.emit("agent.model.recovery", task.taskId, {
+        turn,
+        attempt: state.recoveryCount,
+        maxAttempts: 1,
+        revision: current.revision,
+        controlGeneration: current.controlGeneration,
+        ...(failureCategory(error) === undefined ? {} : { category: failureCategory(error) }),
+        ...telemetry,
+      });
+      if (signal.aborted) return false;
+      try {
+        await this.services.task.recordFact?.(task.taskId, {
+          kind: "agent.model.recovery",
+          source: "host",
+          payload: {
+            attempt: state.recoveryCount,
+            maxAttempts: 1,
+            revision: current.revision,
+            controlGeneration: current.controlGeneration,
+            ...telemetry,
+          },
+        });
+      } catch {
+        // Recovery telemetry is best effort; it cannot turn a safe retry into a failure.
+      }
+      return !signal.aborted;
+    } catch {
+      return false;
+    }
   }
 
   private async observe(
@@ -634,7 +804,11 @@ export class HostRuntime {
         this.pendingBatches.delete(taskId);
         return "wait";
       }
-      const single = bindOperationId(current, stepProposal(proposal, index, pending?.promoteToCommit === true && index === startIndex));
+      const pendingStep = stepProposal(proposal, index, pending?.promoteToCommit === true && index === startIndex);
+      const reboundStep = pending?.operationId !== undefined && index === startIndex
+        ? withOperationId(pendingStep, pending.operationId)
+        : pendingStep;
+      const single = bindOperationId(current, reboundStep);
       const stepResult = await this.actStep(taskId, current, single, signal);
       if (stepResult.agentOutput !== undefined) {
         this.services.agent.record?.(taskId, {
@@ -660,6 +834,7 @@ export class HostRuntime {
             signature,
             nextIndex: index,
             ...(stepResult.promoteToCommit === true ? { promoteToCommit: true } : {}),
+            ...(proposalOperationId(single) === undefined ? {} : { operationId: proposalOperationId(single) }),
           });
         } else {
           this.pendingBatches.delete(taskId);
@@ -690,20 +865,26 @@ export class HostRuntime {
     single: Extract<AgentProposal, { kind: "act" }>,
     signal: AbortSignal,
   ): Promise<StepActResult> {
-    const protectedStep = proposalHasCommit(single);
+    // Keep the model declaration only as a conservative fallback for legacy
+    // Review adapters. Production Review returns `effect`, which is the live
+    // evidence-backed classification shared with every downstream gate.
+    const declaredProtected = proposalHasCommit(single);
     // Review remains the local effect-classification gate for every step.
     // Routine read/draft steps avoid the slower business verifier below, while
     // Review can still upgrade a mislabeled submit or Enter action.
     const decision = await this.services.review.evaluate({ task, proposal: single, signal });
     this.emit("review.finished", taskId, {
       kind: decision.kind,
+      ...(!("effect" in decision) || decision.effect === undefined ? {} : { effect: decision.effect }),
+      ...(decision.kind === "stop" ? { awaitsUser: decision.effect === "commit" || declaredProtected } : {}),
       revision: task.revision,
       controlGeneration: task.controlGeneration,
       ...(proposalOperationId(single) === undefined ? {} : { operationId: proposalOperationId(single) }),
     });
     if (decision.kind === "stop") {
       const reason = (decision.reason?.trim() || "当前动作未通过安全检查").slice(0, 1_000);
-      if (!protectedStep) {
+      const reviewProtected = decision.effect === "commit" || declaredProtected;
+      if (!reviewProtected) {
         await this.services.task.recordFact?.(taskId, {
           kind: "review.retryable",
           source: "review",
@@ -735,10 +916,10 @@ export class HostRuntime {
         }
       }
       if (waiting) await this.publish(waiting);
-      return { status: "wait", protected: protectedStep };
+      return { status: "wait", protected: reviewProtected };
     }
     if (decision.kind === "observe") {
-      return { status: "continue", protected: protectedStep, stopBatch: true, agentOutput: { kind: "review", status: "needs_evidence", reason: decision.reason } };
+      return { status: "continue", protected: decision.effect === "commit" || declaredProtected, stopBatch: true, agentOutput: { kind: "review", status: "needs_evidence", reason: decision.reason } };
     }
     if (decision.kind === "approval") {
       await this.services.task.requestApproval?.(taskId, decision.approval);
@@ -753,17 +934,22 @@ export class HostRuntime {
         revision: task.revision,
         controlGeneration: task.controlGeneration,
       });
-      return { status: "wait", protected: true, approvalPending: true, promoteToCommit: !protectedStep };
+      return { status: "wait", protected: true, approvalPending: true, promoteToCommit: decision.effect === "commit" || !declaredProtected };
     }
 
-    const result = await this.services.execution.execute({ task, proposal: single, permit: decision.permit, signal });
+    const canonicalEffect = decision.effect === "read" || decision.effect === "draft" || decision.effect === "commit"
+      ? decision.effect
+      : undefined;
+    const executable = canonicalEffect === undefined ? single : withStepEffect(single, canonicalEffect);
+    const protectedStep = proposalHasCommit(executable);
+    const result = await this.services.execution.execute({ task, proposal: executable, permit: decision.permit, signal });
     this.emit("execution.finished", taskId, {
       status: result.status,
       receipt: result.receipt,
       revision: task.revision,
       controlGeneration: task.controlGeneration,
     });
-    await this.services.task.recordReceipt?.(taskId, { proposal: single, result });
+    await this.services.task.recordReceipt?.(taskId, { proposal: executable, result });
     const postObservation = postActionObservation(result);
     if (postObservation !== undefined) {
       await this.services.task.recordFact?.(taskId, {
@@ -772,9 +958,9 @@ export class HostRuntime {
         payload: readFact({ ...result, observation: postObservation }, taskId),
       });
     }
-    const stage = proposalStage(single);
-    const operationId = operationIdForExecution(single, result);
-    const durableProposal = operationId === undefined ? single : { ...single, operationId };
+    const stage = proposalStage(executable);
+    const operationId = operationIdForExecution(executable, result);
+    const durableProposal = operationId === undefined ? executable : { ...executable, operationId };
     const notDispatched = executionDidNotDispatch(result);
     if (result.status !== "executed" && result.status !== "uncertain") {
       // A non-executed action has no business result to verify.  A definite
@@ -792,7 +978,7 @@ export class HostRuntime {
       });
       if (stage !== undefined) this.taskExperience.appendStage(task, actualStageEvidence(stage, result, verification.status));
       let updated = await this.services.task.view(taskId);
-      if (protectedStep && proposalHasCommit(single) && notDispatched) {
+      if (protectedStep && notDispatched) {
         const approvalId = approvalIdFromPermit(decision.permit);
         if (approvalId !== undefined) {
           const revoked = await this.services.task.revokeApproval?.({
@@ -802,7 +988,7 @@ export class HostRuntime {
           });
           updated = revoked?.view ?? await this.services.task.view(taskId) ?? updated;
         }
-      } else if (protectedStep && proposalHasCommit(single)) {
+      } else if (protectedStep) {
         // An opaque blocked/failed result is not proof of non-dispatch. Mark
         // the operation unknown, invalidate the approval, and never replay it
         // automatically; a possible in-flight side effect must remain visible.
@@ -854,15 +1040,15 @@ export class HostRuntime {
           status: "unconfirmed" as const,
           missing: [result.reason ?? `execution status is ${result.status}`],
         }
-      : proposalHasCommit(single)
-        ? await this.services.verifier.verify({ task, proposal: single, execution: result })
+      : protectedStep
+        ? await this.services.verifier.verify({ task, proposal: executable, execution: result })
         : {
             // A routine receipt confirms that the driver completed this step.
             // It does not claim an external business side effect was verified.
             status: "confirmed" as const,
             result: { status: "performed", businessVerified: false, receipt: result.receipt },
           };
-    if (!proposalHasCommit(single)) {
+    if (!protectedStep) {
       // Read/draft progress has no durable write operation. Never pass a
       // receipt-generated id to Task verification: those ids are local driver
       // bookkeeping and do not exist in the durable operation ledger.
@@ -872,10 +1058,10 @@ export class HostRuntime {
         controlGeneration: task.controlGeneration,
       });
       await this.services.task.recordExecution?.(taskId, {
-        proposal: single,
+        proposal: executable,
         result,
         verification,
-        ...(proposalOperationId(single) === undefined ? {} : { operationId: proposalOperationId(single) }),
+        ...(proposalOperationId(executable) === undefined ? {} : { operationId: proposalOperationId(executable) }),
       });
       if (stage !== undefined) this.taskExperience.appendStage(task, actualStageEvidence(stage, result, verification.status));
       if (postObservation !== undefined && result.status === "executed" && verification.status === "confirmed") {
@@ -997,7 +1183,14 @@ export class HostRuntime {
   private async handleRuntimeFailure(taskId: string, error: unknown): Promise<void> {
     const reason = safeError(error).slice(0, 1_000) || "Host 执行链出现未处理错误";
     const category = failureCategory(error);
-    try { this.emit("agent.failed", taskId, { message: reason, source: "host-runtime", ...(category === undefined ? {} : { category }) }); } catch { /* failure reporting must not create another detached rejection */ }
+    try {
+      this.emit("agent.failed", taskId, {
+        message: reason,
+        source: "host-runtime",
+        ...(category === undefined ? {} : { category }),
+        ...failureTelemetry(error),
+      });
+    } catch { /* failure reporting must not create another detached rejection */ }
     try {
       const current = await this.services.task.view(taskId);
       // A protected uncertain write remains an active reconciliation boundary;
@@ -1104,6 +1297,34 @@ function stepProposal(
     ? { ...step, effect: "commit" as const }
     : step;
   return { ...proposal, action: { ...action, steps: [promoted] } };
+}
+
+/**
+ * Replace only the current Host-bound step with Review's live classification.
+ * The model's remaining batch is intentionally untouched; a protected result
+ * still ends that batch and gets a fresh proposal after the boundary.
+ */
+function withStepEffect(
+  proposal: Extract<AgentProposal, { kind: "act" }>,
+  effect: "read" | "draft" | "commit",
+): Extract<AgentProposal, { kind: "act" }> {
+  const action = proposal.action as { readonly steps?: readonly unknown[] };
+  const steps = actionSteps(proposal);
+  const first = steps[0];
+  if (!first || typeof first !== "object" || Array.isArray(first)) return proposal;
+  if ((first as Record<string, unknown>).effect === effect) return proposal;
+  return { ...proposal, action: { ...action, steps: [{ ...(first as Record<string, unknown>), effect }] } };
+}
+
+function withOperationId(
+  proposal: Extract<AgentProposal, { kind: "act" }>,
+  operationId: string,
+): Extract<AgentProposal, { kind: "act" }> {
+  const action = proposal.action as { readonly steps?: readonly unknown[] };
+  const steps = actionSteps(proposal);
+  const first = steps[0];
+  if (!first || typeof first !== "object" || Array.isArray(first)) return proposal;
+  return { ...proposal, action: { ...action, steps: [{ ...(first as Record<string, unknown>), operationId }] } };
 }
 
 function unfinishedProgress(task: TaskView): readonly { readonly label: string; readonly effect?: string }[] {
@@ -1325,13 +1546,59 @@ function safeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function failureCategory(error: unknown): "model_timeout" | undefined {
-  const category = error && typeof error === "object" ? (error as { readonly category?: unknown }).category : undefined;
-  return category === "model_timeout" ? category : undefined;
+function modelSoftDeadlineError(elapsedMs: number): Error {
+  const error = new Error("模型等待达到展台软上限，已中断本次纯模型请求。") as Error & Record<string, unknown>;
+  error.code = "MODEL_SOFT_DEADLINE";
+  error.retryable = true;
+  error.category = "model_timeout";
+  error.telemetry = { phase: "soft_deadline", elapsedMs };
+  return error;
+}
+
+function failureTelemetry(error: unknown): Record<string, string | number> {
+  const record = error && typeof error === "object" ? error as Record<string, unknown> : undefined;
+  const telemetry = record?.telemetry && typeof record.telemetry === "object" ? record.telemetry as Record<string, unknown> : undefined;
+  const result: Record<string, string | number> = {};
+  if (telemetry?.phase === "first_response" || telemetry?.phase === "response_body" || telemetry?.phase === "stream_idle" || telemetry?.phase === "stream_total" || telemetry?.phase === "soft_deadline") result.phase = telemetry.phase;
+  if (typeof telemetry?.elapsedMs === "number" && Number.isSafeInteger(telemetry.elapsedMs) && telemetry.elapsedMs >= 0) result.durationMs = telemetry.elapsedMs;
+  if (typeof telemetry?.requestBytes === "number" && Number.isSafeInteger(telemetry.requestBytes) && telemetry.requestBytes >= 0) result.requestBytes = telemetry.requestBytes;
+  if (typeof telemetry?.responseBytes === "number" && Number.isSafeInteger(telemetry.responseBytes) && telemetry.responseBytes >= 0) result.responseBytes = telemetry.responseBytes;
+  if (typeof telemetry?.fallbackCount === "number" && Number.isSafeInteger(telemetry.fallbackCount) && telemetry.fallbackCount >= 0) result.fallbackCount = telemetry.fallbackCount;
+  return result;
+}
+
+function isRecoverableModelFailure(error: unknown): boolean {
+  const record = error && typeof error === "object" ? error as Record<string, unknown> : undefined;
+  const telemetry = record?.telemetry && typeof record.telemetry === "object" ? record.telemetry as Record<string, unknown> : undefined;
+  if (typeof telemetry?.fallbackCount === "number" && telemetry.fallbackCount > 0) return false;
+  if (record?.category === "model_timeout" || record?.category === "model_network") return true;
+  if (record?.retryable !== true || typeof record.code !== "string") return false;
+  return record.code === "OPENAI_NETWORK_ERROR"
+    || record.code === "OPENAI_STREAM_NETWORK_ERROR"
+    || record.code === "OPENAI_STREAM_INCOMPLETE"
+    || record.code === "OPENAI_STREAM_BODY_MISSING"
+    || record.code === "OPENAI_HTTP_429"
+    || /^OPENAI_HTTP_5\d\d$/u.test(record.code);
+}
+
+function modelRecoveryAllowed(task: TaskView): boolean {
+  if (task.pendingApproval !== undefined) return false;
+  const status = task.status.trim().toLowerCase();
+  return !["waiting_verification", "waiting_user", "waiting_approval", "paused", "cancelled", "canceled", "completed", "succeeded", "failed", "error"].includes(status);
+}
+
+function failureCategory(error: unknown): "model_timeout" | "model_network" | undefined {
+  const record = error && typeof error === "object" ? error as { readonly category?: unknown; readonly code?: unknown } : undefined;
+  if (record?.category === "model_timeout" || record?.category === "model_network") return record.category;
+  if (record?.code === "OPENAI_NETWORK_ERROR" || record?.code === "OPENAI_STREAM_NETWORK_ERROR") return "model_network";
+  return undefined;
 }
 
 function publicFailureReason(error: unknown, fallback: string): string {
-  return failureCategory(error) === "model_timeout" ? "MODEL_TIMEOUT" : fallback;
+  const category = failureCategory(error);
+  if (category === "model_timeout") return "这次处理有点久，任务还没完成。";
+  if (category === "model_network") return "连接没有恢复，任务已停下；已保留当前进展。";
+  return fallback;
 }
 
 function firstActionContext(proposal: Extract<AgentProposal, { kind: "act" }>): Record<string, string> | undefined {
@@ -1356,6 +1623,12 @@ function progressForEvent(event: HostEvent): ProgressInput | undefined {
       return { phase: "starting", text: "已收到委托，准备开始。" };
     case "agent.turn.started":
       return data?.turn === 0 ? { phase: "thinking", text: "正在处理当前任务。" } : undefined;
+    case "agent.model.waiting":
+      return { phase: "thinking", text: data?.reminder === true ? "我还在处理，已完成的步骤会保留。" : "我还在处理，请稍等。", waitingReason: "正在等待模型返回下一步。" };
+    case "agent.model.recovery":
+      return data?.category === "model_network"
+        ? { phase: "thinking", text: "连接有点慢，我会接着做。", waitingReason: "正在恢复模型连接，已完成的步骤会保留。" }
+        : { phase: "thinking", text: "处理有点久，我会继续一次。", waitingReason: "已完成的步骤会保留；只恢复模型请求，不会重放已执行或已审批操作。" };
     case "agent.proposal":
       return data?.kind === "observe"
         ? { phase: "observing", text: "正在查看当前页面。" }
@@ -1374,7 +1647,9 @@ function progressForEvent(event: HostEvent): ProgressInput | undefined {
       return data?.kind === "approval"
         ? { phase: "waiting_user", text: "当前操作需要你的确认。", waitingReason: "关键操作必须由你决定是否继续。" }
         : data?.kind === "stop"
-          ? { phase: "blocked", text: "安全检查未通过，等待你改口或暂停。", waitingReason: "当前动作无法安全执行。" }
+          ? data.awaitsUser === true
+            ? { phase: "blocked", text: "安全检查未通过，等待你改口或暂停。", waitingReason: "当前动作无法安全执行。" }
+            : { phase: "observing", text: "正在重新查看当前页面。" }
           : undefined;
     case "approval.requested":
       return { phase: "waiting_user", text: "等待你确认当前操作。", waitingReason: "确认单已准备好，未收到决定前不会派发。" };
@@ -1400,7 +1675,9 @@ function progressForEvent(event: HostEvent): ProgressInput | undefined {
         : undefined;
     case "agent.failed":
       return data?.category === "model_timeout"
-        ? { phase: "error", text: "这次等待时间太长，任务还没完成。", waitingReason: "模型没有返回可用结果。" }
+        ? { phase: "error", text: "这次处理有点久，任务还没完成。", waitingReason: "模型没有返回可用结果；已保留当前进展。" }
+        : data?.category === "model_network"
+          ? { phase: "error", text: "连接没有恢复，任务已停下。", waitingReason: "已保留当前进展，可以修改要求后继续。" }
         : { phase: "error", text: "这次处理没有完成，任务已停下。", waitingReason: "可以修改要求或查看已保留的进展。" };
     case "agent.budget.exhausted":
       return { phase: "blocked", text: "处理次数已用尽，任务未完成，已保留已有进展。", waitingReason: "没有新的可验证进展，未自动重复尝试。" };

@@ -63,7 +63,10 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
   // goes into the loopback page; no second in-memory learning path exists.
   const experience = await createProductionExperience(config);
   const services = await loadHostServices(config, { experience: experience.port });
-  const runtime = new HostRuntime(services, { maxTurns: config.maxTurns });
+  const runtime = new HostRuntime(services, {
+    maxTurns: config.maxTurns,
+    ...(config.modelSoftDeadlineMs === undefined ? {} : { modelSoftDeadlineMs: config.modelSoftDeadlineMs }),
+  });
   const bridge = createPhoneBridge({ runtime, services, config });
   experience.setPairingResolver((pairingId) => {
     const sessions = bridge.interaction.pairing?.sessionsList?.() ?? [];

@@ -151,7 +151,7 @@ class NativeReadOnlyReviewPort implements ReviewPort {
       if (step.effect !== "read") return { kind: "stop", reason: "native UIA is read-only; writes are not offered" };
       if (!allowed.has(step.action)) return { kind: "stop", reason: `native UIA action is not offered: ${step.action}` };
     }
-    return { kind: "allow", permit: { backend: NATIVE_UIA_BACKEND_DESCRIPTOR_ID, revision: context.task.revision, controlGeneration: context.task.controlGeneration, readOnly: true } };
+    return { kind: "allow", effect: "read", permit: { backend: NATIVE_UIA_BACKEND_DESCRIPTOR_ID, revision: context.task.revision, controlGeneration: context.task.controlGeneration, readOnly: true } };
   }
 
   public async authorize(input: { task: TaskView; step: unknown; permit: unknown; evidence: unknown }): Promise<{ authorized: boolean; reason?: string }> {

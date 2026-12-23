@@ -203,6 +203,25 @@ test("formal CUA Review dispatches ordinary pure-visual click, type, and safe sh
   }
 });
 
+test("full-desktop Enter keeps the declared effect instead of being downgraded to read", async () => {
+  const fake = new FakeCuaDriver();
+  const session = await createSession(fake);
+  try {
+    await session.execution.observe?.({ task, proposal: { kind: "observe", taskId: task.taskId, revision: 0, generation: 0, request: { scope: "workspace" } }, signal: new AbortController().signal });
+    const readEnter = proposalForStep({ id: "enter-read", action: "press", arguments: { key: "ENTER" }, effect: "read", target: { reference: "current-focus" } });
+    const draftEnter = proposalForStep({ id: "enter-draft", action: "press", arguments: { key: "ENTER" }, effect: "draft", target: { reference: "current-focus" } });
+    const commitEnter = proposalForStep({ id: "enter-commit", action: "press", arguments: { key: "ENTER" }, effect: "commit", target: { reference: "current-focus" } });
+    const unknownEnter = proposalForStep({ id: "enter-unknown", action: "press", arguments: { key: "ENTER" }, effect: "unknown", target: { reference: "current-focus" } });
+    assert.equal((await session.review.evaluate({ task, proposal: readEnter, signal: new AbortController().signal })).kind, "allow");
+    assert.equal((await session.review.evaluate({ task, proposal: draftEnter, signal: new AbortController().signal })).kind, "allow");
+    assert.equal((await session.review.evaluate({ task, proposal: commitEnter, signal: new AbortController().signal })).kind, "approval");
+    assert.notEqual((await session.review.evaluate({ task, proposal: unknownEnter, signal: new AbortController().signal })).kind, "allow");
+    assert.equal(fake.calls.some((call) => call.name === "press_key" || call.name === "hotkey"), false);
+  } finally {
+    await session.close();
+  }
+});
+
 test("screen confirmation is revoked when the final fresh frame changes", async () => {
   const fake = new FakeCuaDriver();
   const session = await createSession(fake);

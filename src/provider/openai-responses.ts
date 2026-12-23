@@ -6,6 +6,10 @@ import {
   type JsonObject,
   type JsonValue,
   type ModelDecision,
+  type ModelMemoryEntry,
+  type ModelMemoryUpdate,
+  type ModelPlanStep,
+  type ModelPlanUpdate,
   type ObserveProposal,
   type ObserveRequest,
   type ProviderContent,
@@ -16,6 +20,8 @@ import {
   type ProviderToolCall,
   type ProviderToolDefinition,
   type ProviderUsage,
+  type ProviderTimeoutPhase,
+  type ProviderFailureTelemetry,
   type TargetReference,
   type FinishProposal,
   type ClarifyProposal,
@@ -62,7 +68,16 @@ export interface ResponsesHttpClient {
 }
 
 export interface FetchResponsesHttpClientOptions {
+  /** Backwards-compatible alias for the total request budget. */
   readonly requestTimeoutMs?: number;
+  /** Maximum time until a streaming fetch resolves response headers. */
+  readonly firstResponseTimeoutMs?: number;
+  /** Non-streaming Responses often delay headers until model thinking is done. */
+  readonly nonStreamingFirstResponseTimeoutMs?: number;
+  /** Maximum quiet period between SSE chunks. */
+  readonly streamIdleTimeoutMs?: number;
+  /** End-to-end budget, including response body/stream consumption. */
+  readonly totalTimeoutMs?: number;
   readonly fetchImpl?: typeof fetch;
 }
 
@@ -83,16 +98,100 @@ export interface ReadOnlyPreparation {
   prepareRead(input: ReadOnlyPreparationInput): Promise<JsonValue | undefined>;
 }
 
+interface TransportTimeoutState {
+  readonly controller: AbortController;
+  readonly startedAt: number;
+  readonly requestBytes: number;
+  readonly onAbort: () => void;
+  phase: ProviderTimeoutPhase;
+  responseBytes: number;
+  firstTimer?: ReturnType<typeof setTimeout>;
+  totalTimer?: ReturnType<typeof setTimeout>;
+  idleTimer?: ReturnType<typeof setTimeout>;
+}
+
+function validTimeout(value: number, label: string): number {
+  if (!Number.isSafeInteger(value) || value < 1 || value > 600_000) throw new Error(`${label} must be an integer from 1 to 600000`);
+  return value;
+}
+
+function byteLength(value: string): number {
+  return new TextEncoder().encode(value).byteLength;
+}
+
+function bodyByteLength(body: Record<string, unknown>): number {
+  return byteLength(JSON.stringify(body));
+}
+
+function startTransportTimeouts(signal: AbortSignal, firstResponseTimeoutMs: number, totalTimeoutMs: number, requestBytes: number): TransportTimeoutState {
+  const controller = new AbortController();
+  const state: TransportTimeoutState = {
+    controller,
+    startedAt: Date.now(),
+    requestBytes,
+    phase: "first_response",
+    responseBytes: 0,
+    onAbort: () => controller.abort(signal.reason ?? new DOMException("The operation was aborted", "AbortError")),
+  };
+  signal.addEventListener("abort", state.onAbort, { once: true });
+  state.firstTimer = setTimeout(() => {
+    state.phase = "first_response";
+    controller.abort(new Error("first response timeout"));
+  }, firstResponseTimeoutMs);
+  state.totalTimer = setTimeout(() => {
+    if (state.phase === "stream_idle") state.phase = "stream_total";
+    controller.abort(new Error("total request timeout"));
+  }, totalTimeoutMs);
+  return state;
+}
+
+function clearFirstResponseTimer(state: TransportTimeoutState): void {
+  if (state.firstTimer === undefined) return;
+  clearTimeout(state.firstTimer);
+  state.firstTimer = undefined;
+}
+
+function resetStreamIdleTimer(state: TransportTimeoutState, timeoutMs: number): void {
+  if (state.idleTimer !== undefined) clearTimeout(state.idleTimer);
+  state.idleTimer = setTimeout(() => {
+    state.phase = "stream_idle";
+    state.controller.abort(new Error("stream idle timeout"));
+  }, timeoutMs);
+}
+
+function finishTransportTimeouts(state: TransportTimeoutState, signal: AbortSignal): void {
+  clearFirstResponseTimer(state);
+  if (state.totalTimer !== undefined) clearTimeout(state.totalTimer);
+  if (state.idleTimer !== undefined) clearTimeout(state.idleTimer);
+  state.totalTimer = undefined;
+  state.idleTimer = undefined;
+  signal.removeEventListener("abort", state.onAbort);
+}
+
+function transportTimeoutError(state: TransportTimeoutState): ProviderError {
+  const telemetry: ProviderFailureTelemetry = {
+    phase: state.phase,
+    elapsedMs: Math.max(0, Date.now() - state.startedAt),
+    requestBytes: state.requestBytes,
+    responseBytes: state.responseBytes,
+  };
+  return new ProviderError("OpenAI request timed out.", "OPENAI_REQUEST_TIMEOUT", true, undefined, undefined, "model_timeout", telemetry);
+}
+
 /** Small injectable HTTP boundary. It never logs request bodies or headers. */
 export class FetchResponsesHttpClient implements ResponsesHttpClient {
-  private readonly requestTimeoutMs: number;
+  private readonly firstResponseTimeoutMs: number;
+  private readonly nonStreamingFirstResponseTimeoutMs: number;
+  private readonly streamIdleTimeoutMs: number;
+  private readonly totalTimeoutMs: number;
   private readonly fetchImpl: typeof fetch;
 
   public constructor(options: FetchResponsesHttpClientOptions = {}) {
-    this.requestTimeoutMs = options.requestTimeoutMs ?? 120_000;
-    if (!Number.isSafeInteger(this.requestTimeoutMs) || this.requestTimeoutMs < 1 || this.requestTimeoutMs > 600_000) {
-      throw new Error("OpenAI request timeout must be an integer from 1 to 600000");
-    }
+    const totalTimeoutMs = options.totalTimeoutMs ?? options.requestTimeoutMs ?? 120_000;
+    this.totalTimeoutMs = validTimeout(totalTimeoutMs, "OpenAI total request timeout");
+    this.firstResponseTimeoutMs = validTimeout(options.firstResponseTimeoutMs ?? Math.min(this.totalTimeoutMs, 30_000), "OpenAI first response timeout");
+    this.nonStreamingFirstResponseTimeoutMs = validTimeout(options.nonStreamingFirstResponseTimeoutMs ?? options.firstResponseTimeoutMs ?? this.totalTimeoutMs, "OpenAI non-streaming first response timeout");
+    this.streamIdleTimeoutMs = validTimeout(options.streamIdleTimeoutMs ?? Math.min(this.totalTimeoutMs, 30_000), "OpenAI stream idle timeout");
     this.fetchImpl = options.fetchImpl ?? fetch;
   }
 
@@ -103,19 +202,20 @@ export class FetchResponsesHttpClient implements ResponsesHttpClient {
     signal: AbortSignal,
   ): Promise<unknown> {
     if (signal.aborted) throw signal.reason ?? new DOMException("The operation was aborted", "AbortError");
-    const timeoutController = new AbortController();
-    const timer = setTimeout(() => timeoutController.abort(new Error("request timeout")), this.requestTimeoutMs);
-    const onAbort = () => timeoutController.abort(signal.reason ?? new DOMException("The operation was aborted", "AbortError"));
-    signal.addEventListener("abort", onAbort, { once: true });
+    const serializedBody = JSON.stringify(body);
+    const state = startTransportTimeouts(signal, this.nonStreamingFirstResponseTimeoutMs, this.totalTimeoutMs, byteLength(serializedBody));
     try {
       const response = await this.fetchImpl(url, {
         method: "POST",
         redirect: "error",
-        body: JSON.stringify(body),
+        body: serializedBody,
         headers: { ...headers },
-        signal: timeoutController.signal,
+        signal: state.controller.signal,
       });
+      clearFirstResponseTimer(state);
+      state.phase = "response_body";
       const text = await response.text();
+      state.responseBytes = byteLength(text);
       let payload: unknown;
       try {
         payload = text.length ? JSON.parse(text) : undefined;
@@ -134,14 +234,11 @@ export class FetchResponsesHttpClient implements ResponsesHttpClient {
       return payload;
     } catch (error) {
       if (signal.aborted) throw signal.reason ?? error;
-      if (timeoutController.signal.aborted) {
-        throw new ProviderError("OpenAI request timed out.", "OPENAI_REQUEST_TIMEOUT", true, undefined, undefined, "model_timeout");
-      }
+      if (state.controller.signal.aborted) throw transportTimeoutError(state);
       if (error instanceof ProviderError) throw error;
-      throw new ProviderError("OpenAI network request failed.", "OPENAI_NETWORK_ERROR", true);
+      throw new ProviderError("OpenAI network request failed.", "OPENAI_NETWORK_ERROR", true, undefined, undefined, "model_network");
     } finally {
-      clearTimeout(timer);
-      signal.removeEventListener("abort", onAbort);
+      finishTransportTimeouts(state, signal);
     }
   }
 
@@ -152,19 +249,20 @@ export class FetchResponsesHttpClient implements ResponsesHttpClient {
     signal: AbortSignal,
   ): Promise<AsyncIterable<Uint8Array>> {
     if (signal.aborted) throw signal.reason ?? new DOMException("The operation was aborted", "AbortError");
-    const timeoutController = new AbortController();
-    const timer = setTimeout(() => timeoutController.abort(new Error("request timeout")), this.requestTimeoutMs);
-    const onAbort = () => timeoutController.abort(signal.reason ?? new DOMException("The operation was aborted", "AbortError"));
-    signal.addEventListener("abort", onAbort, { once: true });
+    const serializedBody = JSON.stringify(body);
+    const state = startTransportTimeouts(signal, this.firstResponseTimeoutMs, this.totalTimeoutMs, byteLength(serializedBody));
     let response: Response;
+    let handedOff = false;
     try {
       response = await this.fetchImpl(url, {
         method: "POST",
         redirect: "error",
-        body: JSON.stringify(body),
+        body: serializedBody,
         headers: { ...headers, Accept: "text/event-stream" },
-        signal: timeoutController.signal,
+        signal: state.controller.signal,
       });
+      clearFirstResponseTimer(state);
+      state.phase = "response_body";
       if (!response.ok) {
         const text = await response.text();
         let payload: unknown;
@@ -176,31 +274,37 @@ export class FetchResponsesHttpClient implements ResponsesHttpClient {
       }
       if (response.body === null) throw new ProviderError("OpenAI streaming response had no body.", "OPENAI_STREAM_BODY_MISSING", true);
       const reader = response.body.getReader();
+      state.phase = "stream_idle";
+      resetStreamIdleTimer(state, this.streamIdleTimeoutMs);
+      const streamIdleTimeoutMs = this.streamIdleTimeoutMs;
+      handedOff = true;
       return (async function* (): AsyncGenerator<Uint8Array> {
         try {
           while (true) {
             const chunk = await reader.read();
             if (chunk.done) return;
-            if (chunk.value !== undefined) yield chunk.value;
+            if (chunk.value !== undefined) {
+              state.responseBytes += chunk.value.byteLength;
+              resetStreamIdleTimer(state, streamIdleTimeoutMs);
+              yield chunk.value;
+            }
           }
         } catch (error) {
           if (signal.aborted) throw signal.reason ?? error;
-          if (timeoutController.signal.aborted) throw new ProviderError("OpenAI request timed out.", "OPENAI_REQUEST_TIMEOUT", true, undefined, undefined, "model_timeout");
+          if (state.controller.signal.aborted) throw transportTimeoutError(state);
           if (error instanceof ProviderError) throw error;
-          throw new ProviderError("OpenAI streaming request failed.", "OPENAI_STREAM_NETWORK_ERROR", true);
+          throw new ProviderError("OpenAI streaming request failed.", "OPENAI_STREAM_NETWORK_ERROR", true, undefined, undefined, "model_network");
         } finally {
           await reader.cancel().catch(() => undefined);
-          clearTimeout(timer);
-          signal.removeEventListener("abort", onAbort);
+          finishTransportTimeouts(state, signal);
         }
       })();
     } catch (error) {
-      clearTimeout(timer);
-      signal.removeEventListener("abort", onAbort);
+      if (!handedOff) finishTransportTimeouts(state, signal);
       if (signal.aborted) throw signal.reason ?? error;
-      if (timeoutController.signal.aborted) throw new ProviderError("OpenAI request timed out.", "OPENAI_REQUEST_TIMEOUT", true, undefined, undefined, "model_timeout");
+      if (state.controller.signal.aborted) throw transportTimeoutError(state);
       if (error instanceof ProviderError) throw error;
-      throw new ProviderError("OpenAI streaming request failed.", "OPENAI_STREAM_NETWORK_ERROR", true);
+      throw new ProviderError("OpenAI streaming request failed.", "OPENAI_STREAM_NETWORK_ERROR", true, undefined, undefined, "model_network");
     }
   }
 }
@@ -211,7 +315,12 @@ export interface OpenAiResponsesProviderOptions {
   readonly endpoint?: string;
   readonly reasoningEffort?: OpenAiReasoningEffort;
   readonly maxOutputTokens?: number;
+  /** Backwards-compatible alias for the total transport budget. */
   readonly requestTimeoutMs?: number;
+  readonly firstResponseTimeoutMs?: number;
+  readonly nonStreamingFirstResponseTimeoutMs?: number;
+  readonly streamIdleTimeoutMs?: number;
+  readonly totalTimeoutMs?: number;
   readonly httpClient?: ResponsesHttpClient;
   /** Opt-in SSE Responses transport; default remains complete non-streaming. */
   readonly streaming?: boolean;
@@ -252,7 +361,13 @@ export class OpenAiResponsesProvider implements ModelProvider {
     if (!Number.isSafeInteger(this.maxOutputTokens) || this.maxOutputTokens < 128 || this.maxOutputTokens > 128_000) {
       throw new Error("OpenAI max output tokens must be an integer from 128 to 128000");
     }
-    this.httpClient = options.httpClient ?? new FetchResponsesHttpClient({ requestTimeoutMs: options.requestTimeoutMs });
+    this.httpClient = options.httpClient ?? new FetchResponsesHttpClient({
+      ...(options.requestTimeoutMs === undefined ? {} : { requestTimeoutMs: options.requestTimeoutMs }),
+      ...(options.firstResponseTimeoutMs === undefined ? {} : { firstResponseTimeoutMs: options.firstResponseTimeoutMs }),
+      ...(options.nonStreamingFirstResponseTimeoutMs === undefined ? {} : { nonStreamingFirstResponseTimeoutMs: options.nonStreamingFirstResponseTimeoutMs }),
+      ...(options.streamIdleTimeoutMs === undefined ? {} : { streamIdleTimeoutMs: options.streamIdleTimeoutMs }),
+      ...(options.totalTimeoutMs === undefined ? {} : { totalTimeoutMs: options.totalTimeoutMs }),
+    });
     this.usageFile = options.usageFile ?? process.env.LIGHTSPEAKER_MODEL_USAGE_FILE;
     this.streaming = options.streaming ?? process.env.LIGHTSPEAKER_MODEL_STREAM === "true";
     this.fallbackToNonStreaming = options.fallbackToNonStreaming ?? true;
@@ -267,22 +382,37 @@ export class OpenAiResponsesProvider implements ModelProvider {
     let firstCandidateMs: number | undefined;
     let readOnlyPreparation: ProviderTelemetryPreparation | undefined;
     let readOnlyPreparationMs: number | undefined;
+    let requestBytes: number | undefined;
+    let responseBytes: number | undefined;
     let transport: "stream" | "nonstream" | "stream-fallback" = streamAvailable ? "stream" : "nonstream";
     try {
       if (streamAvailable) {
         const streamed = await this.decideStream(request, options.signal, startedAt);
         result = streamed.response;
+        requestBytes = streamed.requestBytes;
+        responseBytes = streamed.responseBytes;
         firstCandidateMs = streamed.firstCandidateMs;
         readOnlyPreparation = streamed.readOnlyPreparation;
         readOnlyPreparationMs = streamed.readOnlyPreparationMs;
       } else {
-        result = await this.decideNonStream(request, options.signal);
+        const complete = await this.decideNonStream(request, options.signal);
+        result = complete.response;
+        requestBytes = complete.requestBytes;
+        responseBytes = complete.responseBytes;
         readOnlyPreparation = "not_requested";
       }
     } catch (error) {
       if (!streamAvailable || !this.fallbackToNonStreaming || !shouldFallbackToNonStreaming(error)) throw error;
       transport = "stream-fallback";
-      result = await this.decideNonStream(request, options.signal);
+      try {
+        const complete = await this.decideNonStream(request, options.signal);
+        result = complete.response;
+        requestBytes = complete.requestBytes;
+        responseBytes = complete.responseBytes;
+      } catch (fallbackError) {
+        if (options.signal.aborted) throw options.signal.reason ?? fallbackError;
+        throw withTransportFallbackTelemetry(fallbackError);
+      }
     }
     if (options.signal.aborted) throw options.signal.reason ?? new DOMException("The operation was aborted", "AbortError");
     const durationMs = Math.max(0, Date.now() - startedAt);
@@ -291,6 +421,9 @@ export class OpenAiResponsesProvider implements ModelProvider {
       telemetry: {
         transport,
         durationMs,
+        recoveryCount: transport === "stream-fallback" ? 1 : 0,
+        ...(requestBytes === undefined ? {} : { requestBytes }),
+        ...(responseBytes === undefined ? {} : { responseBytes }),
         ...(firstCandidateMs === undefined ? {} : { firstCandidateMs }),
         finalDecisionMs: durationMs,
         ...(readOnlyPreparation === undefined ? {} : { readOnlyPreparation }),
@@ -305,7 +438,7 @@ export class OpenAiResponsesProvider implements ModelProvider {
     await this.httpClient.close?.();
   }
 
-  private async decideNonStream(request: ProviderRequest, signal: AbortSignal): Promise<ProviderResponse> {
+  private async decideNonStream(request: ProviderRequest, signal: AbortSignal): Promise<CompleteDecisionResult> {
     const body = this.buildBody(request, false);
     const payload = await this.httpClient.post(
       this.endpoint,
@@ -314,7 +447,11 @@ export class OpenAiResponsesProvider implements ModelProvider {
       signal,
     );
     if (signal.aborted) throw signal.reason ?? new DOMException("The operation was aborted", "AbortError");
-    return parseResponsesDecision(payload, request.tools, this.id);
+    return {
+      response: parseResponsesDecision(payload, request.tools, this.id),
+      requestBytes: bodyByteLength(body),
+      responseBytes: byteLength(JSON.stringify(payload) ?? ""),
+    };
   }
 
   private async decideStream(request: ProviderRequest, signal: AbortSignal, startedAt: number): Promise<StreamingDecisionResult> {
@@ -322,7 +459,15 @@ export class OpenAiResponsesProvider implements ModelProvider {
     if (postStream === undefined) throw new ProviderError("OpenAI streaming transport is unavailable.", "OPENAI_STREAM_UNAVAILABLE", true);
     const body = this.buildBody(request, true);
     const chunks = await postStream.call(this.httpClient, this.endpoint, body, { Authorization: `Bearer ${this.options.apiKey}`, "Content-Type": "application/json" }, signal);
-    return parseStreamingResponsesDecision(chunks, request.tools, this.id, signal, request.requestId, this.readOnlyPreparation, startedAt, request.taskContext);
+    let responseBytes = 0;
+    const countedChunks = (async function* (): AsyncGenerator<Uint8Array> {
+      for await (const chunk of chunks) {
+        responseBytes += chunk.byteLength;
+        yield chunk;
+      }
+    })();
+    const result = await parseStreamingResponsesDecision(countedChunks, request.tools, this.id, signal, request.requestId, this.readOnlyPreparation, startedAt, request.taskContext);
+    return { ...result, requestBytes: bodyByteLength(body), responseBytes };
   }
 
   private async recordUsage(result: ProviderResponse): Promise<void> {
@@ -377,7 +522,17 @@ function shouldFallbackToNonStreaming(error: unknown): error is ProviderError {
   // failures so a malformed stream cannot be silently reinterpreted.
   return error.code === "OPENAI_STREAM_INCOMPLETE"
     || error.code === "OPENAI_STREAM_NETWORK_ERROR"
-    || error.code === "OPENAI_STREAM_BODY_MISSING";
+    || error.code === "OPENAI_STREAM_BODY_MISSING"
+    || error.code === "OPENAI_REQUEST_TIMEOUT" && error.telemetry?.phase === "first_response";
+}
+
+function withTransportFallbackTelemetry(error: unknown): unknown {
+  if (!(error instanceof ProviderError)) return error;
+  const fallbackCount = (error.telemetry?.fallbackCount ?? 0) + 1;
+  return new ProviderError(error.message, error.code, error.retryable, error.httpStatus, { cause: error }, error.category, {
+    ...(error.telemetry ?? {}),
+    fallbackCount,
+  });
 }
 
 function structuredDecisionFormat(): Record<string, unknown> {
@@ -463,9 +618,17 @@ interface StreamFunctionCall {
 
 interface StreamingDecisionResult {
   readonly response: ProviderResponse;
+  readonly requestBytes: number;
+  readonly responseBytes: number;
   readonly firstCandidateMs?: number;
   readonly readOnlyPreparation?: ProviderTelemetryPreparation;
   readonly readOnlyPreparationMs?: number;
+}
+
+interface CompleteDecisionResult {
+  readonly response: ProviderResponse;
+  readonly requestBytes: number;
+  readonly responseBytes: number;
 }
 
 type ProviderTelemetryPreparation = "used" | "discarded" | "not_requested";
@@ -480,7 +643,7 @@ async function parseStreamingResponsesDecision(
   readOnlyPreparation: ReadOnlyPreparation | undefined,
   startedAt: number,
   taskContext: ProviderRequest["taskContext"],
-): Promise<StreamingDecisionResult> {
+): Promise<Omit<StreamingDecisionResult, "requestBytes" | "responseBytes">> {
   const decoder = new TextDecoder();
   let buffer = "";
   let eventName = "";
@@ -497,7 +660,7 @@ async function parseStreamingResponsesDecision(
   const calls = new Map<string, StreamFunctionCall>();
 
   const prepareCandidate = async (call: StreamFunctionCall): Promise<void> => {
-    if (call.prepared || !call.complete || !call.argumentsText.trim()) return;
+    if (call.name !== "act" || call.prepared || !call.complete || !call.argumentsText.trim()) return;
     firstCandidateMs ??= Math.max(0, Date.now() - startedAt);
     if (readOnlyPreparation === undefined) return;
     const args = parseObjectArguments(call.argumentsText);
@@ -685,6 +848,8 @@ function parseObserve(args: JsonObject): ObserveProposal {
   const includeScreenshot = args.includeScreenshot === undefined ? undefined : requireBoolean(args.includeScreenshot, "observe.includeScreenshot");
   const screenshotReason = optionalString(args.screenshotReason, "observe.screenshotReason");
   if (includeScreenshot === true && !screenshotReason?.trim()) throw invalidResponse("A screenshot request needs a reason.");
+  const plan = parsePlanUpdate(args.plan, "observe.plan");
+  const memory = parseMemoryUpdate(args.memory, "observe.memory");
   const request: ObserveRequest = {
     ...(query === undefined ? {} : { query }),
     ...(scope === undefined ? {} : { scope }),
@@ -692,7 +857,7 @@ function parseObserve(args: JsonObject): ObserveProposal {
     ...(includeScreenshot === undefined ? {} : { includeScreenshot }),
     ...(screenshotReason === undefined ? {} : { screenshotReason }),
   };
-  return { kind: "observe", request };
+  return { kind: "observe", request, ...(plan === undefined ? {} : { plan }), ...(memory === undefined ? {} : { memory }) };
 }
 
 function parseAct(args: JsonObject): ActProposal {
@@ -700,7 +865,79 @@ function parseAct(args: JsonObject): ActProposal {
   const steps: ActStepProposal[] = args.steps.map((value, index) => parseActStep(value, index));
   const goals = parseGoalList(args.goals, "act.goals");
   const remaining = parseGoalList(args.remaining, "act.remaining");
-  return { kind: "act", steps, ...(goals === undefined ? {} : { goals }), ...(remaining === undefined ? {} : { remaining }) };
+  const plan = parsePlanUpdate(args.plan, "act.plan");
+  const memory = parseMemoryUpdate(args.memory, "act.memory");
+  return { kind: "act", steps, ...(goals === undefined ? {} : { goals }), ...(remaining === undefined ? {} : { remaining }), ...(plan === undefined ? {} : { plan }), ...(memory === undefined ? {} : { memory }) };
+}
+
+function parsePlanUpdate(value: unknown, label: string): ModelPlanUpdate | undefined {
+  if (value === undefined) return undefined;
+  if (!isJsonObject(value)) throw invalidResponse(`${label} must be an object.`);
+  const mode = parseUpdateMode(value.mode, label);
+  const goal = optionalString(value.goal, `${label}.goal`);
+  const current = optionalString(value.current, `${label}.current`);
+  const steps = parsePlanSteps(value.steps, label);
+  const remaining = parseGoalList(value.remaining, `${label}.remaining`);
+  const remove = parseIdList(value.remove, `${label}.remove`, 12);
+  if (mode === undefined && goal === undefined && current === undefined && steps === undefined && remaining === undefined && remove === undefined) {
+    throw invalidResponse(`${label} must contain a plan field.`);
+  }
+  return { ...(mode === undefined ? {} : { mode }), ...(goal === undefined ? {} : { goal: goal.slice(0, 600) }), ...(current === undefined ? {} : { current: current.slice(0, 240) }), ...(steps === undefined ? {} : { steps }), ...(remaining === undefined ? {} : { remaining }), ...(remove === undefined ? {} : { remove }) };
+}
+
+function parsePlanSteps(value: unknown, label: string): readonly ModelPlanStep[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) throw invalidResponse(`${label}.steps must be an array.`);
+  if (value.length > 12) throw invalidResponse(`${label}.steps has too many entries.`);
+  return value.map((entry, index) => {
+    if (!isJsonObject(entry)) throw invalidResponse(`${label}.steps[${index}] must be an object.`);
+    const id = requiredString(entry.id, `${label}.steps[${index}].id`).slice(0, 120);
+    const stepLabel = requiredString(entry.label, `${label}.steps[${index}].label`).slice(0, 240);
+    const status = entry.status === undefined ? undefined : entry.status;
+    if (status !== undefined && status !== "pending" && status !== "active" && status !== "done" && status !== "blocked") throw invalidResponse(`${label}.steps[${index}].status is invalid.`);
+    const note = optionalString(entry.note, `${label}.steps[${index}].note`);
+    return { id, label: stepLabel, ...(status === undefined ? {} : { status }), ...(note === undefined ? {} : { note: note.slice(0, 320) }) };
+  });
+}
+
+function parseMemoryUpdate(value: unknown, label: string): ModelMemoryUpdate | undefined {
+  if (value === undefined) return undefined;
+  if (!isJsonObject(value)) throw invalidResponse(`${label} must be an object.`);
+  const mode = parseUpdateMode(value.mode, label);
+  const entries = parseMemoryEntries(value.entries, label);
+  const remove = parseIdList(value.remove, `${label}.remove`, 16);
+  if (mode === undefined && entries === undefined && remove === undefined) throw invalidResponse(`${label} must contain entries or remove.`);
+  return { ...(mode === undefined ? {} : { mode }), ...(entries === undefined ? {} : { entries }), ...(remove === undefined ? {} : { remove }) };
+}
+
+function parseMemoryEntries(value: unknown, label: string): readonly ModelMemoryEntry[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) throw invalidResponse(`${label}.entries must be an array.`);
+  if (value.length > 16) throw invalidResponse(`${label}.entries has too many entries.`);
+  return value.map((entry, index) => {
+    if (!isJsonObject(entry)) throw invalidResponse(`${label}.entries[${index}] must be an object.`);
+    const id = requiredString(entry.id, `${label}.entries[${index}].id`).slice(0, 120);
+    const text = requiredString(entry.text, `${label}.entries[${index}].text`).slice(0, 800);
+    const kind = entry.kind === undefined ? undefined : entry.kind;
+    if (kind !== undefined && kind !== "fact" && kind !== "excerpt" && kind !== "material" && kind !== "source" && kind !== "note") throw invalidResponse(`${label}.entries[${index}].kind is invalid.`);
+    const sourceKind = entry.sourceKind === undefined ? undefined : entry.sourceKind;
+    if (sourceKind !== undefined && sourceKind !== "user" && sourceKind !== "approved" && sourceKind !== "current-observation" && sourceKind !== "authorized-screen" && sourceKind !== "model") throw invalidResponse(`${label}.entries[${index}].sourceKind is invalid.`);
+    const source = optionalString(entry.source, `${label}.entries[${index}].source`);
+    return { id, text, ...(kind === undefined ? {} : { kind }), ...(source === undefined ? {} : { source: source.slice(0, 300) }), ...(sourceKind === undefined ? {} : { sourceKind }) };
+  });
+}
+
+function parseIdList(value: unknown, label: string, maxItems: number): readonly string[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) throw invalidResponse(`${label} must be an array.`);
+  if (value.length > maxItems) throw invalidResponse(`${label} has too many entries.`);
+  return value.map((entry, index) => requiredString(entry, `${label}[${index}]`).slice(0, 120));
+}
+
+function parseUpdateMode(value: unknown, label: string): "merge" | "replace" | undefined {
+  if (value === undefined) return undefined;
+  if (value !== "merge" && value !== "replace") throw invalidResponse(`${label}.mode must be merge or replace.`);
+  return value;
 }
 
 function parseGoalList(value: unknown, label: string): readonly string[] | undefined {

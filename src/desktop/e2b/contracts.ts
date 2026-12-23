@@ -100,7 +100,8 @@ export interface E2bDesktopDriverOptions {
   readonly authorizeCoordinateClick?: E2bCoordinateClickAuthorizer;
 }
 
-export type E2bCoordinateClickEffect = "read" | "draft" | "deny";
+/** Coordinate admission is deliberately separate from the Review effect class. */
+export type E2bCoordinateClickAdmission = "allow" | "deny";
 
 export interface E2bCoordinateClickAuthorizationInput {
   readonly task: E2bTaskBinding;
@@ -110,10 +111,10 @@ export interface E2bCoordinateClickAuthorizationInput {
   readonly clickCount: 1 | 2;
 }
 
-/** A bounded Host decision, not a second approval channel or model field. */
+/** A bounded Host decision about current-frame coordinate admission only. */
 export type E2bCoordinateClickAuthorizer = (
   input: E2bCoordinateClickAuthorizationInput,
-) => E2bCoordinateClickEffect | Promise<E2bCoordinateClickEffect>;
+) => E2bCoordinateClickAdmission | Promise<E2bCoordinateClickAdmission>;
 
 /** Compatibility seam for the facade implementation while Host migrates to the
  * shared DesktopDriver contract.  These types are structural and do not expose
@@ -173,8 +174,8 @@ export const E2B_DESKTOP_BACKEND_VERSION = "v1";
 
 /** The SDK-backed action boundary. Shell, command, file, and app-launch calls are host-only. */
 export const E2B_DESKTOP_ACTION_NOTES = Object.freeze({
-  pointer: "move/hover, click, double-click, right-click, middle-click, and left-button drag are supported in physical screenshot pixels when the underlying E2B SDK exposes them; coordinate clicks still require Host authorization from the current screenshot-bound target and may remain unknown.",
-  keyboard: "type transfers literal UTF-8 text through the host-owned computer-cloud helper; press accepts at most four allowlisted keys, so controlled chords such as Alt+Tab are possible and must be followed by a fresh screenshot.",
+  pointer: "move/hover, click, double-click, right-click, middle-click, and left-button drag are supported in physical screenshot pixels when the underlying E2B SDK exposes them; coordinate clicks require Host authorization from the current screenshot-bound target. The model-facing click capability is limited to read/draft; commit and unknown clicks are not directly dispatched. A screenshot-bound coordinate grant is not semantic proof that a visually similar control cannot submit, so the isolated desktop grant must not be advertised as reliable button identification.",
+  keyboard: "type transfers literal UTF-8 text through the host-owned computer-cloud helper; the SDK receipt does not prove focus or complete visible text, so re-observe and compare the whole intended text before saving. press accepts at most four allowlisted keys and can send bounded read/navigation or draft-editing chords such as Alt+Tab, Ctrl+F, Ctrl+A, Ctrl+Z, and an explicitly read/draft Enter or Return. Ctrl+S, Ctrl+Enter, and other save/submit/confirm or unclassified chords remain unknown because screenshot-only Review cannot prove persistence, overwrite, or external consequence.",
   scroll: "scroll supports bounded up/down wheel ticks only; horizontal scroll is refused by the SDK-backed adapter.",
   windowSwitch: "there is no model-facing window inventory or shell action; window switching is limited to an allowlisted keypress chord and remains observation-dependent.",
   hostOnly: "sandbox creation, application launch, file transfer, streams, and cleanup remain host-only and are never capabilities offered to the model.",

@@ -26,6 +26,7 @@ class FakeCuaDriver implements CuaSdkDriver {
   destroyed = 0;
   desktopRevision = 1;
   desktopElements: readonly Record<string, unknown>[] = [];
+  windowElements: readonly Record<string, unknown>[] = [{ role: "Edit", label: "Probe text", value: this.textValue, enabled: true, frame: { x: 10, y: 10, width: 80, height: 20 } }];
 
   public async metadata(): Promise<Record<string, unknown>> { return { driverVersion: "0.76.2" }; }
   public async startSession(input: unknown): Promise<void> { this.started += 1; assert.deepEqual(input, { session: "test-cua" }); }
@@ -47,15 +48,16 @@ class FakeCuaDriver implements CuaSdkDriver {
     if (name === "get_window_state") {
       assert.ok(input.pid === 1234 || input.pid === 4321);
       assert.equal(input.window_id, input.pid === 1234 ? 5678 : 8765);
-      return result({ pid: input.pid, window_id: input.window_id, is_on_screen: true, minimized: false, complete: true, bounds: { x: 10, y: 20, width: 100, height: 80 }, elements: [
-        { role: "Edit", label: "Probe text", value: this.textValue, enabled: true, frame: { x: 10, y: 10, width: 80, height: 20 } },
-      ] }, input.include_screenshot === true);
+      return result({ pid: input.pid, window_id: input.window_id, is_on_screen: true, minimized: false, complete: true, bounds: { x: 10, y: 20, width: 100, height: 80 }, elements: this.windowElements }, input.include_screenshot === true);
     }
     if (name === "bring_to_front") return result({ landed_on_target: true });
     if (name === "type_text" && this.failElementFocus && typeof input.element_token === "string") {
       return { isError: true, errorCode: "foreground_unavailable", text: "no keyboard input was sent" };
     }
-    if (name === "type_text" && typeof input.text === "string") this.textValue = input.text;
+    if (name === "type_text" && typeof input.text === "string") {
+      this.textValue = input.text;
+      this.windowElements = this.windowElements.map((value) => ({ ...value, ...(typeof value.value === "string" ? { value: this.textValue } : {}) }));
+    }
     return result({ action: { completed: true } });
   }
 }
@@ -119,11 +121,16 @@ test("CUA advertises the native pointer, keyboard, hover, scroll, drag, focus, a
 test("CUA desktop mode captures the primary display and sends desktop-targeted input", async () => {
   const { driver, fake } = desktopRig();
   assert.deepEqual(driver.capabilities().actions.map((action) => action.name), ["click", "type", "press", "scroll", "hover", "drag", "switch"]);
+  const clickCapability = driver.capabilities().actions.find((action) => action.name === "click");
+  assert.equal(clickCapability?.target, "coordinates");
+  assert.equal(JSON.stringify(driver.capabilities().actions).includes("elementToken"), false);
   assert.equal(driver.capabilities().actions.find((action) => action.name === "drag")?.coordinateSpace, "screen-pixels");
   const observation = await driver.observe({ task, scope: "workspace" }, new AbortController().signal);
   assert.ok(observation.viewport);
   assert.equal(observation.viewport.coordinateSpace, "screen-pixels");
   assert.equal(observation.target.kind, "windows-cua-desktop");
+  assert.equal((observation.fields as Record<string, unknown>).elements, undefined);
+  assert.equal(observation.summary.includes("bounded controls"), false);
   assert.ok(observation.screenshot?.dataBase64);
   const proposed = step("click", { x: 40, y: 50 }, { coordinates: [40, 50] });
   const inspection = await driver.inspect({ task, step: proposed, observation }, new AbortController().signal);
@@ -133,6 +140,17 @@ test("CUA desktop mode captures the primary display and sends desktop-targeted i
   const click = fake.calls.find((call) => call.name === "click");
   assert.deepEqual(click?.input.target, { kind: "desktop", display_id: "primary" });
   assert.equal(click?.input.delivery_mode, "foreground");
+  await driver.close();
+});
+
+test("CUA full desktop refuses element identities without exposing or consulting UIA", async () => {
+  const { driver, fake } = desktopRig();
+  const observation = await driver.observe({ task, scope: "workspace" }, new AbortController().signal);
+  const proposed = step("click", { elementToken: "native-token" }, { reference: "native-token" });
+  const inspection = await driver.inspect({ task, step: proposed, observation }, new AbortController().signal);
+  assert.equal(inspection.live, false);
+  assert.equal(inspection.reason, "CUA_DESKTOP_ELEMENT_REFERENCE_UNSUPPORTED");
+  assert.equal(fake.calls.some((call) => call.name === "get_window_state"), false);
   await driver.close();
 });
 
@@ -244,7 +262,7 @@ test("CUA current-focus typing does not inject an extra click after Ctrl+A", asy
   await driver.close();
 });
 
-test("CUA reuses one fresh desktop frame for multiple coordinate inspections", async () => {
+test("CUA uses the already observed desktop frame for multiple coordinate inspections", async () => {
   const { driver, fake } = desktopRig();
   const observation = await driver.observe({ task, scope: "workspace" }, new AbortController().signal);
   for (const [x, y] of [[20, 30], [40, 50], [60, 60]] as const) {
@@ -252,7 +270,7 @@ test("CUA reuses one fresh desktop frame for multiple coordinate inspections", a
     const inspection = await driver.inspect({ task, step: proposed, observation }, new AbortController().signal);
     assert.equal(inspection.live, true, `${x},${y}:${inspection.reason ?? ""}`);
   }
-  assert.equal(fake.calls.filter((call) => call.name === "get_desktop_state").length, 2);
+  assert.equal(fake.calls.filter((call) => call.name === "get_desktop_state").length, 1);
   await driver.close();
 });
 
@@ -272,11 +290,11 @@ test("CUA invalidates the coordinate frame after an action and rejects a changed
   const secondInspection = await driver.inspect({ task, step: second, observation }, signal);
   assert.equal(secondInspection.live, false);
   assert.equal(secondInspection.reason, "CUA_COORDINATE_OBSERVATION_STALE");
-  assert.equal(fake.calls.filter((call) => call.name === "get_desktop_state").length, 3);
+  assert.equal(fake.calls.filter((call) => call.name === "get_desktop_state").length, 1);
   await driver.close();
 });
 
-test("CUA compares the planned coordinate against both pre-action A and refreshed B", async () => {
+test("CUA accepts a new post-action desktop frame despite ordinary pixel changes", async () => {
   const { driver, fake } = desktopRig();
   const signal = new AbortController().signal;
   const beforeA = await driver.observe({ task, scope: "workspace" }, signal);
@@ -286,17 +304,37 @@ test("CUA compares the planned coordinate against both pre-action A and refreshe
   const firstExecution = await driver.execute({ task, step: first, observation: beforeA, inspection: firstInspection }, signal);
   assert.equal(firstExecution.status, "performed");
 
-  // The first action produced B. The next point now lands on a different
-  // visible target, while the live recheck itself is still B; A-vs-B must
-  // invalidate the old planned coordinate before any second click.
+  // The first action produced B. The next point is selected from B; the
+  // ordinary pixel change between A and B is not a reason to reject it.
   fake.desktopImage = PNG_BLACK_100X80;
   fake.desktopRevision = 2;
   const afterB = await driver.observe({ task, scope: "workspace", postAction: true }, signal);
   const second = step("click", { x: 40, y: 50 }, { coordinates: [40, 50] });
   const secondInspection = await driver.inspect({ task, step: second, observation: afterB }, signal);
-  assert.equal(secondInspection.live, false);
-  assert.equal(secondInspection.reason, "CUA_COORDINATE_OBSERVATION_STALE");
+  assert.equal(secondInspection.live, true, secondInspection.reason);
   assert.equal(fake.calls.filter((call) => call.name === "click").length, 1);
+  await driver.close();
+});
+
+test("CUA allows a consecutive scroll from the post-action frame", async () => {
+  const { driver, fake } = desktopRig();
+  const signal = new AbortController().signal;
+  const before = await driver.observe({ task, scope: "workspace" }, signal);
+  const first = step("scroll", { direction: "down", amount: 2, by: "page" }, { coordinates: [20, 30] });
+  const firstInspection = await driver.inspect({ task, step: first, observation: before }, signal);
+  assert.equal(firstInspection.live, true);
+  const firstExecution = await driver.execute({ task, step: first, observation: before, inspection: firstInspection }, signal);
+  assert.equal(firstExecution.status, "performed");
+
+  // Scrolling changes the pixels at the old point by design. The new Host
+  // observation is authoritative for the next scroll; only an intervening
+  // change between that frame and its fresh inspection should stale it.
+  fake.desktopImage = PNG_BLACK_100X80;
+  fake.desktopRevision = 2;
+  const after = await driver.observe({ task, scope: "workspace", postAction: true }, signal);
+  const second = step("scroll", { direction: "down", amount: 2, by: "page" }, { coordinates: [40, 50] });
+  const secondInspection = await driver.inspect({ task, step: second, observation: after }, signal);
+  assert.equal(secondInspection.live, true, secondInspection.reason);
   await driver.close();
 });
 
@@ -315,7 +353,7 @@ test("CUA keeps a stable frame for serial draft typing through execute", async (
   assert.equal(secondInspection.live, true);
   const secondExecution = await driver.execute({ task, step: second, observation, inspection: secondInspection }, signal);
   assert.equal(secondExecution.status, "performed");
-  assert.equal(fake.calls.filter((call) => call.name === "get_desktop_state").length, 2);
+  assert.equal(fake.calls.filter((call) => call.name === "get_desktop_state").length, 1);
   assert.equal(fake.calls.filter((call) => call.name === "type_text").length, 2);
   await driver.close();
 });
@@ -361,6 +399,25 @@ test("CUA observes one exact window, dispatches full actions, and reads back ind
   assert.equal(fake.ended, 1);
   assert.equal(fake.shutdowns, 1);
   assert.equal(fake.destroyed, 1);
+});
+
+test("CUA consumes the native element token and snapshot fields advertised by the action schema", async () => {
+  const { driver, fake } = rig();
+  fake.windowElements = [{ element_index: 7, element_token: "element-token-7", snapshot_id: "snapshot-7", role: "Button", label: "Open", frame: { x: 20, y: 10, width: 40, height: 20 } }];
+  const signal = new AbortController().signal;
+  const observation = await driver.observe({ task, scope: "window", includeScreenshot: true }, signal);
+  const capability = driver.capabilities().actions.find((action) => action.name === "click");
+  assert.equal(capability?.target, "either");
+  const proposed = step("click", { snapshotId: "snapshot-7" }, { reference: "element-token-7" });
+  const inspection = await driver.inspect({ task, step: proposed, observation }, signal);
+  assert.equal(inspection.live, true, inspection.reason);
+  const execution = await driver.execute({ task, step: proposed, observation, inspection }, signal);
+  assert.equal(execution.status, "performed");
+  const click = fake.calls.find((call) => call.name === "click");
+  assert.equal(click?.input.element_token, "element-token-7");
+  assert.equal(click?.input.snapshot_id, "snapshot-7");
+  assert.equal(click?.input.x, undefined);
+  await driver.close();
 });
 
 test("CUA retries a no-input UIA focus failure through the same visible point", async () => {

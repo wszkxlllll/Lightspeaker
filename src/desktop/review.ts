@@ -41,12 +41,17 @@ export class DesktopReviewPort implements ReviewPort {
     const key = reviewKey(context.task, operationId);
     const accepted = this.permits.get(key);
     if (accepted !== undefined) {
+      if (!effectiveTaskScope(context.task, this.config).allowCommit) {
+        this.permits.delete(key);
+        this.engine.revoke(accepted.permit);
+        return { kind: "stop", effect: "commit", reason: "DESKTOP_TASK_WRITE_SCOPE_NOT_CURRENT" };
+      }
       if (accepted.stepFingerprint !== stableDigest(step)) {
         this.permits.delete(key);
         this.engine.revoke(accepted.permit);
-        return { kind: "stop", reason: "DESKTOP_APPROVED_STEP_CHANGED" };
+        return { kind: "stop", effect: "commit", reason: "DESKTOP_APPROVED_STEP_CHANGED" };
       }
-      return { kind: "allow", permit: accepted.permit };
+      return { kind: "allow", effect: "commit", permit: accepted.permit };
     }
     if (this.rejected.has(key)) return { kind: "stop", reason: "DESKTOP_USER_REJECTED_APPROVAL" };
 
@@ -58,7 +63,10 @@ export class DesktopReviewPort implements ReviewPort {
     }
     if (!inspection.live || inspection.evidence === undefined) return { kind: "observe", reason: inspection.reason ?? "DESKTOP_TARGET_NOT_LIVE" };
     if (!isSurfaceEvidence(inspection.evidence)) return { kind: "stop", reason: "DESKTOP_EVIDENCE_INVALID" };
-    const reviewEffect = isCuaEvidence(inspection.evidence) ? effectFromEvidence(step, inspection.evidence) : effectOf(step);
+    // Every desktop backend (CUA and E2B alike) must derive the final effect
+    // from its live evidence. Backend identity is not a safety exception: a
+    // screenshot-bound coordinate can still be a draft or an unknown write.
+    const reviewEffect = effectFromEvidence(step, inspection.evidence);
     const proposal: ActionProposal = {
       actionId: String(step.id || "desktop-step"),
       operationId,
@@ -81,9 +89,9 @@ export class DesktopReviewPort implements ReviewPort {
     };
     this.evidenceHistory.set(historyKey(context.task.taskId, operationId), inspection.evidence);
     const outcome = this.engine.prepare(input);
-    if (outcome.status === "allowed") return { kind: "allow", permit: undefined };
-    if (outcome.status === "needs_evidence") return { kind: "observe", reason: outcome.reasons.map((item) => item.detail).join(" ") };
-    if (outcome.status === "blocked") return { kind: "stop", reason: outcome.reasons.map((item) => item.detail).join(" ") };
+    if (outcome.status === "allowed") return { kind: "allow", effect: outcome.effect, permit: undefined };
+    if (outcome.status === "needs_evidence") return { kind: "observe", effect: outcome.effect, reason: outcome.reasons.map((item) => item.detail).join(" ") };
+    if (outcome.status === "blocked") return { kind: "stop", effect: outcome.effect, reason: outcome.reasons.map((item) => item.detail).join(" ") };
     const canonicalStep = outcome.effect === "commit" && step.effect !== "commit" ? { ...step, effect: "commit" as const } : step;
     this.pending.set(outcome.confirmation.approvalId, {
       taskId: context.task.taskId,
@@ -96,6 +104,7 @@ export class DesktopReviewPort implements ReviewPort {
     });
     return {
       kind: "approval",
+      effect: "commit",
       approval: {
         approvalId: outcome.confirmation.approvalId,
         operationId,
@@ -238,10 +247,6 @@ function effectFromEvidence(step: ActStepProposal, evidence: SurfaceEvidence): "
   // approval; otherwise Review keeps it at commit/unknown and asks for proof.
   if (step.effect === "commit" && actual !== "commit") return actual === "unknown" ? "unknown" : "commit";
   return actual;
-}
-
-function isCuaEvidence(evidence: SurfaceEvidence): boolean {
-  return evidence.target.kind === "windows-cua-desktop" || evidence.target.kind === "windows-cua-window" || evidence.surface.origin === "windows-cua" || evidence.surface.origin === "windows-cua-desktop";
 }
 
 function requestedOperationForEffect(effect: "read" | "draft" | "commit" | "unknown"): ActionProposal["requestedOperation"] {

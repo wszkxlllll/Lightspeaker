@@ -11,6 +11,10 @@ import {
 
 export const GUI_TOOL_NAMES = ["observe", "act"] as const;
 
+const MODEL_PLAN_STEP_STATUSES = ["pending", "active", "done", "blocked"] as const;
+const MODEL_MEMORY_KINDS = ["fact", "excerpt", "material", "source", "note"] as const;
+const MODEL_MEMORY_SOURCE_KINDS = ["user", "approved", "current-observation", "authorized-screen", "model"] as const;
+
 /** Build the only GUI tools visible to the model from the current backend. */
 export function buildGuiToolDefinitions(capabilities: GuiBackendCapabilities): readonly ProviderToolDefinition[] {
   validateCapabilities(capabilities);
@@ -31,6 +35,7 @@ export function buildGuiToolDefinitions(capabilities: GuiBackendCapabilities): r
     "The effect is only the model's declaration; it is not approval and cannot authorize a driver call or a success claim.",
     "For a completed write request, propose the observed submit/send/save control as an act step with effect=commit. Never ask for approval or rejection in a clarify response; Review owns the approval card and the pause before dispatch.",
     "Do not use an unavailable action. Do not combine an approval decision with a GUI step.",
+    "Plan and memory are optional fields on this same act call; they are task context only and never authorize execution. Use the current capability catalog for every GUI action, including desktop click, drag, press, type, scroll, or other dynamically advertised actions.",
     "Current backend action capabilities:",
     actionCatalog,
   ].join(" ");
@@ -120,6 +125,8 @@ function observeSchema(capabilities: GuiBackendCapabilities): JsonSchema {
       offset: { type: "integer", minimum: 0, description: "Zero-based offset for the current narrow query; use only to continue a real result window." },
       includeScreenshot: { type: "boolean", description: "Request a screenshot only when text/structure cannot answer the question." },
       screenshotReason: { type: "string", description: "Why a screenshot is needed; required when includeScreenshot is true." },
+      plan: modelPlanSchema(),
+      memory: modelMemorySchema(),
     },
     required: [],
   };
@@ -149,6 +156,8 @@ function actSchema(capabilities: GuiBackendCapabilities): JsonSchema {
     properties: {
       goals: { type: "array", items: { type: "string" }, maxItems: 8, description: "Stable user goals." },
       remaining: { type: "array", items: { type: "string" }, maxItems: 8, description: "Unfinished goals." },
+      plan: modelPlanSchema(),
+      memory: modelMemorySchema(),
       steps: {
         type: "array",
         minItems: 1,
@@ -157,6 +166,64 @@ function actSchema(capabilities: GuiBackendCapabilities): JsonSchema {
       },
     },
     required: ["steps"],
+  };
+}
+
+function modelPlanSchema(): JsonSchema {
+  return {
+    type: "object",
+    additionalProperties: false,
+    properties: {
+      mode: { type: "string", enum: ["merge", "replace"], description: "Merge by step id, or replace the whole plan after a correction." },
+      goal: { type: "string", maxLength: 600 },
+      current: { type: "string", maxLength: 240 },
+      steps: {
+        type: "array",
+        maxItems: 12,
+        items: {
+          type: "object",
+          additionalProperties: false,
+          properties: {
+            id: { type: "string", minLength: 1, maxLength: 120 },
+            label: { type: "string", minLength: 1, maxLength: 240 },
+            status: { type: "string", enum: MODEL_PLAN_STEP_STATUSES },
+            note: { type: "string", maxLength: 320 },
+          },
+          required: ["id", "label"],
+        },
+      },
+      remaining: { type: "array", maxItems: 8, items: { type: "string", maxLength: 240 } },
+      remove: { type: "array", maxItems: 12, items: { type: "string", minLength: 1, maxLength: 120 } },
+    },
+    required: [],
+  };
+}
+
+function modelMemorySchema(): JsonSchema {
+  return {
+    type: "object",
+    additionalProperties: false,
+    properties: {
+      mode: { type: "string", enum: ["merge", "replace"], description: "Merge by entry id, or replace the bounded task memory after a correction." },
+      entries: {
+        type: "array",
+        maxItems: 16,
+        items: {
+          type: "object",
+          additionalProperties: false,
+          properties: {
+            id: { type: "string", minLength: 1, maxLength: 120 },
+            text: { type: "string", minLength: 1, maxLength: 800 },
+            kind: { type: "string", enum: MODEL_MEMORY_KINDS },
+            source: { type: "string", maxLength: 300, description: "Public/human-readable provenance only; never a credential or handle." },
+            sourceKind: { type: "string", enum: MODEL_MEMORY_SOURCE_KINDS },
+          },
+          required: ["id", "text"],
+        },
+      },
+      remove: { type: "array", maxItems: 16, items: { type: "string", minLength: 1, maxLength: 120 } },
+    },
+    required: [],
   };
 }
 

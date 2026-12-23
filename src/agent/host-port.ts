@@ -1,16 +1,18 @@
 import { appendFile } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
-import { buildProviderRequest, projectExperienceHints, projectObservationForModel } from "./context.js";
+import { applyModelState, buildProviderRequest, compactModelCallForHistory, compactModelContinuationForHistory, projectExperienceHints, projectObservationForHistory, projectObservationForModel } from "./context.js";
 import { checkStatusClaims } from "./evidence.js";
 import { validateActProposal } from "./tool-schema.js";
 import { stableDigest } from "../shared/ids.js";
 import { isJsonObject } from "../provider/contracts.js";
-import type { AgentHandoff, AgentObservation, AgentProgressItem, AgentTaskInput, AgentTaskMemory, AgentTaskProgress, AgentExperienceHint } from "./contracts.js";
+import type { AgentHandoff, AgentObservation, AgentProgressItem, AgentTaskInput, AgentTaskMemory, AgentTaskPlan, AgentTaskProgress, AgentExperienceHint } from "./contracts.js";
 import type {
   GuiBackendCapabilities,
   GuiProposal,
+  ActionEffect,
   JsonObject,
   JsonValue,
+  ModelMemoryUpdate,
   ModelProvider,
   ProviderInputItem,
   ProviderResponse,
@@ -53,6 +55,8 @@ interface PendingTurn {
   /** Several real Host steps can be reported for one model tool call. */
   readonly recordedStepKeys: Set<string>;
   readonly feedbackOutputs: JsonValue[];
+  /** One bounded, Host-authorized public body for this complete tool round. */
+  readonly historyObservation?: JsonObject;
   historyRecorded: boolean;
 }
 
@@ -65,6 +69,8 @@ interface ProgressState {
   /** One fresh-observation recovery turn is allowed before a bounded partial result. */
   readonly recoveryIssued?: boolean;
   readonly blockedReason?: string;
+  readonly effect?: ActionEffect;
+  readonly critical?: boolean;
 }
 
 interface SentObservation {
@@ -82,6 +88,18 @@ interface ObservationState {
   readonly imageDigest?: string;
 }
 
+interface RepeatPatternState {
+  readonly actionKey: string;
+  readonly backendKey?: string;
+  readonly sceneFingerprint?: string;
+  readonly revision: number;
+  readonly generation: number;
+  readonly staleCount: number;
+  readonly noProgressCount: number;
+  readonly noticeIssued: boolean;
+  readonly blocked: boolean;
+}
+
 interface TaskMemoryState {
   originalRequest?: string;
   lastRequest?: string;
@@ -92,12 +110,20 @@ interface TaskMemoryState {
   remainingGoals?: readonly string[];
   handoff?: AgentHandoff;
   progress?: AgentTaskProgress;
+  plan?: AgentTaskPlan;
+  entries?: AgentTaskMemory["entries"];
+  backendId?: string;
+  backendEpoch?: string;
   revision: number;
   controlGeneration?: number;
 }
 
 const MAX_HISTORY_ITEMS = 12;
 const SUBMISSION_NOT_SENT_MESSAGE = "我还不能确认提交结果。可以先核对当前状态，后续需要提交时会单独请你确认。";
+/** Two stale/no-progress cycles justify one model strategy-change hint. The
+ * hint never hard-stops normal GUI work; cancellation and existing budgets
+ * remain the only generic stop controls. */
+export const REPEAT_STALE_LIMIT = 2;
 
 /**
  * Thin Host adapter for the Agent contracts. It keeps the existing Host
@@ -110,15 +136,19 @@ export function createHostAgentPort(context: unknown): HostAgentPort {
 }
 
 export class HostAgentPort {
+  /** Recent compact tool call/result window; MAX_HISTORY_ITEMS is 12 items = 6 complete pairs. */
   private readonly histories = new Map<string, ProviderInputItem[]>();
   private readonly pending = new Map<string, PendingTurn>();
   private readonly progress = new Map<string, ProgressState>();
   private readonly sentObservations = new Map<string, SentObservation>();
   private readonly observationStates = new Map<string, ObservationState>();
+  private readonly repeatPatterns = new Map<string, RepeatPatternState>();
   /** Serialize diagnostic writes so a large observation cannot interleave with the next JSONL record. */
   private traceTail: Promise<void> = Promise.resolve();
   /** Compact continuation context; unlike pending proposals it survives a revise. */
   private readonly memories = new Map<string, TaskMemoryState>();
+  /** Latest task version seen by Host; late model responses cannot mutate newer context. */
+  private readonly taskVersions = new Map<string, { revision: number; controlGeneration: number }>();
 
   public constructor(
     private readonly provider: ModelProvider,
@@ -128,6 +158,7 @@ export class HostAgentPort {
 
   public async next(input: { readonly task: HostTaskView; readonly signal: AbortSignal; readonly experienceHints?: readonly AgentExperienceHint[] }): Promise<{ requestId: string; proposal: HostProposal }> {
     const task = input.task;
+    this.taskVersions.set(task.taskId, { revision: task.revision, controlGeneration: task.controlGeneration });
     const approved = this.pending.get(task.taskId);
     if (approved?.resumeApproved === true) {
       approved.resumeApproved = false;
@@ -142,24 +173,32 @@ export class HostAgentPort {
     }
     const previous = this.progress.get(task.taskId);
     if (previous?.blocked && previous.recoveryIssued === true) {
-      this.pending.delete(task.taskId);
-      this.progress.delete(task.taskId);
-      const reason = previous.blockedReason ?? "当前动作连续未得到可用证据";
-      await this.trace({ type: "no_progress.partial", taskId: task.taskId, revision: task.revision, reason });
-      return {
-        requestId: `guard-partial-${randomUUID()}`,
-        proposal: {
-          kind: "finish",
-          taskId: task.taskId,
-          revision: task.revision,
-          generation: task.controlGeneration,
-          result: {
-            status: "partial",
-            delivery: "answer",
-            summary: `当前动作未派发或无法核对（${reason}）。已停止重复操作；已完成的事实保留，未完成步骤和业务结果均未被假定为成功。`,
+      if (previous.effect === "commit" || previous.critical === true) {
+        this.pending.delete(task.taskId);
+        this.progress.delete(task.taskId);
+        const reason = previous.blockedReason ?? "当前动作连续未得到可用证据";
+        await this.trace({ type: "no_progress.partial", taskId: task.taskId, revision: task.revision, reason });
+        return {
+          requestId: `guard-partial-${randomUUID()}`,
+          proposal: {
+            kind: "finish",
+            taskId: task.taskId,
+            revision: task.revision,
+            generation: task.controlGeneration,
+            result: {
+              status: "partial",
+              delivery: "answer",
+              summary: `当前关键动作未派发或无法核对（${reason}）。已保留已取得事实，未重复发送关键动作。`,
+            },
           },
-        },
-      };
+        };
+      }
+      // Ordinary read/draft work is handed back to the model with a fresh
+      // observation instead of being converted into a hard partial result.
+      this.progress.delete(task.taskId);
+      const memory = this.memories.get(task.taskId);
+      if (memory !== undefined) memory.latestProgress = "普通动作仍未获得新材料；已重新交给模型选择当前可见策略，不把观察缺口当作任务失败。";
+      await this.trace({ type: "no_progress.reopen_ordinary", taskId: task.taskId, revision: task.revision });
     }
     if (previous?.blocked) {
       // Do not replay the previous observation or turn this ordinary failure
@@ -184,7 +223,9 @@ export class HostAgentPort {
     const observation = await this.browser.observeForAgent(task, input.signal);
     const observationState = this.trackObservation(task, observation);
     this.setObservationNotice(task, observationState);
-    this.setHandoffObservation(task, observation);
+    const handoff = this.setHandoffObservation(task, observation);
+    const historyObservation = projectObservationForHistory(observation, handoff);
+    this.updateRepeatObservation(task, observation);
     const sent = this.sentObservations.get(task.taskId);
     const repeatedObservation = sent?.revision === task.revision && sent.generation === task.controlGeneration && sent.observationId === observation.id;
     const modelObservation = repeatedObservation && observation.image === undefined
@@ -241,6 +282,23 @@ export class HostAgentPort {
       await this.trace({ type: "model.finish.ready", taskId: task.taskId, revision: task.revision, observationId: observation.id, proposalKind: finishProposal.kind });
       return { requestId, proposal: finishProposal };
     }
+    if (response.decision.kind === "observe") {
+      const validation = validateObserveDecision(response.decision, taskInput.capabilities);
+      if (!validation.ok) {
+        await this.trace({ type: "model.proposal.invalid", taskId: task.taskId, revision: task.revision, requestId, reason: validation.reason });
+        return {
+          requestId,
+          proposal: {
+            kind: "clarify",
+            taskId: task.taskId,
+            revision: task.revision,
+            generation: task.controlGeneration,
+            question: `模型观察未符合当前 GUI 能力参数约束，未执行读取：${validation.reason}`,
+          },
+        };
+      }
+      this.rememberModelState(task, response.decision, observation);
+    }
     if (response.decision.kind === "act") {
       const validation = validateActProposal(response.decision, taskInput.capabilities);
       if (!validation.ok) {
@@ -256,6 +314,7 @@ export class HostAgentPort {
           },
         };
       }
+      this.rememberModelState(task, response.decision, observation);
       this.rememberDeclaredProgress(task, response.decision);
     }
     // The Host currently authorizes only the first act step.  Compare the
@@ -273,6 +332,7 @@ export class HostAgentPort {
       blocked: false,
       recordedStepKeys: new Set<string>(),
       feedbackOutputs: [],
+      ...(historyObservation === undefined ? {} : { historyObservation }),
       historyRecorded: false,
     });
     await this.trace({ type: "model.response", taskId: task.taskId, revision: task.revision, requestId, responseId: response.responseId, usage: response.usage ?? null, decision: decisionSummary(response.decision) });
@@ -297,6 +357,8 @@ export class HostAgentPort {
         ? 1
         : previous?.blockedCount ?? 0;
     const sameResult = previous?.signature === signature;
+    const effect = progressEffectForDecision(turn.response.decision);
+    const critical = effect === "commit" || effect === "unknown" && feedbackIndicatesPossibleDispatch(result);
     const blockedReason = reviewNeedsEvidence
       ? typeof resultRecord?.reason === "string" ? resultRecord.reason.slice(0, 240) : "需要新的当前界面证据"
       : typeof resultRecord?.reason === "string" ? resultRecord.reason.slice(0, 240) : undefined;
@@ -309,6 +371,8 @@ export class HostAgentPort {
           blockedCount,
           ...(previous?.recoveryIssued === true ? { recoveryIssued: true } : {}),
           ...(blockedReason === undefined ? {} : { blockedReason }),
+           ...(effect === undefined ? {} : { effect }),
+           ...(critical ? { critical: true } : {}),
         }
       : resultRecord?.kind === "observe" && previous?.blockedProposal !== undefined
         ? {
@@ -319,6 +383,8 @@ export class HostAgentPort {
             blockedCount: previous.blockedCount,
             ...(previous.recoveryIssued === true ? { recoveryIssued: true } : {}),
             ...(previous.blockedReason === undefined ? {} : { blockedReason: previous.blockedReason }),
+            ...(effect === undefined ? {} : { effect }),
+            ...(critical ? { critical: true } : {}),
           }
         : sameResult
           ? {
@@ -327,20 +393,28 @@ export class HostAgentPort {
               blocked: true,
               ...(previous?.recoveryIssued === true ? { recoveryIssued: true } : {}),
               ...(blockedReason === undefined ? {} : { blockedReason }),
+              ...(effect === undefined ? {} : { effect }),
+              ...(critical ? { critical: true } : {}),
             }
-          : { signature, count: 0, blocked: false };
+          : { signature, count: 0, blocked: false, ...(effect === undefined ? {} : { effect }), ...(critical ? { critical: true } : {}) };
     this.progress.set(taskId, progress);
+    this.updateRepeatFeedback(taskId, turn, result);
     this.rememberProgressFromFeedback(taskId, turn, result, stepIndex);
     void this.trace({ type: "execution.feedback", taskId, noProgress: progress.blocked, result: normalizeProgress(result) });
     const call = turn.response.toolCall;
     if (call === undefined) return;
-    turn.feedbackOutputs.push(compactHistoryOutput(result));
+    const historyResult = turn.feedbackOutputs.length === 0 && turn.historyObservation !== undefined
+      ? withHistoryObservation(result, turn.historyObservation)
+      : result;
+    turn.feedbackOutputs.push(compactHistoryOutput(historyResult));
     const history = this.histories.get(taskId) ?? [];
     const outputValue: JsonValue = turn.feedbackOutputs.length === 1
       ? turn.feedbackOutputs[0]!
       : { kind: "batch", steps: [...turn.feedbackOutputs] };
     if (!turn.historyRecorded) {
-      history.push({ role: "assistant", ...(turn.response.continuation?.length ? { continuation: turn.response.continuation } : { calls: [call] }) });
+      history.push({ role: "assistant", ...(turn.response.continuation?.length
+        ? { continuation: compactModelContinuationForHistory(turn.response.continuation) }
+        : { calls: [compactModelCallForHistory(call)] }) });
       history.push({ role: "tool", content: [{ type: "tool_result", result: { callId: call.id, output: outputValue } }] });
       turn.historyRecorded = true;
     } else {
@@ -360,6 +434,8 @@ export class HostAgentPort {
     this.progress.delete(taskId);
     this.sentObservations.delete(taskId);
     this.observationStates.delete(taskId);
+    this.repeatPatterns.delete(taskId);
+    this.taskVersions.set(taskId, { revision: -1, controlGeneration: -1 });
   }
 
   /** Drop continuation state once the owning Task is terminal or discarded. */
@@ -370,6 +446,8 @@ export class HostAgentPort {
     this.progress.delete(taskId);
     this.sentObservations.delete(taskId);
     this.observationStates.delete(taskId);
+    this.repeatPatterns.delete(taskId);
+    this.taskVersions.set(taskId, { revision: -1, controlGeneration: -1 });
   }
 
   public resumeApproved(taskId: string): void {
@@ -384,6 +462,8 @@ export class HostAgentPort {
     this.progress.clear();
     this.sentObservations.clear();
     this.observationStates.clear();
+    this.repeatPatterns.clear();
+    this.taskVersions.clear();
     await this.traceTail;
     await this.provider.close?.();
   }
@@ -397,6 +477,8 @@ export class HostAgentPort {
         ...(task.continuation?.latestAnswer === undefined ? {} : { latestAnswer: task.continuation.latestAnswer }),
         ...(task.continuation?.latestProgress === undefined ? {} : { latestProgress: task.continuation.latestProgress }),
         ...(task.continuation?.progress === undefined ? {} : { progress: task.continuation.progress }),
+        ...(task.continuation?.plan === undefined ? {} : { plan: task.continuation.plan }),
+        ...(task.continuation?.entries === undefined ? {} : { entries: [...task.continuation.entries] }),
         previousRequests: [...(task.continuation?.previousRequests ?? [])].slice(-4),
         revision: task.revision,
       };
@@ -412,9 +494,13 @@ export class HostAgentPort {
         state.lastRequest = currentRequest;
       }
     }
-    if (state.revision !== task.revision || state.controlGeneration !== undefined && state.controlGeneration !== task.controlGeneration) {
+    const revisionChanged = state.revision !== task.revision;
+    const generationChanged = state.controlGeneration !== undefined && state.controlGeneration !== task.controlGeneration;
+    if (revisionChanged || generationChanged) {
       state.handoff = undefined;
       state.remainingGoals = undefined;
+      state.entries = pruneSceneMemoryEntries(state.entries);
+      if (revisionChanged) state.plan = undefined;
     }
     state.revision = Math.max(state.revision, task.revision);
     state.controlGeneration = task.controlGeneration;
@@ -437,7 +523,7 @@ export class HostAgentPort {
       .map((value) => compactNoticeText(value, 500))
       .filter((value): value is string => value !== undefined)
       .join(" ") || undefined;
-    const hasContinuation = state.previousRequests.length > 0 || state.latestAnswer !== undefined || combinedProgress !== undefined || state.remainingGoals !== undefined || state.handoff !== undefined || state.progress !== undefined || progressForModel !== undefined;
+    const hasContinuation = state.previousRequests.length > 0 || state.latestAnswer !== undefined || combinedProgress !== undefined || state.remainingGoals !== undefined || state.handoff !== undefined || state.progress !== undefined || progressForModel !== undefined || state.plan !== undefined || state.entries !== undefined;
     if (!hasContinuation && state.originalRequest === currentRequest) return undefined;
     return {
       ...(state.originalRequest === undefined ? {} : { originalRequest: state.originalRequest }),
@@ -447,16 +533,106 @@ export class HostAgentPort {
       ...(state.remainingGoals === undefined ? {} : { remainingGoals: [...state.remainingGoals] }),
       ...(state.handoff === undefined ? {} : { handoff: { ...state.handoff } }),
       ...(progressForModel === undefined ? {} : { progress: { ...progressForModel } }),
+      ...(state.plan === undefined ? {} : { plan: { ...state.plan, steps: state.plan.steps.map((step) => ({ ...step })), ...(state.plan.remaining === undefined ? {} : { remaining: [...state.plan.remaining] }) } }),
+      ...(state.entries === undefined ? {} : { entries: state.entries.map((entry) => ({ ...entry })) }),
     };
   }
 
+  private rememberModelState(task: HostTaskView, decision: ProviderResponse["decision"], observation: AgentObservation): void {
+    if (decision.kind !== "observe" && decision.kind !== "act") return;
+    if (decision.plan === undefined && decision.memory === undefined) return;
+    if (!this.isCurrentTaskVersion(task)) return;
+    const existing = this.memories.get(task.taskId) ?? { previousRequests: [], revision: task.revision };
+    const updated = applyModelState(existing, decision.plan, decision.memory);
+    if (updated === undefined) return;
+    const next: TaskMemoryState = {
+      ...existing,
+      ...updated,
+      previousRequests: [...(updated.previousRequests ?? existing.previousRequests)],
+      revision: Math.max(existing.revision, task.revision),
+      controlGeneration: task.controlGeneration,
+    };
+    if (next.entries !== undefined) next.entries = manageModelMemoryEntries(next.entries, decision.memory, observation, next.handoff, task);
+    this.memories.set(task.taskId, next);
+  }
+
+  private isCurrentTaskVersion(task: Pick<HostTaskView, "taskId" | "revision" | "controlGeneration">): boolean {
+    const current = this.taskVersions.get(task.taskId);
+    return current === undefined || current.revision === task.revision && current.controlGeneration === task.controlGeneration;
+  }
+
   private rememberProgressFromFeedback(taskId: string, turn: PendingTurn, result: JsonValue, stepIndex: number): void {
+    if (!this.isCurrentTaskVersion({ taskId, revision: turn.revision, controlGeneration: turn.generation })) return;
     const progress = progressFromFeedback(taskId, turn, result, stepIndex);
     if (progress === undefined) return;
     const state = this.memories.get(taskId) ?? { previousRequests: [], revision: turn.revision };
     state.progress = mergeTaskProgress(state.progress, progress);
     state.revision = Math.max(state.revision, turn.revision);
     this.memories.set(taskId, state);
+  }
+
+  private updateRepeatFeedback(taskId: string, turn: PendingTurn, result: JsonValue): void {
+    const actionKey = repeatActionKey(turn.response.decision);
+    if (actionKey === undefined) return;
+    const record = asRecord(result);
+    const stale = record?.kind === "review" && record.status === "needs_evidence";
+    const backendKey = observationBackendKey(turn.observation);
+    const previous = this.repeatPatterns.get(taskId);
+    const same = previous !== undefined
+      && previous.actionKey === actionKey
+      && previous.backendKey === backendKey
+      && previous.revision === turn.revision
+      && previous.generation === turn.generation;
+    const next: RepeatPatternState = {
+      actionKey,
+      ...(backendKey === undefined ? {} : { backendKey }),
+      ...(previous?.sceneFingerprint === undefined ? {} : { sceneFingerprint: previous.sceneFingerprint }),
+      revision: turn.revision,
+      generation: turn.generation,
+      staleCount: stale ? (same ? previous!.staleCount + 1 : 1) : same ? previous!.staleCount : 0,
+      noProgressCount: same ? previous!.noProgressCount : 0,
+      noticeIssued: same ? previous!.noticeIssued : false,
+      blocked: false,
+    };
+    this.repeatPatterns.set(taskId, next);
+  }
+
+  private updateRepeatObservation(task: HostTaskView, observation: AgentObservation): RepeatPatternState {
+    const sceneFingerprint = observationSceneFingerprint(observation);
+    const backendKey = observationBackendKey(observation);
+    const previous = this.repeatPatterns.get(task.taskId);
+    const sameScene = previous !== undefined
+      && previous.revision === task.revision
+      && previous.generation === task.controlGeneration
+      && previous.backendKey === backendKey
+      && previous.sceneFingerprint === sceneFingerprint;
+    if (previous === undefined || previous.revision !== task.revision || previous.generation !== task.controlGeneration || previous.backendKey !== backendKey || !sameScene) {
+      const reset: RepeatPatternState = {
+        actionKey: previous?.actionKey ?? "",
+        ...(backendKey === undefined ? {} : { backendKey }),
+        sceneFingerprint,
+        revision: task.revision,
+        generation: task.controlGeneration,
+        staleCount: sameScene ? previous!.staleCount : 0,
+        noProgressCount: sameScene && previous!.actionKey !== "" ? previous!.noProgressCount + 1 : 0,
+        noticeIssued: sameScene ? previous!.noticeIssued : false,
+        blocked: false,
+      };
+      this.repeatPatterns.set(task.taskId, reset);
+      return reset;
+    }
+    if (previous.actionKey === "" || Math.max(previous.staleCount, previous.noProgressCount) < REPEAT_STALE_LIMIT) return previous;
+    if (!previous.noticeIssued) {
+      const notice: RepeatPatternState = { ...previous, noticeIssued: true };
+      this.repeatPatterns.set(task.taskId, notice);
+      const memory = this.memories.get(task.taskId);
+      if (memory !== undefined) {
+        memory.latestProgress = "同一后端的同类 GUI 动作已连续遇到过期目标或没有新的可见材料。请停止重复原提案，改用当前能力定位目标、必要时切换环境并使用新观察；若没有安全的新策略，交付已取得部分并说明缺口。";
+        this.memories.set(task.taskId, memory);
+      }
+      return notice;
+    }
+    return previous;
   }
 
   private trackObservation(task: HostTaskView, observation: AgentObservation): ObservationState {
@@ -486,6 +662,8 @@ export class HostAgentPort {
       ...(task.continuation?.latestAnswer === undefined ? {} : { latestAnswer: task.continuation.latestAnswer }),
       ...(task.continuation?.latestProgress === undefined ? {} : { latestProgress: task.continuation.latestProgress }),
       ...(task.continuation?.progress === undefined ? {} : { progress: task.continuation.progress }),
+      ...(task.continuation?.plan === undefined ? {} : { plan: task.continuation.plan }),
+      ...(task.continuation?.entries === undefined ? {} : { entries: [...task.continuation.entries] }),
       previousRequests: [...(task.continuation?.previousRequests ?? [])].slice(-4),
       revision: task.revision,
     };
@@ -495,16 +673,31 @@ export class HostAgentPort {
     this.memories.set(task.taskId, memory);
   }
 
-  private setHandoffObservation(task: HostTaskView, observation: AgentObservation): void {
+  private setHandoffObservation(task: HostTaskView, observation: AgentObservation): AgentHandoff | undefined {
     const backendId = backendIdFromObservation(observation);
+    const backendEpoch = backendEpochFromObservation(observation);
     const candidate = this.browser.handoffObservation?.(observation);
-    const memory = this.memories.get(task.taskId) ?? { previousRequests: [], revision: task.revision };
-    if (memory.revision !== task.revision || memory.controlGeneration !== undefined && memory.controlGeneration !== task.controlGeneration) {
+    const memory = this.memories.get(task.taskId) ?? {
+      ...(task.continuation?.plan === undefined ? {} : { plan: task.continuation.plan }),
+      ...(task.continuation?.entries === undefined ? {} : { entries: [...task.continuation.entries] }),
+      previousRequests: [...(task.continuation?.previousRequests ?? [])].slice(-4),
+      revision: task.revision,
+    };
+    const revisionChanged = memory.revision !== task.revision;
+    const generationChanged = memory.controlGeneration !== undefined && memory.controlGeneration !== task.controlGeneration;
+    const backendChanged = memory.backendId !== undefined && (backendId === undefined || memory.backendId !== backendId || memory.backendEpoch !== undefined && memory.backendEpoch !== backendEpoch);
+    if (revisionChanged || generationChanged) {
       memory.handoff = undefined;
       memory.remainingGoals = undefined;
     }
+    if (revisionChanged || generationChanged || backendChanged) {
+      memory.entries = pruneSceneMemoryEntries(memory.entries);
+      if (revisionChanged) memory.plan = undefined;
+    }
     memory.revision = task.revision;
     memory.controlGeneration = task.controlGeneration;
+    if (backendId !== undefined) memory.backendId = backendId;
+    if (backendEpoch !== undefined) memory.backendEpoch = backendEpoch;
     if (candidate !== undefined && backendId !== undefined) {
       memory.handoff = { ...candidate, sourceBackend: backendId };
     } else if (memory.handoff !== undefined && backendId !== undefined && memory.handoff.sourceBackend !== backendId) {
@@ -516,9 +709,11 @@ export class HostAgentPort {
       memory.handoff = undefined;
     }
     this.memories.set(task.taskId, memory);
+    return candidate;
   }
 
   private rememberDeclaredProgress(task: HostTaskView, decision: Extract<ProviderResponse["decision"], { kind: "act" }>): void {
+    if (!this.isCurrentTaskVersion(task)) return;
     const memory = this.memories.get(task.taskId) ?? { previousRequests: [], revision: task.revision };
     if (memory.revision !== task.revision || memory.controlGeneration !== undefined && memory.controlGeneration !== task.controlGeneration) {
       memory.remainingGoals = undefined;
@@ -570,6 +765,19 @@ type HostProposal =
   | { readonly kind: "act"; readonly taskId: string; readonly revision: number; readonly generation: number; readonly action: unknown }
   | { readonly kind: "clarify"; readonly taskId: string; readonly revision: number; readonly generation: number; readonly question: string }
   | { readonly kind: "finish"; readonly taskId: string; readonly revision: number; readonly generation: number; readonly result: unknown };
+
+function validateObserveDecision(
+  proposal: Extract<ProviderResponse["decision"], { readonly kind: "observe" }>,
+  capabilities: GuiBackendCapabilities,
+): { readonly ok: true } | { readonly ok: false; readonly reason: string } {
+  const scope = proposal.request.scope;
+  if (scope !== undefined && !capabilities.observe.scopes.includes(scope)) return { ok: false, reason: `observe scope is unavailable: ${scope}` };
+  const offset = proposal.request.offset;
+  if (offset !== undefined && (!Number.isSafeInteger(offset) || offset < 0)) return { ok: false, reason: "observe offset must be a non-negative integer" };
+  if (proposal.request.includeScreenshot === true && !capabilities.observe.supportsScreenshot) return { ok: false, reason: "screenshots are unavailable" };
+  if (proposal.request.includeScreenshot === true && !proposal.request.screenshotReason?.trim()) return { ok: false, reason: "a screenshot request needs a reason" };
+  return { ok: true };
+}
 
 /**
  * Derive a small progress view from the facts already exposed by Task.  This
@@ -801,6 +1009,7 @@ function toHostProposal(taskId: string, revision: number, generation: number, de
   if (decision.kind === "finish") {
     const evidence = observation === undefined ? undefined : observationEvidence(observation, decision.summary, taskId, revision, generation);
     const performedDraft = hasPerformedDraft(task);
+    const unresolvedCommit = hasUnverifiedCommit(task);
     const result = {
       status: decision.status,
       summary: decision.summary,
@@ -812,7 +1021,20 @@ function toHostProposal(taskId: string, revision: number, generation: number, de
     if (decision.status === "partial" || decision.status === "blocked") {
       return { kind: "finish", taskId, revision, generation, result };
     }
-    if (isCommitTask(task) && verifiedOperationId(task) === undefined && (performedDraft || decision.delivery === "external_effect")) {
+    if (isCommitTask(task) && verifiedOperationId(task) === undefined && unresolvedCommit) {
+      return {
+        kind: "finish",
+        taskId,
+        revision,
+        generation,
+        result: {
+          ...result,
+          status: "partial",
+          summary: "关键外部操作仍未核实；保留当前回答和事实，但不能把未核验写入报告为已完成。",
+        },
+      };
+    }
+    if (isCommitTask(task) && verifiedOperationId(task) === undefined && (decision.delivery === "draft_ready" || decision.delivery === "external_effect")) {
       const draftReady = performedDraft && decision.delivery === "draft_ready" && (decision.remaining?.length ?? 0) === 0;
       return {
         kind: "finish",
@@ -886,6 +1108,22 @@ function hasPerformedDraft(task: HostTaskView | undefined): boolean {
     if (value.executionStatus !== "executed" || value.revision !== task.revision || value.controlGeneration !== task.controlGeneration) continue;
     if (value.effect === "draft") return true;
     if (Array.isArray(value.effects) && value.effects.includes("draft")) return true;
+  }
+  return false;
+}
+
+function hasUnverifiedCommit(task: HostTaskView | undefined): boolean {
+  if (task === undefined || !isCommitTask(task)) return false;
+  for (const fact of task?.facts ?? []) {
+    if (fact.key !== "execution" || !fact.value || typeof fact.value !== "object" || Array.isArray(fact.value)) continue;
+    const value = fact.value as Record<string, unknown>;
+    if (value.revision !== task.revision || value.controlGeneration !== task.controlGeneration) continue;
+    const effects = Array.isArray(value.effects) ? value.effects : value.effect === undefined ? [] : [value.effect];
+    if (!effects.includes("commit")) continue;
+    if (value.businessVerified === true && (value.verificationStatus === "confirmed" || value.verificationStatus === "verified")) continue;
+    const executionStatus = lowerText(value.executionStatus);
+    const verificationStatus = lowerText(value.verificationStatus);
+    if (isUnverifiedStatus(executionStatus) || isUnverifiedStatus(verificationStatus) || isExecutedStatus(executionStatus) || executionStatus === "") return true;
   }
   return false;
 }
@@ -1174,11 +1412,116 @@ function observationTextLength(observation: AgentObservation): number {
   return typeof value === "string" ? value.length : 0;
 }
 
+/** Drop scene-bound material when revision, authorization generation, or
+ * backend identity changes. User material and service-approved public
+ * handoff excerpts remain task facts; model-provided source labels are never
+ * trusted as approval on their own. */
+function pruneSceneMemoryEntries(entries: AgentTaskMemory["entries"]): AgentTaskMemory["entries"] {
+  if (!entries?.length) return entries;
+  const retained = entries.filter((entry) => entry.sourceKind !== "current-observation" && entry.sourceKind !== "authorized-screen");
+  return retained.length ? retained : undefined;
+}
+
+function manageModelMemoryEntries(
+  entries: AgentTaskMemory["entries"],
+  update: ModelMemoryUpdate | undefined,
+  observation: AgentObservation,
+  handoff: AgentHandoff | undefined,
+  task: HostTaskView,
+): AgentTaskMemory["entries"] {
+  if (!entries?.length || update?.entries === undefined) return entries;
+  const requested = new Map(update.entries.map((entry) => [safeMemoryId(entry.id), entry] as const));
+  const pageText = observationText(observation);
+  return entries.map((entry) => {
+    const raw = requested.get(entry.id);
+    if (raw === undefined) return entry;
+    const requestedKind = raw.sourceKind;
+    if (requestedKind === "current-observation" || requestedKind === "authorized-screen") {
+      return { ...entry, sourceKind: requestedKind };
+    }
+    if (requestedKind === "approved" && isServiceApprovedMemory(entry, handoff)) {
+      return { ...entry, sourceKind: "approved" as const };
+    }
+    // `approved` and `user` are model declarations, not Host attestations.
+    // Keep them scene-bound unless the approved public handoff matcher above
+    // proves the excerpt came from the backend's allowlisted handoff.
+    if (requestedKind === "user" && isTrustedTaskMaterial(entry, task)) {
+      return { ...entry, sourceKind: "user" as const };
+    }
+    if (requestedKind === "approved" || requestedKind === "user") {
+      return { ...entry, sourceKind: "current-observation" as const };
+    }
+    // A model cannot make a private page excerpt public by writing
+    // sourceKind=approved. If it copied the current body, bind it to the
+    // current observation so the revision/generation/backend gate removes it.
+    if (matchesObservationText(entry.text, pageText)) {
+      return { ...entry, sourceKind: "current-observation" as const };
+    }
+    // A model note without Host-verifiable user/source provenance is bound to
+    // the current scene by default. This prevents a paraphrase of private
+    // screen content from crossing an environment merely by declaring
+    // sourceKind=model.
+    return { ...entry, sourceKind: "current-observation" as const };
+  });
+}
+
+function isServiceApprovedMemory(entry: NonNullable<AgentTaskMemory["entries"]>[number], handoff: AgentHandoff | undefined): boolean {
+  if (handoff === undefined || entry.text.length < 12 || !handoff.text.includes(entry.text)) return false;
+  if (entry.source === undefined) return true;
+  return safeMemoryUrl(entry.source) === safeMemoryUrl(handoff.sourceUrl);
+}
+
+function isTrustedTaskMaterial(entry: NonNullable<AgentTaskMemory["entries"]>[number], task: HostTaskView): boolean {
+  if (entry.text.length < 8) return false;
+  if (typeof task.userRequest === "string" && task.userRequest.includes(entry.text)) return true;
+  for (const fact of task.facts ?? []) {
+    if (fact.source !== "paired-user" && fact.source !== "user" && fact.source !== "trusted-user") continue;
+    if (typeof fact.value === "string" && fact.value.includes(entry.text)) return true;
+    if (fact.value && typeof fact.value === "object" && !Array.isArray(fact.value)) {
+      const text = (fact.value as Record<string, unknown>).text;
+      if (typeof text === "string" && text.includes(entry.text)) return true;
+    }
+  }
+  return false;
+}
+
+function matchesObservationText(text: string, pageText: string | undefined): boolean {
+  return text.length >= 12 && pageText !== undefined && pageText.includes(text);
+}
+
+function observationText(observation: AgentObservation): string | undefined {
+  const field = observation.fields?.["page:text"];
+  return field !== undefined && typeof field === "object" && !Array.isArray(field) && typeof (field as JsonObject).value === "string"
+    ? (field as JsonObject).value as string
+    : undefined;
+}
+
+function safeMemoryUrl(value: string): string | undefined {
+  try {
+    const url = new URL(value);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return undefined;
+    return `${url.origin}${url.pathname === "/" ? "" : url.pathname}`.slice(0, 500);
+  } catch {
+    return undefined;
+  }
+}
+
+function safeMemoryId(value: string): string {
+  return value.replace(/[^a-zA-Z0-9_.:-]/gu, "_").slice(0, 180);
+}
+
 function backendIdFromObservation(observation: AgentObservation): string | undefined {
   const value = observation.fields?.["backend.id"];
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
   const scalar = (value as JsonObject).value;
   return typeof scalar === "string" && scalar.trim() ? scalar.trim() : undefined;
+}
+
+function backendEpochFromObservation(observation: AgentObservation): string | undefined {
+  const value = observation.fields?.["backend.epoch"];
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const scalar = (value as JsonObject).value;
+  return typeof scalar === "string" || typeof scalar === "number" ? String(scalar) : undefined;
 }
 
 function observationFingerprint(observation: AgentObservation): { readonly fingerprint: string; readonly imageBytes?: number; readonly imageDigest?: string } {
@@ -1195,6 +1538,43 @@ function observationFingerprint(observation: AgentObservation): { readonly finge
     fingerprint: stableDigest({ scope, ...withoutIdentity, ...(imageDigest === undefined ? {} : { imageDigest }) }),
     ...(observation.image === undefined ? {} : { imageBytes: observation.image.dataBase64.length, imageDigest }),
   };
+}
+
+function repeatActionKey(decision: ProviderResponse["decision"]): string | undefined {
+  if (decision.kind !== "act" || decision.steps.length === 0) return undefined;
+  return decision.steps.map((step) => `${step.action}:${step.effect}`).join("|").slice(0, 240);
+}
+
+function progressEffectForDecision(decision: ProviderResponse["decision"]): ActionEffect | undefined {
+  if (decision.kind === "act") return decision.steps[0]?.effect;
+  if (decision.kind === "observe") return "read";
+  return undefined;
+}
+
+function feedbackIndicatesPossibleDispatch(value: JsonValue): boolean {
+  const serialized = JSON.stringify(value).toLocaleLowerCase();
+  return /possibly[-_]dispatched|uncertain|unconfirmed|waiting[_-]verification|verificationstatus[^,}]*[:=][^,}]*unconfirmed/u.test(serialized);
+}
+
+function observationBackendKey(observation: AgentObservation): string | undefined {
+  const id = backendIdFromObservation(observation);
+  const epoch = backendEpochFromObservation(observation);
+  if (id === undefined && epoch === undefined) return undefined;
+  return `${id ?? "?"}:${epoch ?? "?"}`;
+}
+
+function observationSceneFingerprint(observation: AgentObservation): string {
+  const projected = projectObservationForModel(observation);
+  const fields = isJsonObject(projected.fields) ? { ...projected.fields } : undefined;
+  if (fields !== undefined) {
+    delete fields["backend.epoch"];
+    delete fields["backend.environmentId"];
+  }
+  return stableDigest({
+    summary: observation.summary.replace(/\s*\[backend=[^\]]+\]\s*$/u, "").slice(0, 500),
+    complete: observation.complete,
+    ...(fields === undefined ? {} : { fields }),
+  });
 }
 
 function observationScope(observation: AgentObservation): JsonObject {
@@ -1234,7 +1614,7 @@ function compactNoticeText(value: string | undefined, max: number): string | und
   return clean.length > max ? `${clean.slice(0, max)}…` : clean;
 }
 
-/** Tool history carries a compact model result, never the raw CDP observation. */
+/** Tool history carries compact results plus only Host-authorized public body text. */
 function compactHistoryOutput(value: JsonValue): JsonValue {
   if (Array.isArray(value)) return value.map(compactHistoryOutput);
   if (!value || typeof value !== "object") return value;
@@ -1255,6 +1635,11 @@ function compactHistoryOutput(value: JsonValue): JsonValue {
     }
   }
   return result;
+}
+
+function withHistoryObservation(value: JsonValue, observation: JsonObject): JsonValue {
+  if (isJsonObject(value)) return { ...value, observation };
+  return { output: value, observation };
 }
 
 /**

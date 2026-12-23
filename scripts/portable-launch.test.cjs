@@ -37,6 +37,7 @@ const e2bInput = scriptedInput([
   "e2b",
   "new-template",
   "libreoffice-calc",
+  "y",
   "https://new.example.invalid/docs",
   "new-model",
   "4791",
@@ -45,10 +46,12 @@ const e2bInput = scriptedInput([
 const e2bConfig = await collectSetupConfig(e2bInput, current);
 assert.match(e2bInput.prompts[2], /E2B 私有 prepared template/u);
 assert.match(e2bInput.prompts[3], /E2B 初始应用/u);
-assert.match(e2bInput.prompts[4], /目标页面 URL/u);
+assert.match(e2bInput.prompts[4], /启用云桌面坐标点击/u);
+assert.match(e2bInput.prompts[5], /目标页面 URL/u);
 assert.equal(e2bConfig.backend, "e2b");
 assert.equal(e2bConfig.e2bTemplate, "new-template");
 assert.equal(e2bConfig.e2bInitialApplication, "libreoffice-calc");
+assert.equal(e2bConfig.e2bAllowCoordinateInput, true);
 assert.equal(e2bConfig.browserUrl, "https://new.example.invalid/docs");
 assert.deepEqual(e2bConfig.approvedOrigins, ["https://new.example.invalid"]);
 assert.equal(e2bConfig.model, "new-model");

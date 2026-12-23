@@ -2,7 +2,7 @@
 
 function parseLaunchOptions(args) {
   const values = Array.from(args ?? []);
-  const valueOptions = new Set(["--backend", "--env-file", "--phone-mode", "--phone-origin", "--bind-host", "--port", "--e2b-template", "--e2b-initial-application", "--cua-desktop-mode"]);
+  const valueOptions = new Set(["--backend", "--env-file", "--phone-mode", "--phone-origin", "--bind-host", "--port", "--e2b-template", "--e2b-initial-application", "--e2b-allow-coordinate", "--cua-desktop-mode"]);
   const unsupported = values.filter((value, index) => value !== "--headless" && !valueOptions.has(value) && !valueOptions.has(values[index - 1] ?? ""));
   if (unsupported.length) throw new Error(`未知便携启动选项：${unsupported.join(", ")}`);
   const value = (name) => { const index = values.indexOf(name); return index < 0 ? undefined : values[index + 1]; };
@@ -14,6 +14,8 @@ function parseLaunchOptions(args) {
   if (port !== undefined && (!/^\d+$/u.test(port) || Number(port) < 1 || Number(port) > 65535)) throw new Error("--port 必须是 1 到 65535 的整数");
   const initialApplication = value("--e2b-initial-application")?.toLowerCase();
   if (initialApplication !== undefined && !/^(?:google-chrome|firefox|libreoffice|libreoffice-writer|libreoffice-calc|libreoffice-impress)$/u.test(initialApplication)) throw new Error("--e2b-initial-application 需要 E2B 白名单应用");
+  const e2bAllowCoordinate = value("--e2b-allow-coordinate")?.toLowerCase();
+  if (e2bAllowCoordinate !== undefined && e2bAllowCoordinate !== "true" && e2bAllowCoordinate !== "false") throw new Error("--e2b-allow-coordinate 需要 true 或 false");
   const cuaDesktopMode = value("--cua-desktop-mode")?.toLowerCase();
   if (cuaDesktopMode !== undefined && cuaDesktopMode !== "true" && cuaDesktopMode !== "false") throw new Error("--cua-desktop-mode 需要 true 或 false");
   return Object.freeze({
@@ -26,6 +28,7 @@ function parseLaunchOptions(args) {
     ...(port === undefined ? {} : { port: Number(port) }),
     ...(value("--e2b-template") === undefined ? {} : { e2bTemplate: value("--e2b-template") }),
     ...(initialApplication === undefined ? {} : { e2bInitialApplication: initialApplication }),
+    ...(e2bAllowCoordinate === undefined ? {} : { e2bAllowCoordinateInput: e2bAllowCoordinate === "true" }),
     ...(cuaDesktopMode === undefined ? {} : { cuaDesktopMode: cuaDesktopMode === "true" }),
   });
 }
@@ -42,6 +45,7 @@ function applyLaunchOptions(config, options) {
     ...(options?.port === undefined ? {} : { port: options.port }),
     ...(options?.e2bTemplate === undefined ? {} : { e2bTemplate: options.e2bTemplate }),
     ...(options?.e2bInitialApplication === undefined ? {} : { e2bInitialApplication: options.e2bInitialApplication }),
+    ...(options?.e2bAllowCoordinateInput === undefined ? {} : { e2bAllowCoordinateInput: options.e2bAllowCoordinateInput }),
     ...(options?.cuaDesktopMode === undefined ? {} : { cuaDesktopMode: options.cuaDesktopMode }),
   };
 }

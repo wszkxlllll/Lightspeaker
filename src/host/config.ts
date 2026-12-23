@@ -24,6 +24,8 @@ export interface HostConfig {
   /** Optional self-owned managed-browser profile, used for a pre-authenticated isolated session. */
   browserProfileRoot?: string;
   maxTurns: number;
+  /** Optional exhibition-only soft upper bound for one pure model request. */
+  modelSoftDeadlineMs?: number;
   openBrowser: boolean;
   checkOnly: boolean;
   approvedOrigins: readonly string[];
@@ -51,6 +53,8 @@ export interface HostConfig {
   e2bResolution?: readonly [number, number];
   /** Optional Host-only allowlisted application initialized before first observe. */
   e2bInitialApplication?: HostE2bInitialApplication;
+  /** Explicit per-run grant for screenshot-bound E2B coordinate clicks. */
+  e2bAllowCoordinateInput?: boolean;
   /** Optional package/module override, normally `@e2b/desktop`. */
   e2bModulePath?: string;
   phoneOrigin: string;
@@ -64,6 +68,7 @@ const allowedEnvKeys = new Set([
   "LIGHTSPEAKER_MODEL_USAGE_FILE",
   "LIGHTSPEAKER_AGENT_TRACE_FILE",
   "LIGHTSPEAKER_MODEL",
+  "LIGHTSPEAKER_MODEL_SOFT_DEADLINE_MS",
   "LIGHTSPEAKER_BACKEND",
   "LIGHTSPEAKER_PORT",
   "LIGHTSPEAKER_HOST",
@@ -88,6 +93,7 @@ const allowedEnvKeys = new Set([
   "LIGHTSPEAKER_E2B_OPERATION_TIMEOUT_MS",
   "LIGHTSPEAKER_E2B_RESOLUTION",
   "LIGHTSPEAKER_E2B_INITIAL_APPLICATION",
+  "LIGHTSPEAKER_E2B_ALLOW_COORDINATE_INPUT",
   "LIGHTSPEAKER_E2B_MODULE",
   "LIGHTSPEAKER_ALLOW_SENSITIVE_FIELDS",
   "LIGHTSPEAKER_PHONE_ORIGIN",
@@ -166,6 +172,7 @@ export function loadHostConfig(args: readonly string[], cwd = process.cwd()): Ho
     allowSensitiveFields: values["allow-sensitive-fields"] === "true" || env("LIGHTSPEAKER_ALLOW_SENSITIVE_FIELDS") === "true",
     browserProfileRoot: env("LIGHTSPEAKER_BROWSER_PROFILE_ROOT") ? path.resolve(env("LIGHTSPEAKER_BROWSER_PROFILE_ROOT")!) : values["browser-profile-root"] ? path.resolve(values["browser-profile-root"]) : undefined,
     maxTurns: Number(values.maxTurns ?? "80"),
+    ...(parseOptionalBoundedInteger(env("LIGHTSPEAKER_MODEL_SOFT_DEADLINE_MS"), 5_000, 600_000, "model soft deadline") === undefined ? {} : { modelSoftDeadlineMs: parseOptionalBoundedInteger(env("LIGHTSPEAKER_MODEL_SOFT_DEADLINE_MS"), 5_000, 600_000, "model soft deadline") }),
     openBrowser: values.open === "true",
     checkOnly: values.check === "true",
     approvedOrigins,
@@ -187,6 +194,7 @@ export function loadHostConfig(args: readonly string[], cwd = process.cwd()): Ho
     ...(parseOptionalBoundedInteger(env("LIGHTSPEAKER_E2B_OPERATION_TIMEOUT_MS"), 100, 600_000) === undefined ? {} : { e2bOperationTimeoutMs: parseOptionalBoundedInteger(env("LIGHTSPEAKER_E2B_OPERATION_TIMEOUT_MS"), 100, 600_000) }),
     ...(parseResolution(env("LIGHTSPEAKER_E2B_RESOLUTION")) === undefined ? {} : { e2bResolution: parseResolution(env("LIGHTSPEAKER_E2B_RESOLUTION")) }),
     ...(parseE2bInitialApplication(env("LIGHTSPEAKER_E2B_INITIAL_APPLICATION")) === undefined ? {} : { e2bInitialApplication: parseE2bInitialApplication(env("LIGHTSPEAKER_E2B_INITIAL_APPLICATION")) }),
+    ...(env("LIGHTSPEAKER_E2B_ALLOW_COORDINATE_INPUT") === undefined ? {} : { e2bAllowCoordinateInput: env("LIGHTSPEAKER_E2B_ALLOW_COORDINATE_INPUT") === "true" }),
     ...(env("LIGHTSPEAKER_E2B_MODULE") ? { e2bModulePath: env("LIGHTSPEAKER_E2B_MODULE") } : {}),
     // The phone-facing origin includes the fixed public-reverse path prefix;
     // keeping only URL.origin here would make pairing links lose the mounted
@@ -220,6 +228,7 @@ export function parseArgs(args: readonly string[]): Record<string, string> {
   if (values.model !== undefined) values.LIGHTSPEAKER_MODEL = values.model;
   if (values.backend !== undefined) values.LIGHTSPEAKER_BACKEND = values.backend;
   if (values["model-usage-file"] !== undefined) values.LIGHTSPEAKER_MODEL_USAGE_FILE = values["model-usage-file"];
+  if (values["model-soft-deadline-ms"] !== undefined) values.LIGHTSPEAKER_MODEL_SOFT_DEADLINE_MS = values["model-soft-deadline-ms"];
   if (values["agent-trace-file"] !== undefined) values.LIGHTSPEAKER_AGENT_TRACE_FILE = values["agent-trace-file"];
   if (values["cua-desktop-mode"] !== undefined) values.LIGHTSPEAKER_CUA_DESKTOP_MODE = values["cua-desktop-mode"];
   if (values["data-dir"] !== undefined) values.LIGHTSPEAKER_DATA_DIR = values["data-dir"];
@@ -240,6 +249,7 @@ export function parseArgs(args: readonly string[]): Record<string, string> {
   if (values["e2b-operation-timeout-ms"] !== undefined) values.LIGHTSPEAKER_E2B_OPERATION_TIMEOUT_MS = values["e2b-operation-timeout-ms"];
   if (values["e2b-resolution"] !== undefined) values.LIGHTSPEAKER_E2B_RESOLUTION = values["e2b-resolution"];
   if (values["e2b-initial-application"] !== undefined) values.LIGHTSPEAKER_E2B_INITIAL_APPLICATION = values["e2b-initial-application"];
+  if (values["e2b-allow-coordinate"] !== undefined) values.LIGHTSPEAKER_E2B_ALLOW_COORDINATE_INPUT = values["e2b-allow-coordinate"];
   if (values["e2b-module"] !== undefined) values.LIGHTSPEAKER_E2B_MODULE = values["e2b-module"];
   if (values["browser-profile-root"] !== undefined) values["browser-profile-root"] = values["browser-profile-root"];
   if (values["allow-sensitive-fields"] !== undefined) values["allow-sensitive-fields"] = values["allow-sensitive-fields"];
@@ -278,11 +288,11 @@ function stripQuotes(value: string): string {
   return value;
 }
 
-function parseOptionalBoundedInteger(value: string | undefined, minimum: number, maximum: number): number | undefined {
+function parseOptionalBoundedInteger(value: string | undefined, minimum: number, maximum: number, label = "E2B timeout"): number | undefined {
   if (value === undefined || value.trim() === "") return undefined;
   const parsed = Number(value);
   if (!Number.isSafeInteger(parsed) || parsed < minimum || parsed > maximum) {
-    throw new Error(`Invalid E2B timeout: expected an integer from ${minimum} to ${maximum}`);
+    throw new Error(`Invalid ${label}: expected an integer from ${minimum} to ${maximum}`);
   }
   return parsed;
 }

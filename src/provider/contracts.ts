@@ -17,6 +17,58 @@ export type JsonSchema = JsonObject;
 export type ActionEffect = "read" | "draft" | "commit" | "unknown";
 export type TargetMode = "reference" | "coordinates" | "either" | "dual" | "none";
 
+/**
+ * Optional model-maintained task state. These values are context-only: they
+ * are not observations, approvals, targets, coordinates, receipts, or a
+ * second execution state machine. Keeping the contracts here lets both GUI
+ * tools carry an update without adding a third public tool.
+ */
+export type ModelPlanStepStatus = "pending" | "active" | "done" | "blocked";
+
+export interface ModelPlanStep {
+  readonly id: string;
+  readonly label: string;
+  readonly status?: ModelPlanStepStatus;
+  readonly note?: string;
+}
+
+export interface ModelPlanUpdate {
+  readonly mode?: "merge" | "replace";
+  readonly goal?: string;
+  readonly current?: string;
+  readonly steps?: readonly ModelPlanStep[];
+  readonly remaining?: readonly string[];
+  /** Step ids to remove when a merge update corrects an earlier plan. */
+  readonly remove?: readonly string[];
+}
+
+/** Normalized plan retained after applying one or more model updates. */
+export interface ModelPlan {
+  readonly goal?: string;
+  readonly current?: string;
+  readonly steps: readonly ModelPlanStep[];
+  readonly remaining?: readonly string[];
+}
+
+export type ModelMemoryKind = "fact" | "excerpt" | "material" | "source" | "note";
+export type ModelMemorySourceKind = "user" | "approved" | "current-observation" | "authorized-screen" | "model";
+
+export interface ModelMemoryEntry {
+  readonly id: string;
+  readonly text: string;
+  readonly kind?: ModelMemoryKind;
+  /** Human-readable provenance or a public URL; never an executable handle. */
+  readonly source?: string;
+  readonly sourceKind?: ModelMemorySourceKind;
+}
+
+export interface ModelMemoryUpdate {
+  readonly mode?: "merge" | "replace";
+  readonly entries?: readonly ModelMemoryEntry[];
+  /** Entry ids to remove when a merge update corrects earlier memory. */
+  readonly remove?: readonly string[];
+}
+
 /** A backend capability, not a site-specific skill or workflow rule. */
 export interface GuiActionCapability {
   readonly name: string;
@@ -46,6 +98,10 @@ export interface GuiBackendCapabilities {
 export interface ObserveProposal {
   readonly kind: "observe";
   readonly request: ObserveRequest;
+  /** Optional model-owned plan revision carried with this normal GUI call. */
+  readonly plan?: ModelPlanUpdate;
+  /** Optional model-owned task memory revision carried with this normal GUI call. */
+  readonly memory?: ModelMemoryUpdate;
 }
 
 export interface ObserveRequest {
@@ -92,6 +148,10 @@ export interface ActProposal {
   /** Optional user-goal projection carried with the normal action turn. */
   readonly goals?: readonly string[];
   readonly remaining?: readonly string[];
+  /** Optional model-owned plan revision carried with this normal GUI call. */
+  readonly plan?: ModelPlanUpdate;
+  /** Optional model-owned task memory revision carried with this normal GUI call. */
+  readonly memory?: ModelMemoryUpdate;
 }
 
 export interface ClarifyProposal {
@@ -172,6 +232,12 @@ export interface ProviderUsage {
 export interface ProviderTelemetry {
   readonly transport: "stream" | "nonstream" | "stream-fallback";
   readonly durationMs: number;
+  /** Provider-local transport fallback count; Host model recovery is logged separately. */
+  readonly recoveryCount?: number;
+  /** Bytes in the serialized request body; useful for detecting context growth without logging it. */
+  readonly requestBytes?: number;
+  /** Bytes consumed from the response transport, when the adapter can count them. */
+  readonly responseBytes?: number;
   /** First complete, validated candidate; never a partial stream preview. */
   readonly firstCandidateMs?: number;
   /** Final complete, validated decision. */
@@ -204,7 +270,19 @@ export interface ModelProvider {
 }
 
 /** Stable cross-provider categories used only for public failure projection. */
-export type ProviderErrorCategory = "model_timeout";
+export type ProviderErrorCategory = "model_timeout" | "model_network";
+
+export type ProviderTimeoutPhase = "first_response" | "response_body" | "stream_idle" | "stream_total" | "soft_deadline";
+
+/** Redacted transport facts safe for Host diagnostics; never includes prompts or headers. */
+export interface ProviderFailureTelemetry {
+  readonly phase?: ProviderTimeoutPhase;
+  readonly elapsedMs?: number;
+  readonly requestBytes?: number;
+  readonly responseBytes?: number;
+  /** Number of stream-to-complete transport fallbacks already attempted. */
+  readonly fallbackCount?: number;
+}
 
 export class ProviderError extends Error {
   public constructor(
@@ -214,6 +292,7 @@ export class ProviderError extends Error {
     public readonly httpStatus?: number,
     options?: ErrorOptions,
     public readonly category?: ProviderErrorCategory,
+    public readonly telemetry?: ProviderFailureTelemetry,
   ) {
     super(message, options);
     this.name = "ProviderError";

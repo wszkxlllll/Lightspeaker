@@ -6,7 +6,7 @@ import { join, parse, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { CdpClient, assertLoopbackWebSocket, listDevToolsPages, readDevToolsActivePort, waitForDevToolsActivePort, type DevToolsEndpoint } from "./cdp.js";
 import { BrowserPage } from "./page.js";
-import type { BrowserSession } from "./session.js";
+import type { BrowserSession, BrowserWindowHandoffResult } from "./session.js";
 import type { BrowserObservation } from "./types.js";
 
 export type BrowserKind = "edge" | "chromium";
@@ -45,6 +45,118 @@ export interface ManagedBrowserStatus {
 export interface ManagedBrowserControl {
   command(method: string, params?: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>>;
   close(): void;
+}
+
+type WindowState = "normal" | "minimized" | "maximized" | "fullscreen" | "docked" | "unknown";
+
+interface WindowHandoffState {
+  readonly windowId: number;
+  readonly previousState: WindowState;
+  readonly previousBounds: Record<string, unknown>;
+}
+
+/** A serialized, windowId-bound handoff for one owned visible browser. */
+export class ManagedBrowserWindowController {
+  private state: WindowHandoffState | undefined;
+  private serial: Promise<unknown> = Promise.resolve();
+
+  public constructor(private readonly control: ManagedBrowserControl, private readonly targetId: string) {}
+
+  public prepareForDesktopSwitch(signal?: AbortSignal): Promise<BrowserWindowHandoffResult> {
+    return this.enqueue(() => this.minimize(signal));
+  }
+
+  public restoreAfterDesktopSwitch(signal?: AbortSignal): Promise<BrowserWindowHandoffResult> {
+    return this.enqueue(() => this.restore(signal));
+  }
+
+  public async cancelForDesktopSwitch(): Promise<void> {
+    await this.enqueue(async () => {
+      this.state = undefined;
+      return { action: "unchanged" as const, changed: false };
+    });
+  }
+
+  private enqueue(operation: () => Promise<BrowserWindowHandoffResult>): Promise<BrowserWindowHandoffResult> {
+    const next = this.serial.then(operation, operation);
+    this.serial = next.then(() => undefined, () => undefined);
+    return next;
+  }
+
+  private async windowInfo(signal?: AbortSignal): Promise<{ readonly windowId: number; readonly state: WindowState; readonly bounds: Record<string, unknown> } | undefined> {
+    const result = await this.control.command("Browser.getWindowForTarget", { targetId: this.targetId }, signal);
+    const bounds = result.bounds && typeof result.bounds === "object" && !Array.isArray(result.bounds) ? result.bounds as Record<string, unknown> : undefined;
+    const windowId = typeof result.windowId === "number" && Number.isSafeInteger(result.windowId) ? result.windowId : undefined;
+    const state = bounds?.windowState;
+    if (windowId === undefined || bounds === undefined || !isWindowState(state)) return undefined;
+    return { windowId, state, bounds };
+  }
+
+  private async minimize(signal?: AbortSignal): Promise<BrowserWindowHandoffResult> {
+    try {
+      const info = await this.windowInfo(signal);
+      if (info === undefined) return { action: "unchanged", changed: false, reason: "managed window bounds were unavailable" };
+      if (info.state === "unknown") return { action: "unchanged", changed: false, reason: "managed window state was unknown" };
+      if (this.state !== undefined) return { action: "unchanged", changed: false, reason: "managed window handoff is already active" };
+      if (info.state === "minimized") {
+        // Remember a user-minimized managed window so the explicit CUA -> Edge
+        // return can still restore and activate this exact owned target.
+        this.state = { windowId: info.windowId, previousState: "minimized", previousBounds: info.bounds };
+        return { action: "unchanged", changed: false, reason: "managed window was already minimized" };
+      }
+      await this.control.command("Browser.setWindowBounds", { windowId: info.windowId, bounds: { windowState: "minimized" } }, signal);
+      this.state = { windowId: info.windowId, previousState: info.state, previousBounds: info.bounds };
+      return { action: "minimized", changed: true };
+    } catch (error) {
+      return { action: "unchanged", changed: false, reason: `managed window minimize unavailable: ${safeError(error)}` };
+    }
+  }
+
+  private async restore(signal?: AbortSignal): Promise<BrowserWindowHandoffResult> {
+    const state = this.state;
+    let changed = false;
+    try {
+      const info = await this.windowInfo(signal);
+      if (info === undefined) {
+        this.state = undefined;
+        return { action: "unchanged", changed: false, activated: false, reason: "managed window no longer exists" };
+      }
+      if (state !== undefined && info.windowId !== state.windowId) {
+        this.state = undefined;
+        return { action: "unchanged", changed: false, activated: false, reason: "managed window moved to a different window" };
+      }
+      if (state !== undefined && info.state !== "minimized") {
+        this.state = undefined;
+        await this.control.command("Target.activateTarget", { targetId: this.targetId }, signal);
+        return { action: "unchanged", changed: false, activated: true, reason: "managed window state changed outside Host" };
+      }
+      if (info.state === "minimized") {
+        const previousState = state?.previousState === "normal" || state?.previousState === "maximized" || state?.previousState === "fullscreen" || state?.previousState === "docked"
+          ? state.previousState
+          : "normal";
+        // Chromium accepts geometry together with a normal window state. For
+        // maximized/fullscreen/docked, restore only the state to avoid stale
+        // geometry being rejected or disturbing the saved placement.
+        const bounds: Record<string, unknown> = { windowState: previousState };
+        if (previousState === "normal") {
+          for (const key of ["left", "top", "width", "height"] as const) {
+            if (state !== undefined && typeof state.previousBounds[key] === "number") bounds[key] = state.previousBounds[key];
+          }
+        }
+        await this.control.command("Browser.setWindowBounds", { windowId: info.windowId, bounds }, signal);
+        changed = true;
+      }
+      await this.control.command("Target.activateTarget", { targetId: this.targetId }, signal);
+      this.state = undefined;
+      return { action: changed ? "restored" : "unchanged", changed, activated: true };
+    } catch (error) {
+      // Once bounds restoration succeeded, keep no stale handoff marker: the
+      // next explicit return can retry activation against the same target
+      // without replaying the window-state change.
+      if (changed) this.state = undefined;
+      return { action: changed ? "restored" : "unchanged", changed, activated: false, reason: `managed window restore unavailable: ${safeError(error)}` };
+    }
+  }
 }
 
 /** The process surface needed by the lifecycle cleanup. */
@@ -99,6 +211,10 @@ function errorWithCode(code: string, message: string): Error & { readonly code: 
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
+}
+
+function isWindowState(value: unknown): value is WindowState {
+  return value === "normal" || value === "minimized" || value === "maximized" || value === "fullscreen" || value === "docked" || value === "unknown";
 }
 
 function normalizeOrigins(origins: readonly string[] | undefined): readonly string[] {
@@ -337,6 +453,9 @@ export class ManagedBrowserSession implements BrowserSession {
   public get visible(): boolean { return this.host.visible; }
   public async navigate(url: string, signal?: AbortSignal): Promise<BrowserObservation> { return this.page.navigate(url, signal); }
   public async observe(signal?: AbortSignal): Promise<BrowserObservation> { return this.page.observe(signal); }
+  public async prepareForDesktopSwitch(signal?: AbortSignal): Promise<BrowserWindowHandoffResult> { return this.host.prepareForDesktopSwitch(signal); }
+  public async restoreAfterDesktopSwitch(signal?: AbortSignal): Promise<BrowserWindowHandoffResult> { return this.host.restoreAfterDesktopSwitch(signal); }
+  public async cancelForDesktopSwitch(): Promise<void> { return this.host.cancelForDesktopSwitch(); }
   public async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
@@ -359,6 +478,7 @@ export class ManagedBrowserHost {
   private ownedProfile = false;
   private profileOwnershipMarker: string | undefined;
   private profileIdentity: ProfileIdentity | undefined;
+  private windowController: ManagedBrowserWindowController | undefined;
   private closed = false;
 
   private constructor(options: ManagedBrowserHostOptions, profileRoot: string) {
@@ -421,6 +541,7 @@ export class ManagedBrowserHost {
     this.child = undefined;
     const browserCdp = this.browserCdp;
     this.browserCdp = undefined;
+    this.windowController = undefined;
     await closeManagedBrowserResources({
       endpoint: this.endpoint,
       profileRoot: this.profileRoot,
@@ -482,6 +603,7 @@ export class ManagedBrowserHost {
     if (pageId === undefined || webSocketDebuggerUrl === undefined) throw new Error("browser page target did not expose a websocket endpoint");
     assertLoopbackWebSocket(webSocketDebuggerUrl);
     const pageCdp = await CdpClient.connect(webSocketDebuggerUrl, signal, { timeoutMs: this.options.commandTimeoutMs ?? 10_000 });
+    if (this.visible) this.windowController = new ManagedBrowserWindowController(this.browserCdp, pageId);
     const page = new BrowserPage({ environmentId: this.environmentId, pageId, approvedOrigins, cdp: pageCdp, initialUrl: requestedUrl, allowSensitiveFields: this.options.allowSensitiveFields === true });
     this.page = page;
     await page.initialize(signal);
@@ -501,6 +623,21 @@ export class ManagedBrowserHost {
     });
     const state = isRecord(result.bounds) && typeof result.bounds.windowState === "string" ? result.bounds.windowState : undefined;
     if (state === "minimized") throw errorWithCode("BROWSER_NOT_VISIBLE", "the isolated Edge window is minimized");
+  }
+
+  public async prepareForDesktopSwitch(signal?: AbortSignal): Promise<BrowserWindowHandoffResult> {
+    if (!this.visible || this.windowController === undefined) return { action: "unchanged", changed: false, reason: "managed browser is not a visible self-owned window" };
+    return this.windowController.prepareForDesktopSwitch(signal);
+  }
+
+  public async restoreAfterDesktopSwitch(signal?: AbortSignal): Promise<BrowserWindowHandoffResult> {
+    if (!this.visible || this.windowController === undefined) return { action: "unchanged", changed: false, reason: "managed browser is not a visible self-owned window" };
+    return this.windowController.restoreAfterDesktopSwitch(signal);
+  }
+
+  public async cancelForDesktopSwitch(): Promise<void> {
+    if (!this.visible || this.windowController === undefined) return;
+    await this.windowController.cancelForDesktopSwitch();
   }
 
   private async removeOwnedProfile(): Promise<void> {

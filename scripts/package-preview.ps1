@@ -113,7 +113,17 @@ if ($webTestFiles.Count -gt 0) {
   throw "Portable package contains web test files; refusing to include: $($webTestFiles.FullName -join ', ')"
 }
 Copy-Item -LiteralPath $webSource -Destination (Join-Path $target 'web') -Recurse
-Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts/portable-launch.cjs') -Destination (Join-Path $target 'scripts/portable-launch.cjs')
+$portableLaunchSource = Join-Path $repoRoot 'scripts/portable-launch.cjs'
+$proxyEnvSource = Join-Path $repoRoot 'scripts/proxy-env.cjs'
+$portableLaunchText = [IO.File]::ReadAllText($portableLaunchSource, [Text.Encoding]::UTF8)
+$proxyEnvRequired = $portableLaunchText -match '(?m)["'']\./proxy-env\.cjs["'']'
+if ($proxyEnvRequired -and -not (Test-Path -LiteralPath $proxyEnvSource -PathType Leaf)) {
+  throw 'scripts/portable-launch.cjs requires scripts/proxy-env.cjs, but the helper is missing; refusing to publish an incomplete portable package'
+}
+Copy-Item -LiteralPath $portableLaunchSource -Destination (Join-Path $target 'scripts/portable-launch.cjs')
+if (Test-Path -LiteralPath $proxyEnvSource -PathType Leaf) {
+  Copy-Item -LiteralPath $proxyEnvSource -Destination (Join-Path $target 'scripts/proxy-env.cjs')
+}
 Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts/run-host.cjs') -Destination (Join-Path $target 'scripts/run-host.cjs')
 Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts/portable-stop-policy.cjs') -Destination (Join-Path $target 'scripts/portable-stop-policy.cjs')
 Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts/portable-lifecycle-lock.cjs') -Destination (Join-Path $target 'scripts/portable-lifecycle-lock.cjs')
@@ -283,6 +293,7 @@ $requiredFiles = @(
   '检查隔离邮箱.cmd',
   '停止隔离邮箱.cmd'
 )
+if ($proxyEnvRequired) { $requiredFiles += 'scripts/proxy-env.cjs' }
 foreach ($relative in $requiredFiles) {
   if (-not (Test-Path -LiteralPath (Join-Path $target ($relative -replace '/', '\')) -PathType Leaf)) {
     throw "Portable package is incomplete; missing $relative"
@@ -345,6 +356,7 @@ $manifest = [ordered]@{
   secretsCopied = $false
   npmRequiredAtRuntime = $false
   runtimePath = 'runtime/node/node.exe'
+  portableHelpers = if ($proxyEnvRequired) { @('scripts/proxy-env.cjs') } else { @() }
   optionalRuntime = [ordered]@{ cua = $cuaRuntimeCopied; e2b = $e2bRuntimeCopied }
   firstUse = 'setup.cmd'
   start = 'start.cmd'

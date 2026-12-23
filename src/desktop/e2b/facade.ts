@@ -25,7 +25,7 @@ import {
   type E2bDesktopSessionState,
   type E2bAllowedApplication,
   type E2bCoordinateClickAuthorizer,
-  type E2bCoordinateClickEffect,
+  type E2bCoordinateClickAdmission,
   type E2bPoint,
   type E2bViewport,
 } from "./contracts.js";
@@ -132,8 +132,8 @@ export class E2bDesktopDriverImpl implements E2bDesktopDriver {
       validateCapture(capture, viewport, this.maxScreenshotBytes);
       const fresh = toObservationEnvironment(input.task, input.observation.observationId, capture, this.capabilities(), input.observation.screenshot !== undefined, this.environmentId);
       this.observations.set(input.task.taskId, fresh);
-      const clickEffect = await this.coordinateClickEffect(input.task, input.step, fresh, mapped);
-      return { observationId: input.observation.observationId, live: true, evidence: evidenceFor(input.task, input.step, fresh, clickEffect) };
+      const clickAdmission = await this.coordinateClickAdmission(input.task, input.step, fresh, mapped);
+      return { observationId: input.observation.observationId, live: true, evidence: evidenceFor(input.task, input.step, fresh, clickAdmission === "allow") };
     } catch (error) {
       return { observationId: input.observation.observationId, live: false, reason: `E2B_INSPECTION_FAILED:${errorMessage(error)}` };
     }
@@ -157,13 +157,13 @@ export class E2bDesktopDriverImpl implements E2bDesktopDriver {
       // become safe merely because a point policy exists.
       if (input.step.effect === "commit" || input.step.effect === "unknown") return notDispatched(input.observation.observationId, "E2B_COORDINATE_CLICK_REQUIRES_REVIEW");
       const latest = this.observations.get(input.task.taskId) ?? current;
-      let clickEffect: E2bCoordinateClickEffect | undefined;
+      let clickAdmission: E2bCoordinateClickAdmission | undefined;
       try {
-        clickEffect = await this.coordinateClickEffect(input.task, input.step, latest, action);
+        clickAdmission = await this.coordinateClickAdmission(input.task, input.step, latest, action);
       } catch (error) {
         return notDispatched(input.observation.observationId, `E2B_COORDINATE_CLICK_POLICY_ERROR:${errorMessage(error)}`);
       }
-      if (clickEffect !== "read" && clickEffect !== "draft") return notDispatched(input.observation.observationId, "E2B_COORDINATE_CLICK_NOT_AUTHORIZED");
+      if (clickAdmission !== "allow") return notDispatched(input.observation.observationId, "E2B_COORDINATE_CLICK_NOT_AUTHORIZED");
     }
     if (this.dispatchedActionIds.has(dispatchKey)) return notDispatched(input.observation.observationId, "E2B_ACTION_ALREADY_DISPATCHED");
     this.dispatchedActionIds.add(dispatchKey);
@@ -274,7 +274,7 @@ export class E2bDesktopDriverImpl implements E2bDesktopDriver {
     };
   }
 
-  private async coordinateClickEffect(task: DesktopTaskIdentity, _step: ActStepProposal, observation: DesktopObservation, action: E2bComputerAction): Promise<E2bCoordinateClickEffect | undefined> {
+  private async coordinateClickAdmission(task: DesktopTaskIdentity, _step: ActStepProposal, observation: DesktopObservation, action: E2bComputerAction): Promise<E2bCoordinateClickAdmission | undefined> {
     if (this.authorizeCoordinateClick === undefined || !isCoordinateClick(action)) return undefined;
     // A click authorizer must work from the current screenshot-bound frame;
     // without that frame there is no local evidence for occlusion or target
@@ -289,7 +289,7 @@ export class E2bDesktopDriverImpl implements E2bDesktopDriver {
       button,
       clickCount,
     });
-    return decision === "read" || decision === "draft" ? decision : "deny";
+    return decision === "allow" ? "allow" : "deny";
   }
 
   /** Host-only trusted initialization hook; it is deliberately absent from capabilities(). */
@@ -369,19 +369,19 @@ export class E2bDesktopError extends Error {
 
 function createCapabilities(coordinateClickAuthorized: boolean): GuiBackendCapabilities {
   const pointSchema = { type: "object", additionalProperties: false, properties: { coordinates: { type: "array", items: { type: "number" }, minItems: 2, maxItems: 2 } } } satisfies JsonObject;
-  const click = { name: "click", description: `${E2B_DESKTOP_ACTION_NOTES.pointer} Use button=left/right/middle; clickCount=1/2 (right/middle only support one click).`, effects: ["read", "draft", "commit", "unknown"], target: "coordinates", coordinateSpace: "physical-screenshot-pixels", inputSchema: { ...pointSchema, properties: { ...pointSchema.properties, button: { enum: ["left", "right", "middle"] }, clickCount: { type: "integer", minimum: 1, maximum: 2 } } } } satisfies GuiBackendCapabilities["actions"][number];
+  const click = { name: "click", description: `${E2B_DESKTOP_ACTION_NOTES.pointer} Use button=left/right/middle; clickCount=1/2 (right/middle only support one click). E2B exposes only read/draft click effects; commit is not a model capability, and an unknown effect must be re-observed rather than dispatched.`, effects: ["read", "draft"], target: "coordinates", coordinateSpace: "physical-screenshot-pixels", inputSchema: { ...pointSchema, properties: { ...pointSchema.properties, button: { enum: ["left", "right", "middle"] }, clickCount: { type: "integer", minimum: 1, maximum: 2 } } } } satisfies GuiBackendCapabilities["actions"][number];
   return {
     backendId: E2B_DESKTOP_BACKEND_ID,
     version: E2B_DESKTOP_BACKEND_VERSION,
     observe: { scopes: ["workspace"], supportsText: false, supportsStructured: false, supportsScreenshot: true, screenshotDescription: "A fresh screenshot of the isolated E2B Desktop viewport in physical pixels; no shell, file tree, or hidden desktop state is exposed." },
     actions: [
       ...(coordinateClickAuthorized ? [click] : []),
-      { name: "type", description: `${E2B_DESKTOP_ACTION_NOTES.keyboard} The text is not interpolated into a command.`, effects: ["draft", "unknown"], target: "none", inputSchema: { type: "object", additionalProperties: false, properties: { text: { type: "string", maxLength: MAX_TEXT_BYTES } }, required: ["text"] } },
-      { name: "press", description: `${E2B_DESKTOP_ACTION_NOTES.keyboard} Key names are limited to the SDK allowlist and one to four distinct keys.`, effects: ["read", "draft", "commit", "unknown"], target: "either", inputSchema: { type: "object", additionalProperties: false, properties: { keys: { type: "array", minItems: 1, maxItems: 4, items: { type: "string" } }, key: { type: "string" }, modifiers: { type: "array", maxItems: 3, items: { type: "string" } } } } },
+      { name: "type", description: `${E2B_DESKTOP_ACTION_NOTES.keyboard} The text is not interpolated into a command. An unknown effect requires re-observation and is not directly dispatched.`, effects: ["draft", "unknown"], target: "none", inputSchema: { type: "object", additionalProperties: false, properties: { text: { type: "string", maxLength: MAX_TEXT_BYTES } }, required: ["text"] } },
+      { name: "press", description: `${E2B_DESKTOP_ACTION_NOTES.keyboard} Key names are limited to the SDK allowlist and one to four distinct keys. E2B exposes read/draft shortcuts only; Enter/Return is available for an explicitly declared read navigation or draft newline. Ctrl+S, Ctrl+Enter, and other save/submit/confirm or unclassified chords remain unknown and are not directly dispatched by formal Review.`, effects: ["read", "draft"], target: "either", inputSchema: { type: "object", additionalProperties: false, properties: { keys: { type: "array", minItems: 1, maxItems: 4, items: { type: "string" } }, key: { type: "string" }, modifiers: { type: "array", maxItems: 3, items: { type: "string" } } } } },
       { name: "scroll", description: `${E2B_DESKTOP_ACTION_NOTES.scroll} The pointer is moved to the supplied physical coordinate before scrolling.`, effects: ["read"], target: "coordinates", coordinateSpace: "physical-screenshot-pixels", inputSchema: { ...pointSchema, properties: { ...pointSchema.properties, direction: { enum: ["up", "down"] }, ticks: { type: "integer", minimum: 1, maximum: MAX_SCROLL_TICKS } }, required: ["direction", "ticks"] } },
       { name: "hover", description: `${E2B_DESKTOP_ACTION_NOTES.pointer} Move the pointer to one current screenshot coordinate without clicking.`, effects: ["read"], target: "coordinates", coordinateSpace: "physical-screenshot-pixels", inputSchema: pointSchema },
-      { name: "drag", description: `${E2B_DESKTOP_ACTION_NOTES.pointer} Drag uses the left button between two current screenshot coordinates.`, effects: ["draft", "unknown"], target: "dual", coordinateSpace: "physical-screenshot-pixels", inputSchema: { type: "object", additionalProperties: false, properties: {} } },
-      { name: "switch", description: `${E2B_DESKTOP_ACTION_NOTES.windowSwitch} This action sends only Alt+Tab (or Shift+Alt+Tab for previous) and requires a fresh screenshot.`, effects: ["read", "unknown"], target: "none", inputSchema: { type: "object", additionalProperties: false, properties: { direction: { enum: ["next", "previous"] } } } },
+      { name: "drag", description: `${E2B_DESKTOP_ACTION_NOTES.pointer} Drag uses the left button between two current screenshot coordinates. An unknown effect requires re-observation and is not directly dispatched.`, effects: ["draft", "unknown"], target: "dual", coordinateSpace: "physical-screenshot-pixels", inputSchema: { type: "object", additionalProperties: false, properties: {} } },
+      { name: "switch", description: `${E2B_DESKTOP_ACTION_NOTES.windowSwitch} This action sends only Alt+Tab (or Shift+Alt+Tab for previous) and requires a fresh screenshot. An unknown effect requires re-observation and is not directly dispatched.`, effects: ["read", "unknown"], target: "none", inputSchema: { type: "object", additionalProperties: false, properties: { direction: { enum: ["next", "previous"] } } } },
     ],
   };
 }
@@ -436,7 +436,7 @@ function isCoordinateClick(action: E2bComputerAction): action is E2bCoordinateCl
   return action.kind === "click" || action.kind === "double_click" || action.kind === "right_click" || action.kind === "middle_click";
 }
 
-function evidenceFor(task: DesktopTaskIdentity, step: ActStepProposal, observation: DesktopObservation, coordinateClickEffect?: E2bCoordinateClickEffect) {
+function evidenceFor(task: DesktopTaskIdentity, step: ActStepProposal, observation: DesktopObservation, coordinateClickAdmitted = false) {
   // Screenshot-only E2B has no business-field reader. It can nevertheless
   // classify bounded non-persistent desktop operations that the shared Host
   // contract can safely authorize. Clicks remain unknown because a screenshot
@@ -444,7 +444,7 @@ function evidenceFor(task: DesktopTaskIdentity, step: ActStepProposal, observati
   // are admitted only for an explicit focus/navigation or ordinary draft
   // editing chord; save/submit-like and arbitrary keys remain unknown.
   const actionName = step.action.trim().toLocaleLowerCase();
-  const effect = reviewableDesktopEffect(step, actionName, coordinateClickEffect);
+  const effect = reviewableDesktopEffect(step, actionName, coordinateClickAdmitted);
   const readOnly = effect === "read";
   const draft = effect === "draft";
   const knownEffect = effect !== "unknown";
@@ -460,18 +460,28 @@ function evidenceFor(task: DesktopTaskIdentity, step: ActStepProposal, observati
   });
 }
 
-function reviewableDesktopEffect(step: ActStepProposal, actionName: string, coordinateClickEffect?: E2bCoordinateClickEffect): "read" | "draft" | "unknown" {
-  if (actionName === "scroll" || actionName === "hover" || actionName === "switch") return "read";
-  if (actionName === "type") return "draft";
-  if (actionName === "click") return coordinateClickEffect === "read" || coordinateClickEffect === "draft" ? coordinateClickEffect : "unknown";
+function reviewableDesktopEffect(step: ActStepProposal, actionName: string, coordinateClickAdmitted = false): "read" | "draft" | "unknown" {
+  if (actionName === "scroll" || actionName === "hover" || actionName === "switch") return mergeDeclaredE2bEffect(step, "read");
+  if (actionName === "type") return mergeDeclaredE2bEffect(step, "draft");
+  // Coordinate admission is not a risk classification. Once the Host has
+  // admitted the current screenshot-bound point, Review may use only the
+  // model's declared low-risk class (read/draft) as the request to evaluate;
+  // commit/unknown remain unknown and are never silently downgraded.
+  if (actionName === "click") return coordinateClickAdmitted && (step.effect === "read" || step.effect === "draft") ? mergeDeclaredE2bEffect(step, step.effect) : "unknown";
   if (actionName !== "press") return "unknown";
   const keys = pressKeysForEvidence(step.arguments);
   if (keys === undefined) return "unknown";
   const chord = keys.join("+");
-  if (keys.length === 1 && new Set(["tab", "left", "right", "up", "down", "home", "end", "page_up", "page_down", "esc", "escape"]).has(keys[0]!)) return "read";
-  if (chord === "shift+tab" || chord === "alt+tab" || chord === "alt+shift+tab" || chord === "ctrl+f" || chord === "ctrl+g" || chord === "ctrl+home" || chord === "ctrl+end" || chord === "ctrl+page_up" || chord === "ctrl+page_down") return "read";
-  if (chord === "ctrl+a" || chord === "ctrl+v" || chord === "ctrl+x" || chord === "ctrl+z" || chord === "ctrl+y" || chord === "ctrl+b" || chord === "ctrl+i" || chord === "ctrl+u") return "draft";
+  if (keys.length === 1 && new Set(["tab", "enter", "return", "left", "right", "up", "down", "home", "end", "page_up", "page_down", "esc", "escape"]).has(keys[0]!)) return mergeDeclaredE2bEffect(step, "read");
+  if (chord === "shift+tab" || chord === "alt+tab" || chord === "alt+shift+tab" || chord === "ctrl+f" || chord === "ctrl+g" || chord === "ctrl+home" || chord === "ctrl+end" || chord === "ctrl+page_up" || chord === "ctrl+page_down") return mergeDeclaredE2bEffect(step, "read");
+  if (chord === "ctrl+a" || chord === "ctrl+v" || chord === "ctrl+x" || chord === "ctrl+z" || chord === "ctrl+y" || chord === "ctrl+b" || chord === "ctrl+i" || chord === "ctrl+u") return mergeDeclaredE2bEffect(step, "draft");
   return "unknown";
+}
+
+function mergeDeclaredE2bEffect(step: ActStepProposal, inferred: "read" | "draft"): "read" | "draft" | "unknown" {
+  if (step.effect === "commit" || step.effect === "unknown") return "unknown";
+  if (step.effect === "draft" && inferred === "read") return "draft";
+  return inferred;
 }
 
 function pressKeysForEvidence(args: JsonObject): readonly string[] | undefined {

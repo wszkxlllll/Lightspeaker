@@ -699,7 +699,9 @@ function eventText(event) {
   if (event.type === "control.requested") return "正在暂停电脑操作。";
   if (event.type === "control.applied") return "任务已暂停，之后的操作先不继续。";
   if (event.type === "control.uncertain") return "还没确认暂停，先不提交。";
-  if (event.type === "revision.changed") return "已按你最新的要求继续，之前的确认作废。";
+  if (event.type === "revision.changed") return data.approvalInvalidated === true
+    ? "已按你最新的要求继续，之前的确认作废。"
+    : "已按你最新的要求继续。";
   if (event.type === "decision.recorded") return data.kind === "approve" ? "已记录你的选择，电脑正在最后核对。" : "你拒绝了这次操作，没有发出去。";
   if (event.type === "playback.queued") return "准备读出确认内容。";
   if (event.type === "playback.started") return "正在读出确认内容。";
@@ -707,6 +709,8 @@ function eventText(event) {
   if (event.type === "playback.interrupted" || event.type === "playback.invalidated") return "刚才的确认没读完，不能直接使用。";
   if (event.type === "speech.onset") return "听到你开始说话了，播报已停。";
   if (event.type === "speech.final") return `已收到你的话：${String(data.text || "")}`;
+  if (event.type === "agent.model.waiting") return event.data?.reminder === true ? "我还在处理，已完成的步骤会保留。" : "我还在处理，请稍等。";
+  if (event.type === "agent.model.recovery") return event.data?.category === "model_network" ? "连接有点慢，我会接着做。" : "处理有点久，我会继续一次。";
   if (event.type === "result") return String(data.text || "任务结果已更新。");
   if (event.type === "connection.changed") return data.connection === "connected" ? "连接已恢复，正在同步。" : "连接状态发生变化。";
   if (event.type === "notice") return String(data.text || "");

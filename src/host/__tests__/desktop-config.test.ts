@@ -15,6 +15,7 @@ test("the selected env file supplies E2B settings without copying unrelated keys
     "LIGHTSPEAKER_E2B_OPERATION_TIMEOUT_MS=30000",
     "LIGHTSPEAKER_E2B_RESOLUTION=1280x800",
     "LIGHTSPEAKER_E2B_INITIAL_APPLICATION=libreoffice-writer",
+    "LIGHTSPEAKER_E2B_ALLOW_COORDINATE_INPUT=true",
     "UNRELATED_SECRET=must-not-be-selected",
   ].join("\n"), "utf8");
 
@@ -26,7 +27,18 @@ test("the selected env file supplies E2B settings without copying unrelated keys
   assert.equal(config.e2bOperationTimeoutMs, 30_000);
   assert.deepEqual(config.e2bResolution, [1280, 800]);
   assert.equal(config.e2bInitialApplication, "libreoffice-writer");
+  assert.equal(config.e2bAllowCoordinateInput, true);
   assert.equal("unrelatedSecret" in config, false);
+});
+
+test("E2B coordinate input stays denied unless the explicit Host flag is true", async () => {
+  const root = await mkdtemp(join(tmpdir(), "lightspeaker-e2b-coordinate-config-"));
+  const denied = loadHostConfig(["--backend", "e2b", "--data-dir", root], root);
+  assert.equal(denied.e2bAllowCoordinateInput, undefined);
+  const allowed = loadHostConfig(["--backend", "e2b", "--e2b-allow-coordinate", "true", "--data-dir", root], root);
+  assert.equal(allowed.e2bAllowCoordinateInput, true);
+  const explicitDenied = loadHostConfig(["--backend", "e2b", "--e2b-allow-coordinate", "false", "--data-dir", root], root);
+  assert.equal(explicitDenied.e2bAllowCoordinateInput, false);
 });
 
 test("invalid E2B timeout and resolution values fail before backend startup", async () => {

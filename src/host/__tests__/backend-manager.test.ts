@@ -47,7 +47,7 @@ test("backend manager preserves method receivers and switches with a fresh obser
   assert.ok(calls.includes("review:edge"));
   const switched = await manager.execute({ task, proposal: { kind: "act", taskId: "task", revision: 0, generation: 0, action: { steps: [{ id: "s", action: "switch_app", effect: "read", arguments: { backend: "cua" }, target: {} }] } }, signal: new AbortController().signal });
   assert.equal(switched.status, "executed");
-  assert.equal((switched.observation as any).summary, "cua [backend=cua; epoch=1]");
+  assert.equal(switched.observation, undefined);
   const taskB = { ...task, taskId: "task-b" };
   assert.equal(manager.capabilities("task").backendId, "cua");
   assert.equal(manager.capabilities(taskB.taskId).backendId, "edge");
@@ -159,7 +159,7 @@ test("application intent only routes to CUA and leaves foreground activation to 
   assert.equal((result.receipt as any).routeChanged, true);
   assert.equal((result.receipt as any).foregroundChanged, "unknown");
   assert.equal((result.receipt as any).applicationActivation, "visual-required");
-  assert.equal((result.observation as any).fields["backend.id"].value, "cua");
+  assert.equal(result.observation, undefined);
   const routedVerification = await manager.verify({ task, proposal: { kind: "act", taskId: task.taskId, revision: 0, generation: 0, action: { steps: [{ id: "app-route-verify", action: "switch_app", effect: "read", arguments: { app: "notepad" }, target: {} }] } }, execution: result, signal: new AbortController().signal } as any);
   assert.equal(routedVerification.status, "confirmed");
   assert.equal((routedVerification.result as any).routeChanged, true);
@@ -171,7 +171,7 @@ test("application intent only routes to CUA and leaves foreground activation to 
   assert.equal((repeated.receipt as any).routeChanged, false);
   assert.equal((repeated.receipt as any).foregroundChanged, false);
   assert.equal((repeated.receipt as any).applicationActivation, "visual-required");
-  assert.equal((repeated.observation as any).fields["backend.id"].value, "cua");
+  assert.equal(repeated.observation, undefined);
   const verification = await manager.verify({ task, proposal: { kind: "act", taskId: task.taskId, revision: 0, generation: 0, action: { steps: [{ id: "app-verify", action: "switch_app", effect: "read", arguments: { app: "notepad" }, target: {} }] } }, execution: repeated, signal: new AbortController().signal } as any);
   assert.equal(verification.status, "confirmed");
   assert.equal((verification.result as any).noOp, true);
@@ -198,4 +198,21 @@ test("late observation from the previous backend cannot repopulate the current i
   manager.rememberObservationForTaskId(task.taskId, old);
   assert.equal(manager.projectObservation(old, task.taskId), undefined);
   await manager.close();
+});
+
+test("manager binds a cached native observation before exposing it to Agent", () => {
+  const calls: string[] = [];
+  const edge = session("edge", calls);
+  edge.agentBrowser.projectObservation = () => ({ id: "cached-edge", summary: "cached", complete: true, fields: {} });
+  const factories: HostBackendFactory[] = [{ id: "edge", descriptor: { id: "edge", version: "test", kind: "browser" }, async create() { return edge; } }];
+  const registry = {
+    list: () => factories,
+    resolve: (id?: string) => factories.find((factory) => factory.id === id) ?? (() => { throw new Error("unknown"); })(),
+    create: async (id: string | undefined, context: any) => (await registry.resolve(id).create(context)),
+  } as any;
+  const manager = new HostBackendManager(registry, { config: { backend: "edge" } as any, task: {} as any }, "edge", edge);
+  const projected = manager.projectObservation({ observationId: "raw-native" }, "cached-task");
+  assert.equal((projected?.fields?.["backend.id"] as any)?.value, "edge");
+  assert.equal((projected?.fields?.["backend.environmentId"] as any)?.value, "edge-environment");
+  assert.equal((projected?.fields?.["backend.epoch"] as any)?.value, 0);
 });

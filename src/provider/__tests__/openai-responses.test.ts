@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildGuiToolDefinitions, validateActProposal } from "../../agent/tool-schema.js";
 import { ProviderError, type GuiBackendCapabilities } from "../contracts.js";
-import { OpenAiResponsesProvider, normalizeResponsesEndpoint } from "../openai-responses.js";
+import { FetchResponsesHttpClient, OpenAiResponsesProvider, normalizeResponsesEndpoint } from "../openai-responses.js";
 
 const capabilities: GuiBackendCapabilities = {
   observe: { scopes: ["focused", "page"], supportsText: true, supportsStructured: true, supportsScreenshot: true },
@@ -39,6 +39,14 @@ class NetworkFailingStreamHttp extends FakeHttp {
   }
 }
 
+class FailingFallbackHttp extends FakeStreamHttp {
+  public fallbackCalls = 0;
+  public async post(_url: string, _body: Record<string, unknown>): Promise<unknown> {
+    this.fallbackCalls += 1;
+    throw new ProviderError("synthetic fallback timeout", "OPENAI_REQUEST_TIMEOUT", true, undefined, undefined, "model_timeout", { phase: "first_response", elapsedMs: 12 });
+  }
+}
+
 function sse(events: readonly { event: string; data: Record<string, unknown> }[], splitAt = 17): readonly Uint8Array[] {
   const text = events.map((entry) => `event: ${entry.event}\ndata: ${JSON.stringify(entry.data)}\n\n`).join("");
   const bytes = new TextEncoder().encode(text);
@@ -62,6 +70,143 @@ test("normalizes Responses endpoint without accepting credentials or query strin
   assert.throws(() => normalizeResponsesEndpoint("https://u:p@gateway.test/v1"), /without credentials/u);
   assert.throws(() => normalizeResponsesEndpoint("https://gateway.test/v1?token=secret"), /without credentials/u);
 });
+
+function abortAwareNever(): typeof fetch {
+  return (async (_input, init) => {
+    const signal = init?.signal;
+    return await new Promise<Response>((_resolve, reject) => {
+      if (signal?.aborted) {
+        reject(signal.reason ?? new Error("aborted"));
+        return;
+      }
+      signal?.addEventListener("abort", () => reject(signal.reason ?? new Error("aborted")), { once: true });
+    });
+  }) as typeof fetch;
+}
+
+test("transport reports a first-response timeout separately from the total budget", async () => {
+  const startedAt = Date.now();
+  const client = new FetchResponsesHttpClient({ firstResponseTimeoutMs: 15, totalTimeoutMs: 100, fetchImpl: abortAwareNever() });
+  await assert.rejects(
+    () => client.post("https://gateway.test/v1/responses", { model: "fixture" }, {}, new AbortController().signal),
+    (error: unknown) => error instanceof ProviderError
+      && error.code === "OPENAI_REQUEST_TIMEOUT"
+      && error.category === "model_timeout"
+      && error.telemetry?.phase === "first_response"
+      && (error.telemetry.elapsedMs ?? 0) >= 10,
+  );
+  console.log(`[timeout-evidence] ${JSON.stringify({ case: "first_response", wallMs: Date.now() - startedAt, phase: "first_response", recoveryCount: 0 })}`);
+});
+
+test("caller cancellation wins over transport timeout and does not enter recovery", async () => {
+  const client = new FetchResponsesHttpClient({ firstResponseTimeoutMs: 80, totalTimeoutMs: 160, fetchImpl: abortAwareNever() });
+  const controller = new AbortController();
+  const pending = client.post("https://gateway.test/v1/responses", { model: "fixture" }, {}, controller.signal);
+  setTimeout(() => controller.abort(new Error("user paused")), 5);
+  await assert.rejects(pending, (error: unknown) => error instanceof Error && error.message === "user paused");
+});
+
+test("network transport failures carry a stable redacted category", async () => {
+  const fetchImpl = (async () => { throw new Error("synthetic DNS detail"); }) as typeof fetch;
+  const client = new FetchResponsesHttpClient({ requestTimeoutMs: 100, fetchImpl });
+  await assert.rejects(
+    () => client.post("https://gateway.test/v1/responses", { model: "fixture" }, {}, new AbortController().signal),
+    (error: unknown) => error instanceof ProviderError
+      && error.code === "OPENAI_NETWORK_ERROR"
+      && error.category === "model_network"
+      && !error.message.includes("synthetic DNS"),
+  );
+});
+
+test("stream first-response timeout safely falls back once to non-streaming", async () => {
+  let fetchCalls = 0;
+  const fetchImpl = (async (_input, init) => {
+    fetchCalls += 1;
+    if (fetchCalls === 1) {
+      return await new Promise<Response>((_resolve, reject) => {
+        const signal = init?.signal;
+        if (signal?.aborted) { reject(signal.reason ?? new Error("aborted")); return; }
+        signal?.addEventListener("abort", () => reject(signal.reason ?? new Error("aborted")), { once: true });
+      });
+    }
+    return new Response(JSON.stringify({ status: "completed", output: [{ type: "function_call", call_id: "fallback-first-response", name: "observe", arguments: "{}" }] }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  }) as typeof fetch;
+  const client = new FetchResponsesHttpClient({ firstResponseTimeoutMs: 15, nonStreamingFirstResponseTimeoutMs: 100, streamIdleTimeoutMs: 30, totalTimeoutMs: 120, fetchImpl });
+  const result = await new OpenAiResponsesProvider({ apiKey: "fixture-key", httpClient: client, streaming: true }).decide(request(), { signal: new AbortController().signal });
+  assert.equal(result.decision.kind, "observe");
+  assert.equal(fetchCalls, 2);
+  assert.equal(result.telemetry?.transport, "stream-fallback");
+  assert.equal(result.telemetry?.recoveryCount, 1);
+  console.log(`[timeout-evidence] ${JSON.stringify({ case: "stream_first_response_fallback", httpCalls: fetchCalls, fallbackCount: result.telemetry?.recoveryCount ?? 0, dispatched: false })}`);
+});
+
+test("slow non-streaming model thinking may complete within the total budget without a duplicate request", async () => {
+  let fetchCalls = 0;
+  const fetchImpl = (async (_input, init) => {
+    fetchCalls += 1;
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    if (init?.signal?.aborted) throw init.signal.reason ?? new Error("aborted");
+    return new Response(JSON.stringify({ status: "completed", output: [{ type: "function_call", call_id: "slow-call", name: "observe", arguments: "{}" }] }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  }) as typeof fetch;
+  const client = new FetchResponsesHttpClient({ firstResponseTimeoutMs: 10, nonStreamingFirstResponseTimeoutMs: 100, totalTimeoutMs: 120, fetchImpl });
+  const provider = new OpenAiResponsesProvider({ apiKey: "fixture-key", httpClient: client });
+  const startedAt = Date.now();
+  const result = await provider.decide(request(), { signal: new AbortController().signal });
+  assert.equal(result.decision.kind, "observe");
+  assert.equal(fetchCalls, 1);
+  assert.equal(result.telemetry?.recoveryCount, 0);
+  console.log(`[timeout-evidence] ${JSON.stringify({ case: "slow_nonstream_success", wallMs: Date.now() - startedAt, fetchCalls, recoveryCount: 0, duplicateRequest: false })}`);
+});
+
+test("transport reports a stalled complete response body as response_body timeout", async () => {
+  const startedAt = Date.now();
+  const fetchImpl = (async (_input, init) => {
+    const signal = init?.signal;
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        signal?.addEventListener("abort", () => controller.error(signal.reason ?? new Error("aborted")), { once: true });
+      },
+    });
+    return new Response(stream, { status: 200, headers: { "content-type": "application/json" } });
+  }) as typeof fetch;
+  const client = new FetchResponsesHttpClient({ firstResponseTimeoutMs: 15, totalTimeoutMs: 45, fetchImpl });
+  await assert.rejects(
+    () => client.post("https://gateway.test/v1/responses", { model: "fixture" }, {}, new AbortController().signal),
+    (error: unknown) => error instanceof ProviderError && error.telemetry?.phase === "response_body",
+  );
+  console.log(`[timeout-evidence] ${JSON.stringify({ case: "response_body", wallMs: Date.now() - startedAt, phase: "response_body", recoveryCount: 0 })}`);
+});
+
+test("a half-started SSE response fails on stream idle without falling back or dispatching a call", async () => {
+  const startedAt = Date.now();
+  const firstChunk = new TextEncoder().encode("event: response.created\ndata: {\"sequence_number\":0,\"response\":{\"id\":\"resp-half\",\"status\":\"in_progress\"}}\n\n");
+  const fetchImpl = (async (_input, init) => {
+    const signal = init?.signal;
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(firstChunk);
+        signal?.addEventListener("abort", () => controller.error(signal.reason ?? new Error("aborted")), { once: true });
+      },
+    });
+    return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
+  }) as typeof fetch;
+  const client = new FetchResponsesHttpClient({ firstResponseTimeoutMs: 15, streamIdleTimeoutMs: 20, totalTimeoutMs: 100, fetchImpl });
+  const provider = new OpenAiResponsesProvider({ apiKey: "fixture-key", httpClient: client, streaming: true });
+  await assert.rejects(
+    () => provider.decide(request(), { signal: new AbortController().signal }),
+    (error: unknown) => error instanceof ProviderError
+      && error.code === "OPENAI_REQUEST_TIMEOUT"
+      && error.telemetry?.phase === "stream_idle",
+  );
+  console.log(`[timeout-evidence] ${JSON.stringify({ case: "stream_idle", wallMs: Date.now() - startedAt, phase: "stream_idle", recoveryCount: 0, dispatched: false })}`);
+});
+
 test("uses non-streaming Terra Responses with only observe and act tools", async () => {
   const http = new FakeHttp({
     id: "resp-1",
@@ -86,6 +231,8 @@ test("uses non-streaming Terra Responses with only observe and act tools", async
   assert.deepEqual(format.schema.required, ["kind", "question", "status", "summary", "delivery", "remaining"]);
   assert.deepEqual((body.tools as Array<{ name: string }>).map((tool) => tool.name), ["observe", "act"]);
   assert.deepEqual(result.usage, { inputTokens: 10, outputTokens: 4, totalTokens: 14 });
+  assert.equal((result.telemetry?.requestBytes ?? 0) > 0, true);
+  assert.equal((result.telemetry?.responseBytes ?? 0) > 0, true);
   assert.equal(result.rawResponse !== undefined, true);
 });
 
@@ -97,6 +244,30 @@ test("provider preserves a real observe query offset instead of dropping it duri
   });
   const result = await new OpenAiResponsesProvider({ apiKey: "fixture-key", httpClient: http }).decide(request(), { signal: new AbortController().signal });
   assert.deepEqual(result.decision, { kind: "observe", request: { query: "results", scope: "page", offset: 160 } });
+});
+
+test("provider parses model plan and memory writes without adding a third GUI tool", async () => {
+  const http = new FakeHttp({
+    id: "resp-model-state",
+    status: "completed",
+    output: [{
+      type: "function_call",
+      status: "completed",
+      call_id: "call-model-state",
+      name: "observe",
+      arguments: JSON.stringify({
+        scope: "page",
+        plan: { mode: "replace", goal: "collect and organize", steps: [{ id: "read", label: "read source", status: "active" }] },
+        memory: { entries: [{ id: "source", text: "public source excerpt", kind: "excerpt", source: "https://example.test/source", sourceKind: "approved" }] },
+      }),
+    }],
+  });
+  const result = await new OpenAiResponsesProvider({ apiKey: "fixture-key", httpClient: http }).decide(request(), { signal: new AbortController().signal });
+  assert.equal(result.decision.kind, "observe");
+  if (result.decision.kind !== "observe") return;
+  assert.deepEqual(result.decision.plan, { mode: "replace", goal: "collect and organize", steps: [{ id: "read", label: "read source", status: "active" }] });
+  assert.deepEqual(result.decision.memory, { entries: [{ id: "source", text: "public source excerpt", kind: "excerpt", source: "https://example.test/source", sourceKind: "approved" }] });
+  assert.deepEqual((http.bodies[0]?.tools as Array<{ name: string }>).map((tool) => tool.name), ["observe", "act"]);
 });
 
 test("Responses parser preserves one legal dual target and Agent validation consumes both endpoints", async () => {
@@ -139,6 +310,18 @@ test("parses a complete Terra Responses stream only after ordered arguments and 
   assert.equal(http.streamBodies[0]?.stream, true);
 });
 
+test("stream observe arguments are not sent through the act-only candidate parser", async () => {
+  const observeArguments = JSON.stringify({ scope: "page" });
+  const http = new FakeStreamHttp(undefined, sse([
+    { event: "response.output_item.added", data: { sequence_number: 0, item: { id: "item-observe", type: "function_call", call_id: "call-observe", name: "observe", arguments: "" } } },
+    { event: "response.function_call_arguments.done", data: { sequence_number: 1, item_id: "item-observe", arguments: observeArguments } },
+    { event: "response.completed", data: { sequence_number: 2, response: { id: "resp-observe-stream", status: "completed", output: [{ id: "item-observe", type: "function_call", call_id: "call-observe", name: "observe", arguments: observeArguments }] } } },
+  ]));
+  const result = await new OpenAiResponsesProvider({ apiKey: "fixture-key", httpClient: http, streaming: true }).decide(request(), { signal: new AbortController().signal });
+  assert.deepEqual(result.decision, { kind: "observe", request: { scope: "page" } });
+  assert.equal(result.telemetry?.transport, "stream");
+});
+
 test("runs only read-effect candidate preparation before completion and reports separate timings", async () => {
   const argumentsText = JSON.stringify({ steps: [{ id: "read", action: "readText", arguments: {}, effect: "read", target: { reference: "field-1" } }] });
   const http = new FakeStreamHttp(undefined, sse([
@@ -178,6 +361,19 @@ test("discards a truncated stream and falls back to one complete non-streaming r
   assert.equal(http.streamBodies[0]?.stream, true);
   assert.equal(http.bodies[0]?.stream, false);
   assert.equal(result.telemetry?.transport, "stream-fallback");
+  assert.equal(result.telemetry?.recoveryCount, 1);
+});
+
+test("a failed stream fallback is marked and is not eligible for another Host retry", async () => {
+  const http = new FailingFallbackHttp(undefined, sse([
+    { event: "response.created", data: { sequence_number: 0, response: { id: "resp-fallback-fail", status: "in_progress" } } },
+  ]));
+  await assert.rejects(
+    () => new OpenAiResponsesProvider({ apiKey: "fixture-key", httpClient: http, streaming: true }).decide(request(), { signal: new AbortController().signal }),
+    (error: unknown) => error instanceof ProviderError && error.telemetry?.fallbackCount === 1,
+  );
+  assert.equal(http.streamBodies.length, 1);
+  assert.equal(http.fallbackCalls, 1);
 });
 
 test("falls back to complete non-streaming Responses after a stream network failure", async () => {
@@ -187,6 +383,7 @@ test("falls back to complete non-streaming Responses after a stream network fail
   assert.equal(http.streamBodies[0]?.stream, true);
   assert.equal(http.bodies[0]?.stream, false);
   assert.equal(result.telemetry?.transport, "stream-fallback");
+  assert.equal(result.telemetry?.recoveryCount, 1);
 });
 
 test("discards a prepared read when the stream truncates before response.completed", async () => {

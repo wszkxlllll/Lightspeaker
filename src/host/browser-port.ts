@@ -174,7 +174,11 @@ export class HostBrowserFacade {
     return {
       sourceUrl: `${parsed.origin}${parsed.pathname === "/" ? "" : parsed.pathname}`.slice(0, 500),
       ...(title ? { title: title.slice(0, 240) } : {}),
-      text: text.slice(0, 1_200),
+      // Keep the bounded, privacy-approved source internally so Host can
+      // validate a model-selected excerpt from later in a long page after an
+      // environment switch. Context projection does not replay this body;
+      // only an explicitly selected memory entry may cross the boundary.
+      text,
       sourceKind: "approved-public-body",
     };
   }
@@ -242,9 +246,25 @@ export class HostBrowserFacade {
     const customButton = !ordinaryVisualRead && !editing && !submit && !readOnlyAid && !safeNavigation && !displayInteraction && (element.role === "button" || element.tag === "button");
     const unprovenInteractive = !ordinaryVisualRead && !editing && !submit && !readOnlyAid && !safeNavigation && !displayInteraction && hasUnprovenReadBoundary(element);
     const unknownPressChord = isUnknownPressChord(step);
-    const controlKind = editing ? "draft" : submit ? "submit" : "read";
-    const observed = unknownPressChord ? "unknown" : submit ? "commit" : editing ? "draft" : readOnlyAid || ordinaryVisualRead ? "read" : customButton || unprovenInteractive ? "unknown" : "read";
     const automaticPersistence = editing && !isSensitiveField(element) ? automaticPersistenceFor(element, form, observation) : "absent";
+    // A native control in a same-origin GET form is a temporary query input,
+    // not a durable edit. This remains fail-closed for autosave markers,
+    // sensitive fields, external actions, and real submit boundaries.
+    const temporaryQuery = editing && isTemporaryQueryControl(element, form, observation, automaticPersistence);
+    const controlKind = temporaryQuery ? "read" : editing ? "draft" : submit ? "submit" : "read";
+    const observed = unknownPressChord
+      ? "unknown"
+      : submit
+        ? "commit"
+        : temporaryQuery
+          ? "read"
+          : editing
+            ? "draft"
+            : readOnlyAid || ordinaryVisualRead || safeNavigation || displayInteraction
+              ? "read"
+              : customButton || unprovenInteractive
+                ? "unknown"
+                : "read";
     // A target scroll is the one read-only operation that intentionally starts
     // from a CSS-visible element outside the current viewport. It must still
     // resolve against this observation, but it does not need a viewport
@@ -257,7 +277,7 @@ export class HostBrowserFacade {
     // Password input is an isolated credential handoff, not a business field:
     // the browser backend accepts it only with an explicit synthetic-login
     // opt-in, and its value remains absent from evidence/model history.
-    const requiredCandidates = editing && isBusinessField(element)
+    const requiredCandidates = editing && !temporaryQuery && isBusinessField(element)
       ? [element]
       : submit
         ? controls.filter((candidate) => isBusinessField(candidate) && (isInViewport(candidate) || !hasVisibleEquivalent(candidate, controls)))
@@ -315,6 +335,8 @@ export class HostBrowserFacade {
       && (binding.controlGeneration === undefined || binding.controlGeneration === task.controlGeneration)
       ? binding.observation
       : undefined;
+    const local = await this.localEvidenceObservation(step, remembered, signal);
+    if (local !== undefined) return { result: { status: "executed", observation: local }, recoverable: false };
     const hint = targetHintForStep(step, remembered);
     if (hint?.invalid === true) {
       return { result: { status: "executed", observation: remembered }, recoverable: true };
@@ -330,6 +352,39 @@ export class HostBrowserFacade {
       return { result, recoverable: !allFound };
     }
     return { result: await this.observeExecution(task, signal), recoverable: false };
+  }
+
+  /**
+   * Reuse the model-bound observation after a real target inspection for
+   * ordinary steps. A write-looking control, stale DOM generation, obstruction
+   * or ambiguous target deliberately falls back to the existing full evidence
+   * observation path.
+   */
+  private async localEvidenceObservation(step: any, remembered: BrowserObservation | undefined, signal: AbortSignal): Promise<BrowserObservation | undefined> {
+    if (remembered === undefined) return undefined;
+    if (step.action === "scroll" && step.target?.reference === "page:viewport" && step.effect !== "commit") return remembered;
+    if (step.action === "drag") return undefined;
+    const editing = step.action === "input_text" || step.action === "type" || step.action === "select";
+    if (editing) {
+      const cachedElement = resolveElement(step, remembered);
+      const cachedForm = cachedElement === undefined ? undefined : formForElement(cachedElement, remembered);
+      if (cachedForm === undefined || !cachedForm.controls.every((index) => remembered.elements.some((candidate) => candidate.index === index))) return undefined;
+    }
+    const target = browserTargetForStep(step, remembered);
+    if (target === undefined) return undefined;
+    const hint = targetHintForStep(step, remembered);
+    if (hint?.invalid === true) return undefined;
+    const inspectTarget = (this.execution as BrowserHitTestPort).inspectTarget;
+    if (typeof inspectTarget !== "function") return undefined;
+    let inspection: BrowserInspection;
+    try {
+      inspection = await inspectTarget.call(this.execution, target, signal);
+    } catch {
+      return undefined;
+    }
+    if (!sameObservationGeneration(inspection.observationId, remembered.observationId)) return undefined;
+    const merged = observationWithInspection(remembered, inspection);
+    return locallySafeEvidenceStep(step, inspection, merged) ? merged : undefined;
   }
 
   private rememberObservationInternal(taskId: string, observation: BrowserObservation, revision?: number, controlGeneration?: number): void {
@@ -688,7 +743,7 @@ function isOrdinaryVisualRead(
   safeNavigation: boolean,
   displayInteraction: boolean,
 ): boolean {
-  if (step.effect !== "read" || editing || submit || readOnlyAid || safeNavigation || displayInteraction) return false;
+  if (step.effect !== "read" && step.effect !== "unknown" || editing || submit || readOnlyAid || safeNavigation || displayInteraction) return false;
   if (element.role !== "button" && element.tag !== "button") return false;
   if (!element.visible || !isInViewport(element) || element.obstructed || element.disabled) return false;
   // A type=button control inside a POST form is still an ordinary control.
@@ -713,6 +768,65 @@ function coordinatesForStep(step: any): readonly [number, number] | undefined {
   const coordinates = step?.target?.coordinates;
   if (!Array.isArray(coordinates) || coordinates.length !== 2 || coordinates.some((value: unknown) => typeof value !== "number" || !Number.isFinite(value))) return undefined;
   return [coordinates[0] as number, coordinates[1] as number];
+}
+
+function browserTargetForStep(step: any, observation: BrowserObservation): BrowserTarget | undefined {
+  const coordinates = coordinatesForStep(step);
+  if (coordinates !== undefined) return { locator: { kind: "point", x: coordinates[0], y: coordinates[1] }, expectedPageId: observation.pageId };
+  const reference = typeof step?.target?.reference === "string" ? step.target.reference.trim() : "";
+  if (!reference || reference === "page:viewport") return undefined;
+  const control = decodeBrowserControlReference(reference);
+  if (control !== undefined) {
+    return {
+      locator: { kind: "control", observationId: control.observationId, index: control.index, fingerprint: control.fingerprint },
+      expectedPageId: observation.pageId,
+      expectedObservationId: control.observationId,
+      ...(control.domMutationVersion === undefined ? {} : { expectedDomMutationVersion: control.domMutationVersion }),
+      ...(control.focused ? { expectedFocused: true } : {}),
+    };
+  }
+  if (reference.startsWith("css:")) return { locator: { kind: "css", selector: reference.slice(4) }, expectedPageId: observation.pageId };
+  if (reference.startsWith("role:")) {
+    const [role, ...nameParts] = reference.slice(5).split("|");
+    if (!role.trim()) return undefined;
+    return { locator: { kind: "role", role: role.trim(), ...(nameParts.length ? { name: nameParts.join("|").trim(), exactName: true } : {}) }, expectedPageId: observation.pageId };
+  }
+  const indexed = /^(?:control|element):(\d+)$/u.exec(reference);
+  if (indexed) {
+    const element = observation.elements.find((candidate) => candidate.index === Number(indexed[1])) ?? observation.elements[Number(indexed[1])];
+    if (element === undefined) return undefined;
+    return { locator: { kind: "control", observationId: observation.observationId, index: element.index, fingerprint: element.fingerprint }, expectedPageId: observation.pageId, expectedObservationId: observation.observationId, ...(observation.domMutationVersion === undefined ? {} : { expectedDomMutationVersion: observation.domMutationVersion }) };
+  }
+  return undefined;
+}
+
+function locallySafeEvidenceStep(step: any, inspection: BrowserInspection, observation: BrowserObservation): boolean {
+  const element = inspection.element;
+  if (!inspection.targetIsTopmost || element.obstructed || element.disabled || !element.visible || element.inViewport === false) return false;
+  if (step.effect === "commit") return false;
+  if (hasCommitSignal(element) || element.type === "submit" || (element.autoSaveSignals?.length ?? 0) > 0) return false;
+  const action = typeof step.action === "string" ? step.action : "";
+  const readOnlyAid = action === "scroll" || action === "hover" || action === "focus" || action === "navigate";
+  if (readOnlyAid) return true;
+  if (action === "press") {
+    const chord = pressChord(step);
+    if (chord === undefined || chord.modifiers.length > 0 || /^(?:enter|return|space)$/iu.test(chord.key)) return false;
+  }
+  const form = formForElement(element, observation);
+  const editing = action === "input_text" || action === "type" || action === "select";
+  // A query-scoped observation may contain the edited control but omit its
+  // form or sibling controls. Do not infer absent auto-save markers from that
+  // narrow projection: get a complete evidence observation first.
+  if (editing && (form === undefined || !form.controls.every((index) => observation.elements.some((candidate) => candidate.index === index)))) return false;
+  if (editing && automaticPersistenceFor(element, form, observation) !== "absent") return false;
+  if (editing && (step.effect === "draft" || step.effect === "unknown")) return element.editable || action === "select" && element.tag === "select";
+  if (step.effect !== "read" && step.effect !== "unknown") return false;
+  const submit = isSubmit(step, element, form, observation);
+  const safeNavigation = !editing && !submit && isSafeReadNavigation(element, observation);
+  const displayInteraction = !editing && !submit && isDisplayInteraction(element);
+  return isOrdinaryVisualRead(step, element, form, observation, editing, submit, readOnlyAid, safeNavigation, displayInteraction)
+    || safeNavigation
+    || displayInteraction;
 }
 
 type BrowserHitTestPort = ExecutionPort & {
@@ -1019,6 +1133,22 @@ function sameObservationGeneration(left: string, right: string): boolean {
   const leftParts = left.split(":");
   const rightParts = right.split(":");
   return leftParts.length >= 2 && rightParts.length >= 2 && leftParts[0] === rightParts[0] && leftParts[1] === rightParts[1];
+}
+
+function isTemporaryQueryControl(
+  element: BrowserElementSnapshot,
+  form: BrowserObservation["forms"][number] | undefined,
+  observation: BrowserObservation,
+  automaticPersistence: "absent" | "possible" | "unknown",
+): boolean {
+  if (form === undefined || form.method.toLowerCase() !== "get" || automaticPersistence !== "absent" || isSensitiveField(element) || !element.editable || !["input", "textarea", "select"].includes(element.tag)) return false;
+  let action: URL;
+  try { action = new URL(form.action, observation.url); }
+  catch { return false; }
+  if (action.origin !== observation.origin || !["http:", "https:"].includes(action.protocol)) return false;
+  const route = `${action.pathname} ${action.search}`;
+  if (/(?:send|share|submit|save|publish|delete|post|upload|attach|download|approve|confirm|activate|deactivate|enable|disable|revoke|remove|create|update|logout|logoff|signout)/iu.test(route)) return false;
+  return !/\.(?:pdf|zip|docx?|xlsx?|pptx?|ics|csv)(?:$|[?#])/iu.test(action.pathname);
 }
 
 function automaticPersistenceFor(element: BrowserElementSnapshot, form: BrowserObservation["forms"][number] | undefined, observation: BrowserObservation): "absent" | "possible" | "unknown" {
