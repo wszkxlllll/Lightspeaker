@@ -470,6 +470,13 @@ function unknownPendingCommand(kind) {
   return undefined;
 }
 
+function unknownInitialTaskCommand() {
+  return [...state.pendingCommands.values()].find((pending) => pending.taskId === "default"
+    && pending.inFlight !== true
+    && pending.unknown === true
+    && (pending.command?.kind === "text" || pending.command?.kind === "speech_final"));
+}
+
 function setPairingProgress(message) {
   const next = String(message || "");
   if (dom.pairingProgress.textContent !== next) dom.pairingProgress.textContent = next;
@@ -1371,6 +1378,11 @@ function stopLocalPlayback() {
 
 async function sendCommand(kind, extras = {}) {
   if (!state.session) { showNotice("手机还没有完成配对，请先打开电脑生成的配对链接。"); return undefined; }
+  if ((kind === "text" || kind === "speech_final") && state.taskId === "default" && unknownInitialTaskCommand()) {
+    showNotice("上一条新任务命令的回执还没有确认；正在查询同一条命令，不会重复创建任务。", "warning");
+    void pollState();
+    return undefined;
+  }
   const sessionGeneration = state.sessionGeneration;
   const durable = !["speech_partial"].includes(kind);
   const commandKey = durable ? commandKeyFor(state.taskId, kind, extras) : undefined;
@@ -1439,6 +1451,14 @@ async function sendCommand(kind, extras = {}) {
         updatePendingAccessibility();
       }
       return undefined;
+    }
+    if ((kind === "text" || kind === "speech_final")
+      && command.taskId === "default"
+      && ![400, 401, 404, 409].includes(error.status)) {
+      // The first command may already have materialized a Host task even when
+      // its HTTP response was lost. Let pollState query this exact command
+      // receipt; keeping pendingTask=true would suppress that lookup.
+      state.pendingTask = false;
     }
     if (commandAt !== undefined) {
       const responseAt = performance.now();
