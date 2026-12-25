@@ -21,6 +21,7 @@ export class MobileFeedbackPresenter {
   #eventText;
   #latestPublic;
   #replayNonce = 0;
+  #delegationReplayNonce = 0;
 
   constructor({ scheduler, state, statusText, setTaskStatus, eventText }) {
     this.#scheduler = scheduler;
@@ -38,9 +39,12 @@ export class MobileFeedbackPresenter {
     // Approval text has its own playback binding.  Announcing the snapshot as
     // a second queue item would make screen readers and app speech repeat it.
     if (snapshot.approval) return;
-    const kind = snapshot.result ? "result" : snapshot.controlPending ? "control" : "progress";
-    const priority = snapshot.result ? MOBILE_FEEDBACK_PRIORITY.result : snapshot.controlPending ? MOBILE_FEEDBACK_PRIORITY.control : MOBILE_FEEDBACK_PRIORITY.progress;
-    if (kind === "result" || kind === "progress") this.#latestPublic = { text: notice, taskId: snapshot.taskId, revision: snapshot.revision, kind, priority };
+    // Ordinary progress remains visible in the page/timeline. Automatic
+    // mobile speech is reserved for terminal results and explicit notes.
+    if (!snapshot.result || !["completed", "cancelled", "error"].includes(String(snapshot.status || "").toLocaleLowerCase())) return;
+    const kind = "result";
+    const priority = MOBILE_FEEDBACK_PRIORITY.result;
+    this.#latestPublic = { text: notice, taskId: snapshot.taskId, revision: snapshot.revision, kind, priority };
     this.enqueue({
       id: `snapshot:${snapshot.taskId}:${snapshot.revision}:${snapshot.controlGeneration}:${snapshot.status}:${snapshot.connection}:${snapshot.controlPending}:${snapshot.result?.text || ""}`,
       text: notice,
@@ -55,28 +59,52 @@ export class MobileFeedbackPresenter {
 
   enqueueEvent(event) {
     if (!event || event.type.startsWith("playback.") || event.type.startsWith("speech.")) return;
+    // The local command receipt is the canonical control utterance. The
+    // requested event is still kept in the timeline, but speaking it before
+    // the Host receipt would produce a speculative duplicate.
+    if (event.type === "control.requested") return;
+    if (event.type === "control.applied" && event.data?.kind === "speech_onset") return;
     // Approval text is spoken only by the playback item bound to this
     // approval. The controller also emits a notice carrying the same text;
     // forwarding both would read the confirmation twice.
     if (event.type === "notice" && event.data?.approvalId) return;
+    const observationNote = event.type === "notice" && event.data?.observationNote === true;
+    if (event.type === "notice" && !observationNote) return;
+    if (observationNote && (
+      !this.#state.snapshot
+      || !["working", "waiting_verification"].includes(this.#state.snapshot.status)
+      || this.#state.snapshot.controlPending
+      || this.#state.snapshot.result
+      || this.#state.snapshot.approval
+      || event.revision !== this.#state.snapshot.revision
+      || event.controlGeneration !== this.#state.snapshot.controlGeneration
+    )) return;
+    if (event.type === "result" && !["completed", "cancelled", "error"].includes(String(this.#state.snapshot?.status || "").toLocaleLowerCase())) return;
     if (event.type === "result" && this.#state.snapshot?.result?.text === String(event.data?.text || "")) return;
     const text = this.#eventText(event);
     if (!text || text === "状态已更新。") return;
-    const priority = event.type === "notice"
-      ? MOBILE_FEEDBACK_PRIORITY.notice
-      : ["control.requested", "control.applied", "control.uncertain", "connection.changed"].includes(event.type)
+    const priority = observationNote
+      ? MOBILE_FEEDBACK_PRIORITY.observation
+      : ["control.requested", "control.applied", "control.uncertain"].includes(event.type)
         ? MOBILE_FEEDBACK_PRIORITY.control
-        : ["result", "decision.recorded", "decision.expired", "revision.changed"].includes(event.type)
+        : ["result", "decision.expired"].includes(event.type)
           ? MOBILE_FEEDBACK_PRIORITY.result
-          : MOBILE_FEEDBACK_PRIORITY.progress;
+          : undefined;
+    if (priority === undefined) return;
+    if (observationNote) {
+      // Observation notes are useful public facts for an explicit "重听",
+      // while ordinary working/waiting text stays silent unless a control or
+      // terminal result requires an announcement.
+      this.#latestPublic = { text, taskId: event.taskId, revision: event.revision, kind: "observation", priority };
+    }
     this.enqueue({
       id: `event:${event.sequence}`,
       text,
       taskId: event.taskId,
       revision: event.revision,
-      kind: event.type === "notice" ? "notice" : event.type === "result" ? "result" : event.type.startsWith("control.") ? "control" : "progress",
+      kind: observationNote ? "observation" : event.type === "result" ? "result" : "control",
       priority,
-      interrupt: ["control.requested", "control.applied", "control.uncertain", "result", "decision.recorded", "decision.expired"].includes(event.type),
+      interrupt: ["control.requested", "control.applied", "control.uncertain", "result", "decision.expired"].includes(event.type),
       expiresAt: Date.now() + 15_000,
     });
   }
@@ -85,6 +113,43 @@ export class MobileFeedbackPresenter {
     const value = String(text || "").trim();
     if (!value) return;
     this.#scheduler.announce({ id, dedupeKey: dedupeKey ?? `${taskId ?? ""}:${revision ?? ""}:${value}`, text: value, taskId, revision, kind, priority, interrupt, expiresAt, forceAnnouncement });
+  }
+
+  /**
+   * Speak a pending delegation through the shared queue.  This is the only
+   * presenter entry point that app.js needs for the new start-confirmation
+   * surface.  The callbacks intentionally distinguish actual `onEnded` from
+   * cancellation, synthesis failure, mute and screen-reader delivery.
+   */
+  playDelegation({ delegationId, text, taskId = this.#state.taskId, revision = this.#state.snapshot?.revision, replay = false, onStarted, onEnded, onInterrupted, onUnavailable } = {}) {
+    const id = String(delegationId || "").trim();
+    const speechText = delegationSpeechText(text);
+    if (!id || !speechText) return undefined;
+    const replayNonce = replay ? ++this.#delegationReplayNonce : undefined;
+    const callbacks = {
+      onStarted: (event) => onStarted?.({ ...event, delegationId: id, text: speechText }),
+      onEnded: (event) => onEnded?.({ ...event, delegationId: id, text: speechText }),
+      onInterrupted: (event) => onInterrupted?.({ ...event, delegationId: id, text: speechText }),
+      onUnavailable: (event) => onUnavailable?.({ ...event, delegationId: id, text: speechText }),
+    };
+    return this.#scheduler.playDelegation({
+      delegationId: id,
+      replayNonce,
+      text: speechText,
+      taskId,
+      revision,
+      ...callbacks,
+    });
+  }
+
+  replayDelegation(input = {}) {
+    return this.playDelegation({ ...input, replay: true });
+  }
+
+  cancelDelegation(delegationId) {
+    const id = String(delegationId || "").trim();
+    if (!id) return false;
+    return this.#scheduler.cancelByPrefix(`delegation:${id}`, { drain: false });
   }
 
   showControlReceipt(kind, status, message) {
@@ -139,10 +204,10 @@ export class MobileFeedbackPresenter {
   }
 
   announcePreviousAnswer(snapshot) {
-    const answer = cleanFeedbackText(snapshot?.recap?.previousAnswer);
+    const rawAnswer = String(snapshot?.recap?.previousAnswer || "");
+    const answer = cleanFeedbackText(rawAnswer);
     if (!answer || snapshot?.approval || snapshot?.controlPending) return;
-    const source = publicSourceLabel(snapshot?.recap?.sourceUrl);
-    const text = source ? `${answer} 来源：${source}` : answer;
+    const text = answer;
     this.#latestPublic = { text, taskId: snapshot.taskId, revision: snapshot.revision, kind: "result", priority: MOBILE_FEEDBACK_PRIORITY.result };
     this.enqueue({
       id: `recap-answer:${snapshot.taskId}:${snapshot.revision}`,
@@ -216,6 +281,21 @@ export function cleanFeedbackText(value) {
     .trim();
 }
 
+/**
+ * Keep the spoken recap short and declarative.  In particular, do not append
+ * a standalone "确认" prompt: continuous recognition could hear the phone's
+ * own voice and mistake it for the user's start command.  The visible card
+ * carries the exact action wording and button.
+ */
+export function delegationSpeechText(value) {
+  const cleaned = cleanFeedbackText(value);
+  if (!cleaned) return "";
+  const clipped = cleaned.length > 240 ? `${cleaned.slice(0, 239)}……` : cleaned;
+  const body = clipped.replace(/[。！？!?]+$/gu, "");
+  if (/^我已整理好这项委托[:：]/u.test(body)) return `${body}。`;
+  return `我已整理好这项委托：${body}。`;
+}
+
 export function isLocalReplayCommand(value) {
   const normalized = String(value ?? "")
     .trim()
@@ -246,14 +326,6 @@ export function decisionButtonsDisabled({ approval, controlPending = false, deci
     approve: approval?.buttonAvailable !== true || expired || controlPending || pending,
     reject: expired || controlPending || pending,
   };
-}
-
-function publicSourceLabel(value) {
-  if (typeof value !== "string" || !value.trim()) return "";
-  try {
-    const parsed = new URL(value);
-    return `${parsed.origin}${parsed.pathname === "/" ? "" : parsed.pathname}`;
-  } catch { return ""; }
 }
 
 function escapeRegExp(value) {

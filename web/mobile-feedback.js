@@ -8,7 +8,10 @@
  */
 
 const MODES = new Set(["app", "screen-reader", "silent"]);
-const PRIORITY = { progress: 10, notice: 20, control: 70, result: 80, approval: 100 };
+// Delegation confirmation is a user-facing start gate, not a business
+// approval.  It may take over ordinary progress, but it must always yield to
+// control/result/approval speech and never make an approval less audible.
+const PRIORITY = { observation: 5, progress: 10, notice: 20, delegation: 60, control: 70, result: 80, approval: 100 };
 
 export function normalizeFeedbackMode(value) {
   return MODES.has(value) ? value : "app";
@@ -127,8 +130,17 @@ export class MobileFeedback {
     // progress when an urgent item preempts playback; otherwise an old status
     // could speak after the current approval/result has finished.
     if (item.kind === "progress") this.#discardQueuedProgress(item.taskId, item.revision);
+    if (item.kind === "observation") this.#discardQueuedObservation(item.taskId, item.revision);
+    if (item.interrupt) this.#discardQueuedProgress(item.taskId, item.revision);
+    if (!item.interrupt
+      && (item.kind === "progress" || item.kind === "notice")
+      && this.#current?.item.kind === "observation"
+      && item.priority > this.#current.item.priority) {
+      // A fixed program state may take over a low-priority observation, but
+      // ordinary progress items never preempt one another.
+      this.stop("preempted_by_program_progress", { drain: false });
+    }
     if (item.interrupt && this.#current && item.priority >= this.#current.item.priority) {
-      this.#discardQueuedProgress();
       this.stop("preempted", { drain: false });
     }
     this.#queue.push(item);
@@ -148,6 +160,32 @@ export class MobileFeedback {
       priority: PRIORITY.approval,
       interrupt: true,
       expiresAt: input.expiresAt ?? Date.now() + 5 * 60_000,
+    });
+  }
+
+  /**
+   * Queue the short replay of a pending user delegation on the same speech
+   * path as approval/result feedback.  `onEnded` is the only successful
+   * completion signal; interruption, synthesis failure, silent mode and
+   * screen-reader mode use their respective non-completion callbacks.
+   *
+   * `replayNonce` is optional but lets an explicit "重听" request create a
+   * fresh utterance while the text and delegation id stay unchanged.
+   */
+  playDelegation(input = {}) {
+    const delegationId = String(input.delegationId ?? "").trim();
+    if (!delegationId) return undefined;
+    const replayNonce = input.replayNonce === undefined ? "" : `:${String(input.replayNonce)}`;
+    return this.announce({
+      ...input,
+      id: `delegation:${delegationId}${replayNonce}`,
+      dedupeKey: input.dedupeKey ?? `delegation:${delegationId}${replayNonce}`,
+      kind: "delegation",
+      priority: PRIORITY.delegation,
+      // This can preempt low-priority progress, but the priority comparison
+      // below prevents it from interrupting a key approval already speaking.
+      interrupt: true,
+      expiresAt: input.expiresAt ?? Date.now() + 60_000,
     });
   }
 
@@ -299,7 +337,18 @@ export class MobileFeedback {
     for (const item of this.#queue) {
       const sameTask = taskId === undefined || item.taskId === taskId;
       const sameRevision = revision === undefined || item.revision === revision;
-      if (item.kind === "progress" && sameTask && sameRevision) this.#known.delete(item.dedupeKey);
+      if ((item.kind === "progress" || item.kind === "observation") && sameTask && sameRevision) this.#known.delete(item.dedupeKey);
+      else keep.push(item);
+    }
+    this.#queue = keep;
+  }
+
+  #discardQueuedObservation(taskId, revision) {
+    const keep = [];
+    for (const item of this.#queue) {
+      const sameTask = taskId === undefined || item.taskId === taskId;
+      const sameRevision = revision === undefined || item.revision === revision;
+      if (item.kind === "observation" && sameTask && sameRevision) this.#known.delete(item.dedupeKey);
       else keep.push(item);
     }
     this.#queue = keep;
@@ -376,13 +425,24 @@ export class MobileFeedback {
         continue;
       }
       if (item.priority >= PRIORITY.control) urgentItems.push(item);
-      else if (!latestProgress || item.sequence > latestProgress.sequence) latestProgress = item;
+      else if (!latestProgress || item.priority > latestProgress.priority || item.priority === latestProgress.priority && item.sequence > latestProgress.sequence) latestProgress = item;
       item.onUnavailable?.({ reason: "screen_reader_mode", id: item.id });
     }
     // Progress is deliberately coalesced to the newest fact.  The live
     // region is left populated; no fixed delay guesses how fast a screen
     // reader speaks, and urgent feedback has its own assertive region.
-    if (latestProgress !== undefined) this.#setLiveText(latestProgress.text, latestProgress, { force: latestProgress.forceAnnouncement === true });
+    const currentLive = this.#liveItem;
+    const observationReplacesProgress = latestProgress?.kind === "observation"
+      && currentLive?.kind === "progress"
+      && latestProgress.taskId === currentLive.taskId
+      && latestProgress.revision === currentLive.revision
+      && latestProgress.sequence > currentLive.sequence;
+    if (latestProgress !== undefined && (currentLive === undefined
+      || latestProgress.priority > currentLive.priority
+      || latestProgress.priority === currentLive.priority && latestProgress.sequence > currentLive.sequence
+      || observationReplacesProgress)) {
+      this.#setLiveText(latestProgress.text, latestProgress, { force: latestProgress.forceAnnouncement === true });
+    }
     if (urgentItems.length > 0) {
       urgentItems.sort((left, right) => left.sequence - right.sequence);
       this.#setUrgentText(urgentItems.map((item) => item.text).join("；"), urgentItems.at(-1), { force: urgentItems.some((item) => item.forceAnnouncement) });

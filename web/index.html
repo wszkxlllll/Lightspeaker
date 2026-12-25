@@ -66,7 +66,10 @@
 
         <div class="followup-toolbar hidden" id="followupToolbar" role="group" aria-label="继续追问">
           <button class="followup-mic" id="followupMicButton" type="button" aria-pressed="false" aria-label="说话：开始语音追问">
-            <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 4a3 3 0 0 0-3 3v5a3 3 0 0 0 6 0V7a3 3 0 0 0-3-3Zm6 8a6 6 0 0 1-12 0M12 18v3m-3 0h6"/></svg>
+            <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+              <path class="voice-icon-idle" d="M12 4a3 3 0 0 0-3 3v5a3 3 0 0 0 6 0V7a3 3 0 0 0-3-3Zm6 8a6 6 0 0 1-12 0M12 18v3m-3 0h6"/>
+              <path class="voice-icon-active" d="M7 7h10v10H7z"/>
+            </svg>
             <span id="followupMicButtonLabel">说话</span>
           </button>
           <button class="text-button followup-text-button" id="followupTextButton" type="button" aria-expanded="false" aria-controls="taskForm">键盘输入</button>
@@ -77,7 +80,10 @@
             <i></i><i></i><i></i><i></i><i></i><i></i><i></i>
           </span>
           <button class="voice-button button-speak" id="micButton" type="button" aria-pressed="false" aria-label="点按说话">
-            <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 4a3 3 0 0 0-3 3v5a3 3 0 0 0 6 0V7a3 3 0 0 0-3-3Zm6 8a6 6 0 0 1-12 0M12 18v3m-3 0h6"/></svg>
+            <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+              <path class="voice-icon-idle" d="M12 4a3 3 0 0 0-3 3v5a3 3 0 0 0 6 0V7a3 3 0 0 0-3-3Zm6 8a6 6 0 0 1-12 0M12 18v3m-3 0h6"/>
+              <path class="voice-icon-active" d="M7 7h10v10H7z"/>
+            </svg>
             <span id="micButtonLabel">点按说话</span>
           </button>
           <p class="voice-guidance">说出要求，播报时也可以改口。</p>
@@ -92,7 +98,7 @@
         <p class="help-text voice-disclosure" id="voiceDisclosure">开启语音前会说明识别服务和音频去向；不想发送音频时，可以直接输入文字。</p>
 
         <details class="task-settings">
-          <summary class="settings-summary"><span>设置</span><span class="settings-summary-value">只查看 · 应用朗读</span></summary>
+          <summary class="settings-summary"><span>设置</span><span class="settings-summary-value">只查看 · 应用朗读 · 转写后确认</span></summary>
           <div class="settings-content">
             <div class="setting-row">
               <div>
@@ -106,6 +112,17 @@
               </select>
             </div>
             <p class="help-text setting-help" id="taskScopeHelp">提交前仍会展示确认单。</p>
+            <div class="setting-row start-backend-setting hidden" id="startBackendSetting">
+              <div>
+                <label for="startBackend">从哪里开始</label>
+                <p class="help-text" id="startBackendHelp">自动选择最合适的入口；本机操作会使用当前桌面截图。</p>
+              </div>
+              <select id="startBackend" aria-describedby="startBackendHelp">
+                <option value="auto">自动选择</option>
+                <option value="edge">网页</option>
+                <option value="cua">本机桌面</option>
+              </select>
+            </div>
             <div class="setting-row feedback-setting-row">
               <div>
                 <label for="feedbackMode">反馈方式</label>
@@ -118,6 +135,14 @@
               </select>
             </div>
             <p class="help-text setting-help" id="feedbackModeHelp">关键确认始终保留按钮。</p>
+            <div class="setting-row transcription-confirm-setting-row">
+              <div>
+                <label for="transcriptionConfirm">转写后确认</label>
+                <p class="help-text" id="transcriptionConfirmStatus" role="status" aria-live="polite">已开启：先核对待开始委托。</p>
+              </div>
+              <input id="transcriptionConfirm" type="checkbox" checked aria-describedby="transcriptionConfirmHelp transcriptionConfirmStatus">
+            </div>
+            <p class="help-text setting-help" id="transcriptionConfirmHelp">语音会先形成待开始委托；确认开始只启动委托，不替代后续发送或执行审批。关闭后，转写会直接开始普通委托。</p>
             <div class="setting-actions">
               <button class="text-button" id="connectionHelpButton" type="button">连接遇到问题？</button>
               <button class="text-button hidden" id="disconnectButton" type="button">退出这台手机</button>
@@ -129,6 +154,26 @@
           <p class="mini-label">实时转写</p>
           <p id="transcriptText"></p>
         </div>
+        <section class="delegation-card hidden" id="delegationCard" data-state="awaiting-confirmation" role="region" aria-labelledby="delegationTitle" aria-describedby="delegationStatus delegationDraft delegationDraftHelp delegationPlaybackStatus">
+          <div class="delegation-heading">
+            <div>
+              <p class="mini-label">语音委托</p>
+              <h3 id="delegationTitle">待开始委托</h3>
+            </div>
+            <span class="delegation-state" id="delegationStateLabel">等待确认</span>
+          </div>
+          <p class="delegation-status" id="delegationStatus" role="status" aria-live="polite">请先核对这段转写。</p>
+          <div class="delegation-draft" id="delegationDraft" tabindex="0" role="textbox" aria-readonly="true" aria-multiline="true" aria-label="待开始的委托内容"></div>
+          <p class="help-text" id="delegationDraftHelp">听完后可以说“确认”，也可以重新说、取消或重听。</p>
+          <p class="delegation-playback-status" id="delegationPlaybackStatus" role="status" aria-live="polite">正在准备复述……</p>
+          <div class="delegation-actions" role="group" aria-label="待开始委托操作">
+            <button class="button button-primary" id="delegationConfirmButton" type="button" aria-label="确认开始这项委托，不是发送或执行审批">确认开始</button>
+            <button class="button button-secondary" id="delegationRespeakButton" type="button">重新说</button>
+            <button class="text-button delegation-replay-button" id="delegationReplayButton" type="button" aria-label="重听待开始委托">重听</button>
+            <button class="text-button delegation-cancel-button" id="delegationCancelButton" type="button">取消</button>
+          </div>
+          <p class="delegation-boundary">这里的“确认开始”只确认委托文字；发送、付款、删除等关键操作仍会单独显示审批确认单。</p>
+        </section>
         <button class="text-button cancel-button hidden" id="cancelButton" type="button">结束当前任务</button>
       </section>
 
@@ -163,6 +208,13 @@
         </div>
         <p id="approvalConsequence" class="consequence"></p>
         <dl class="approval-fields" id="approvalFields"></dl>
+        <figure class="approval-image hidden" id="approvalImageFigure" aria-labelledby="approvalImageLabel" aria-describedby="approvalImageStatus">
+          <figcaption id="approvalImageLabel">请求确认时的画面</figcaption>
+          <button class="approval-image-button" id="approvalImageButton" type="button" aria-expanded="false" aria-label="放大请求确认时的画面">
+            <img id="approvalImage" alt="请求确认时的画面" loading="eager" />
+          </button>
+          <p class="help-text" id="approvalImageStatus" role="status" aria-live="polite"></p>
+        </figure>
         <p class="help-text approval-availability" id="approvalAvailability" role="status" aria-live="polite"></p>
         <div class="playback-row" id="playbackRow" role="status" aria-live="polite">
           <span class="playback-icon" aria-hidden="true">

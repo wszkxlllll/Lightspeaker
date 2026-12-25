@@ -1,5 +1,6 @@
 import { MobileFeedback, normalizeFeedbackMode } from "./mobile-feedback.js";
 import { MobileFeedbackPresenter, cleanFeedbackText, decisionButtonsDisabled, isLocalReplayCommand, publicApprovalTargetText, replayPauseNotice, taskHeadingText } from "./mobile-feedback-presenter.js";
+import { classifyConfirmationTranscript, createConfirmationPhraseCapture } from "./voice-confirmation.js";
 
 const configuration = window.LIGHTSPEAKER_CONFIG || {};
 const apiBase = String(configuration.apiBase || "").replace(/\/$/u, "");
@@ -9,7 +10,9 @@ const storageNamespace = String(configuration.storageNamespace || apiBase || "lo
 const STORAGE_SUFFIX = `:${storageNamespace}`;
 const SESSION_KEY = `lightspeaker.phone.session.v1${STORAGE_SUFFIX}`;
 const TASK_KEY = `lightspeaker.phone.task.v1${STORAGE_SUFFIX}`;
+const TERMINAL_TASKS_KEY = `lightspeaker.phone.terminal-tasks.v1${STORAGE_SUFFIX}`;
 const FEEDBACK_MODE_KEY = `lightspeaker.phone.feedback-mode.v1${STORAGE_SUFFIX}`;
+const VOICE_CONFIRMATION_KEY = `lightspeaker.phone.voice-confirmation.v1${STORAGE_SUFFIX}`;
 // A positive value must be supplied by a separately verified deployment. The
 // phone never treats a transcript as approval merely because speech playback
 // happened to work in this browser.
@@ -76,12 +79,29 @@ const dom = {
   voiceStrip: document.querySelector("#voiceStrip"),
   voiceStatus: document.querySelector("#voiceStatus"),
   voiceDisclosure: document.querySelector("#voiceDisclosure"),
+  voiceConfirmationEnabled: document.querySelector("#transcriptionConfirm") || document.querySelector("#voiceConfirmationEnabled"),
+  voiceConfirmCard: document.querySelector("#delegationCard") || document.querySelector("#voiceConfirmCard"),
+  voiceConfirmText: document.querySelector("#delegationDraft") || document.querySelector("#voiceConfirmText"),
+  voiceConfirmStatus: document.querySelector("#delegationStatus") || document.querySelector("#voiceConfirmStatus"),
+  voiceConfirmPlaybackStatus: document.querySelector("#delegationPlaybackStatus"),
+  voiceConfirmStateLabel: document.querySelector("#delegationStateLabel"),
+  voiceConfirmReplayButton: document.querySelector("#delegationReplayButton") || document.querySelector("#voiceConfirmReplayButton"),
+  voiceConfirmStartButton: document.querySelector("#delegationConfirmButton") || document.querySelector("#voiceConfirmStartButton"),
+  voiceConfirmRedoButton: document.querySelector("#delegationRespeakButton") || document.querySelector("#voiceConfirmRedoButton"),
+  voiceConfirmCancelButton: document.querySelector("#delegationCancelButton") || document.querySelector("#voiceConfirmCancelButton"),
+  startBackend: document.querySelector("#startBackend"),
+  startBackendSetting: document.querySelector("#startBackendSetting"),
   transcriptBox: document.querySelector("#transcriptBox"),
   transcriptText: document.querySelector("#transcriptText"),
   approvalCard: document.querySelector("#approvalCard"),
   approvalTitle: document.querySelector("#approvalTitle"),
   approvalConsequence: document.querySelector("#approvalConsequence"),
   approvalFields: document.querySelector("#approvalFields"),
+  approvalImageFigure: document.querySelector("#approvalImageFigure"),
+  approvalImageLabel: document.querySelector("#approvalImageLabel"),
+  approvalImageButton: document.querySelector("#approvalImageButton"),
+  approvalImage: document.querySelector("#approvalImage"),
+  approvalImageStatus: document.querySelector("#approvalImageStatus"),
   approvalAvailability: document.querySelector("#approvalAvailability"),
   playbackRow: document.querySelector("#playbackRow"),
   playbackText: document.querySelector("#playbackText"),
@@ -113,6 +133,7 @@ const state = {
   sessionGeneration: 0,
   taskId: sessionStorage.getItem(TASK_KEY) || "default",
   snapshot: undefined,
+  terminalTasks: readTerminalTaskMarkers(),
   lastSequence: 0,
   pollTimer: undefined,
   pairTimer: undefined,
@@ -125,6 +146,10 @@ const state = {
   voiceMode: undefined,
   recognition: undefined,
   voiceActive: false,
+  // A server voice finish is still in flight after the capture has stopped.
+  // Keep this separate from voiceWanted so a second tap cannot start a new
+  // session while the old transcript is being uploaded or submitted.
+  voiceFinishing: false,
   voiceSessionId: undefined,
   voiceEventCursor: 0,
   voiceChunkSequence: 0,
@@ -140,6 +165,17 @@ const state = {
   voiceFinalSeen: new Set(),
   voiceFinalEpoch: 0,
   voiceFinalDrainPromise: undefined,
+  voiceCapturePurpose: "task",
+  voiceConfirmationEnabled: readVoiceConfirmationEnabled(),
+  voiceConfirmation: undefined,
+  voiceConfirmationGeneration: 0,
+  voiceConfirmationTimer: undefined,
+  voiceConfirmationSilenceTimer: undefined,
+  voiceConfirmationSpeechStarted: false,
+  voiceConfirmationLastSpeechAt: undefined,
+  startBackend: "auto",
+  startBackendOptions: [],
+  startBackendLocked: false,
   voiceUtteranceGeneration: 0,
   voiceOnsetQueue: [],
   utteranceId: undefined,
@@ -153,6 +189,10 @@ const state = {
   lastPlaybackAnnouncedId: undefined,
   approvalExpiryTimer: undefined,
   approvalFieldsKey: undefined,
+  approvalImageKey: undefined,
+  approvalImageLoadedKey: undefined,
+  approvalImageFailedKey: undefined,
+  approvalImageLoading: false,
   pairingDeviceName: undefined,
   lastControlReceipt: undefined,
   scopeMode: "read",
@@ -223,6 +263,100 @@ function readSession() {
   } catch { return undefined; }
 }
 
+function terminalStatus(status) {
+  return status === "completed" || status === "cancelled" || status === "error";
+}
+
+function readTerminalTaskMarkers() {
+  try {
+    const value = JSON.parse(sessionStorage.getItem(TERMINAL_TASKS_KEY) || "{}");
+    if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+    const markers = {};
+    for (const [key, marker] of Object.entries(value)) {
+      if (!marker || typeof marker !== "object" || Array.isArray(marker)) continue;
+      if (typeof marker.taskId !== "string" || !terminalStatus(marker.status)) continue;
+      markers[key] = {
+        taskId: marker.taskId,
+        status: marker.status,
+        ...(Number.isSafeInteger(marker.revision) ? { revision: marker.revision } : {}),
+        ...(Number.isSafeInteger(marker.controlGeneration) ? { controlGeneration: marker.controlGeneration } : {}),
+      };
+    }
+    return markers;
+  } catch { return {}; }
+}
+
+function terminalTaskMarkerKey(taskId, session = state.session) {
+  const deviceId = typeof session?.deviceId === "string" ? session.deviceId : "anonymous";
+  return `${deviceId}:${taskId}`;
+}
+
+function persistTerminalTaskMarkers() {
+  try { sessionStorage.setItem(TERMINAL_TASKS_KEY, JSON.stringify(state.terminalTasks)); } catch { /* storage is optional */ }
+}
+
+function terminalSnapshotProjection(snapshot, status) {
+  return {
+    ...snapshot,
+    status,
+    controlPending: false,
+    question: undefined,
+    approval: undefined,
+    playback: undefined,
+    progress: undefined,
+    latestNotice: status === "cancelled"
+      ? "任务已取消，电脑不会再继续操作。"
+      : snapshot.latestNotice,
+  };
+}
+
+function rememberTerminalTask(snapshot) {
+  if (!snapshot || !terminalStatus(snapshot.status) || typeof snapshot.taskId !== "string") return;
+  const key = terminalTaskMarkerKey(snapshot.taskId);
+  const existing = state.terminalTasks[key];
+  if (existing && existing.status !== snapshot.status) return;
+  state.terminalTasks[key] = {
+    taskId: snapshot.taskId,
+    status: snapshot.status,
+    ...(Number.isSafeInteger(snapshot.revision) ? { revision: snapshot.revision } : {}),
+    ...(Number.isSafeInteger(snapshot.controlGeneration) ? { controlGeneration: snapshot.controlGeneration } : {}),
+  };
+  const keys = Object.keys(state.terminalTasks);
+  if (keys.length > 64) delete state.terminalTasks[keys[0]];
+  persistTerminalTaskMarkers();
+}
+
+function guardTerminalSnapshot(snapshot) {
+  if (!snapshot || typeof snapshot.taskId !== "string") return snapshot;
+  if (terminalStatus(snapshot.status)) {
+    const existing = state.terminalTasks[terminalTaskMarkerKey(snapshot.taskId)];
+    if (existing && existing.status !== snapshot.status) return terminalSnapshotProjection(snapshot, existing.status);
+    rememberTerminalTask(snapshot);
+    return terminalSnapshotProjection(snapshot, snapshot.status);
+  }
+  const marker = state.terminalTasks[terminalTaskMarkerKey(snapshot.taskId)];
+  if (!marker || marker.taskId !== snapshot.taskId) return snapshot;
+  // A refresh may briefly return the old paused/clarification projection while
+  // the Host reconnects. Keep the terminal fact already observed for this
+  // exact task/device and discard controls that could reopen it.
+  return terminalSnapshotProjection(snapshot, marker.status);
+}
+
+function readVoiceConfirmationEnabled() {
+  const stored = sessionStorage.getItem(VOICE_CONFIRMATION_KEY);
+  if (stored === "true") return true;
+  if (stored === "false") return false;
+  return configuration.voiceTranscriptConfirmation !== false;
+}
+
+function setVoiceConfirmationEnabled(enabled) {
+  state.voiceConfirmationEnabled = enabled === true;
+  sessionStorage.setItem(VOICE_CONFIRMATION_KEY, String(state.voiceConfirmationEnabled));
+  if (dom.voiceConfirmationEnabled) dom.voiceConfirmationEnabled.checked = state.voiceConfirmationEnabled;
+  if (!state.voiceConfirmationEnabled && state.voiceConfirmation) cancelVoiceTranscriptConfirmation("已关闭转写后确认；这次未发送本地稿。", { notice: false });
+  updateSettingsSummary();
+}
+
 function saveSession(session) {
   state.sessionGeneration += 1;
   state.session = session;
@@ -281,6 +415,7 @@ function applyPhoneView(view) {
   dom.voiceDisclosure.classList.toggle("hidden", !(!pairing && !approval && !result));
   dom.followupToolbar.classList.toggle("hidden", !result);
   dom.voiceStrip.classList.toggle("hidden", pairing || approval || (result && !state.voiceActive));
+  dom.voiceConfirmCard?.classList?.toggle?.("hidden", !state.voiceConfirmation || pairing || approval);
   if (normalized !== "result") state.followupComposerOpen = false;
   const revisionOpen = approval && dom.phoneApp?.dataset.revising === "true";
   const formOpen = !pairing && (!approval || revisionOpen) && (!result || state.followupComposerOpen);
@@ -318,6 +453,23 @@ function settlePendingCommand(commandKey) {
   updatePendingAccessibility();
 }
 
+function markUnknownPendingCommand(commandKey) {
+  if (commandKey === undefined) return;
+  const pending = state.pendingCommands.get(commandKey);
+  if (!pending) return;
+  state.pendingCommands.set(commandKey, { ...pending, inFlight: false, unknown: true });
+  updatePendingAccessibility();
+}
+
+function unknownPendingCommand(kind) {
+  for (const [key, pending] of state.pendingCommands) {
+    if (pending.taskId === state.taskId && pending.inFlight !== true && pending.unknown === true && pending.command?.kind === kind) {
+      return { key, pending };
+    }
+  }
+  return undefined;
+}
+
 function setPairingProgress(message) {
   const next = String(message || "");
   if (dom.pairingProgress.textContent !== next) dom.pairingProgress.textContent = next;
@@ -337,8 +489,12 @@ function formatClock(timestamp) {
 
 function statusText(snapshot) {
   if (!snapshot) return "已连接，等待你的委托。";
+  if (snapshot.status === "cancelled") return "任务已取消，电脑不会再继续操作。需要新任务时可以重新开始。";
   if (snapshot.connection !== "connected") return "连接暂时中断，无法确认电脑是否停下；恢复后先核实当前状态。";
-  if (snapshot.controlPending) return "正在请求电脑暂停，收到确认前不会继续提交。";
+  if (snapshot.controlPending) {
+    if (snapshot.status === "paused" && unknownPendingCommand("resume")) return "电脑还没确认继续，任务先保持暂停。";
+    return "正在请求电脑暂停，收到确认前不会继续提交。";
+  }
   if (typeof snapshot.progress?.text === "string" && snapshot.progress.text.trim()) {
     const text = snapshot.progress.text.trim();
     const reason = typeof snapshot.progress.waitingReason === "string" && snapshot.progress.waitingReason.trim()
@@ -379,22 +535,11 @@ function publicSourceOrigin(value) {
 
 function resultAnnouncementText(snapshot) {
   const prefix = snapshot.result.verified === true ? "已核验结果：" : "任务结果：";
-  const source = publicSourceUrl(snapshot.result.sourceUrl);
-  const body = resultBodyText(snapshot.result, source);
-  return `${prefix}${body}${source ? ` 来源：${source}` : ""}`;
+  return `${prefix}${resultBodyText(snapshot.result)}`;
 }
 
-function resultBodyText(result, source = publicSourceUrl(result?.sourceUrl)) {
-  let body = cleanFeedbackText(result?.text);
-  if (!source || !body) return body;
-  const rawSource = typeof result?.sourceUrl === "string" ? result.sourceUrl.trim() : "";
-  for (const value of [source, rawSource]) {
-    if (value) body = body.split(value).join("");
-  }
-  // Host results may already append a source label.  The phone has a separate
-  // source link, so strip only a trailing duplicate marker and preserve the
-  // actual answer text.
-  return body.replace(/\s*来源\s*[：:]?\s*[。.]?\s*$/u, "").trim();
+function resultBodyText(result) {
+  return cleanFeedbackText(result?.text);
 }
 
 function setTaskStatus(text) {
@@ -586,7 +731,7 @@ function focusAfterDecision() {
 }
 
 function isTerminalSnapshot(snapshot = state.snapshot) {
-  return Boolean(snapshot && ["completed", "cancelled", "error"].includes(snapshot.status));
+  return Boolean(snapshot && terminalStatus(snapshot.status));
 }
 
 function canStartReadOnlyTask(snapshot = state.snapshot) {
@@ -612,7 +757,14 @@ function updateSettingsSummary() {
   if (!dom.settingsSummaryValue) return;
   const scope = TASK_SCOPE_LABELS[dom.taskScope?.value] || TASK_SCOPE_LABELS.read;
   const feedbackMode = normalizeFeedbackMode(dom.feedbackMode?.value || state.feedbackMode);
-  dom.settingsSummaryValue.textContent = `${scope} · ${FEEDBACK_MODE_LABELS[feedbackMode]}`;
+  const confirmation = state.voiceConfirmationEnabled ? "语音转写后确认" : "语音直接发送";
+  const backend = state.startBackendOptions.length > 0 ? ` · 起始：${state.startBackend}` : "";
+  dom.settingsSummaryValue.textContent = `${scope} · ${FEEDBACK_MODE_LABELS[feedbackMode]} · ${confirmation}${backend}`;
+  if (dom.voiceConfirmationEnabled) {
+    dom.voiceConfirmationEnabled.checked = state.voiceConfirmationEnabled;
+    const status = document.querySelector("#transcriptionConfirmStatus");
+    if (status) status.textContent = state.voiceConfirmationEnabled ? "已开启：先核对待开始委托。" : "已关闭：转写会直接开始普通委托。";
+  }
 }
 
 function taskScopeStatus(mode) {
@@ -627,6 +779,39 @@ function selectedTaskScope() {
   const mode = rank[requested] <= maxRank ? requested : maxRank === 1 ? "draft" : "read";
   state.scopeMode = mode;
   return { mode, allowCommit: mode === "ask_before_commit", explicit: true };
+}
+
+const START_BACKEND_VALUES = new Set(["auto", "edge", "cua"]);
+
+function normalizeStartBackend(value) {
+  const normalized = String(value || "auto").toLocaleLowerCase("en-US");
+  return START_BACKEND_VALUES.has(normalized) ? normalized : "auto";
+}
+
+function selectedStartBackend({ terminalFollowup = false } = {}) {
+  if (terminalFollowup) return "auto";
+  return normalizeStartBackend(dom.startBackend?.value || state.startBackend);
+}
+
+function applyStartBackendCapabilities(capabilities) {
+  const options = Array.isArray(capabilities?.startBackends)
+    ? capabilities.startBackends.map(normalizeStartBackend).filter((value, index, values) => values.indexOf(value) === index)
+    : [];
+  state.startBackendOptions = options;
+  if (!dom.startBackendSetting || !dom.startBackend) return;
+  dom.startBackendSetting.classList.toggle("hidden", options.length === 0);
+  [...dom.startBackend.options].forEach((option) => {
+    option.disabled = options.length > 0 && !options.includes(normalizeStartBackend(option.value));
+  });
+  const preferred = options.includes(normalizeStartBackend(state.startBackend)) ? normalizeStartBackend(state.startBackend) : options.includes("auto") ? "auto" : options[0] || "auto";
+  state.startBackend = preferred;
+  dom.startBackend.value = preferred;
+  dom.startBackend.disabled = state.startBackendLocked;
+}
+
+function lockStartBackend(locked) {
+  state.startBackendLocked = locked === true;
+  if (dom.startBackend) dom.startBackend.disabled = state.startBackendLocked;
 }
 
 function applyScopeCapability(scope) {
@@ -696,9 +881,17 @@ function renderTaskScope(snapshot) {
 
 function eventText(event) {
   const data = event.data || {};
-  if (event.type === "control.requested") return "正在暂停电脑操作。";
-  if (event.type === "control.applied") return "任务已暂停，之后的操作先不继续。";
-  if (event.type === "control.uncertain") return "还没确认暂停，先不提交。";
+  if (event.type === "control.requested") return data.kind === "resume" ? "正在恢复任务。" : "正在暂停电脑操作。";
+  if (event.type === "control.applied") return data.kind === "resume"
+    ? "任务已继续，电脑会播报新的进展。"
+    : data.kind === "cancel"
+      ? "任务已取消，电脑不会再继续操作。"
+      : "任务已暂停，手机播报也停了。";
+  if (event.type === "control.uncertain") return data.kind === "resume"
+    ? "电脑还没确认继续，任务先保持暂停。"
+    : data.kind === "cancel"
+      ? "取消请求已发出，但电脑还没确认；手机播报已停止，恢复后先核实当前状态。"
+      : "暂停请求已发出，但电脑还没确认；手机播报已停止，恢复后先核实当前状态。";
   if (event.type === "revision.changed") return data.approvalInvalidated === true
     ? "已按你最新的要求继续，之前的确认作废。"
     : "已按你最新的要求继续。";
@@ -726,6 +919,109 @@ function approvalFieldsKey(approval) {
   });
 }
 
+const APPROVAL_IMAGE_LABEL = "请求确认时的画面";
+
+function approvalImageKey(approval) {
+  if (!approval?.screenImage?.available || !state.snapshot) return undefined;
+  return [state.taskId, approval.approvalId, approval.revision ?? state.snapshot.revision, state.snapshot.controlGeneration].join(":");
+}
+
+function clearApprovalImage() {
+  state.approvalImageKey = undefined;
+  state.approvalImageLoadedKey = undefined;
+  state.approvalImageFailedKey = undefined;
+  state.approvalImageLoading = false;
+  if (dom.approvalImageFigure) dom.approvalImageFigure.classList.add("hidden");
+  if (dom.approvalImageButton) {
+    dom.approvalImageButton.classList.remove("hidden");
+    dom.approvalImageButton.setAttribute("aria-expanded", "false");
+  }
+  if (dom.approvalImage) {
+    dom.approvalImage.removeAttribute("src");
+    dom.approvalImage.classList.remove("hidden");
+  }
+  setTextIfChanged(dom.approvalImageLabel, APPROVAL_IMAGE_LABEL);
+  setTextIfChanged(dom.approvalImageStatus, "");
+}
+
+function isCurrentApprovalImage(key) {
+  return key !== undefined && key === state.approvalImageKey && approvalImageKey(state.snapshot?.approval) === key;
+}
+
+async function loadApprovalImage(approval, key) {
+  if (!key || state.approvalImageLoading || state.approvalImageLoadedKey === key || state.approvalImageFailedKey === key) return;
+  state.approvalImageLoading = true;
+  if (dom.approvalImageFigure) dom.approvalImageFigure.classList.remove("hidden");
+  if (dom.approvalImageButton) dom.approvalImageButton.classList.add("hidden");
+  setTextIfChanged(dom.approvalImageLabel, APPROVAL_IMAGE_LABEL);
+  setTextIfChanged(dom.approvalImageStatus, "正在加载请求确认时的画面……");
+  try {
+    const snapshot = state.snapshot;
+    if (!snapshot || !isCurrentApprovalImage(key)) return;
+    const query = new URLSearchParams({
+      taskId: state.taskId,
+      approvalId: approval.approvalId,
+      revision: String(approval.revision ?? snapshot.revision),
+      controlGeneration: String(snapshot.controlGeneration),
+    });
+    const payload = await requestJson(`/api/phone/approval-image?${query.toString()}`);
+    if (!isCurrentApprovalImage(key)) return;
+    const mediaType = payload?.mediaType;
+    const dataBase64 = payload?.dataBase64;
+    if (mediaType !== "image/jpeg" || typeof dataBase64 !== "string" || !/^[A-Za-z0-9+/]*={0,2}$/u.test(dataBase64) || dataBase64.length === 0 || dataBase64.length > 2_000_000) throw new Error("invalid-approval-image");
+    const source = `data:${mediaType};base64,${dataBase64}`;
+    dom.approvalImage.onload = () => {
+      if (!isCurrentApprovalImage(key)) return;
+      state.approvalImageLoadedKey = key;
+      state.approvalImageLoading = false;
+      dom.approvalImageButton?.classList.remove("hidden");
+      setTextIfChanged(dom.approvalImageStatus, APPROVAL_IMAGE_LABEL);
+    };
+    dom.approvalImage.onerror = () => {
+      if (!isCurrentApprovalImage(key)) return;
+      state.approvalImageFailedKey = key;
+      state.approvalImageLoading = false;
+      dom.approvalImageButton?.classList.add("hidden");
+      setTextIfChanged(dom.approvalImageStatus, "截图暂时不可用；不影响确认按钮。");
+      dom.approvalImage.removeAttribute("src");
+    };
+    dom.approvalImage.src = source;
+    // Memory-test DOMs do not implement image loading; the successful source
+    // is still held only by the current card and is cleared on any stale view.
+    if (typeof dom.approvalImage.complete === "boolean" && dom.approvalImage.complete) dom.approvalImage.onload?.();
+  } catch {
+    if (isCurrentApprovalImage(key)) {
+      state.approvalImageFailedKey = key;
+      state.approvalImageLoading = false;
+      dom.approvalImageButton?.classList.add("hidden");
+      setTextIfChanged(dom.approvalImageStatus, "截图暂时不可用；不影响确认按钮。");
+    }
+  } finally {
+    // Keep the key in-flight until the image element reports load/error. This
+    // prevents an SSE snapshot repaint from starting a second private fetch
+    // while the browser is still decoding the current data URL.
+    if (state.approvalImageKey === key && (state.approvalImageLoadedKey === key || state.approvalImageFailedKey === key)) state.approvalImageLoading = false;
+  }
+}
+
+function syncApprovalImage(approval) {
+  if (approval && Number.isFinite(approval.expiresAt) && approval.expiresAt <= Date.now()) {
+    clearApprovalImage();
+    return;
+  }
+  const key = approvalImageKey(approval);
+  if (!key) {
+    clearApprovalImage();
+    return;
+  }
+  if (state.approvalImageKey !== key) {
+    clearApprovalImage();
+    state.approvalImageKey = key;
+    if (dom.approvalImageFigure) dom.approvalImageFigure.classList.remove("hidden");
+  }
+  void loadApprovalImage(approval, key);
+}
+
 function addTimeline(event) {
   if (!event || !Number.isSafeInteger(event.sequence)) return;
   if (dom.timeline.querySelector(`[data-sequence="${event.sequence}"]`)) return;
@@ -749,10 +1045,12 @@ function renderApproval(approval) {
     dom.playbackRow.classList.add("hidden");
     dom.stopPlaybackButton.disabled = true;
     state.approvalFieldsKey = undefined;
+    clearApprovalImage();
     clearTimeout(state.approvalExpiryTimer);
     state.approvalExpiryTimer = undefined;
     return;
   }
+  syncApprovalImage(approval);
   dom.approvalCard.classList.remove("hidden");
   dom.playbackRow.classList.toggle("hidden", !state.snapshot?.playback);
    setTextIfChanged(dom.approvalTitle, approval.title || "确认这一步");
@@ -831,6 +1129,7 @@ function renderApproval(approval) {
   if (!expired && Number.isFinite(approval.expiresAt)) {
     state.approvalExpiryTimer = window.setTimeout(() => {
       if (state.snapshot?.approval?.approvalId === approval.approvalId) {
+        clearApprovalImage();
         feedbackPresenter.invalidateCurrentPlayback("approval_expired");
         renderApproval(state.snapshot.approval);
         feedbackPresenter.enqueue({ id: `approval-expired:${approval.approvalId}`, text: "确认单已过期，不能批准。", taskId: state.taskId, revision: state.snapshot.revision, kind: "control", interrupt: true });
@@ -863,9 +1162,14 @@ function updateApprovalPlaybackStatus(approval, playback) {
 }
 
 function renderSnapshot(snapshot) {
+  snapshot = guardTerminalSnapshot(snapshot);
+  if (!snapshot) return;
   const priorSnapshot = state.snapshot;
   const priorApprovalId = state.snapshot?.approval?.approvalId;
   state.snapshot = snapshot;
+  if (state.voiceConfirmation && (snapshot.approval || !voiceConfirmationContextMatches(state.voiceConfirmation))) {
+    cancelVoiceTranscriptConfirmation("任务状态已变化，旧的待开始委托未发送。", { notice: false });
+  }
   if (dom.taskTitle) dom.taskTitle.textContent = taskHeadingText(snapshot);
   const view = snapshot.approval ? "approval" : snapshot.result ? "result" : "task";
   if (dom.phoneApp) dom.phoneApp.dataset.taskState = snapshot.status || "idle";
@@ -901,7 +1205,9 @@ function renderSnapshot(snapshot) {
     setTextIfChanged(dom.taskScopeStatus, "上一项写入仍在核验；新任务只允许独立只读查询，不会自动重发旧操作。");
     updateSettingsSummary();
   }
-  const canResume = snapshot.connection === "connected" && snapshot.status === "paused" && !snapshot.controlPending;
+  const canResume = snapshot.connection === "connected"
+    && snapshot.status === "paused"
+    && (!snapshot.controlPending || unknownPendingCommand("resume") !== undefined);
   dom.resumeButton.classList.toggle("hidden", !canResume);
   dom.resumeButton.disabled = !canResume;
   const canCancel = snapshot.taskId !== "default" && !["completed", "cancelled", "error"].includes(snapshot.status);
@@ -917,8 +1223,7 @@ function renderSnapshot(snapshot) {
   if (dom.newTaskButtonLabel) dom.newTaskButtonLabel.textContent = nextTaskLabel;
   dom.nextTaskButton.textContent = nextTaskLabel;
   dom.sendTaskButton.disabled = state.taskStarting || state.sending;
-  dom.micButton.disabled = state.taskStarting;
-  if (dom.followupMicButton) dom.followupMicButton.disabled = state.taskStarting;
+  syncVoiceButtonInteractivity();
   if (snapshot.transcript?.text) {
     dom.transcriptBox.classList.remove("hidden");
     dom.transcriptText.textContent = snapshot.transcript.text;
@@ -978,12 +1283,13 @@ function applyPayload(payload) {
     addTimeline(event);
     feedbackPresenter.enqueueEvent(event);
     if (event.type === "playback.queued") void playPlayback({ playbackId: event.data?.playbackId, text: event.data?.text, state: "queued" });
-    if (event.type === "notice" && event.data?.text) setTaskStatus(String(event.data.text));
+    if (event.type === "notice" && event.data?.text && event.data?.observationNote !== true) setTaskStatus(String(event.data.text));
   }
   if (payload?.snapshot?.eventSequence) state.lastSequence = Math.max(state.lastSequence, payload.snapshot.eventSequence);
 }
 
 function resetVoiceForTaskSwitch() {
+  if (state.voiceConfirmation) cancelVoiceTranscriptConfirmation("任务已变化，未发送旧的待开始委托。", { notice: false });
   state.voiceFinalEpoch += 1;
   state.voiceFinalQueue = [];
   state.voiceFinalSeen.clear();
@@ -1096,8 +1402,11 @@ async function sendCommand(kind, extras = {}) {
       return undefined;
     }
     if (commandKey !== undefined) {
-      state.pendingCommands.delete(commandKey);
-      updatePendingAccessibility();
+      if (payload?.receipt?.status === "outcome_unknown") markUnknownPendingCommand(commandKey);
+      else {
+        state.pendingCommands.delete(commandKey);
+        updatePendingAccessibility();
+      }
     }
     state.reconnectFailures = 0;
     setConnection("connected", "已连接");
@@ -1141,7 +1450,9 @@ async function sendCommand(kind, extras = {}) {
     if (["pause", "urgent_stop", "speech_onset", "cancel", "resume"].includes(kind)) {
       feedbackPresenter.showControlReceipt(kind, error.status === 503 ? "outcome_unknown" : `http_${String(error.status || 0)}`, error.message);
     }
-    if (commandKey !== undefined && [400, 401, 404, 409].includes(error.status)) {
+    if (commandKey !== undefined && error.status === 503) {
+      markUnknownPendingCommand(commandKey);
+    } else if (commandKey !== undefined && [400, 401, 404, 409].includes(error.status)) {
       state.pendingCommands.delete(commandKey);
       updatePendingAccessibility();
     } else {
@@ -1165,7 +1476,7 @@ function pendingCommandKind(kind) {
 
 function commandKeyFor(taskId, kind, extras) {
   const stable = {};
-  for (const key of ["approvalId", "questionId", "revision", "controlGeneration", "playbackId", "utteranceId", "text", "scope"]) {
+  for (const key of ["approvalId", "questionId", "revision", "controlGeneration", "playbackId", "utteranceId", "text", "scope", "startBackend"]) {
     if (extras[key] !== undefined) stable[key] = extras[key];
   }
   return JSON.stringify({ taskId, kind, ...stable });
@@ -1186,8 +1497,12 @@ async function syncPendingReceipts(sessionGeneration = state.sessionGeneration) 
     try {
       const payload = await requestJson(`/api/phone/commands/${encodeURIComponent(pending.commandId)}?taskId=${encodeURIComponent(pending.taskId)}`);
       if (!isCurrentSessionGeneration(sessionGeneration)) return;
-      state.pendingCommands.delete(key);
-      updatePendingAccessibility();
+      if (state.pendingCommands.get(key)?.commandId !== pending.commandId) continue;
+      if (payload?.receipt?.status === "outcome_unknown") markUnknownPendingCommand(key);
+      else {
+        state.pendingCommands.delete(key);
+        updatePendingAccessibility();
+      }
       if (!canApplyTaskPayload(pending.command, payload)) continue;
       applyPayload(payload);
     } catch (error) {
@@ -1277,20 +1592,26 @@ async function submitTask(event) {
   // that otherwise reject asynchronous speech synthesis.
   feedback.unlockAudio();
   if (state.sending || state.taskStarting) return;
+  if (state.voiceConfirmation) cancelVoiceTranscriptConfirmation("已放弃待开始语音委托，改用文字输入。", { notice: false });
   const text = dom.taskInput.value.trim();
   if (!text) { dom.taskInput.focus(); return; }
   state.sending = true;
   dom.sendTaskButton.disabled = true;
-  const terminalFollowup = isTerminalSnapshot();
+  const initialTask = isInitialTaskInput();
+  // A local new-task draft keeps the old terminal snapshot out of the
+  // follow-up branch. Its first command must carry the newly selected scope;
+  // only a direct follow-up on the still-terminal task is forced read-only.
+  const terminalFollowup = isTerminalSnapshot() && !initialTask;
   // A terminal task is continued by PhoneApi itself.  Send the text to the
   // old task id without its old scope, approval, or question binding; Host
   // creates a fresh read-only follow-up and returns its new task id.  The
   // explicit “下一项任务” button remains the separate scoped-task path.
-  await sendCommand("text", {
+  const textPayload = await sendCommand("text", {
     text,
     ...(terminalFollowup ? {} : currentQuestionCommandExtras()),
-    ...(terminalFollowup || !isInitialTaskInput() ? {} : { scope: selectedTaskScope() }),
+    ...(terminalFollowup ? { startBackend: "auto" } : !initialTask ? {} : { scope: selectedTaskScope(), startBackend: selectedStartBackend() }),
   });
+  if (initialTask && textPayload) lockStartBackend(true);
   state.sending = false;
   dom.sendTaskButton.disabled = false;
   if (state.snapshot?.approval) focusApprovalCard();
@@ -1387,6 +1708,13 @@ async function resumeTask() {
   const snapshot = state.snapshot;
   if (!snapshot || snapshot.status !== "paused" || snapshot.connection !== "connected") return;
   if (pendingCommandKind("resume")) return;
+  const unknown = unknownPendingCommand("resume");
+  if (unknown) {
+    // A retry is an explicit user action. Keep the old command id for receipt
+    // lookup until this point, then issue one fresh id; never auto-resend it.
+    state.pendingCommands.delete(unknown.key);
+    updatePendingAccessibility();
+  }
   dom.resumeButton.disabled = true;
   try { await sendCommand("resume", { revision: snapshot.revision, controlGeneration: snapshot.controlGeneration }); }
   finally { dom.resumeButton.disabled = false; }
@@ -1420,6 +1748,37 @@ function setVoiceButtonPressed(pressed) {
   const value = String(Boolean(pressed));
   dom.micButton.setAttribute("aria-pressed", value);
   dom.followupMicButton?.setAttribute("aria-pressed", value);
+}
+
+function syncVoiceButtonInteractivity() {
+  const disabled = state.taskStarting || state.voiceFinishing;
+  const busy = String(Boolean(state.voiceFinishing));
+  if (dom.micButton) {
+    dom.micButton.disabled = disabled;
+    dom.micButton.setAttribute("aria-busy", busy);
+  }
+  if (dom.followupMicButton) {
+    dom.followupMicButton.disabled = disabled;
+    dom.followupMicButton.setAttribute("aria-busy", busy);
+  }
+}
+
+function beginServerVoiceFinishUi() {
+  state.voiceFinishing = true;
+  setVoiceButtonLabel("正在结束语音委托…");
+  // Returning to the idle icon immediately is intentional: capture has
+  // stopped, while the final upload/transcription is still being reconciled.
+  setVoiceButtonPressed(false);
+  syncVoiceButtonInteractivity();
+  setVoiceStatus("正在结束语音委托，等待最终转写……", "listening");
+}
+
+function finishServerVoiceUi({ announceIdle = true } = {}) {
+  state.voiceFinishing = false;
+  setVoiceButtonLabel("点按说话");
+  setVoiceButtonPressed(false);
+  syncVoiceButtonInteractivity();
+  if (announceIdle) setVoiceStatus("麦克风已关闭。你也可以直接输入文字。", "idle");
 }
 
 function updateVoiceDisclosure(capabilities) {
@@ -1501,9 +1860,285 @@ function nextVoiceOnsetForFinal() {
   return state.voiceOnsetQueue.find((onset) => !onset.finalQueued);
 }
 
+function voiceConfirmationContextMatches(confirmation) {
+  if (!confirmation || state.voiceConfirmation !== confirmation) return false;
+  if (confirmation.sessionGeneration !== state.sessionGeneration) return false;
+  if (confirmation.context?.taskId !== state.taskId) return false;
+  if (confirmation.context?.revision !== undefined && confirmation.context.revision !== state.snapshot?.revision) return false;
+  if (confirmation.context?.controlGeneration !== undefined && confirmation.context.controlGeneration !== state.snapshot?.controlGeneration) return false;
+  if (confirmation.scopeKey !== undefined && confirmation.scopeKey !== voiceScopeKey()) return false;
+  return true;
+}
+
+function voiceScopeKey() {
+  if (!isInitialTaskInput()) return "";
+  const scope = selectedTaskScope();
+  return JSON.stringify({ mode: scope.mode, allowCommit: scope.allowCommit });
+}
+
+function voiceFinalCommandExtras(onset) {
+  const initial = onset?.initialTask === true || (!onset?.terminalFollowup && isInitialTaskInput());
+  const terminalFollowup = onset?.terminalFollowup === true || (!initial && isTerminalSnapshot());
+  const revisionOnly = onset?.revisionOnly === true;
+  const approval = state.snapshot?.approval;
+  const playback = state.snapshot?.playback;
+  return {
+    ...(revisionOnly ? {} : currentQuestionCommandExtras()),
+    ...(revisionOnly || !initial ? {} : { scope: selectedTaskScope(), startBackend: selectedStartBackend() }),
+    ...(terminalFollowup ? { startBackend: "auto" } : {}),
+    ...(!revisionOnly && approval ? { approvalId: approval.approvalId, revision: approval.revision } : {}),
+    ...(!revisionOnly && playback ? { playbackId: playback.playbackId } : {}),
+  };
+}
+
+function setVoiceConfirmationUi(confirmation, status, mode = confirmation?.phase || "awaiting-confirmation") {
+  if (!confirmation) {
+    dom.voiceConfirmCard?.classList?.add?.("hidden");
+    return;
+  }
+  dom.voiceConfirmCard?.classList?.remove?.("hidden");
+  const visualState = mode === "reading" ? "playing" : mode === "listening" || mode === "submitting" ? "starting" : mode === "error" ? "error" : "ready";
+  if (dom.voiceConfirmCard?.dataset) dom.voiceConfirmCard.dataset.state = visualState;
+  setTextIfChanged(dom.voiceConfirmText, confirmation.draft.text);
+  setTextIfChanged(dom.voiceConfirmStatus, status);
+  setTextIfChanged(dom.voiceConfirmStateLabel, mode === "listening" ? "正在听确认" : mode === "reading" ? "正在复述" : mode === "submitting" ? "正在开始" : "等待确认");
+  if (dom.voiceConfirmPlaybackStatus && mode !== "reading") setTextIfChanged(dom.voiceConfirmPlaybackStatus, mode === "listening" ? "复述已结束；可以说“确认”。" : "可以重听这段委托。")
+  const busy = mode === "submitting";
+  if (dom.voiceConfirmStartButton) dom.voiceConfirmStartButton.disabled = busy;
+  if (dom.voiceConfirmRedoButton) dom.voiceConfirmRedoButton.disabled = busy;
+  if (dom.voiceConfirmReplayButton) dom.voiceConfirmReplayButton.disabled = busy;
+  if (dom.voiceConfirmCancelButton) dom.voiceConfirmCancelButton.disabled = busy;
+}
+
+function clearVoiceConfirmationTimers() {
+  clearTimeout(state.voiceConfirmationTimer);
+  clearTimeout(state.voiceConfirmationSilenceTimer);
+  state.voiceConfirmationTimer = undefined;
+  state.voiceConfirmationSilenceTimer = undefined;
+}
+
+async function stopVoiceConfirmationCapture() {
+  clearTimeout(state.voiceConfirmationSilenceTimer);
+  state.voiceConfirmationSilenceTimer = undefined;
+  if (state.voiceCapturePurpose !== "confirmation") return;
+  if (state.voiceMode === "server" && state.voiceSessionId) await cancelServerVoice();
+  else if (state.voiceMode === "browser" || state.voiceMode === "browser-confirmation") stopRecognition();
+  state.voiceCapturePurpose = "task";
+}
+
+function finishVoiceConfirmationWithMessage(message, { notice = false } = {}) {
+  const confirmation = state.voiceConfirmation;
+  if (!confirmation) return;
+  clearVoiceConfirmationTimers();
+  confirmation.phase = "cancelled";
+  confirmation.readbackId = undefined;
+  state.voiceConfirmationGeneration += 1;
+  void stopVoiceConfirmationCapture();
+  feedbackPresenter.cancelDelegation?.(confirmation.delegationId);
+  state.voiceConfirmation = undefined;
+  lockStartBackend(false);
+  applyPhoneView(state.snapshot?.approval ? "approval" : state.snapshot?.result ? "result" : "task");
+  setTextIfChanged(dom.voiceConfirmText, "");
+  if (message) setVoiceStatus(message, "idle");
+  if (notice) showNotice(message, "warning");
+}
+
+function cancelVoiceTranscriptConfirmation(message = "已取消这次语音委托，未发送委托内容。", options = {}) {
+  finishVoiceConfirmationWithMessage(message, options);
+}
+
+async function cancelVoiceTranscriptConfirmationAndWait(message = "已取消这次语音委托，未发送委托内容。", options = {}) {
+  const confirmation = state.voiceConfirmation;
+  if (!confirmation) return;
+  clearVoiceConfirmationTimers();
+  confirmation.phase = "cancelled";
+  confirmation.readbackId = undefined;
+  state.voiceConfirmationGeneration += 1;
+  feedbackPresenter.cancelDelegation?.(confirmation.delegationId);
+  await stopVoiceConfirmationCapture();
+  if (state.voiceConfirmation !== confirmation) return;
+  state.voiceConfirmation = undefined;
+  lockStartBackend(false);
+  applyPhoneView(state.snapshot?.approval ? "approval" : state.snapshot?.result ? "result" : "task");
+  setTextIfChanged(dom.voiceConfirmText, "");
+  if (message) setVoiceStatus(message, "idle");
+  if (options.notice) showNotice(message, "warning");
+}
+
+function confirmationBoundaryExpired(confirmation) {
+  if (!voiceConfirmationContextMatches(confirmation)) return;
+  confirmation.boundary?.timeout(Date.now());
+  void stopVoiceConfirmationCapture();
+  confirmation.phase = "awaiting_button";
+  setVoiceConfirmationUi(confirmation, "自动听确认已超时；委托仍未发送。请点“确认开始”、重听或重新说。", "awaiting-confirmation");
+  setVoiceStatus("确认等待已超时；原委托仍保留，未发送。", "error");
+}
+
+function onVoiceConfirmationOnset() {
+  const confirmation = state.voiceConfirmation;
+  if (!voiceConfirmationContextMatches(confirmation) || confirmation.phase !== "listening") return;
+  const result = confirmation.boundary?.onSpeechOnset(Date.now());
+  if (result?.status === "listening") {
+    confirmation.confirmationSpeechStarted = true;
+    setVoiceConfirmationUi(confirmation, "我在听，请只说“确认”。", "listening");
+  }
+}
+
+function handleVoiceConfirmationTranscript(text) {
+  const confirmation = state.voiceConfirmation;
+  if (!voiceConfirmationContextMatches(confirmation) || confirmation.phase !== "listening") return;
+  const result = confirmation.boundary?.onFinalTranscript(String(text || ""), { final: true, at: Date.now() });
+  if (!result || result.status === "waiting") return;
+  if (result.status === "confirmed") {
+    void confirmVoiceTranscriptDraft({ fromVoice: true });
+    return;
+  }
+  clearTimeout(state.voiceConfirmationTimer);
+  state.voiceConfirmationTimer = undefined;
+  void stopVoiceConfirmationCapture();
+  confirmation.phase = "awaiting_button";
+  setVoiceConfirmationUi(confirmation, "没有听到单独的“确认”。请重新播放、点“确认开始”，或重新说。", "awaiting-confirmation");
+  setVoiceStatus("没有听到单独的“确认”；原委托仍未发送。", "error");
+}
+
+function beginVoiceConfirmationListening(confirmation) {
+  if (!voiceConfirmationContextMatches(confirmation)) return false;
+  confirmation.phase = "listening";
+  confirmation.boundary = createConfirmationPhraseCapture({ playbackEndedAt: Date.now(), quietWindowMs: 450, timeoutMs: 8_000 });
+  clearTimeout(state.voiceConfirmationTimer);
+  state.voiceConfirmationTimer = window.setTimeout(() => confirmationBoundaryExpired(confirmation), 8_500);
+  setVoiceConfirmationUi(confirmation, "复述已结束；正在听你说“确认”。", "listening");
+  state.voiceConfirmationSpeechStarted = false;
+  if (state.voiceCapabilities?.available && navigator.mediaDevices?.getUserMedia) {
+    state.voiceWanted = true;
+    state.voiceCapturePurpose = "confirmation";
+    void startServerVoice({ purpose: "confirmation" }).then((started) => {
+      if (!started && voiceConfirmationContextMatches(confirmation)) {
+        confirmation.phase = "awaiting_button";
+        state.voiceCapturePurpose = "task";
+        setVoiceConfirmationUi(confirmation, "浏览器或语音服务没有开启自动确认；请点“确认开始”，或重新说。", "awaiting-confirmation");
+      }
+    });
+    return true;
+  }
+  state.voiceWanted = true;
+  state.voiceCapturePurpose = "confirmation";
+  if (startRecognition({ purpose: "confirmation" })) return true;
+  state.voiceCapturePurpose = "task";
+  state.voiceWanted = false;
+  confirmation.phase = "awaiting_button";
+  setVoiceConfirmationUi(confirmation, "当前浏览器不能自动听确认；请点“确认开始”，或改用文字。", "awaiting-confirmation");
+  return false;
+}
+
+async function replayVoiceTranscriptDraft() {
+  const confirmation = state.voiceConfirmation;
+  if (!voiceConfirmationContextMatches(confirmation) || confirmation.phase === "submitting" || confirmation.replayInFlight) return;
+  confirmation.replayInFlight = true;
+  clearTimeout(state.voiceConfirmationTimer);
+  confirmation.phase = "reading";
+  confirmation.readbackId = undefined;
+  feedbackPresenter.cancelDelegation?.(confirmation.delegationId);
+  setVoiceConfirmationUi(confirmation, "正在停止上一轮确认收音，然后复述委托。", "reading");
+  await stopVoiceConfirmationCapture();
+  if (!voiceConfirmationContextMatches(confirmation)) return;
+  confirmation.replayInFlight = false;
+  const id = `voice-confirmation:${confirmation.generation}`;
+  confirmation.replayCount += 1;
+  confirmation.readbackId = id;
+  if (dom.voiceConfirmPlaybackStatus) setTextIfChanged(dom.voiceConfirmPlaybackStatus, "正在复述委托……");
+  setVoiceConfirmationUi(confirmation, "请听清这段委托。复述结束后会自动听“确认”。", "reading");
+  const playbackId = feedbackPresenter.playDelegation?.({
+    delegationId: id,
+    text: confirmation.draft.text,
+    taskId: confirmation.context.taskId,
+    revision: confirmation.context.revision,
+    replay: confirmation.replayCount > 1,
+    onStarted: () => {
+      if (!voiceConfirmationContextMatches(confirmation) || confirmation.phase !== "reading" || confirmation.readbackId !== id) return;
+      if (dom.voiceConfirmPlaybackStatus) setTextIfChanged(dom.voiceConfirmPlaybackStatus, "正在复述委托……");
+    },
+    onEnded: () => {
+      if (!voiceConfirmationContextMatches(confirmation) || confirmation.phase !== "reading" || confirmation.readbackId !== id) return;
+      if (dom.voiceConfirmPlaybackStatus) setTextIfChanged(dom.voiceConfirmPlaybackStatus, "复述结束，正在听“确认”。");
+      beginVoiceConfirmationListening(confirmation);
+    },
+    onUnavailable: ({ reason }) => {
+      if (!voiceConfirmationContextMatches(confirmation) || confirmation.phase !== "reading" || confirmation.readbackId !== id) return;
+      if (reason === "silent_mode" || reason === "screen_reader_mode") {
+        confirmation.phase = "awaiting_button";
+        if (dom.voiceConfirmPlaybackStatus) setTextIfChanged(dom.voiceConfirmPlaybackStatus, "当前不使用应用外放；请看文字或用按钮确认，避免读屏回声被当成确认。");
+        setVoiceConfirmationUi(confirmation, "当前不使用应用外放；请点“确认开始”、重听或重新说。", "awaiting-confirmation");
+        return;
+      }
+      if (dom.voiceConfirmPlaybackStatus) setTextIfChanged(dom.voiceConfirmPlaybackStatus, "浏览器未能自动朗读；请看文字或用按钮确认。");
+      beginVoiceConfirmationListening(confirmation);
+    },
+    onInterrupted: () => {
+      if (!voiceConfirmationContextMatches(confirmation) || confirmation.phase !== "reading" || confirmation.readbackId !== id) return;
+      setVoiceConfirmationUi(confirmation, "复述没有完整结束。请点“重听”或使用按钮。", "awaiting-confirmation");
+    },
+  });
+  if (!playbackId) {
+    if (dom.voiceConfirmPlaybackStatus) setTextIfChanged(dom.voiceConfirmPlaybackStatus, "浏览器没有可用的朗读回调；请看文字或用按钮确认。");
+    beginVoiceConfirmationListening(confirmation);
+  }
+}
+
+function holdVoiceTranscriptForConfirmation(value, onset) {
+  if (state.voiceConfirmation) return true;
+  const commandExtras = voiceFinalCommandExtras(onset);
+  const confirmation = {
+    generation: ++state.voiceConfirmationGeneration,
+    delegationId: `voice-confirmation:${state.voiceConfirmationGeneration}`,
+    sessionGeneration: state.sessionGeneration,
+    context: currentVoiceContext(),
+    scopeKey: onset?.initialTask === true || isInitialTaskInput() ? voiceScopeKey() : undefined,
+    phase: "reading",
+    replayCount: 0,
+    readbackId: undefined,
+    boundary: undefined,
+    draft: { text: value, utteranceId: onset.utteranceId, commandExtras },
+  };
+  state.voiceConfirmation = confirmation;
+  lockStartBackend(true);
+  if (state.voiceMode === "browser" && state.recognition) stopRecognition();
+  dom.transcriptBox?.classList?.remove?.("hidden");
+  setTextIfChanged(dom.transcriptText, value);
+  setVoiceConfirmationUi(confirmation, "已形成待开始委托，正在为你复述。", "reading");
+  applyPhoneView(state.snapshot?.result ? "result" : "task");
+  replayVoiceTranscriptDraft();
+  return true;
+}
+
+async function confirmVoiceTranscriptDraft({ fromVoice = false } = {}) {
+  const confirmation = state.voiceConfirmation;
+  if (!voiceConfirmationContextMatches(confirmation) || confirmation.phase === "submitting" || confirmation.phase === "sent" || confirmation.replayInFlight) return false;
+  confirmation.actionInFlight = true;
+  confirmation.phase = "submitting";
+  setVoiceConfirmationUi(confirmation, fromVoice ? "已听到“确认”，正在开始这项委托。" : "正在开始这项委托。", "submitting");
+  feedbackPresenter.cancelDelegation?.(confirmation.delegationId);
+  await stopVoiceConfirmationCapture();
+  if (!voiceConfirmationContextMatches(confirmation)) return false;
+  clearTimeout(state.voiceConfirmationTimer);
+  const { text, utteranceId, commandExtras } = confirmation.draft;
+  const payload = await sendCommand("speech_final", { utteranceId, text, ...commandExtras });
+  confirmation.phase = "sent";
+  state.voiceConfirmation = undefined;
+  lockStartBackend(true);
+  applyPhoneView(state.snapshot?.approval ? "approval" : state.snapshot?.result ? "result" : "task");
+  if (payload) setVoiceStatus("已确认，委托开始执行。后续发送、付款或删除仍会单独询问。", "listening");
+  else setVoiceStatus("确认命令已发出，等待电脑回执；手机不会自动重发。", "error");
+  return true;
+}
+
 function queueSpeechTranscript(text, onset = nextVoiceOnsetForFinal()) {
   const value = String(text ?? "").trim();
   if (!value) return;
+  // Once a local delegation draft exists, late callbacks from the old
+  // recognizer are never allowed to enter the normal task queue. The
+  // confirmation listener has its own final-text handler.
+  if (state.voiceConfirmation) return;
   if (onset) {
     const dedupeKey = `${onset.utteranceId}:${value}`;
     if (state.voiceFinalSeen.has(dedupeKey)) return;
@@ -1514,6 +2149,19 @@ function queueSpeechTranscript(text, onset = nextVoiceOnsetForFinal()) {
       return;
     }
     onset.finalQueued = true;
+  }
+  if (state.voiceConfirmationEnabled
+    && onset
+    && !state.voiceConfirmation
+    && (onset.initialTask === true || onset.terminalFollowup === true || isInitialTaskInput() || isTerminalSnapshot())) {
+    if (classifyConfirmationTranscript(value, { final: true }).status === "confirmed") {
+      clearVoiceOnset(onset);
+      setVoiceStatus("“确认”只用于核对已经复述的委托；请先说完整的委托内容。", "error");
+      showNotice("这句只有“确认”，没有形成新的委托，也没有发送或批准任何操作。请重新说完整要求。", "warning");
+      return;
+    }
+    holdVoiceTranscriptForConfirmation(value, onset);
+    return;
   }
   state.voiceFinalQueue.push({
     sequence: ++state.voiceFinalSequence,
@@ -1630,14 +2278,9 @@ async function submitSpeechTranscript(text, record = {}) {
     setVoiceStatus("已转写，但没有确认语音开始；未提交这句语音，请重新说。", "error");
     return;
   }
-  await sendCommand("speech_final", {
-    utteranceId: onset.utteranceId,
-    text: value,
-    ...(revisionOnly ? {} : currentQuestionCommandExtras()),
-    ...(revisionOnly || !isInitialTaskInput() ? {} : { scope: selectedTaskScope() }),
-    ...(!revisionOnly && approval ? { approvalId: approval.approvalId, revision: approval.revision } : {}),
-    ...(!revisionOnly && playback ? { playbackId: playback.playbackId } : {}),
-  });
+  const initialTask = onset.initialTask === true || isInitialTaskInput();
+  const payload = await sendCommand("speech_final", { utteranceId: onset.utteranceId, text: value, ...voiceFinalCommandExtras(onset) });
+  if (initialTask && payload) lockStartBackend(true);
   clearVoiceOnset(onset);
 }
 
@@ -1686,7 +2329,7 @@ function createQueuedVoiceOnset(snapshot) {
   const utteranceId = crypto.randomUUID();
   state.voiceUtteranceGeneration += 1;
   if (state.taskId === "default" || state.pendingTask) {
-    return { utteranceId, accepted: true, queued: true, context: currentVoiceContext() };
+    return { utteranceId, accepted: true, initialTask: true, queued: true, context: currentVoiceContext() };
   }
   if (isTerminalSnapshot(snapshot)) {
     return { utteranceId, accepted: true, queued: true, terminalFollowup: true, context: currentVoiceContext() };
@@ -1722,7 +2365,7 @@ function onSpeechOnset() {
   if (state.taskId === "default" || state.pendingTask) {
     const utteranceId = crypto.randomUUID();
     state.voiceUtteranceGeneration += 1;
-    state.voiceOnset = { utteranceId, accepted: true, context: currentVoiceContext() };
+    state.voiceOnset = { utteranceId, accepted: true, initialTask: true, context: currentVoiceContext() };
     state.utteranceId = utteranceId;
     state.voiceMetrics.onsetAt = performance.now();
     state.voiceMetrics.uploadBacklogAtOnset = Math.max(0, state.voiceMetrics.chunksQueued - state.voiceMetrics.chunksSent);
@@ -1786,7 +2429,7 @@ function onSpeechOnset() {
   setVoiceStatus("已检测到说话开始，正在绑定本次发言。", "listening");
 }
 
-function startRecognition() {
+function startRecognition({ purpose = "task" } = {}) {
   const Recognition = speechApi();
   if (!Recognition) {
     setVoiceStatus("此浏览器没有连续语音转写。请直接输入文字；不会伪造语音结果。", "error");
@@ -1794,15 +2437,28 @@ function startRecognition() {
     return false;
   }
   const recognition = new Recognition();
-  state.voiceMode = "browser";
+  const confirmationCapture = purpose === "confirmation";
+  state.voiceMode = confirmationCapture ? "browser-confirmation" : "browser";
+  state.voiceCapturePurpose = purpose;
   state.recognition = recognition;
   recognition.lang = "zh-CN";
   recognition.continuous = true;
   recognition.interimResults = true;
   recognition.maxAlternatives = 1;
-  recognition.onstart = () => { state.voiceActive = true; setVoiceButtonLabel("关闭边播边听"); setVoiceButtonPressed(true); setVoiceStatus("正在收音；播报期间也可以开口。", "listening"); };
-  recognition.onspeechstart = onSpeechOnset;
+  recognition.onstart = () => {
+    state.voiceActive = true;
+    state.voiceFinishing = false;
+    syncVoiceButtonInteractivity();
+    if (confirmationCapture) setVoiceStatus("正在听你说“确认”。", "listening");
+    else {
+      setVoiceButtonLabel("关闭边播边听");
+      setVoiceButtonPressed(true);
+      setVoiceStatus("正在收音；播报期间也可以开口。", "listening");
+    }
+  };
+  recognition.onspeechstart = confirmationCapture ? onVoiceConfirmationOnset : onSpeechOnset;
   recognition.onresult = (event) => {
+    if (state.recognition !== recognition) return;
     let interim = "";
     let finalText = "";
     for (let index = event.resultIndex; index < event.results.length; index += 1) {
@@ -1812,7 +2468,14 @@ function startRecognition() {
       else interim += text;
     }
     const visible = finalText || interim;
-    if (visible) { dom.transcriptBox.classList.remove("hidden"); dom.transcriptText.textContent = visible; }
+    if (visible) {
+      if (confirmationCapture) setVoiceConfirmationUi(state.voiceConfirmation, `听到：${visible}`, "listening");
+      else { dom.transcriptBox.classList.remove("hidden"); dom.transcriptText.textContent = visible; }
+    }
+    if (confirmationCapture) {
+      if (finalText) handleVoiceConfirmationTranscript(finalText);
+      return;
+    }
     if (interim && !state.voiceFinalInFlight && state.voiceOnsetQueue.length === 0 && voiceOnsetConfirmed()) {
       void sendCommand("speech_partial", { utteranceId: state.voiceOnset.utteranceId, text: interim, ...currentQuestionCommandExtras() });
     }
@@ -1821,22 +2484,60 @@ function startRecognition() {
   recognition.onerror = (event) => {
     // A recognizer error makes any onset/partial transcript unusable.  Do not
     // let a late final callback reuse the old approval or task generation.
-    clearVoiceOnset();
+    if (state.recognition !== recognition) return;
+    if (!confirmationCapture) clearVoiceOnset();
     if (event.error === "not-allowed" || event.error === "service-not-allowed") {
       state.voiceWanted = false;
       showNotice("浏览器没有授予麦克风或语音识别权限。请允许后重试，或直接输入文字。");
     }
     else if (event.error !== "aborted") showNotice("语音识别暂时中断，请重试或改用文字输入。");
-    setVoiceStatus("语音不可用；文字入口仍可使用。", "error");
+    if (confirmationCapture && state.voiceConfirmation) {
+      state.voiceWanted = false;
+      state.voiceActive = false;
+      state.voiceCapturePurpose = "task";
+      clearTimeout(state.voiceConfirmationTimer);
+      state.voiceConfirmationTimer = undefined;
+      state.voiceConfirmation.phase = "awaiting_button";
+      setVoiceConfirmationUi(state.voiceConfirmation, "浏览器没有听到确认；请点“确认开始”，或重新播放后再试。", "awaiting-confirmation");
+    } else {
+      state.voiceFinishing = false;
+      setVoiceButtonLabel("点按说话");
+      setVoiceButtonPressed(false);
+      syncVoiceButtonInteractivity();
+      setVoiceStatus("语音不可用；文字入口仍可使用。", "error");
+    }
   };
   recognition.onend = () => {
+    if (state.recognition !== recognition) return;
+    if (confirmationCapture) {
+      if (state.voiceWanted && state.recognition === recognition && state.voiceConfirmation?.phase === "listening") {
+        window.setTimeout(() => {
+          if (state.voiceWanted && state.recognition === recognition && state.voiceConfirmation?.phase === "listening") {
+            try { recognition.start(); } catch { /* browser is still closing */ }
+          }
+        }, 220);
+        return;
+      }
+      state.voiceActive = false;
+      state.voiceCapturePurpose = "task";
+      if (state.voiceConfirmation?.phase === "listening") {
+        clearTimeout(state.voiceConfirmationTimer);
+        state.voiceConfirmationTimer = undefined;
+        state.voiceConfirmation.phase = "awaiting_button";
+        setVoiceConfirmationUi(state.voiceConfirmation, "自动听音已结束；请点“确认开始”，或重听后再说。", "awaiting-confirmation");
+      }
+      return;
+    }
     if (state.voiceWanted) {
       window.setTimeout(() => { if (state.voiceWanted && state.recognition === recognition) { try { recognition.start(); } catch { /* browser is still closing */ } } }, 220);
       return;
     }
     state.voiceActive = false;
+    state.voiceCapturePurpose = "task";
     setVoiceButtonLabel("开启边播边听");
     setVoiceButtonPressed(false);
+    state.voiceFinishing = false;
+    syncVoiceButtonInteractivity();
     setVoiceStatus("麦克风已关闭。你也可以直接输入文字。", "idle");
   };
   try { recognition.start(); return true; } catch { setVoiceStatus("无法启动语音识别，请改用文字。", "error"); return false; }
@@ -1848,9 +2549,12 @@ function stopRecognition() {
   state.recognition = undefined;
   if (recognition) { try { recognition.stop(); } catch { try { recognition.abort(); } catch { /* no-op */ } } }
   state.voiceActive = false;
+  state.voiceCapturePurpose = "task";
+  state.voiceFinishing = false;
   clearVoiceOnset();
   setVoiceButtonLabel("开启边播边听");
   setVoiceButtonPressed(false);
+  syncVoiceButtonInteractivity();
   setVoiceStatus("麦克风已关闭。你也可以直接输入文字。", "idle");
 }
 
@@ -1878,7 +2582,24 @@ function processCapturedAudio(input, inputRate, capture, reportedRms) {
   }
   // Detect the onset before appending or uploading another audio block. This
   // keeps interruption control independent from a queued upload backlog.
-  if (rms > .055 && !state.utteranceId) onSpeechOnset();
+  if (state.voiceCapturePurpose === "confirmation") {
+    if (rms > .055) {
+      onVoiceConfirmationOnset();
+      clearTimeout(state.voiceConfirmationSilenceTimer);
+      state.voiceConfirmationSilenceTimer = undefined;
+      if (state.voiceConfirmation?.phase === "listening") {
+        state.voiceConfirmationSpeechStarted = true;
+        state.voiceConfirmationLastSpeechAt = Date.now();
+      }
+    } else if (state.voiceConfirmationSpeechStarted && !state.voiceConfirmationSilenceTimer) {
+      state.voiceConfirmationSilenceTimer = window.setTimeout(() => {
+        state.voiceConfirmationSilenceTimer = undefined;
+        if (state.voiceCapturePurpose !== "confirmation" || !state.voiceConfirmation || state.voiceConfirmation.phase !== "listening") return;
+        state.voiceWanted = false;
+        void finishServerVoice();
+      }, 700);
+    }
+  } else if (rms > .055 && !state.utteranceId) onSpeechOnset();
   const pcm = downsamplePcm16(input, inputRate);
   capture.pendingSamples.push(...pcm);
   while (capture.pendingSamples.length >= 1_600) queueServerVoiceChunk(capture.pendingSamples.splice(0, 1_600));
@@ -1903,23 +2624,25 @@ function queueServerVoiceChunk(samples, force = false) {
   publishVoiceMetrics();
   state.voiceUploadTail = state.voiceUploadTail.then(async () => {
     const payload = await requestJson(`/api/voice/sessions/${encodeURIComponent(sessionId)}/chunks`, { method: "POST", mutating: true, body: JSON.stringify({ sequence, dataBase64: bytes, afterEventSequence: state.voiceEventCursor }) });
-    if (!isCurrentSessionGeneration(sessionGeneration)) return;
+    if (!isCurrentSessionGeneration(sessionGeneration) || state.voiceSessionId !== sessionId) return;
     state.voiceMetrics.chunksSent += 1;
     publishVoiceMetrics();
     applyVoiceSnapshot(payload);
   }).catch((error) => {
+    if (state.voiceSessionId !== sessionId) return;
     setVoiceStatus(error.message || "语音上传中断，请改用文字。", "error");
     state.voiceWanted = false;
   });
 }
 
-async function startServerVoice() {
+async function startServerVoice({ purpose = "task" } = {}) {
   if (!state.session || state.voiceActive) return false;
   const sessionGeneration = state.sessionGeneration;
   try {
     const started = await requestJson("/api/voice/sessions", { method: "POST", mutating: true, body: JSON.stringify({ requestId: crypto.randomUUID() }) });
     if (!isCurrentSessionGeneration(sessionGeneration)) return false;
     state.voiceMode = "server";
+    state.voiceCapturePurpose = purpose;
     state.voiceSessionId = started.sessionId;
     clearVoiceOnset();
     state.voiceEventCursor = started.eventCursor || 0;
@@ -1988,9 +2711,15 @@ async function startServerVoice() {
     publishVoiceMetrics();
     await context.resume();
     state.voiceActive = true;
-    setVoiceButtonLabel("结束语音委托");
-    setVoiceButtonPressed(true);
-    setVoiceStatus(`${mode === "audio-worklet" ? "正在收音" : "正在收音（兼容采集）"}；每个音频分包发送前都会先检查插话。`, "listening");
+    state.voiceFinishing = false;
+    syncVoiceButtonInteractivity();
+    if (purpose === "confirmation") {
+      setVoiceStatus("正在听你说“确认”。", "listening");
+    } else {
+      setVoiceButtonLabel("结束语音委托");
+      setVoiceButtonPressed(true);
+      setVoiceStatus(`${mode === "audio-worklet" ? "正在收音" : "正在收音（兼容采集）"}；每个音频分包发送前都会先检查插话。`, "listening");
+    }
     return true;
   } catch (error) {
     await cancelServerVoice();
@@ -2002,7 +2731,13 @@ async function startServerVoice() {
 async function finishServerVoice() {
   const sessionId = state.voiceSessionId;
   const sessionGeneration = state.sessionGeneration;
+  const capturePurpose = state.voiceCapturePurpose;
   if (!sessionId) return;
+  const taskCapture = capturePurpose === "task";
+  if (taskCapture) {
+    state.voiceWanted = false;
+    beginServerVoiceFinishUi();
+  }
   const capture = state.voiceCapture;
   state.voiceCapture = undefined;
   if (capture) {
@@ -2014,30 +2749,60 @@ async function finishServerVoice() {
     if (capture.pendingSamples.length) queueServerVoiceChunk(capture.pendingSamples.splice(0), true);
   }
   await state.voiceUploadTail;
+  let finishFailed = false;
   try {
     const finished = await requestJson(`/api/voice/sessions/${encodeURIComponent(sessionId)}/finish`, { method: "POST", mutating: true, body: JSON.stringify({ afterEventSequence: state.voiceEventCursor }) });
-    if (!isCurrentSessionGeneration(sessionGeneration)) return;
+    if (!isCurrentSessionGeneration(sessionGeneration) || state.voiceSessionId !== sessionId) return;
     applyVoiceSnapshot(finished);
-    if (finished.transcript) {
+    if (taskCapture) setVoiceStatus("已收到完整转写，正在完成本次语音委托……", "listening");
+    if (capturePurpose === "confirmation") {
+      // This session is a one-shot confirmation listener. Its final text is
+      // never sent through speech_final or the ordinary task transcript path.
+      state.voiceSessionId = undefined;
+      state.voiceEventCursor = 0;
+      state.voiceChunkSequence = 0;
+      state.voiceActive = false;
+      state.voiceCapturePurpose = "task";
+      clearTimeout(state.voiceConfirmationTimer);
+      state.voiceConfirmationTimer = undefined;
+      if (finished.transcript) handleVoiceConfirmationTranscript(finished.transcript);
+      else if (state.voiceConfirmation) {
+        state.voiceConfirmation.phase = "awaiting_button";
+        setVoiceConfirmationUi(state.voiceConfirmation, "没有得到完整的确认转写；请点“确认开始”，或重听后再说。", "awaiting-confirmation");
+      }
+    } else if (finished.transcript) {
       queueSpeechTranscript(finished.transcript);
       await drainVoiceFinalQueue();
     }
   } catch (error) {
-    setVoiceStatus(error.message || "没有得到完整转写，请改用文字。", "error");
+    finishFailed = true;
+    if (capturePurpose === "confirmation" && state.voiceConfirmation) {
+      clearTimeout(state.voiceConfirmationTimer);
+      state.voiceConfirmationTimer = undefined;
+      state.voiceConfirmation.phase = "awaiting_button";
+      setVoiceConfirmationUi(state.voiceConfirmation, "自动确认没有完成；请点“确认开始”，或重新播放后再试。", "awaiting-confirmation");
+    } else setVoiceStatus(error.message || "没有得到完整转写，请改用文字。", "error");
   } finally {
+    if (taskCapture && isCurrentSessionGeneration(sessionGeneration) && state.voiceSessionId === sessionId) {
+      finishServerVoiceUi({ announceIdle: false });
+    }
+    if (state.voiceSessionId !== sessionId) return;
     state.voiceSessionId = undefined;
     state.voiceEventCursor = 0;
     state.voiceChunkSequence = 0;
     state.voiceActive = false;
+    state.voiceCapturePurpose = "task";
     clearVoiceOnset();
+    if (taskCapture && !state.voiceConfirmation && !finishFailed) setVoiceStatus("麦克风已关闭。你也可以直接输入文字。", "idle");
   }
 }
 
 async function cancelServerVoice() {
   state.voiceWanted = false;
   const sessionId = state.voiceSessionId;
+  const capturePurpose = state.voiceCapturePurpose;
   const capture = state.voiceCapture;
-  state.voiceCapture = undefined;
+  if (state.voiceSessionId === sessionId) state.voiceCapture = undefined;
   if (capture) {
     if (capture.mode === "audio-worklet" && capture.processor.port) capture.processor.port.onmessage = null;
     if (capture.mode !== "audio-worklet") capture.processor.onaudioprocess = null;
@@ -2047,18 +2812,29 @@ async function cancelServerVoice() {
   }
   state.voiceUploadTail = Promise.resolve();
   if (sessionId) await requestJson(`/api/voice/sessions/${encodeURIComponent(sessionId)}/cancel`, { method: "POST", mutating: true, body: JSON.stringify({ afterEventSequence: state.voiceEventCursor }) }).catch(() => undefined);
+  if (state.voiceSessionId !== sessionId) return;
   state.voiceSessionId = undefined;
   state.voiceEventCursor = 0;
   state.voiceChunkSequence = 0;
   state.voiceActive = false;
+  state.voiceCapturePurpose = "task";
   clearVoiceOnset();
+  if (capturePurpose === "task") finishServerVoiceUi();
 }
 
 function toggleVoice() {
   feedback.unlockAudio();
+  if (state.voiceFinishing) return;
+  if (state.voiceConfirmation) {
+    setVoiceStatus("请先处理待开始委托：确认、重新说、重听或取消。", "listening");
+    return;
+  }
   if (state.voiceWanted) {
     state.voiceWanted = false;
-    if (state.voiceMode === "server") void finishServerVoice();
+    if (state.voiceMode === "server") {
+      if (state.voiceCapturePurpose === "task") beginServerVoiceFinishUi();
+      void finishServerVoice();
+    }
     else stopRecognition();
     return;
   }
@@ -2075,6 +2851,7 @@ function toggleVoice() {
 }
 
 async function enterPairing(message) {
+  if (state.voiceConfirmation) cancelVoiceTranscriptConfirmation("连接已变化，未发送待开始委托。", { notice: false });
   clearInterval(state.pollTimer);
   clearInterval(state.pairTimer);
   state.pollTimer = undefined;
@@ -2082,6 +2859,8 @@ async function enterPairing(message) {
   state.pairingGeneration += 1;
   clearSession();
   sessionStorage.removeItem(TASK_KEY);
+  state.terminalTasks = {};
+  sessionStorage.removeItem(TERMINAL_TASKS_KEY);
   state.taskId = "default";
   state.snapshot = undefined;
   state.pendingTask = false;
@@ -2203,6 +2982,7 @@ async function enterTaskView() {
     state.pendingTask = false;
     setConnection("connected", "已连接");
     state.voiceCapabilities = bootstrap.voice;
+    applyStartBackendCapabilities(bootstrap);
     applyScopeCapability(bootstrap.scope);
     state.voiceDisclosureAccepted = false;
     updateVoiceDisclosure(bootstrap.voice);
@@ -2232,8 +3012,13 @@ async function startNextTask({ focus = true } = {}) {
     || state.voiceOnsetQueue.length > 0
     || state.voiceOnsetPromise !== undefined
     || state.voiceWanted
-    || state.voiceCapture !== undefined) {
+    || state.voiceCapture !== undefined
+    || state.voiceFinishing) {
     showNotice("当前输入、命令回执或语音仍在处理中；完成后再切换，不会把旧内容送到新任务。", "warning");
+    return false;
+  }
+  if (state.voiceConfirmation) {
+    showNotice("待开始语音委托尚未处理；请确认、重新说或取消后再开始新任务。", "warning");
     return false;
   }
   // A new task never inherits the previous task's scope or approval.  Saved
@@ -2241,6 +3026,9 @@ async function startNextTask({ focus = true } = {}) {
   // draft/commit capability.
   const readOnlyEscape = canStartReadOnlyTask(state.snapshot);
   state.scopeMode = "read";
+  state.startBackend = "auto";
+  if (dom.startBackend) dom.startBackend.value = "auto";
+  lockStartBackend(false);
   state.scopeLocked = readOnlyEscape;
   applyScopeCapability(readOnlyEscape
     ? { maxEffect: "read", allowCommit: false }
@@ -2252,12 +3040,47 @@ async function startNextTask({ focus = true } = {}) {
       ? "上一项写入仍在核验；本项固定为只读。"
       : taskScopeStatus(state.scopeMode));
   }
+  // Do not reserve a pending Host task before the user chooses the new
+  // task's permission. PhoneApi intentionally locks a reservation's scope;
+  // reserving the default read scope here would make a later
+  // "提交前问我" selection fail with TASK_SCOPE_CONFLICT. Keep the draft
+  // local and let the first text/speech command materialize it atomically
+  // with the selected scope. Existing/started tasks still use their durable
+  // scope and cannot be widened from this page.
+  const deferNewTaskCreation = isTerminalSnapshot(state.snapshot)
+    || (state.taskId === "default" && state.snapshot?.status === "idle");
+  if (deferNewTaskCreation) {
+    resetVoiceForTaskSwitch();
+    state.taskId = "default";
+    state.pendingTask = true;
+    sessionStorage.setItem(TASK_KEY, state.taskId);
+    state.lastSequence = 0;
+    feedback.clear();
+    state.lastFeedbackKey = undefined;
+    state.lastPlaybackAnnouncedId = undefined;
+    dom.timeline.replaceChildren();
+    const draftSnapshot = {
+      taskId: "default",
+      status: "idle",
+      connection: "connected",
+      revision: 0,
+      controlGeneration: 0,
+      controlPending: false,
+      eventSequence: 0,
+      ...(readOnlyEscape ? { scope: { mode: "read", maxEffect: "read", allowCommit: false, explicit: true } } : {}),
+    };
+    state.taskStarting = false;
+    renderSnapshot(draftSnapshot);
+    setTaskStatus(readOnlyEscape ? "本项固定为只读；请输入新的查询要求。" : "请选择本项权限后，输入新的委托要求。" );
+    dom.taskInput.value = "";
+    if (focus) dom.taskInput.focus();
+    return true;
+  }
   state.taskStarting = true;
   dom.newTaskButton.disabled = true;
   dom.nextTaskButton.disabled = true;
   dom.sendTaskButton.disabled = true;
-  dom.micButton.disabled = true;
-  if (dom.followupMicButton) dom.followupMicButton.disabled = true;
+  syncVoiceButtonInteractivity();
   setTaskStatus(readOnlyEscape ? "正在准备独立只读查询，旧操作仍保留核验。" : "正在准备下一项任务。");
   try {
     const result = await requestJson("/api/phone/tasks/new", { method: "POST", mutating: true, body: JSON.stringify({ scope: selectedTaskScope() }) });
@@ -2282,8 +3105,7 @@ async function startNextTask({ focus = true } = {}) {
   } finally {
     state.taskStarting = false;
     dom.sendTaskButton.disabled = state.sending;
-    dom.micButton.disabled = false;
-    if (dom.followupMicButton) dom.followupMicButton.disabled = false;
+    syncVoiceButtonInteractivity();
     if (!state.snapshot) {
       dom.newTaskButton.disabled = false;
       dom.nextTaskButton.disabled = false;
@@ -2293,17 +3115,54 @@ async function startNextTask({ focus = true } = {}) {
 }
 
 dom.taskForm.addEventListener("submit", submitTask);
-dom.taskScope?.addEventListener("change", () => { state.scopeMode = selectedTaskScope().mode; setTextIfChanged(dom.taskScopeStatus, taskScopeStatus(state.scopeMode)); updateSettingsSummary(); });
+dom.taskScope?.addEventListener("change", () => {
+  if (state.voiceConfirmation) {
+    setTextIfChanged(dom.taskScopeStatus, "待开始委托正在确认；请先确认、重新说或取消。权限改变不会带入旧委托。");
+    cancelVoiceTranscriptConfirmation("权限范围已变化，旧的待开始委托未发送。", { notice: true });
+    return;
+  }
+  state.scopeMode = selectedTaskScope().mode;
+  setTextIfChanged(dom.taskScopeStatus, taskScopeStatus(state.scopeMode));
+  updateSettingsSummary();
+});
 dom.approveButton.addEventListener("click", () => void approve());
 dom.rejectButton.addEventListener("click", () => void reject());
 dom.replayButton.addEventListener("click", () => void replay());
 dom.stopPlaybackButton.addEventListener("click", stopPlaybackOnly);
+dom.approvalImageButton?.addEventListener("click", () => {
+  const expanded = !dom.approvalImageFigure?.classList.contains("is-expanded");
+  dom.approvalImageButton.setAttribute("aria-expanded", String(expanded));
+  dom.approvalImageFigure?.classList.toggle("is-expanded", expanded);
+});
 dom.approvalReviseButton.addEventListener("click", reviseFromApproval);
 dom.stopButton.addEventListener("click", () => void urgentStop());
 dom.resumeButton.addEventListener("click", () => void resumeTask());
 dom.cancelButton.addEventListener("click", () => void cancelTask());
 dom.micButton.addEventListener("click", toggleVoice);
 dom.followupMicButton?.addEventListener("click", toggleVoice);
+dom.voiceConfirmationEnabled?.addEventListener("change", () => setVoiceConfirmationEnabled(dom.voiceConfirmationEnabled.checked));
+dom.voiceConfirmStartButton?.addEventListener("click", () => void confirmVoiceTranscriptDraft());
+dom.voiceConfirmRedoButton?.addEventListener("click", async () => {
+  if (!state.voiceConfirmation) return;
+  await cancelVoiceTranscriptConfirmationAndWait("正在重新收取新的委托。", { notice: false });
+  feedback.unlockAudio();
+  state.voiceWanted = true;
+  if (state.voiceCapabilities?.available) void startServerVoice({ purpose: "task" }).then((started) => { if (!started) state.voiceWanted = false; });
+  else if (!startRecognition()) state.voiceWanted = false;
+});
+dom.voiceConfirmReplayButton?.addEventListener("click", () => {
+  feedback.unlockAudio();
+  replayVoiceTranscriptDraft();
+});
+dom.voiceConfirmCancelButton?.addEventListener("click", () => cancelVoiceTranscriptConfirmation());
+dom.startBackend?.addEventListener("change", () => {
+  if (state.startBackendLocked) {
+    dom.startBackend.value = state.startBackend;
+    return;
+  }
+  state.startBackend = selectedStartBackend();
+  updateSettingsSummary();
+});
 dom.followupTextButton?.addEventListener("click", () => {
   state.followupComposerOpen = !state.followupComposerOpen;
   dom.followupTextButton.setAttribute("aria-expanded", String(state.followupComposerOpen));
@@ -2323,6 +3182,7 @@ dom.connectionHelpButton.addEventListener("click", () => showNotice("请确认�
 dom.disconnectButton.addEventListener("click", () => void disconnectPhone());
 
 applyPhoneView(state.session ? "task" : "pairing");
+updateSettingsSummary();
 if (state.pairToken) void beginPairing(state.pairToken);
 else if (state.session) void enterTaskView();
 else setConnection("offline", "需要配对");
