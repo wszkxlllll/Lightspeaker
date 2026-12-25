@@ -20,16 +20,74 @@ function Invoke-Portable([string[]]$arguments) {
   if ($LASTEXITCODE -ne 0) { throw "便携 Host 命令失败（代码 $LASTEXITCODE）：$($arguments -join ' ')" }
 }
 
+function Get-PublicPhoneStopEventName {
+  $sid = try { [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value } catch { "$env:USERDOMAIN\\$env:USERNAME" }
+  $scope = "{0}|{1}" -f ([System.IO.Path]::GetFullPath($productDirectory).TrimEnd('\\').ToLowerInvariant()), $sid
+  $sha = [System.Security.Cryptography.SHA256]::Create()
+  try {
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($scope)
+    $hash = $sha.ComputeHash($bytes)
+  } finally {
+    $sha.Dispose()
+  }
+  $hex = [System.BitConverter]::ToString($hash).Replace('-', '')
+  return "Local\Lightspeaker.PublicPhone.Stop.$hex"
+}
+
+function Open-PublicPhoneStopEvent([switch]$ExistingOnly) {
+  $name = Get-PublicPhoneStopEventName
+  if ($ExistingOnly) {
+    try { return [System.Threading.EventWaitHandle]::OpenExisting($name) }
+    catch [System.Threading.WaitHandleCannotBeOpenedException] { return $null }
+  }
+  $createdNew = $false
+  $stopEvent = [System.Threading.EventWaitHandle]::new($false, [System.Threading.EventResetMode]::ManualReset, $name, [ref]$createdNew)
+  if (-not $createdNew) {
+    $stopEvent.Dispose()
+    throw '本包公网启动脚本已经在运行；未接管或停止现有 SSH 隧道。'
+  }
+  return $stopEvent
+}
+
+function Quote-WindowsProcessArgument([string]$value) {
+  if ($null -eq $value -or $value.Length -eq 0) { return '""' }
+  # Start-Process joins an ArgumentList array without quoting its elements.
+  # Use the CommandLineToArgvW escaping rules so paths containing spaces (or a
+  # trailing backslash) remain one SSH argument on Windows PowerShell 5.1.
+  $escaped = $value -replace '(\\*)"', '$1$1\\"'
+  $escaped = $escaped -replace '(\\+)$', '$1$1'
+  return '"' + $escaped + '"'
+}
+
 # Stopping the package is a local ownership operation.  It must remain
 # available even when the public SSH identity has expired or the server-side
 # public-phone.json has not been mounted on this machine.
 if ($Stop) {
+  $stopEvent = Open-PublicPhoneStopEvent -ExistingOnly
+  $notifiedLauncher = $false
+  if ($stopEvent) {
+    try {
+      $stopEvent.Set() | Out-Null
+      $notifiedLauncher = $true
+    } finally {
+      $stopEvent.Dispose()
+    }
+  }
   if (-not (Test-Path -LiteralPath $portableNode -PathType Leaf)) { throw "缺少便携 Node24：$portableNode" }
   if (-not (Test-Path -LiteralPath $portableLauncher -PathType Leaf)) { throw "缺少便携启动器：$portableLauncher" }
   Invoke-Portable @('stop')
+  if ($notifiedLauncher) {
+    Write-Host '已通知本包公网启动脚本关闭 SSH 反向隧道。'
+  } else {
+    Write-Host '未找到本包正在运行的公网启动脚本；未关闭未知 SSH 进程。'
+  }
   Write-Host '已请求本包 Host 优雅停止；未强杀未知进程。'
   exit 0
 }
+
+$publicPhoneStopEvent = if (-not $CheckOnly) { Open-PublicPhoneStopEvent } else { $null }
+$hostStartRequested = -not $NoStart
+$sshProcess = $null
 
 if (-not (Test-Path -LiteralPath $configPath -PathType Leaf)) {
   throw "缺少公网手机配置文件：$configPath。请让运维把已核验的 public-phone.json 放入产品 config 目录；不要在命令行拼接 SSH 凭据。"
@@ -113,6 +171,15 @@ function Test-LocalPortBusy([int]$port) {
 }
 
 if (-not $NoStart -and -not $CheckOnly) {
+  if ($publicPhoneStopEvent.WaitOne(0)) {
+    try {
+      Invoke-Portable @('stop')
+      Write-Host '已收到本包停止请求；未建立公网 SSH 隧道。'
+    } finally {
+      $publicPhoneStopEvent.Dispose()
+    }
+    return
+  }
   if ((Test-LocalPortBusy $localPort) -or (Test-LocalPortBusy $managementPort)) {
     throw "本机 phone/management 端口 $localPort/$managementPort 已被占用；未停止或接管未知进程。请在专属验收时段释放端口后重试。"
   }
@@ -120,6 +187,15 @@ if (-not $NoStart -and -not $CheckOnly) {
   if (-not [string]::IsNullOrWhiteSpace($envFileValue)) { $hostArgs += @('--env-file', (ResolveProductPath $envFileValue)) }
   Write-Host "正在通过便携启动器启动显式 public-reverse Host（backend=$backend）；用户既有后端选择不会被静默改写。"
   Invoke-Portable $hostArgs
+  if ($publicPhoneStopEvent.WaitOne(0)) {
+    try {
+      Invoke-Portable @('stop')
+      Write-Host '已收到本包停止请求；未建立公网 SSH 隧道。'
+    } finally {
+      $publicPhoneStopEvent.Dispose()
+    }
+    return
+  }
 }
 
 function Test-ManagementReady {
@@ -132,7 +208,19 @@ function Test-ManagementReady {
 
 if (-not $CheckOnly) {
   $deadline = [DateTime]::UtcNow.AddSeconds(12)
-  while ([DateTime]::UtcNow -lt $deadline -and -not (Test-ManagementReady)) { Start-Sleep -Milliseconds 250 }
+  while ([DateTime]::UtcNow -lt $deadline) {
+    if ($publicPhoneStopEvent.WaitOne(0)) {
+      try {
+        if ($hostStartRequested) { Invoke-Portable @('stop') }
+        Write-Host '已收到本包停止请求；未建立公网 SSH 隧道。'
+      } finally {
+        $publicPhoneStopEvent.Dispose()
+      }
+      return
+    }
+    if (Test-ManagementReady) { break }
+    Start-Sleep -Milliseconds 250
+  }
   if (-not (Test-ManagementReady)) { throw "Host 管理 listener 未确认 public-reverse（127.0.0.1:$managementPort）；未建立 SSH 隧道。" }
 }
 
@@ -166,38 +254,64 @@ if ($CheckOnly) {
     identityFile = $identity
     knownHostsFile = $knownHosts
     hostStart = (-not $NoStart)
+    hostStartActual = $false
+    hostStartExpected = (-not $NoStart)
     tunnel = 'outbound-ssh-reverse-only'
     note = 'CheckOnly did not start Host or connect SSH.'
   } | ConvertTo-Json -Compress
   exit 0
 }
 
-Write-Host "Host 已确认 public-reverse；手机配对入口由电脑管理页生成：$($origin.GetLeftPart([System.UriPartial]::Authority) + $origin.AbsolutePath.TrimEnd('/'))/"
-Write-Host "正在以前台 SSH 反向隧道连接 $sshTarget。Remote 127.0.0.1:$remotePort -> Host 127.0.0.1:$localPort。"
-Write-Host '按 Ctrl+C 关闭本次公网隧道；不会强杀 Host、浏览器或修改证书。'
-$sshProcess = Start-Process -FilePath $ssh.Source -ArgumentList $arguments -NoNewWindow -PassThru
 try {
+  if ($publicPhoneStopEvent.WaitOne(0)) {
+    if ($hostStartRequested) { Invoke-Portable @('stop') }
+    Write-Host '已收到本包停止请求；未建立公网 SSH 隧道。'
+    return
+  }
+
+  Write-Host "Host 已确认 public-reverse；手机配对入口由电脑管理页生成：$($origin.GetLeftPart([System.UriPartial]::Authority) + $origin.AbsolutePath.TrimEnd('/'))/"
+  Write-Host "正在以前台 SSH 反向隧道连接 $sshTarget。Remote 127.0.0.1:$remotePort -> Host 127.0.0.1:$localPort。"
+  Write-Host '按 Ctrl+C 关闭本次公网隧道；不会强杀 Host、浏览器或修改证书。'
+  $quotedArguments = ($arguments | ForEach-Object { Quote-WindowsProcessArgument ([string]$_) }) -join ' '
+  $sshProcess = Start-Process -FilePath $ssh.Source -ArgumentList $quotedArguments -NoNewWindow -PassThru
+  $stopRequested = $false
   $sshDeadline = [DateTime]::UtcNow.AddSeconds(12)
   while ([DateTime]::UtcNow -lt $sshDeadline -and -not $sshProcess.HasExited) {
-    Start-Sleep -Milliseconds 250
-  }
-  if ($sshProcess.HasExited) { throw "SSH 反向隧道在公网检查前退出（代码 $($sshProcess.ExitCode)）。" }
-
-  $publicPath = $origin.GetLeftPart([System.UriPartial]::Authority) + $origin.AbsolutePath.TrimEnd('/') + '/'
-  try {
-    # Deliberately use the system certificate verifier.  No SkipCertificateCheck
-    # or custom trust bypass is permitted for the one-click acceptance probe.
-    $publicProbe = Invoke-WebRequest -UseBasicParsing -MaximumRedirection 0 -Uri $publicPath -TimeoutSec 10
-    if ($publicProbe.StatusCode -ne 200 -or $publicProbe.Content -notmatch '光语者|Lightspeaker') {
-      throw "公网手机页面返回了非预期响应（HTTP $($publicProbe.StatusCode)）。"
+    if ($publicPhoneStopEvent.WaitOne(250)) {
+      $stopRequested = $true
+      break
     }
-  } catch {
-    throw "公网 HTTPS/TLS 或手机 listener 检查失败：$($_.Exception.Message)；未忽略证书错误。"
   }
-  Write-Host "已从展机完成系统 TLS 校验并读取公网手机页面：$publicPath"
-  Write-Host '这证明服务器 HTTPS→SSH→Host 手机 listener 路径已通；实体手机蜂窝/Wi-Fi 访问仍需用手机打开同一链接确认。'
-  Wait-Process -Id $sshProcess.Id
-  if ($sshProcess.ExitCode -ne 0) { throw "SSH 反向隧道已退出（代码 $($sshProcess.ExitCode)）；手机入口已断开，未自动重发任何操作。" }
+  if ($stopRequested) {
+    Write-Host '已收到本包停止请求；正在关闭本脚本创建的 SSH 反向隧道。'
+  } elseif ($sshProcess.HasExited) {
+    throw "SSH 反向隧道在公网检查前退出（代码 $($sshProcess.ExitCode)）。"
+  }
+
+  if (-not $stopRequested) {
+    $publicPath = $origin.GetLeftPart([System.UriPartial]::Authority) + $origin.AbsolutePath.TrimEnd('/') + '/'
+    try {
+      # Deliberately use the system certificate verifier.  No SkipCertificateCheck
+      # or custom trust bypass is permitted for the one-click acceptance probe.
+      $publicProbe = Invoke-WebRequest -UseBasicParsing -MaximumRedirection 0 -Uri $publicPath -TimeoutSec 10
+      if ($publicProbe.StatusCode -ne 200 -or $publicProbe.Content -notmatch '光语者|Lightspeaker') {
+        throw "公网手机页面返回了非预期响应（HTTP $($publicProbe.StatusCode)）。"
+      }
+    } catch {
+      throw "公网 HTTPS/TLS 或手机 listener 检查失败：$($_.Exception.Message)；未忽略证书错误。"
+    }
+    Write-Host "已从展机完成系统 TLS 校验并读取公网手机页面：$publicPath"
+    Write-Host '这证明服务器 HTTPS→SSH→Host 手机 listener 路径已通；实体手机蜂窝/Wi-Fi 访问仍需用手机打开同一链接确认。'
+    while (-not $sshProcess.HasExited) {
+      if ($publicPhoneStopEvent.WaitOne(250)) {
+        $stopRequested = $true
+        Write-Host '已收到本包停止请求；正在关闭本脚本创建的 SSH 反向隧道。'
+        break
+      }
+    }
+    if (-not $stopRequested -and $sshProcess.ExitCode -ne 0) { throw "SSH 反向隧道已退出（代码 $($sshProcess.ExitCode)）；手机入口已断开，未自动重发任何操作。" }
+  }
 } finally {
   if ($sshProcess -and -not $sshProcess.HasExited) { Stop-Process -Id $sshProcess.Id -Force -ErrorAction SilentlyContinue }
+  if ($publicPhoneStopEvent) { $publicPhoneStopEvent.Dispose() }
 }

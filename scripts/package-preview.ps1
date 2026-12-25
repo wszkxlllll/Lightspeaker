@@ -6,10 +6,13 @@ param(
   [string]$DistRoot = '',
   [string]$CuaRuntimeRoot = '',
   [string]$E2bRuntimeRoot = '',
+  [string]$DemoAssetsRoot = '',
+  [switch]$EnableDailyPublicWeb,
   [switch]$SkipBuild
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'package-preview-public-phone.ps1')
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $nodePath = (Resolve-Path -LiteralPath $NodeRuntime).Path
 if (-not (Test-Path -LiteralPath $nodePath -PathType Leaf)) { throw "Node runtime not found: $NodeRuntime" }
@@ -113,6 +116,30 @@ if ($webTestFiles.Count -gt 0) {
   throw "Portable package contains web test files; refusing to include: $($webTestFiles.FullName -join ', ')"
 }
 Copy-Item -LiteralPath $webSource -Destination (Join-Path $target 'web') -Recurse
+$demoGuideSource = Join-Path $repoRoot 'docs/demo-tasks.md'
+$demoGuideCopied = $false
+if (Test-Path -LiteralPath $demoGuideSource -PathType Leaf) {
+  $docsTarget = Join-Path $target 'docs'
+  New-Item -ItemType Directory -Force -Path $docsTarget | Out-Null
+  Copy-Item -LiteralPath $demoGuideSource -Destination (Join-Path $docsTarget 'demo-tasks.md')
+  $demoGuideCopied = $true
+}
+$demoRelativePaths = @()
+if ($DemoAssetsRoot) {
+  $demoRoot = (Resolve-Path -LiteralPath $DemoAssetsRoot -ErrorAction Stop).Path
+  if (-not (Test-Path -LiteralPath $demoRoot -PathType Container)) { throw "Demo assets root is not a directory: $DemoAssetsRoot" }
+  $demoFiles = @(Get-ChildItem -LiteralPath $demoRoot -Recurse -File -Force)
+  foreach ($demoFile in $demoFiles) {
+    if ($demoFile.Name -match '(?i)(?:\.env|\.pem$|\.key$|secret|password|token)') {
+      throw "Demo assets contain a secret-like file; refusing to package: $($demoFile.FullName)"
+    }
+    $relative = $demoFile.FullName.Substring($demoRoot.Length).TrimStart('\','/')
+    $demoRelativePaths += $relative.Replace('\','/')
+    $destination = Join-Path $target (Join-Path 'voice-demos' $relative)
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destination) | Out-Null
+    Copy-Item -LiteralPath $demoFile.FullName -Destination $destination
+  }
+}
 $portableLaunchSource = Join-Path $repoRoot 'scripts/portable-launch.cjs'
 $proxyEnvSource = Join-Path $repoRoot 'scripts/proxy-env.cjs'
 $portableLaunchText = [IO.File]::ReadAllText($portableLaunchSource, [Text.Encoding]::UTF8)
@@ -253,6 +280,20 @@ foreach ($entry in $mailCommands.GetEnumerator()) {
   [IO.File]::WriteAllText((Join-Path $target $entry.Key), ($mailCommandTemplate -f $entry.Value), [Text.UTF8Encoding]::new($false))
 }
 
+if ($EnableDailyPublicWeb) {
+  foreach ($commandName in @('start', 'restart')) {
+    $commandPath = Join-Path $target "$commandName.cmd"
+    $commandText = [IO.File]::ReadAllText($commandPath, [Text.Encoding]::UTF8)
+    $dailyEntryEnv = 'chcp 65001 >nul' + [Environment]::NewLine + 'set "LIGHTSPEAKER_OPENAI_KEY_NAME=OPENAI_API_KEY3"' + [Environment]::NewLine + 'set "LIGHTSPEAKER_PUBLIC_WEB_DIRECT_FALLBACK=1"'
+    $commandText = $commandText.Replace('chcp 65001 >nul', $dailyEntryEnv)
+    [IO.File]::WriteAllText($commandPath, $commandText, [Text.UTF8Encoding]::new($false))
+  }
+  $publicPhoneScriptPath = Join-Path $target 'scripts/public-phone/public-phone.ps1'
+  # Windows PowerShell 5.1 reads a BOM-less .ps1 as the system code page. Keep
+  # the copied Chinese entry script UTF-8 with BOM after this text injection.
+  Write-DailyPublicPhoneScript $publicPhoneScriptPath
+}
+
 $requiredFiles = @(
   'runtime/node/node.exe',
   'dist/src/host/main.js',
@@ -272,6 +313,7 @@ $requiredFiles = @(
   'web/manage.js',
   'web/styles.css',
   'web/mobile-feedback.js',
+  'web/voice-confirmation.js',
   'web/mobile-feedback-presenter.js',
   'web/mobile-recap.js',
   'web/saved-methods.js',
@@ -293,6 +335,8 @@ $requiredFiles = @(
   '检查隔离邮箱.cmd',
   '停止隔离邮箱.cmd'
 )
+if ($demoGuideCopied) { $requiredFiles += 'docs/demo-tasks.md' }
+foreach ($demoRelativePath in $demoRelativePaths) { $requiredFiles += "voice-demos/$demoRelativePath" }
 if ($proxyEnvRequired) { $requiredFiles += 'scripts/proxy-env.cjs' }
 foreach ($relative in $requiredFiles) {
   if (-not (Test-Path -LiteralPath (Join-Path $target ($relative -replace '/', '\')) -PathType Leaf)) {
@@ -320,7 +364,9 @@ $guide = @'
 
 电脑端默认只监听 127.0.0.1。打印出的 http://127.0.0.1:<端口>/phone 只能在这台电脑使用；真实 iPhone/Android 需另行用 scripts/phone-access/phone-wizard.cmd 配置用户自有 LAN HTTPS 证书。向导不会复制或打印私钥、安装证书、关闭 TLS 校验、改防火墙/路由器或打开公网入口。没有实体手机时只记录电脑端和协议证据，不把本机页面当成真机通过。
 
-包内只包含 Node 24、编译后的 Host、web 页面和必要启动脚本，不需要 npm、源码仓库或全局 Node。页面的 app.js、manage.js、styles.css 以及 mobile-feedback.js、mobile-feedback-presenter.js 都随包提供；包内 Host 会按正式路由加载它们。
+包内只包含 Node 24、编译后的 Host、web 页面和必要启动脚本，不需要 npm、源码仓库或全局 Node。页面的 app.js、manage.js、styles.css、mobile-feedback.js、mobile-feedback-presenter.js 以及 voice-confirmation.js 都随包提供；包内 Host 会按正式路由加载它们。
+
+若包内有 `docs/demo-tasks.md` 和 `voice-demos`，它们只是离线展示任务与演示稿入口；请使用演示副本，不保存、不发送，不把演示材料当作真实业务验收。
 
 本机 CUA 与 E2B 是可选后端。打包时可用 `-CuaRuntimeRoot` 复制包含匹配 `bin/cua-driver.exe`、SDK 和原生依赖的 CUA 运行树；`-E2bRuntimeRoot` 必须指向完整 `node_modules` 根（同时包含 `@e2b/desktop` 和它的 `e2b` 传递依赖），不能只传一个包目录。脚本会检查两者的入口和依赖，缺失时拒绝生成声称可用的包。参数留空不会伪造后端可用。E2B_API_KEY 只从操作者已有 .env 读取，不写入包、manifest、页面或日志。缺少对应运行树、目标授权或 E2B key 时，选择该后端会明确失败，绝不静默改回 Edge。
 
@@ -364,7 +410,10 @@ $manifest = [ordered]@{
   restart = 'restart.cmd'
   check = 'check.cmd'
   chineseEntrypoints = @('启动光语者.cmd', '首次设置光语者.cmd', '检查光语者.cmd', '核心自检光语者.cmd', '停止光语者.cmd', '重开光语者.cmd')
-  webAssets = @('index.html', 'app.js', 'manage.html', 'manage.js', 'styles.css', 'mobile-feedback.js', 'mobile-feedback-presenter.js', 'mobile-recap.js', 'saved-methods.js', 'result-handoff.js')
+  webAssets = @('index.html', 'app.js', 'manage.html', 'manage.js', 'styles.css', 'mobile-feedback.js', 'mobile-feedback-presenter.js', 'voice-confirmation.js', 'mobile-recap.js', 'saved-methods.js', 'result-handoff.js')
+  demoGuide = if ($demoGuideCopied) { 'docs/demo-tasks.md' } else { $null }
+  voiceDemoAssets = $demoRelativePaths
+  publicWebDirectFallback = [bool]$EnableDailyPublicWeb
   compiledEntries = @('dist/src/host/main.js', 'dist/src/task/standalone.js')
   mailEntrypoints = @('启动隔离邮箱.cmd', '启动智能隔离邮箱.cmd', '检查隔离邮箱.cmd', '停止隔离邮箱.cmd')
   mailLabRequiresExternalAssets = $true
