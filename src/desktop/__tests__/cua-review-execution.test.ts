@@ -222,7 +222,7 @@ test("full-desktop Enter keeps the declared effect instead of being downgraded t
   }
 });
 
-test("screen confirmation is revoked when the final fresh frame changes", async () => {
+test("screen confirmation survives unrelated frame changes while the approved foreground/action stay bound", async () => {
   const fake = new FakeCuaDriver();
   const session = await createSession(fake);
   try {
@@ -237,8 +237,28 @@ test("screen confirmation is revoked when the final fresh frame changes", async 
     assert.equal(allowed.kind, "allow");
     fake.desktopRevision = 2;
     const result = await session.execution.execute({ task, proposal, permit: allowed.kind === "allow" ? allowed.permit : undefined, signal: new AbortController().signal });
-    assert.equal(result.status, "blocked");
-    assert.match(result.reason ?? "", /binding|approved|current|changed/iu);
+    assert.equal(result.status, "executed");
+    assert.equal(fake.calls.some((call) => call.name === "click"), true);
+  } finally {
+    await session.close();
+  }
+});
+
+test("screen confirmation rejects a changed approved action on the same task binding", async () => {
+  const fake = new FakeCuaDriver();
+  const session = await createSession(fake);
+  try {
+    await session.execution.observe?.({ task, proposal: { kind: "observe", taskId: task.taskId, revision: 0, generation: 0, request: { scope: "workspace" } }, signal: new AbortController().signal });
+    const proposal = clickProposal("commit");
+    const pending = await session.review.evaluate({ task, proposal, signal: new AbortController().signal });
+    assert.equal(pending.kind, "approval");
+    if (pending.kind !== "approval") return;
+    const decided = await session.review.decide?.({ task, approvalId: pending.approval.approvalId, decision: "approve", channel: "button", readback: { completed: true } });
+    assert.equal(decided?.accepted, true);
+    const changed = proposalForStep({ id: "submit", action: "click", arguments: { x: 41, y: 51 }, effect: "commit", target: { coordinates: [41, 51] } });
+    const decision = await session.review.evaluate({ task, proposal: changed, signal: new AbortController().signal });
+    assert.equal(decision.kind, "stop");
+    if (decision.kind === "stop") assert.match(decision.reason, /APPROVED_STEP_CHANGED|approval|changed/iu);
     assert.equal(fake.calls.some((call) => call.name === "click"), false);
   } finally {
     await session.close();

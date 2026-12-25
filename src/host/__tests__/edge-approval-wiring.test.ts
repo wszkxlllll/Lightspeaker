@@ -276,20 +276,55 @@ test("the production Edge adapter stops before intent when live evidence or targ
   }
 });
 
-test("Host approval reads the independent committed state after one dispatch and never re-proposes after a reader failure", async () => {
+test("Host approval reads the independent committed state after one dispatch and uses only a fresh read after a reader failure", async () => {
   await withEdgeServices(async (services, state) => {
     const writes = await trackTaskWrites(services);
     let agentCalls = 0;
     let resumeCalls = 0;
     let readerCalls = 0;
+    let observeCalls = 0;
+    const proposalKinds: AgentProposal["kind"][] = [];
     services.agent = {
       async next(input: { task: TaskView }) {
         agentCalls += 1;
-        return { requestId: `edge-readback-${agentCalls}`, proposal: proposal(input.task) };
+        if (agentCalls <= 2) {
+          proposalKinds.push("act");
+          return { requestId: `edge-readback-${agentCalls}`, proposal: proposal(input.task) };
+        }
+        if (agentCalls === 3) {
+          proposalKinds.push("observe");
+          return {
+            requestId: "edge-readback-fresh-observe",
+            proposal: {
+              kind: "observe" as const,
+              taskId: input.task.taskId,
+              revision: input.task.revision,
+              generation: input.task.controlGeneration,
+              request: { scope: "focused" },
+            },
+          };
+        }
+        proposalKinds.push("finish");
+        return {
+          requestId: "edge-readback-finish",
+          proposal: {
+            kind: "finish" as const,
+            taskId: input.task.taskId,
+            revision: input.task.revision,
+            generation: input.task.controlGeneration,
+            result: { status: "partial", summary: "提交结果仍待独立核对。" },
+          },
+        };
       },
       cancel() {},
       resumeApproved() { resumeCalls += 1; },
       async close() {},
+    };
+    const observe = services.execution.observe?.bind(services.execution);
+    if (observe === undefined) throw new Error("test setup did not expose the read-only observe lane");
+    services.execution.observe = async (input) => {
+      observeCalls += 1;
+      return observe(input);
     };
     services.verifier = new GenericVerifierPort({
       async read(input) {
@@ -342,7 +377,10 @@ test("Host approval reads the independent committed state after one dispatch and
       assert.equal(state.clicks, 1);
       assert.equal(writes.intents(), 1);
       assert.equal(resumeCalls, 1);
-      assert.equal(agentCalls, 2);
+      assert.deepEqual(proposalKinds.slice(0, 3), ["act", "act", "observe"]);
+      assert.equal(proposalKinds.filter((kind) => kind === "act").length, 2);
+      assert.equal(proposalKinds.filter((kind) => kind === "observe").length, 1);
+      assert.equal(observeCalls, 1);
       assert.equal(readerCalls, 2);
       assert.equal(result?.source, "verifier");
       assert.equal(result?.verified, true);

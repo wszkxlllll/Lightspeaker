@@ -471,7 +471,12 @@ export class SerialExecutor {
       } else {
         if (this.backend.navigate === undefined) return blockedReceipt(this.environmentId, context, action, "navigate requires backend navigate support");
         driverCallStarted = true;
-        const after = await this.backend.navigate(action.request, signal);
+        // The action target was validated against the same live observation
+        // immediately before dispatch. Carry it into the browser request so
+        // public-web navigation can bind its provenance without asking the
+        // model to duplicate a page reference in two places.
+        const request = action.request.target === undefined ? { ...action.request, target: action.target } : action.request;
+        const after = await this.backend.navigate(request, signal);
         const before = navigationBefore ?? after;
         browser = { status: "performed", pageId: after.pageId, observationId: before.observationId, pageGeneration: observationGeneration(before.observationId) ?? 0, before, after };
       }

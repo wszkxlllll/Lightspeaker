@@ -6,6 +6,8 @@ import { join, parse, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { CdpClient, assertLoopbackWebSocket, listDevToolsPages, readDevToolsActivePort, waitForDevToolsActivePort, type DevToolsEndpoint } from "./cdp.js";
 import { BrowserPage } from "./page.js";
+import { resolveAndAssertPublicWebUrl, type PublicWebAddressResolver } from "./navigation.js";
+import { PublicWebProxy } from "./public-web-proxy.js";
 import type { BrowserSession, BrowserWindowHandoffResult } from "./session.js";
 import type { BrowserObservation } from "./types.js";
 
@@ -14,7 +16,7 @@ export type BrowserKind = "edge" | "chromium";
 export interface ManagedBrowserHostOptions {
   /** The first page opened by the isolated profile. Defaults to about:blank. */
   readonly url?: string;
-  /** The origin allow-list is mandatory for every non-blank page. */
+  /** The origin allow-list is mandatory for every non-blank page unless publicWeb is explicitly enabled. */
   readonly approvedOrigins?: readonly string[];
   /** Visible windows are an explicit manual-user choice; tests default headless. */
   readonly visible?: boolean;
@@ -29,6 +31,10 @@ export interface ManagedBrowserHostOptions {
   readonly environmentId?: string;
   /** Explicitly opt in only for an isolated synthetic account/login flow. */
   readonly allowSensitiveFields?: boolean;
+  /** Explicitly opt in to dynamic public HTTP(S) browsing; defaults off. */
+  readonly publicWeb?: boolean;
+  /** Injectable DNS resolver for offline startup tests. */
+  readonly publicWebResolver?: PublicWebAddressResolver;
 }
 
 export interface ManagedBrowserStatus {
@@ -264,7 +270,7 @@ function profilePathSafe(path: string): string {
   return resolved;
 }
 
-function buildLaunchArgs(profileRoot: string, visible: boolean, url: string): readonly string[] {
+function buildLaunchArgs(profileRoot: string, visible: boolean, url: string, publicWebProxyEndpoint?: string): readonly string[] {
   return [
     ...(visible ? [] : ["--headless=new"]),
     "--remote-debugging-address=127.0.0.1",
@@ -277,6 +283,7 @@ function buildLaunchArgs(profileRoot: string, visible: boolean, url: string): re
     "--disable-background-networking",
     "--disable-component-update",
     "--disable-gpu",
+    ...(publicWebProxyEndpoint === undefined ? [] : ["--disable-quic", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp", `--proxy-server=${publicWebProxyEndpoint}`]),
     "--disable-features=Translate,MediaRouter",
     "--window-size=1280,900",
     url,
@@ -284,8 +291,8 @@ function buildLaunchArgs(profileRoot: string, visible: boolean, url: string): re
 }
 
 /** Exposed for startup self-checks; it does not start a process. */
-export function buildIsolatedBrowserLaunchArgs(profileRoot: string, visible = false, url = "about:blank"): readonly string[] {
-  return buildLaunchArgs(profileRoot, visible, url);
+export function buildIsolatedBrowserLaunchArgs(profileRoot: string, visible = false, url = "about:blank", publicWebProxyEndpoint?: string): readonly string[] {
+  return buildLaunchArgs(profileRoot, visible, url, publicWebProxyEndpoint);
 }
 
 export function sameDevToolsEndpoint(left: DevToolsEndpoint | undefined, right: DevToolsEndpoint | undefined): boolean {
@@ -479,6 +486,7 @@ export class ManagedBrowserHost {
   private profileOwnershipMarker: string | undefined;
   private profileIdentity: ProfileIdentity | undefined;
   private windowController: ManagedBrowserWindowController | undefined;
+  private publicWebProxy: PublicWebProxy | undefined;
   private closed = false;
 
   private constructor(options: ManagedBrowserHostOptions, profileRoot: string) {
@@ -493,7 +501,8 @@ export class ManagedBrowserHost {
   public static async start(options: ManagedBrowserHostOptions = {}, signal?: AbortSignal): Promise<ManagedBrowserSession> {
     const origins = normalizeOrigins(options.approvedOrigins);
     const url = options.url ?? "about:blank";
-    assertInitialUrl(url, origins);
+    if (options.publicWeb === true && url !== "about:blank") await resolveAndAssertPublicWebUrl(url, options.publicWebResolver);
+    else assertInitialUrl(url, origins);
     signal?.throwIfAborted();
     let profileRoot: string;
     let ownedProfile = false;
@@ -542,24 +551,35 @@ export class ManagedBrowserHost {
     const browserCdp = this.browserCdp;
     this.browserCdp = undefined;
     this.windowController = undefined;
-    await closeManagedBrowserResources({
-      endpoint: this.endpoint,
-      profileRoot: this.profileRoot,
-      endpointOwned: this.endpointOwned,
-      browserCdp,
-      child,
-      endpointStillOwned: () => this.endpointIsStillOwned(),
-      // Cleanup must not inherit a caller's aborted startup signal, and a
-      // failed endpoint should not hold Host shutdown for the full command
-      // timeout on every retry.
-      connectOwnedEndpoint: (endpoint) => CdpClient.connect(endpoint.browserWebSocketUrl, undefined, { timeoutMs: Math.min(this.options.commandTimeoutMs ?? 10_000, 1_000) }),
-    });
-    if (this.ownedProfile) await this.removeOwnedProfile();
+    try {
+      await closeManagedBrowserResources({
+        endpoint: this.endpoint,
+        profileRoot: this.profileRoot,
+        endpointOwned: this.endpointOwned,
+        browserCdp,
+        child,
+        endpointStillOwned: () => this.endpointIsStillOwned(),
+        // Cleanup must not inherit a caller's aborted startup signal, and a
+        // failed endpoint should not hold Host shutdown for the full command
+        // timeout on every retry.
+        connectOwnedEndpoint: (endpoint) => CdpClient.connect(endpoint.browserWebSocketUrl, undefined, { timeoutMs: Math.min(this.options.commandTimeoutMs ?? 10_000, 1_000) }),
+      });
+      if (this.ownedProfile) await this.removeOwnedProfile();
+    } finally {
+      const proxy = this.publicWebProxy;
+      this.publicWebProxy = undefined;
+      await proxy?.close();
+    }
   }
 
   private async launch(signal?: AbortSignal): Promise<void> {
     this.executablePath = await resolveExecutable(this.options.browser ?? "edge", this.options.executablePath);
-    const args = buildLaunchArgs(this.profileRoot, this.visible, this.options.url ?? "about:blank");
+    // Public-web startup is deliberately opened only after BrowserPage has
+    // enabled Fetch interception.  Launching the requested URL as a process
+    // argument would let its first redirect race the DNS/redirect guard.
+    const launchUrl = this.options.publicWeb === true ? "about:blank" : this.options.url ?? "about:blank";
+    if (this.options.publicWeb === true) this.publicWebProxy = await PublicWebProxy.start({ resolver: this.options.publicWebResolver });
+    const args = buildLaunchArgs(this.profileRoot, this.visible, launchUrl, this.publicWebProxy?.endpoint);
     const child = spawn(this.executablePath, args, { stdio: "ignore", windowsHide: true });
     this.child = child;
     const startupTimeout = this.options.startupTimeoutMs ?? 15_000;
@@ -588,7 +608,7 @@ export class ManagedBrowserHost {
     const requestedUrl = this.options.url ?? "about:blank";
     let target = pages.find((item) => item.type === "page" && item.url === requestedUrl) ?? pages.find((item) => item.type === "page" && item.url === "about:blank") ?? pages.find((item) => item.type === "page");
     if (target === undefined) {
-      const created = await this.browserCdp.command("Target.createTarget", { url: requestedUrl }, signal);
+      const created = await this.browserCdp.command("Target.createTarget", { url: this.options.publicWeb === true ? "about:blank" : requestedUrl }, signal);
       const targetId = typeof created.targetId === "string" ? created.targetId : undefined;
       if (targetId === undefined) throw new Error("browser did not return a page target id");
       const deadline = Date.now() + (this.options.startupTimeoutMs ?? 15_000);
@@ -604,7 +624,7 @@ export class ManagedBrowserHost {
     assertLoopbackWebSocket(webSocketDebuggerUrl);
     const pageCdp = await CdpClient.connect(webSocketDebuggerUrl, signal, { timeoutMs: this.options.commandTimeoutMs ?? 10_000 });
     if (this.visible) this.windowController = new ManagedBrowserWindowController(this.browserCdp, pageId);
-    const page = new BrowserPage({ environmentId: this.environmentId, pageId, approvedOrigins, cdp: pageCdp, initialUrl: requestedUrl, allowSensitiveFields: this.options.allowSensitiveFields === true });
+    const page = new BrowserPage({ environmentId: this.environmentId, pageId, approvedOrigins, cdp: pageCdp, initialUrl: requestedUrl, allowSensitiveFields: this.options.allowSensitiveFields === true, publicWeb: this.options.publicWeb === true, publicWebResolver: this.options.publicWebResolver });
     this.page = page;
     await page.initialize(signal);
     if (requestedUrl !== "about:blank") {
@@ -618,11 +638,7 @@ export class ManagedBrowserHost {
 
   private async verifyVisibleWindow(targetId: string, signal?: AbortSignal): Promise<void> {
     if (this.browserCdp === undefined) return;
-    const result = await this.browserCdp.command("Browser.getWindowForTarget", { targetId }, signal).catch((error: unknown) => {
-      throw errorWithCode("BROWSER_VISIBILITY_UNKNOWN", `could not verify the isolated Edge window: ${safeError(error)}`);
-    });
-    const state = isRecord(result.bounds) && typeof result.bounds.windowState === "string" ? result.bounds.windowState : undefined;
-    if (state === "minimized") throw errorWithCode("BROWSER_NOT_VISIBLE", "the isolated Edge window is minimized");
+    await activateOwnedVisibleWindow(this.browserCdp, targetId, signal);
   }
 
   public async prepareForDesktopSwitch(signal?: AbortSignal): Promise<BrowserWindowHandoffResult> {
@@ -679,6 +695,24 @@ export class ManagedBrowserHost {
     if (!this.endpointOwned || this.endpoint === undefined) return false;
     return sameDevToolsEndpoint(await readDevToolsActivePort(this.profileRoot), this.endpoint);
   }
+}
+
+/**
+ * A newly spawned visible browser can be healthy and non-minimized while
+ * still sitting behind the window that launched Host. Activate it exactly
+ * once after ownership and visibility have been verified. Handoff restores
+ * use ManagedBrowserWindowController separately; headless sessions never call
+ * this helper.
+ */
+export async function activateOwnedVisibleWindow(control: ManagedBrowserControl, targetId: string, signal?: AbortSignal): Promise<void> {
+  const result = await control.command("Browser.getWindowForTarget", { targetId }, signal).catch((error: unknown) => {
+    throw errorWithCode("BROWSER_VISIBILITY_UNKNOWN", `could not verify the isolated Edge window: ${safeError(error)}`);
+  });
+  const state = isRecord(result.bounds) && typeof result.bounds.windowState === "string" ? result.bounds.windowState : undefined;
+  if (state === "minimized") throw errorWithCode("BROWSER_NOT_VISIBLE", "the isolated Edge window is minimized");
+  await control.command("Target.activateTarget", { targetId }, signal).catch((error: unknown) => {
+    throw errorWithCode("BROWSER_VISIBILITY_UNKNOWN", `could not activate the isolated Edge window: ${safeError(error)}`);
+  });
 }
 
 function safeError(error: unknown): string {

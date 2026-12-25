@@ -125,6 +125,7 @@ function observeSchema(capabilities: GuiBackendCapabilities): JsonSchema {
       offset: { type: "integer", minimum: 0, description: "Zero-based offset for the current narrow query; use only to continue a real result window." },
       includeScreenshot: { type: "boolean", description: "Request a screenshot only when text/structure cannot answer the question." },
       screenshotReason: { type: "string", description: "Why a screenshot is needed; required when includeScreenshot is true." },
+      observationNote: { type: "string", maxLength: 240, description: "Optional one-sentence natural spoken Chinese note (soft target about 15-30 characters) only for a new user-relevant fact/progress visible in this observation and tied to the request. Use recent same-task scene/action context to avoid repeating a fact, but do not assume any phone playback history; omit when it is not clearly new. Avoid system times, session titles, UI enumerations, internal terms, plans, intended actions, reasoning, result claims, approvals, credentials, login codes, or message content." },
       plan: modelPlanSchema(),
       memory: modelMemorySchema(),
     },
@@ -156,6 +157,7 @@ function actSchema(capabilities: GuiBackendCapabilities): JsonSchema {
     properties: {
       goals: { type: "array", items: { type: "string" }, maxItems: 8, description: "Stable user goals." },
       remaining: { type: "array", items: { type: "string" }, maxItems: 8, description: "Unfinished goals." },
+      observationNote: { type: "string", maxLength: 240, description: "Optional one-sentence natural spoken Chinese note (soft target about 15-30 characters) only for a new user-relevant fact/progress visible in this observation and tied to the request. Use recent same-task scene/action context to avoid repeating a fact, but do not assume any phone playback history; omit when it is not clearly new. Avoid system times, session titles, UI enumerations, internal terms, plans, intended actions, reasoning, result claims, approvals, credentials, login codes, or message content." },
       plan: modelPlanSchema(),
       memory: modelMemorySchema(),
       steps: {

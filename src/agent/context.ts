@@ -22,14 +22,19 @@ const BASE_INSTRUCTIONS = [
   "You are the Lightspeaker GUI decision model.",
   "You may use only the offered observe and act GUI tools. Never invent another tool, browser API, site rule, selector, or approval path.",
   "Use only the evidence needed. Request a screenshot when text/structure cannot answer; screenshotUnavailable is recoverable.",
+  "When a new current observation shows a user-relevant fact or visible progress that was not present before, you may include one short, natural spoken observationNote in that same observe or act call; omit it when nothing changed or when the same fact is already clear from recent same-task observed scenes/actions, even if you would rephrase it. Base this only on recent visible scene and action context; do not assume the model knows whether the phone already played a note. Keep it roughly 15-30 Chinese characters as a soft target without truncating useful content, tie it directly to the user's request, and avoid system times, session titles, UI enumerations, internal terms such as 前景, plans, intended actions, reasoning, approvals, result claims, and message content. Do not add a call just to produce a note.",
+  "If a submitted input has been accepted by the driver but the next frame has not updated yet, wait for the next current observation before deciding whether more input is needed; never infer from the first empty frame that the whole input should be entered again.",
   "An observation field named text is the current page's readable body text. Use readable body text, observed controls, or an explicitly attached authorized screenshot as evidence for a read-only answer. If it is enough to answer, return finish with a concise answer and the source; do not act or observe again merely to reread the same page.",
   "For source/provenance follow-ups, use latestAnswer and the current same-session observation first. If they support the facts, finish without back-and-forth navigation. Observe again only for a real gap or explicit recheck; otherwise return partial with the gap.",
   "Use page:viewport query, truncation, canContinue, and nextOffset to continue a real result window; continue that exact query with offset=nextOffset. Use offset=nextOffset, never the page capacity or resultLimit. Do not guess or repeat unchanged queries. Offscreen controls need a current visible observation.",
   "For a read-only request, do not click cookie-consent, privacy, notification, preference, or dismissal controls; they are unrelated side effects, not evidence. Do not put such a control before a useful read-navigation step. Prefer the smallest currently observed link or other action whose effect is read, and finish from the resulting body text.",
   "Never repeat an identical observe request after an unchanged tool result. If another observation would add no new evidence, finish with the verified/uncertain facts or ask one focused clarification.",
   "Use one act call for an ordered set of related steps when the current live observation supports them. Each step must state its target and effect (read, draft, commit, or unknown). Execution may stop after any step and will re-check the live target.",
+  "When entering a user-provided chat message or other draft text, keep each paragraph continuous and do not insert line breaks merely for visual wrapping or step-by-step generation. Preserve line breaks, spacing, lists, code, quoted text, and any other formatting or exact wording the user explicitly supplied or requested; do not locally rewrite or normalize the text just to enforce this preference.",
+  "On a visual chat or other full-desktop surface, an observed Send/发送 control or a keyboard shortcut that can send or submit is effect=commit, even when it is identified only from the current frame. Enter the message as an effect=draft step first, then propose the separate commit step only after the draft and current target are ready for Review; never treat a send control or send shortcut as ordinary draft navigation.",
   "When an ordinary step is not dispatched or needs new evidence, treat its target as stale: use the next fresh observation and the executed/notDone/unknown progress, choose a new target or finish partial, and never replay the old reference.",
-  "Choose only a listed backend (for example Edge or CUA) at a session boundary, then use its returned current observation. In CUA/E2B, use only the action names, arguments, targets, coordinate spaces, and endpoint forms listed by the current capability contract; do not reduce the action space to a hard-coded subset. Backend selection does not activate a named application, so do not invent app activation or require switch_app.",
+  "Choose only a listed backend at a session boundary, then use its returned current observation. In CUA/E2B, use only the action names, arguments, targets, coordinate spaces, and endpoint forms listed by the current capability contract; do not reduce the action space to a hard-coded subset. Backend selection does not activate a named application; after an environment is already selected, do not invent app activation or require switch_app unless the next operation genuinely needs another environment.",
+  "When the current observation says that no operation environment is selected, the first decision must be one act call containing only switch_app with a listed backend. Choose from the user's goal and the next capability needed: public website reading generally belongs on Edge, while operating an existing local application or reading a local document generally starts on CUA. This is semantic task judgment, not keyword routing; if the goal is ambiguous, ask one focused clarification. Do not observe again, finish, navigate, or touch a business page before that selection; this placeholder contains no personal screen or webpage. If no backend is listed, report that the authorized environment is unavailable and remain recoverable.",
   "If a full-desktop target is not visible, use Start, the taskbar, or a shortcut; never assume app activation.",
   "After a backend switch, use the returned frame; the named app is not assumed active. Reuse bounded public facts and sources, but never reuse old controls or references.",
   "An effect declaration is not approval. The program, Review, Execution, and Verifier—not you—decide whether a step is allowed, whether a write was dispatched, and whether a business result is verified.",
@@ -81,23 +86,27 @@ export function buildProviderRequest(input: AgentTaskInput, history: readonly Pr
  * the original call/result pair with stale executable details removed;
  * plan/memory writes are intentionally removed before the next provider request.
  */
-export function compactModelCallForHistory(call: ProviderToolCall): ProviderToolCall {
-  return { ...call, arguments: compactGuiArgumentsForHistory(call.name, call.arguments) };
+export function compactModelCallForHistory(call: ProviderToolCall, observationNote?: string | null): ProviderToolCall {
+  return { ...call, arguments: compactGuiArgumentsForHistory(call.name, call.arguments, observationNote) };
 }
 
-export function compactModelContinuationForHistory(items: readonly JsonObject[]): readonly JsonObject[] {
+export function compactModelContinuationForHistory(items: readonly JsonObject[], callId?: string, observationNote?: string | null): readonly JsonObject[] {
   const compacted: JsonObject[] = [];
   for (const item of items) {
     if (item.type === "function_call" && typeof item.arguments === "string" && (item.name === "observe" || item.name === "act")) {
       let parsed: unknown;
       try { parsed = JSON.parse(item.arguments); } catch { continue; }
       if (!isJsonObject(parsed)) continue;
+      const itemCallId = typeof item.call_id === "string" ? item.call_id : undefined;
       compacted.push({
         type: "function_call",
         ...(typeof item.id === "string" ? { id: item.id } : {}),
-        ...(typeof item.call_id === "string" ? { call_id: item.call_id } : {}),
+        ...(itemCallId === undefined ? {} : { call_id: itemCallId }),
         name: item.name,
-        arguments: JSON.stringify(compactModelCallForHistory({ id: typeof item.call_id === "string" ? item.call_id : "history", name: item.name, arguments: parsed }).arguments),
+        arguments: JSON.stringify(compactModelCallForHistory(
+          { id: itemCallId ?? "history", name: item.name, arguments: parsed },
+          callId !== undefined && itemCallId === callId ? observationNote : undefined,
+        ).arguments),
         ...(item.status === "completed" ? { status: "completed" } : {}),
       });
       continue;
@@ -135,19 +144,26 @@ export function projectObservationForHistory(observation: AgentObservation, appr
   };
 }
 
-function compactGuiArgumentsForHistory(name: ProviderToolCall["name"], value: JsonObject): JsonObject {
+function compactGuiArgumentsForHistory(name: ProviderToolCall["name"], value: JsonObject, observationNoteOverride?: string | null): JsonObject {
   if (name === "observe") {
+    const observationNote = historyObservationNote(value.observationNote, observationNoteOverride);
     return {
       ...(value.scope === "focused" || value.scope === "page" || value.scope === "window" || value.scope === "workspace" ? { scope: value.scope } : {}),
       ...(typeof value.query === "string" ? { query: compactMemoryText(value.query, 240) } : {}),
       ...(Number.isSafeInteger(value.offset) && (value.offset as number) >= 0 ? { offset: value.offset } : {}),
       ...(value.includeScreenshot === true ? { includeScreenshot: true } : {}),
+      ...(observationNote === undefined ? {} : { observationNote }),
     };
   }
   const steps: JsonValue[] = Array.isArray(value.steps) ? value.steps.map((step, index): JsonObject => {
     if (!isJsonObject(step)) return { id: `step-${index + 1}` };
     const action = typeof step.action === "string" ? compactMemoryText(step.action, 120) : undefined;
     const effect = step.effect === "read" || step.effect === "draft" || step.effect === "commit" || step.effect === "unknown" ? step.effect : undefined;
+    const backend = action === "switch_app" && isJsonObject(step.arguments) && typeof step.arguments.backend === "string"
+      ? compactMemoryText(step.arguments.backend, 80)
+      : undefined;
+    const actionArguments: JsonObject = backend === undefined ? {} : { backend };
+    const target = compactTargetForHistory(step.target);
     const expected = Array.isArray(step.expected)
       ? step.expected.slice(0, 2).map((item): JsonObject => {
         if (!isJsonObject(item) || typeof item.description !== "string") return {};
@@ -159,18 +175,37 @@ function compactGuiArgumentsForHistory(name: ProviderToolCall["name"], value: Js
       id: `step-${index + 1}`,
       ...(action === undefined ? {} : { action }),
       ...(effect === undefined ? {} : { effect }),
-      arguments: {},
-      target: {},
+      arguments: actionArguments,
+      target,
       ...(expected === undefined ? {} : { expected }),
     };
   }).slice(0, 16) : [];
   const goals = Array.isArray(value.goals) ? value.goals.slice(0, 8).map((goal) => typeof goal === "string" ? compactMemoryText(goal, 240) : undefined).filter((goal): goal is string => goal !== undefined) : undefined;
   const remaining = Array.isArray(value.remaining) ? value.remaining.slice(0, 8).map((goal) => typeof goal === "string" ? compactMemoryText(goal, 240) : undefined).filter((goal): goal is string => goal !== undefined) : undefined;
+  const observationNote = historyObservationNote(value.observationNote, observationNoteOverride);
   return {
     ...(goals === undefined ? {} : { goals }),
     ...(remaining === undefined ? {} : { remaining }),
+    ...(observationNote === undefined ? {} : { observationNote }),
     steps,
   };
+}
+
+function compactTargetForHistory(value: unknown): JsonObject {
+  if (!isJsonObject(value)) return {};
+  const description = compactHistoryDescription(value.description);
+  return description === undefined ? {} : { description };
+}
+
+function compactHistoryDescription(value: unknown): string | undefined {
+  if (typeof value !== "string" || !value.trim()) return undefined;
+  return compactMemoryText(value, 240);
+}
+
+function historyObservationNote(value: unknown, override?: string | null): string | undefined {
+  if (override === null) return undefined;
+  const source = override === undefined ? (typeof value === "string" ? value : undefined) : override;
+  return compactMemoryText(source, 240);
 }
 function buildTaskEnvelope(input: AgentTaskInput, experienceHints = projectExperienceHints(input.experienceHints)): JsonObject {
   const memory = projectTaskMemory(input.memory, input.userRequest);

@@ -13,6 +13,7 @@ import {
   type DesktopTaskIdentity,
   type DesktopVerification,
 } from "./contracts.js";
+import { resizeScreenshot, type ConfirmationImage } from "./screenshot-crop.js";
 
 interface ObservationBinding {
   readonly taskId: string;
@@ -123,6 +124,30 @@ export class DesktopHostFacade {
       return { ...inspection, live: false, reason: inspection.reason ?? "DESKTOP_INSPECTION_OBSERVATION_MISMATCH" };
     }
     return inspection;
+  }
+
+  /**
+   * Derive a bounded, proportionally resized confirmation image from the
+   * exact observation already bound to this task. This never re-captures the
+   * desktop and never returns the original high-resolution frame.
+   */
+  public async confirmationImage(
+    task: Pick<TaskView, "taskId" | "revision" | "controlGeneration"> & { readonly observationId?: string },
+    signal?: AbortSignal,
+  ): Promise<ConfirmationImage | undefined> {
+    if (this.driver.safety.targeting !== "authorized-desktop") return undefined;
+    const binding = this.observations.get(task.taskId);
+    if (binding === undefined || binding.revision !== task.revision || binding.controlGeneration !== task.controlGeneration || (task.observationId !== undefined && binding.observation.observationId !== task.observationId)) return undefined;
+    const screenshot = binding.observation.screenshot;
+    if (screenshot === undefined || screenshot.width === undefined || screenshot.height === undefined) return undefined;
+    if (binding.observation.viewport !== undefined
+      && (binding.observation.viewport.width !== screenshot.width || binding.observation.viewport.height !== screenshot.height)) return undefined;
+    return resizeScreenshot({
+      mediaType: screenshot.mediaType,
+      dataBase64: screenshot.dataBase64,
+      width: screenshot.width,
+      height: screenshot.height,
+    }, signal);
   }
 
   /**

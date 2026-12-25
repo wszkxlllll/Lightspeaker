@@ -123,7 +123,15 @@ export class DesktopExecutionPort implements ExecutionPort {
         return { status: "uncertain", ...freshObservation(result), receipt: persistedReceipt, reason: persistenceReason };
       }
       if (result.status === "performed") return { status: "executed", ...freshObservation(result), receipt };
-      if (result.status === "possibly-dispatched") return { status: "uncertain", ...freshObservation(result), receipt, reason: result.reason ?? refreshed.reason ?? "desktop action may have been dispatched" };
+      if (result.status === "possibly-dispatched") {
+        // A normal visual read click may legitimately move the desktop to a
+        // different foreground window. Keep the native receipt as
+        // possibly-dispatched, but let the fresh post-action frame continue
+        // the read-only model turn. Commit/unknown/draft and missing frames
+        // remain uncertain and cannot take this path.
+        if (canContinueAfterReadClick(step, result)) return { status: "executed", ...freshObservation(result), receipt };
+        return { status: "uncertain", ...freshObservation(result), receipt, reason: result.reason ?? refreshed.reason ?? "desktop action may have been dispatched" };
+      }
       if (result.status === "failed") return { status: "uncertain", ...freshObservation(result), receipt, reason: result.reason ?? "desktop action outcome is unknown" };
       return { status: "blocked", ...freshObservation(result), receipt, reason: result.reason ?? "desktop action was not dispatched" };
     } catch (error) {
@@ -317,4 +325,28 @@ function isAbortLike(error: unknown): boolean {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function canContinueAfterReadClick(step: ActStepProposal, result: DesktopActionResult): boolean {
+  if (step.effect !== "read" || step.action !== "click" || result.after === undefined) return false;
+  const count = step.arguments.count;
+  if (count !== undefined && count !== 1) return false;
+  const target = recordValue(result.receipt.target) ?? recordValue(recordValue(result.receipt.driver)?.target);
+  if (target?.kind !== "desktop") return false;
+  const message = [
+    result.reason,
+    stringValue(result.receipt.message),
+    stringValue(recordValue(result.receipt.driver)?.message),
+  ].filter((value): value is string => value !== undefined).join(": ");
+  return /foreground_unavailable/iu.test(message)
+    && /(?:after\s+(?:the|a)\s+click|post[-\s]?action)/iu.test(message)
+    && /foreground|HWND/iu.test(message);
+}
+
+function recordValue(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+}
+
+function stringValue(value: unknown): string | undefined {
+  return typeof value === "string" ? value : undefined;
 }

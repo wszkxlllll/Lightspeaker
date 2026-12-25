@@ -25,6 +25,7 @@ const staticFiles = new Map([
   ["/manage.html", "manage.html"],
   ["/styles.css", "styles.css"],
   ["/app.js", "app.js"],
+  ["/voice-confirmation.js", "voice-confirmation.js"],
   ["/manage.js", "manage.js"],
 ]);
 

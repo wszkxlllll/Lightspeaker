@@ -71,3 +71,42 @@ test("CUA coordinate input stays denied unless the explicit Host flag is true", 
   const explicitDenied = loadHostConfig(["--backend", "cua", "--cua-allow-coordinate", "false", "--data-dir", root], root);
   assert.equal(explicitDenied.cuaAllowCoordinateInput, false);
 });
+
+test("backend auto-start and public-web policy stay disabled unless explicitly configured", async () => {
+  const root = await mkdtemp(join(tmpdir(), "lightspeaker-backend-policy-config-"));
+  const defaults = loadHostConfig(["--data-dir", root], root);
+  assert.equal(defaults.autoStartBackend, undefined);
+  assert.equal(defaults.publicWeb, undefined);
+  assert.deepEqual(defaults.approvedOrigins, []);
+
+  const enabled = loadHostConfig([
+    "--auto-start-backend", "true",
+    "--public-web", "true",
+    "--approved-origin", "https://search.example.invalid",
+    "--data-dir", root,
+  ], root);
+  assert.equal(enabled.autoStartBackend, true);
+  assert.equal(enabled.publicWeb, true);
+  assert.deepEqual(enabled.approvedOrigins, ["https://search.example.invalid"]);
+
+  const disabled = loadHostConfig(["--auto-start-backend", "false", "--public-web", "false", "--data-dir", root], root);
+  assert.equal(disabled.autoStartBackend, false);
+  assert.equal(disabled.publicWeb, false);
+});
+
+test("backend auto-start and public-web env settings reject invalid values without widening origins", async () => {
+  const root = await mkdtemp(join(tmpdir(), "lightspeaker-backend-policy-env-"));
+  const envFile = join(root, "user.env");
+  await writeFile(envFile, [
+    "LIGHTSPEAKER_AUTO_START_BACKEND=true",
+    "LIGHTSPEAKER_PUBLIC_WEB=true",
+    "LIGHTSPEAKER_APPROVED_ORIGINS=https://search.example.invalid",
+  ].join("\n"), "utf8");
+  const config = loadHostConfig(["--env-file", envFile, "--data-dir", root], root);
+  assert.equal(config.autoStartBackend, true);
+  assert.equal(config.publicWeb, true);
+  assert.deepEqual(config.approvedOrigins, ["https://search.example.invalid"]);
+
+  await writeFile(envFile, "LIGHTSPEAKER_PUBLIC_WEB=maybe\n", "utf8");
+  assert.throws(() => loadHostConfig(["--env-file", envFile, "--data-dir", root], root), /Invalid LIGHTSPEAKER_PUBLIC_WEB/u);
+});

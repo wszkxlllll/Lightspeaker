@@ -17,7 +17,7 @@ import { ManagedBrowserHost } from "../../dist/src/browser/index.js";
 const projectRoot = resolve(fileURLToPath(new URL("../..", import.meta.url)));
 const staticFiles = new Map([
   ["/", "index.html"], ["/index.html", "index.html"], ["/styles.css", "styles.css"],
-  ["/app.js", "app.js"], ["/mobile-feedback.js", "mobile-feedback.js"], ["/mobile-feedback-presenter.js", "mobile-feedback-presenter.js"],
+  ["/app.js", "app.js"], ["/mobile-feedback.js", "mobile-feedback.js"], ["/mobile-feedback-presenter.js", "mobile-feedback-presenter.js"], ["/voice-confirmation.js", "voice-confirmation.js"],
 ]);
 const commands = [];
 let revision = 0;

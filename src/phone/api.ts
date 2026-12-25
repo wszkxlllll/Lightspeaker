@@ -4,8 +4,11 @@ import { PairingError, PairingService, type PairingSession } from "./pairing.js"
 import { VoiceAdapterError, VoiceSessionManager } from "./audio.js";
 import { stableDigest } from "../shared/ids.js";
 import type { PublicTaskContinuation } from "../task/types.js";
+import type { ConfirmationImage } from "../desktop/screenshot-crop.js";
 
 export type SessionExpiryReason = "control_lease_expired" | "session_revoked" | "session_disconnected" | "session_expired";
+/** User-selectable initial backend. This never changes an existing task route. */
+export type PhoneStartBackend = "auto" | "edge" | "cua";
 
 export interface PhoneApiRequest {
   readonly method: string;
@@ -31,10 +34,18 @@ export interface PhoneApiOptions {
   /** Read-only facts for a terminal-task follow-up; never includes authority. */
   readonly getTaskContinuation?: (session: PairingSession, taskId: string) => Promise<PublicTaskContinuation | undefined> | PublicTaskContinuation | undefined;
   readonly getPublicBootstrap?: (session?: PairingSession) => Readonly<Record<string, unknown>>;
+  /** Resolve a current, bounded approval image without exposing the source frame. */
+  readonly getApprovalImage?: (input: {
+    readonly session: PairingSession;
+    readonly taskId: string;
+    readonly approvalId: string;
+    readonly revision: number;
+    readonly controlGeneration: number;
+  }) => Promise<ConfirmationImage | undefined>;
   readonly createTask?: (session: PairingSession, scope?: TaskScopeSelection) => Promise<{ readonly taskId: string; readonly snapshot?: unknown }> | { readonly taskId: string; readonly snapshot?: unknown };
   /** Prevent a same-device task switch from hiding an unresolved write. */
   readonly canStartNewTask?: (session: PairingSession, scope: TaskScopeSelection) => Promise<{ allowed: boolean; reason?: string }> | { allowed: boolean; reason?: string };
-  readonly createTaskFromText?: (session: PairingSession, text: string, scope?: TaskScopeSelection, continuation?: PublicTaskContinuation) => Promise<{ readonly taskId: string }> | { readonly taskId: string };
+  readonly createTaskFromText?: (session: PairingSession, text: string, scope?: TaskScopeSelection, continuation?: PublicTaskContinuation, startBackend?: PhoneStartBackend) => Promise<{ readonly taskId: string }> | { readonly taskId: string };
   /** Reclaim a Host task created after the phone session lost authority before delivery. */
   readonly onTaskCreationAborted?: (taskId: string, deviceId: string) => Promise<void> | void;
   /** Short control lease independent from the long-lived pairing session. */
@@ -53,6 +64,13 @@ interface PendingTaskAlias {
   readonly commandKey: string;
 }
 
+interface FailedTaskCommand {
+  readonly taskId: string;
+  readonly code: "TASK_START_FAILED";
+  readonly message: string;
+  readonly snapshot?: unknown;
+}
+
 /**
  * Framework-neutral route adapter. Integration owns the HTTP listener, HTTPS
  * certificate policy and local Host page; this adapter owns auth, route shape,
@@ -65,6 +83,7 @@ export class PhoneApi {
   private readonly getInteraction?: PhoneApiOptions["getInteraction"];
   private readonly getTaskContinuation?: PhoneApiOptions["getTaskContinuation"];
   private readonly getPublicBootstrap?: PhoneApiOptions["getPublicBootstrap"];
+  private readonly getApprovalImage?: PhoneApiOptions["getApprovalImage"];
   private readonly createTask?: PhoneApiOptions["createTask"];
   private readonly canStartNewTask?: PhoneApiOptions["canStartNewTask"];
   private readonly createTaskFromText?: PhoneApiOptions["createTaskFromText"];
@@ -82,6 +101,8 @@ export class PhoneApi {
   private readonly leaseTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly commandTaskIds = new Map<string, string>();
   private readonly commandDigests = new Map<string, string>();
+  /** A failed initial route is a durable no-op for this command id. */
+  private readonly failedTaskCommands = new Map<string, FailedTaskCommand>();
   private readonly creationTails = new Map<string, Promise<void>>();
   private readonly reservedTaskScopes = new Map<string, TaskScopeSelection>();
   private readonly reservedTaskSessions = new Map<string, string>();
@@ -95,6 +116,7 @@ export class PhoneApi {
     this.getInteraction = options.getInteraction;
     this.getTaskContinuation = options.getTaskContinuation;
     this.getPublicBootstrap = options.getPublicBootstrap;
+    this.getApprovalImage = options.getApprovalImage;
     this.createTask = options.createTask;
     this.canStartNewTask = options.canStartNewTask;
     this.createTaskFromText = options.createTaskFromText;
@@ -135,6 +157,7 @@ export class PhoneApi {
     this.leaseUntil.clear();
     this.commandTaskIds.clear();
     this.commandDigests.clear();
+    this.failedTaskCommands.clear();
     this.pendingTaskAliases.clear();
     this.reservedTaskScopes.clear();
     this.reservedTaskSessions.clear();
@@ -159,6 +182,7 @@ export class PhoneApi {
       if (path === "/api/pairing/sessions" && method === "GET") return this.pairingSessions(request);
       const pairingSessionMatch = /^\/api\/pairing\/sessions\/([^/]+)$/u.exec(path);
       if (pairingSessionMatch && method === "POST" && this.bodyKind(request) === "revoke") return this.pairingRevoke(request, pairingSessionMatch[1]!);
+      if (path === "/api/phone/approval-image" && method === "GET") return await this.approvalImage(request, url);
       if (path === "/api/phone/state" && method === "GET") return this.state(request, url);
       if (path === "/api/phone/events" && method === "GET") return this.events(request, url);
       const receiptMatch = /^\/api\/phone\/commands\/([^/]+)$/u.exec(path);
@@ -258,6 +282,38 @@ export class PhoneApi {
     return this.state(request, url);
   }
 
+  private async approvalImage(request: PhoneApiRequest, url: URL): Promise<PhoneApiResponse> {
+    const session = this.authorize(request);
+    const taskId = stringValue(url.searchParams.get("taskId"));
+    const approvalId = stringValue(url.searchParams.get("approvalId"));
+    const revision = integerQuery(url.searchParams.get("revision"), -1);
+    const controlGeneration = integerQuery(url.searchParams.get("controlGeneration"), -1);
+    if (!taskId || !approvalId || revision < 0 || controlGeneration < 0) return errorResponse(400, "APPROVAL_IMAGE_QUERY_INVALID", "确认截图请求缺少当前审批编号。" );
+    const accessError = this.taskAccessError(session, taskId);
+    if (accessError) return accessError;
+    const controller = this.controllerFor(session, taskId);
+    const snapshot = controller?.snapshot();
+    const approval = snapshot?.approval;
+    if (!controller || !approval || snapshot?.status !== "waiting_user" || approval.approvalId !== approvalId) return errorResponse(404, "APPROVAL_IMAGE_UNAVAILABLE", "当前审批没有可用的请求确认画面。" );
+    if (snapshot.revision !== revision || snapshot.controlGeneration !== controlGeneration) return errorResponse(409, "APPROVAL_IMAGE_STALE", "这项审批已经过期，请先同步当前状态。" );
+    if (approval.expiresAt <= this.now()) return errorResponse(410, "APPROVAL_EXPIRED", "这项审批已经过期，请重新查看当前操作。" );
+    if (approval.screenImage?.available !== true || this.getApprovalImage === undefined) return errorResponse(404, "APPROVAL_IMAGE_UNAVAILABLE", "当前审批没有可用的请求确认画面。" );
+    const image = await this.getApprovalImage({ session, taskId, approvalId, revision, controlGeneration });
+    if (image === undefined) return errorResponse(404, "APPROVAL_IMAGE_UNAVAILABLE", "当前审批没有可用的请求确认画面。" );
+    // The resize can finish after a pause, revision, approval, or session revoke.
+    // Re-read the public controller and ownership before returning any bytes.
+    if (!this.sessionStillAuthorized(session)) return errorResponse(401, "SESSION_INVALID", pairingMessage("SESSION_INVALID"));
+    const latestAccessError = this.taskAccessError(session, taskId);
+    if (latestAccessError) return latestAccessError;
+    const latestSnapshot = this.controllerFor(session, taskId)?.snapshot();
+    const latestApproval = latestSnapshot?.approval;
+    if (!latestApproval || latestSnapshot?.status !== "waiting_user" || latestApproval.approvalId !== approvalId) return errorResponse(404, "APPROVAL_IMAGE_UNAVAILABLE", "当前审批没有可用的请求确认画面。" );
+    if (latestSnapshot.revision !== revision || latestSnapshot.controlGeneration !== controlGeneration) return errorResponse(409, "APPROVAL_IMAGE_STALE", "这项审批已经过期，请先同步当前状态。" );
+    if (latestApproval.expiresAt <= this.now()) return errorResponse(410, "APPROVAL_EXPIRED", "这项审批已经过期，请重新查看当前操作。" );
+    const output = response(200, { mediaType: image.mediaType, width: image.width, height: image.height, dataBase64: image.dataBase64 });
+    return { ...output, headers: { ...output.headers, "cache-control": "no-store, private" } };
+  }
+
   private commandReceipt(request: PhoneApiRequest, url: URL, commandId: string): PhoneApiResponse {
     const session = this.authorize(request);
     const requestedTaskId = url.searchParams.get("taskId") ?? this.commandTaskIds.get(`${session.sessionId}:${commandId}`) ?? "default";
@@ -276,6 +332,8 @@ export class PhoneApi {
     const body = asRecord(request.body);
     const requestedScope = parseTaskScope(body.scope);
     if (body.scope !== undefined && requestedScope === undefined) return errorResponse(400, "TASK_SCOPE_INVALID", "权限上限无效，请从手机页面提供的三档范围中选择。" );
+    const requestedStartBackend = parseStartBackend(body.startBackend);
+    if (body.startBackend !== undefined && requestedStartBackend === undefined) return errorResponse(400, "START_BACKEND_INVALID", "起始入口无效，请从自动选择、网页或本机桌面中选择。" );
     const requestedTaskId = stringValue(body.taskId) ?? "default";
     const commandId = stringValue(body.commandId);
     const taskId = this.resolvePendingAlias(session, requestedTaskId, commandId);
@@ -293,6 +351,8 @@ export class PhoneApi {
       if (priorTaskId !== undefined && priorDigest !== undefined && priorDigest !== commandDigest) {
         return errorResponse(409, "COMMAND_CONFLICT", "同一个命令编号已经对应了另一项手机操作。" );
       }
+      const priorFailure = this.failedTaskCommands.get(commandKey);
+      if (priorFailure !== undefined) return taskStartFailureResponse(priorFailure);
         if (priorTaskId !== undefined && commandId !== undefined) {
         const priorController = this.controllerFor(session, priorTaskId);
         const priorReceipt = priorController?.receipt(commandId);
@@ -389,7 +449,11 @@ export class PhoneApi {
       const materializationGuard = await this.guardNewTaskCreation(session, scope);
       if (materializationGuard !== undefined) return materializationGuard;
       if (!this.sessionStillAuthorized(session)) return errorResponse(401, "SESSION_INVALID", pairingMessage("SESSION_INVALID"));
-      const created = await this.createTaskFromText(session, text, scope);
+      // This is the one durable creation path that may consume the selected
+      // initial route.  The value is deliberately not forwarded to the
+      // InteractionController below, so a retry/revise/approval cannot change
+      // an already-created task's backend.
+      const created = await this.createTaskFromText(session, text, scope, undefined, requestedStartBackend);
       if (created.taskId) {
         const sourceAccessError = this.taskAccessError(session, taskId);
         if (!this.sessionStillAuthorized(session)) {
@@ -427,9 +491,22 @@ export class PhoneApi {
     }
     const activeTaskId = controller.taskId;
     this.claimTask(activeTaskId, session.deviceId);
+    if (createdTaskId !== undefined && initialInput && text && isFailedInteractionStatus(controller.snapshot().status)) {
+      const failure: FailedTaskCommand = {
+        taskId: activeTaskId,
+        code: "TASK_START_FAILED",
+        message: "这项委托没有开始：起始入口暂时不可用。请重新选择网页或本机桌面后重试；手机不会自动重发。",
+        snapshot: controller.snapshot(),
+      };
+      if (commandKey !== undefined) this.failedTaskCommands.set(commandKey, failure);
+      return taskStartFailureResponse(failure);
+    }
     // Never trust a client-supplied pairing id. The Host bridge uses this
     // authenticated device id for task ownership and audit attribution.
-    const command = { ...body, ...(requestedScope === undefined ? {} : { scope: requestedScope }), sessionId: session.sessionId, pairingId: session.deviceId, taskId: activeTaskId, protocol: body.protocol ?? INTERACTION_PROTOCOL } as unknown as InteractionCommand;
+    // `startBackend` is a creation-only transport field. Never let it enter a
+    // revise, clarification, approval, or control command after task creation.
+    const { startBackend: _startBackend, ...commandBody } = body;
+    const command = { ...commandBody, ...(requestedScope === undefined ? {} : { scope: requestedScope }), sessionId: session.sessionId, pairingId: session.deviceId, taskId: activeTaskId, protocol: body.protocol ?? INTERACTION_PROTOCOL } as unknown as InteractionCommand;
     const commandKeyForStorage = `${session.sessionId}:${command.commandId}`;
     this.commandTaskIds.set(commandKeyForStorage, activeTaskId);
     this.commandDigests.set(commandKeyForStorage, commandDigest ?? stableDigest(body));
@@ -660,6 +737,10 @@ function errorResponse(status: number, code: string, message: string): PhoneApiR
   return response(status, { error: { code, message } });
 }
 
+function taskStartFailureResponse(failure: FailedTaskCommand): PhoneApiResponse {
+  return response(503, { error: { code: failure.code, message: failure.message, retryable: true }, snapshot: failure.snapshot });
+}
+
 function toErrorResponse(error: unknown): PhoneApiResponse {
   if (error instanceof PairingError) {
     const status = error.code === "SESSION_INVALID" ? 401 : error.code === "PAIRING_BUSY" || error.code === "DEVICE_LIMIT_REACHED" ? 429 : error.code === "PAIRING_REQUEST_EXPIRED" ? 410 : 400;
@@ -726,6 +807,10 @@ function isTerminalInteractionStatus(status: string): boolean {
   return status === "completed" || status === "cancelled" || status === "error";
 }
 
+function isFailedInteractionStatus(status: string): boolean {
+  return status === "error";
+}
+
 function defaultTaskScope(): TaskScopeSelection {
   return { mode: "read", allowCommit: false, explicit: true };
 }
@@ -738,6 +823,11 @@ function parseTaskScope(value: unknown): TaskScopeSelection | undefined {
   const allowCommit = mode === "ask_before_commit";
   if (record.allowCommit !== undefined && record.allowCommit !== allowCommit) return undefined;
   return { mode, allowCommit, explicit: true };
+}
+
+function parseStartBackend(value: unknown): PhoneStartBackend | undefined {
+  if (value === undefined) return undefined;
+  return value === "auto" || value === "edge" || value === "cua" ? value : undefined;
 }
 
 function sameTaskScope(left: TaskScopeSelection, right: TaskScopeSelection): boolean {

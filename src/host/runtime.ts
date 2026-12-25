@@ -4,6 +4,7 @@ import type {
   HostCommand,
   HostEvent,
   HostServices,
+  HostStartBackend,
   ReviewDecision,
   TaskView,
 } from "./contracts.js";
@@ -107,9 +108,31 @@ export class HostRuntime {
 
   private readonly eventLog: HostEvent[] = [];
 
-  async createTask(input: { text: string; pairingId?: string; scope?: TaskScopeInput; continuation?: PublicTaskContinuation }): Promise<TaskView> {
+  async createTask(input: { text: string; pairingId?: string; scope?: TaskScopeInput; continuation?: PublicTaskContinuation; startBackend?: HostStartBackend }): Promise<TaskView> {
     this.ensureOpen();
-    const view = await this.services.task.create(input);
+    // Route preference is a Host/session concern. Keep it out of Task
+    // persistence so a retry or later task does not inherit an old choice.
+    const { startBackend, ...taskInput } = input;
+    const view = await this.services.task.create(taskInput);
+    const prepared = await this.services.execution.prepareTask?.(view.taskId, startBackend);
+    if (prepared && "accepted" in prepared && prepared.accepted === false) {
+      // Task persistence intentionally keeps no route preference, but the
+      // materialized task must become an explicit terminal failure. Returning
+      // a working view here would let the phone acknowledge its initial text
+      // even though no model turn was scheduled.
+      const reason = prepared.reason ?? "initial backend selection was rejected";
+      await this.services.task.fail?.(view.taskId, reason);
+      const failed = await this.services.task.view(view.taskId);
+      const result = failed ?? {
+        ...view,
+        status: "failed",
+        lastResult: { outcome: "unknown", text: reason, checkedAt: Date.now(), source: "host-route" },
+      };
+      this.emit("backend.route.selection_failed", view.taskId, { reason, status: result.status });
+      await this.publish(result);
+      if (terminalTask(result.status)) this.taskExperience.terminal(result);
+      return result;
+    }
     await this.taskExperience.bindTask(view, input.pairingId);
     this.emit("task.created", view.taskId, { status: view.status, revision: view.revision });
     await this.publish(view);
@@ -153,9 +176,12 @@ export class HostRuntime {
       });
     }
 
+    // Invalidate only the live proposal first. Completed history remains until
+    // the clarification/revision is actually accepted by Task.
+    this.services.agent.pause?.(input.taskId);
+    if (this.services.agent.pause === undefined) this.services.agent.cancel(input.taskId);
     const stopped = await this.services.execution.stop(input.taskId, current.controlGeneration);
     this.emit("execution.stop.requested", input.taskId, { kind: "clarification_answer", confirmed: stopped.confirmed, reason: stopped.reason });
-    this.services.agent.cancel(input.taskId);
     this.controllers.get(input.taskId)?.abort();
     // A clarification answer changes the durable task revision and resumes
     // the model only after the old execution lane confirms that no input can
@@ -173,6 +199,8 @@ export class HostRuntime {
     this.emit("task.clarification.answered", input.taskId, { accepted: result.accepted, reason: result.reason });
     await this.publish(result.view);
     if (result.accepted) {
+      this.services.agent.revise?.(input.taskId);
+      if (this.services.agent.revise === undefined) this.services.agent.cancel(input.taskId);
       this.pendingBatches.delete(input.taskId);
       this.services.execution.resume?.(result.view.controlGeneration, input.taskId);
       this.requestRun(input.taskId);
@@ -189,6 +217,10 @@ export class HostRuntime {
     const isStop = command.type === "pause" || command.type === "cancel" || command.type === "revise";
     let stopUnconfirmed: { view: TaskView; reason: string } | undefined;
     if (isStop) {
+      // Stop the live proposal without discarding completed history. A
+      // rejected or outcome-unknown control must remain recoverable.
+      this.services.agent.pause?.(command.taskId);
+      if (this.services.agent.pause === undefined) this.services.agent.cancel(command.taskId);
       // The execution port owns the last local gate.  It is called before the
       // task command so no old model result can enqueue a new input while the
       // user is asking to stop or change the request.
@@ -208,7 +240,6 @@ export class HostRuntime {
           };
         }
       }
-      this.services.agent.cancel(command.taskId);
       this.controllers.get(command.taskId)?.abort();
     }
 
@@ -255,8 +286,11 @@ export class HostRuntime {
       if (isStop) this.modelRecoveries.delete(command.taskId);
     }
     if (result.accepted && command.type === "revise") {
+      this.services.agent.revise?.(command.taskId);
+      if (this.services.agent.revise === undefined) this.services.agent.cancel(command.taskId);
       this.taskExperience.revise(command.taskId, result.view);
     }
+    if (result.accepted && command.type === "cancel") this.services.agent.cancel(command.taskId);
     if (result.accepted && (command.type === "approve" || command.type === "reject")) {
       const decided = await this.services.review.decide?.({
         task: result.view,
@@ -330,6 +364,7 @@ export class HostRuntime {
         const task = await this.services.task.view(taskId);
         if (!task) return;
         if (terminalTask(task.status)) {
+          this.services.agent.forget?.(taskId);
           this.taskExperience.terminal(task);
           this.modelRecoveries.delete(taskId);
           return;
@@ -372,6 +407,7 @@ export class HostRuntime {
         if (controller.signal.aborted) return;
 
         const current = await this.services.task.view(taskId);
+        if (current !== undefined && terminalTask(current.status)) return;
         if (!current || stale(response.proposal, current)) {
           this.emit("agent.proposal.stale", taskId, {
             requestId: response.requestId,
@@ -390,6 +426,25 @@ export class HostRuntime {
           controlGeneration: current.controlGeneration,
           ...(proposedAction === undefined ? {} : proposedAction),
         });
+        // Presentation-only context from the same current observe/act
+        // response. It is intentionally ignored for finish, execution,
+        // approval, result, and authorization decisions.
+        if (response.proposal.kind !== "finish"
+          && response.proposal.kind !== "clarify"
+          && response.proposal.observationNote
+          && !terminalTask(current.status)
+          && current.status !== "paused"
+          && current.status !== "waiting_user"
+          && current.status !== "waiting_approval"
+          // The exact approval replay carries the old model observation. Its
+          // pending batch is consumed by act(); never speak that stale note.
+          && !(response.proposal.kind === "act" && this.pendingBatches.has(taskId))) {
+          this.emit("agent.observation.note", taskId, {
+            text: response.proposal.observationNote,
+            revision: current.revision,
+            controlGeneration: current.controlGeneration,
+          });
+        }
 
         if (response.proposal.kind === "clarify") {
           const waiting = this.services.task.requestClarification
@@ -440,6 +495,7 @@ export class HostRuntime {
             // Learning is an optional local side effect. Do not hold the
             // successful task/result card on a disk write or retrieval lock.
             void this.taskExperience.finish(finished);
+            if (terminal) this.services.agent.forget?.(taskId);
           }
           return;
         }
@@ -799,7 +855,6 @@ export class HostRuntime {
         || terminalTask(current.status)
         || current.status === "paused"
         || current.status === "waiting_approval"
-        || current.status === "waiting_verification"
       ) {
         this.pendingBatches.delete(taskId);
         return "wait";
@@ -873,14 +928,56 @@ export class HostRuntime {
     // Routine read/draft steps avoid the slower business verifier below, while
     // Review can still upgrade a mislabeled submit or Enter action.
     const decision = await this.services.review.evaluate({ task, proposal: single, signal });
+    const reviewReasonClass = decision.kind === "stop" ? classifyReviewReason(decision.reason) : undefined;
     this.emit("review.finished", taskId, {
       kind: decision.kind,
       ...(!("effect" in decision) || decision.effect === undefined ? {} : { effect: decision.effect }),
       ...(decision.kind === "stop" ? { awaitsUser: decision.effect === "commit" || declaredProtected } : {}),
+      ...(reviewReasonClass === undefined ? {} : { reasonClass: reviewReasonClass }),
+      ...(decision.kind === "stop" && task.scope?.maxEffect !== undefined ? { scopeMaxEffect: task.scope.maxEffect } : {}),
       revision: task.revision,
       controlGeneration: task.controlGeneration,
       ...(proposalOperationId(single) === undefined ? {} : { operationId: proposalOperationId(single) }),
     });
+    // An unresolved protected write keeps its own reconciliation boundary.
+    // Review may still authorize a genuinely read-only action, but the model
+    // declaration alone is never enough: draft/commit/approval decisions are
+    // blocked here before any new input or approval is created.
+    if (task.status === "waiting_verification") {
+      const readAllowed = decision.kind === "allow" && decision.effect === "read";
+      const needsFreshEvidence = decision.kind === "observe" && decision.effect !== "commit" && !declaredProtected;
+      const retryableReadReview = decision.kind === "stop" && decision.effect !== "commit" && !declaredProtected;
+      if (needsFreshEvidence) {
+        return {
+          status: "continue",
+          protected: false,
+          stopBatch: true,
+          agentOutput: { kind: "review", status: "needs_evidence", reason: decision.reason },
+        };
+      }
+      if (!readAllowed && !retryableReadReview) {
+        const reason = "上一项操作结果仍在核实；当前只允许只读查看，不能修改或再次提交。";
+        await this.services.task.recordFact?.(taskId, {
+          kind: "verification.read.blocked",
+          source: "host",
+          payload: { reason, next: "read_only_or_wait", automaticRetry: false, revision: task.revision, controlGeneration: task.controlGeneration },
+        });
+        this.emit("verification.read.blocked", taskId, {
+          reason,
+          next: "read_only_or_wait",
+          automaticRetry: false,
+          revision: task.revision,
+          controlGeneration: task.controlGeneration,
+        });
+        await this.publish(task);
+        return {
+          status: "wait",
+          protected: true,
+          stopBatch: true,
+          agentOutput: { kind: "verification", status: "read_only_required", reason },
+        };
+      }
+    }
     if (decision.kind === "stop") {
       const reason = (decision.reason?.trim() || "当前动作未通过安全检查").slice(0, 1_000);
       const reviewProtected = decision.effect === "commit" || declaredProtected;
@@ -1121,7 +1218,16 @@ export class HostRuntime {
     }
     const updated = await this.services.task.view(taskId);
     if (updated) await this.publish(updated);
-    const protectedUncertain = result.status === "uncertain";
+    // A protected action can cross the dispatch boundary and still lack an
+    // independent business confirmation.  `uncertain` is the explicit driver
+    // outcome; an `executed` receipt with an unconfirmed/partial verifier is
+    // the other production path (the driver returned, but the side effect is
+    // not yet proven).  Both paths may take one fresh model turn for a
+    // read-only observation or an unrelated read, but neither may continue
+    // the old batch or replay a write.  The durable Task status remains
+    // waiting_verification and its operation/receipt are untouched.
+    const protectedUncertain = result.status === "uncertain"
+      || result.status === "executed" && durableVerification.status !== "confirmed";
     return {
       // An uncertain protected dispatch keeps its ledger/approval boundary,
       // but lets the same Agent turn obtain a fresh read-only observation or
@@ -1176,7 +1282,10 @@ export class HostRuntime {
     const view = await this.services.task.view(taskId);
     if (view) {
       await this.publish(view);
-      if (terminalTask(view.status)) this.taskExperience.terminal(view);
+      if (terminalTask(view.status)) {
+        this.services.agent.forget?.(taskId);
+        this.taskExperience.terminal(view);
+      }
     }
   }
 
@@ -1237,7 +1346,10 @@ export class HostRuntime {
     const view = verificationWait ? suppliedView ?? await this.services.task.view(taskId) : await this.services.task.view(taskId);
     if (view) {
       await this.publish(view);
-      if (terminalTask(view.status)) this.taskExperience.terminal(view);
+      if (terminalTask(view.status)) {
+        this.services.agent.forget?.(taskId);
+        this.taskExperience.terminal(view);
+      }
     }
   }
 
@@ -1518,7 +1630,7 @@ function stale(proposal: AgentProposal, task: TaskView): boolean {
 }
 
 function terminalTask(status: string): boolean {
-  return ["finished", "succeeded", "failed", "cancelled", "canceled"].includes(status.toLowerCase());
+  return ["finished", "completed", "succeeded", "failed", "cancelled", "canceled"].includes(status.toLowerCase());
 }
 
 function publicFinishResult(value: unknown): { outcome: "succeeded" | "partial" | "unknown"; text: string; checkedAt: number; sourceUrl?: string } | undefined {
@@ -1639,6 +1751,10 @@ function progressForEvent(event: HostEvent): ProgressInput | undefined {
               ? { phase: "executing", text: "准备回到浏览器。" }
               : { phase: "executing", text: "准备切换操作环境。" }
           : undefined;
+    case "agent.observation.note": {
+      const text = typeof data?.text === "string" ? data.text.trim() : "";
+      return text ? { phase: "observing", text, observationNote: true } : undefined;
+    }
     case "execution.observed":
       return data?.status === "failed" || data?.status === "blocked" || data?.status === "uncertain"
         ? { phase: "blocked", text: "查看遇到阻碍，等待补充或恢复。", waitingReason: "页面信息暂时不足或读取未完成。" }
@@ -1648,7 +1764,7 @@ function progressForEvent(event: HostEvent): ProgressInput | undefined {
         ? { phase: "waiting_user", text: "当前操作需要你的确认。", waitingReason: "关键操作必须由你决定是否继续。" }
         : data?.kind === "stop"
           ? data.awaitsUser === true
-            ? { phase: "blocked", text: "安全检查未通过，等待你改口或暂停。", waitingReason: "当前动作无法安全执行。" }
+            ? { phase: "blocked", text: reviewBlockedProgressText(data), waitingReason: "请改口说明新的目标或暂停；不会自动重试。" }
             : { phase: "observing", text: "正在重新查看当前页面。" }
           : undefined;
     case "approval.requested":
@@ -1669,6 +1785,8 @@ function progressForEvent(event: HostEvent): ProgressInput | undefined {
           : { phase: "waiting_verification", text: "结果还没有核实，任务未完成。", waitingReason: "等待独立核对，不会重复操作。" };
     case "verification.recheck.updated":
       return { phase: "waiting_verification", text: "正在核实上一项操作的结果。", waitingReason: "只读查证仍在进行，不会自动重发。" };
+    case "verification.read.blocked":
+      return { phase: "waiting_verification", text: "上一项操作还在核实；当前只允许查看，不能修改或再次提交。", waitingReason: "可以继续只读查看，结果仍未核实，不会自动重发。" };
     case "task.finish.rejected":
       return data?.verificationWait === true
         ? { phase: "waiting_verification", text: "结果还没有核实，任务未完成。", waitingReason: "等待独立核对，不会重复操作。" }
@@ -1688,6 +1806,21 @@ function progressForEvent(event: HostEvent): ProgressInput | undefined {
   }
 }
 
+function reviewBlockedProgressText(data: Record<string, unknown> | undefined): string {
+  const effect = data?.effect;
+  const scopeMaxEffect = data?.scopeMaxEffect;
+  if (data?.reasonClass === "out_of_scope" && effect === "commit" && scopeMaxEffect === "draft") return "当前只允许编辑草稿，下一步超出授权，未执行。";
+  if (data?.reasonClass === "out_of_scope" && effect === "draft" && scopeMaxEffect === "read") return "当前只允许查看，下一步需要编辑权限，未执行。";
+  if (data?.reasonClass === "out_of_scope" && effect === "commit" && scopeMaxEffect === "read") return "当前只允许查看，下一步超出授权，未执行。";
+  return "当前动作未执行。";
+}
+
+function classifyReviewReason(reason: string | undefined): "out_of_scope" | undefined {
+  return reason?.trim() === "The current task scope does not permit this operation effect."
+    ? "out_of_scope"
+    : undefined;
+}
+
 function integerValue(value: unknown): number | undefined {
   return typeof value === "number" && Number.isSafeInteger(value) ? value : undefined;
 }
@@ -1696,6 +1829,16 @@ function operationIdForExecution(
   proposal: Extract<AgentProposal, { kind: "act" }>,
   execution: unknown,
 ): string | undefined {
+  // The operation bound by Host/Task is the proposal step id.  A concrete
+  // desktop driver may return its own receipt id (for example a native
+  // request id); that id is evidence only and must not replace the durable
+  // business operation or make verification see two different ids.
+  const action = proposal.action as { readonly steps?: readonly unknown[] };
+  const first = Array.isArray(action.steps) ? action.steps[0] : undefined;
+  if (first && typeof first === "object" && typeof (first as Record<string, unknown>).operationId === "string") {
+    const operationId = (first as Record<string, unknown>).operationId as string;
+    if (operationId.trim()) return operationId.trim();
+  }
   const executionRecord = execution && typeof execution === "object" ? execution as Record<string, unknown> : {};
   const receipt = executionRecord.receipt;
   if (receipt && typeof receipt === "object") {
@@ -1710,12 +1853,6 @@ function operationIdForExecution(
       }
     }
     if (typeof receiptRecord.operationId === "string" && receiptRecord.operationId.trim()) return receiptRecord.operationId.trim();
-  }
-  const action = proposal.action as { readonly steps?: readonly unknown[] };
-  const first = Array.isArray(action.steps) ? action.steps[0] : undefined;
-  if (first && typeof first === "object" && typeof (first as Record<string, unknown>).operationId === "string") {
-    const operationId = (first as Record<string, unknown>).operationId as string;
-    if (operationId.trim()) return operationId.trim();
   }
   return undefined;
 }
@@ -1802,7 +1939,7 @@ function safeReadText(value: unknown, limit = 500): string | undefined {
   if (!normalized) return undefined;
   const redacted = normalized
     .replace(/\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]+/giu, "$1 [redacted]")
-    .replace(/\b(?:password|passcode|secret|token|api[_-]?key|authorization|cookie|session(?:id)?|csrf)[\s:=]+[^\s,;]+/giu, "$1=[redacted]")
+    .replace(/\b(password|passcode|secret|token|api[_-]?key|authorization|cookie|session(?:id)?|csrf)[\s:=]+[^\s,;]+/giu, "$1=[redacted]")
     .replace(/\b(?:eyJ[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{12,})\b/gu, "[redacted]");
   return redacted.slice(0, limit);
 }

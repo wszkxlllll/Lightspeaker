@@ -47,6 +47,16 @@ test("both GUI tools expose optional model plan and memory writes", () => {
   assert.match(tools.find((entry) => entry.name === "act")?.description ?? "", /dynamic/iu);
 });
 
+test("both GUI tools expose the optional observation note without adding a new tool", () => {
+  const tools = buildGuiToolDefinitions(capabilities);
+  for (const name of ["observe", "act"] as const) {
+    const properties = (tools.find((entry) => entry.name === name)?.parameters as { readonly properties?: Record<string, any> }).properties ?? {};
+    assert.equal(properties.observationNote?.type, "string");
+    assert.equal(properties.observationNote?.maxLength, 240);
+  }
+  assert.deepEqual(tools.map((tool) => tool.name), ["observe", "act"]);
+});
+
 test("GUI act validation rejects targets that exceed the capability target mode", () => {
   const noTargetCapabilities: GuiBackendCapabilities = {
     observe: capabilities.observe,

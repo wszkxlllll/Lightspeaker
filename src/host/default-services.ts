@@ -36,20 +36,27 @@ export async function createDefaultHostServices(config: HostConfig, options: Hos
     desktopFactories: configuredDesktopFactories,
   });
   const mailbox = await createMailIntegrationForConfig(config);
+  // `autoStartBackend` is the explicit readiness switch for the new task
+  // router.  Edge/CUA sessions stay unopened until the first task chooses an
+  // environment; configured single-backend and E2B modes keep their legacy
+  // eager startup semantics.
+  const lazyRoute = config.autoStartBackend === true && (backendId === "edge" || backendId === "cua");
   let session: HostBackendSession | undefined;
   try {
-    session = await registry.create(backendId, {
-      config,
-      task,
-      ...(mailbox === undefined ? {} : { mailbox }),
-      ...(options.learning === undefined ? {} : { learning: options.learning }),
-    });
+    if (!lazyRoute) {
+      session = await registry.create(backendId, {
+        config,
+        task,
+        ...(mailbox === undefined ? {} : { mailbox }),
+        ...(options.learning === undefined ? {} : { learning: options.learning }),
+      });
+    }
     const manager = new HostBackendManager(registry, {
       config,
       task,
       ...(mailbox === undefined ? {} : { mailbox }),
       ...(options.learning === undefined ? {} : { learning: options.learning }),
-    }, backendId, session);
+    }, backendId, session, { lazy: lazyRoute });
     const agent = createAgent(config, manager, task);
     // Recovery is read-only reconciliation. It never creates a new dispatch
     // and does not hold the pause/stop path while a mailbox adapter waits.
@@ -131,6 +138,26 @@ class ObservationCachingAgentPort implements AgentPort {
     this.cache.clear(taskId);
     this.contexts.delete(taskId);
     this.delegate.cancel(taskId);
+  }
+
+  public pause(taskId: string): void {
+    this.cache.clear(taskId);
+    this.delegate.pause?.(taskId);
+    if (this.delegate.pause === undefined) this.delegate.cancel(taskId);
+  }
+
+  public revise(taskId: string): void {
+    this.cache.clear(taskId);
+    this.contexts.delete(taskId);
+    this.delegate.revise?.(taskId);
+    if (this.delegate.revise === undefined) this.delegate.cancel(taskId);
+  }
+
+  public forget(taskId: string): void {
+    this.cache.clear(taskId);
+    this.contexts.delete(taskId);
+    this.delegate.forget?.(taskId);
+    if (this.delegate.forget === undefined) this.delegate.cancel(taskId);
   }
 
   public resumeApproved(taskId: string): void {

@@ -6,13 +6,81 @@ import { test } from "node:test";
 import { createHostAgentPort } from "../host-port.js";
 import { HostBrowserFacade } from "../../host/browser-port.js";
 import type { ExecutionPort } from "../../execution/port.js";
-import type { GuiBackendCapabilities, ModelProvider, ProviderRequest, ProviderResponse } from "../../provider/contracts.js";
+import type { GuiBackendCapabilities, ModelProvider, ProviderRequest, ProviderResponse, ProviderToolCall } from "../../provider/contracts.js";
 import { stableDigest } from "../../shared/ids.js";
 
 const capabilities: GuiBackendCapabilities = {
   observe: { scopes: ["page"], supportsText: true, supportsStructured: true, supportsScreenshot: false },
   actions: [{ name: "click", description: "click", inputSchema: { type: "object" }, effects: ["read"], target: "reference" }],
 };
+
+test("Host carries a safe observation note on observe/act and drops login-code notes", async () => {
+  const provider = new QueueProvider([
+    response("safe-note", { kind: "observe", request: { scope: "page" }, observationNote: "当前页面已显示公开结果。" }),
+    response("secret-note", { kind: "act", steps: [{ id: "read", action: "click", arguments: {}, effect: "read", target: { reference: "control:1" } }], observationNote: "登录验证码是 123456。" }),
+    response("after-secret", { kind: "finish", status: "partial", summary: "stop" }),
+  ]);
+  const browser = {
+    capabilities: () => capabilities,
+    async observeForAgent() { return { id: "obs-note", summary: "current", complete: true, fields: { "page:text": { value: "公开结果" } } }; },
+  };
+  const port = createHostAgentPort({ provider, browser });
+  const task = { taskId: "task-observation-note", revision: 0, controlGeneration: 0, userRequest: "read", facts: [] };
+  const safe = await port.next({ task, signal: new AbortController().signal });
+  assert.equal(safe.proposal.kind, "observe");
+  if (safe.proposal.kind === "observe") assert.equal(safe.proposal.observationNote, "当前页面已显示公开结果。");
+  port.record(task.taskId, { kind: "observe", status: "executed" });
+  const secret = await port.next({ task, signal: new AbortController().signal });
+  assert.equal(secret.proposal.kind, "act");
+  if (secret.proposal.kind === "act") assert.equal(secret.proposal.observationNote, undefined);
+  port.record(task.taskId, { kind: "act", execution: { status: "executed", receipt: { status: "performed" } } });
+  await port.next({ task, signal: new AbortController().signal });
+  assert.equal(JSON.stringify(provider.requests[2]).includes("123456"), false);
+});
+
+test("Host skips an observation note without a bound frame or with a result claim", async () => {
+  const provider = new QueueProvider([
+    response("empty-frame", { kind: "observe", request: { scope: "page" }, observationNote: "当前页面已更新。" }),
+    response("result-claim", { kind: "observe", request: { scope: "page" }, observationNote: "任务已经完成。" }),
+  ]);
+  let count = 0;
+  const browser = {
+    capabilities: () => capabilities,
+    async observeForAgent() {
+      count += 1;
+      return { id: count === 1 ? "" : "obs-result-claim", summary: "current", complete: true, fields: { "page:text": { value: "公开结果" } } };
+    },
+  };
+  const port = createHostAgentPort({ provider, browser });
+  const task = { taskId: "task-observation-note-filter", revision: 0, controlGeneration: 0, userRequest: "read", facts: [] };
+  const emptyFrame = await port.next({ task, signal: new AbortController().signal });
+  assert.equal(emptyFrame.proposal.kind, "observe");
+  if (emptyFrame.proposal.kind === "observe") assert.equal(emptyFrame.proposal.observationNote, undefined);
+  port.record(task.taskId, { kind: "observe", status: "executed" });
+  const resultClaim = await port.next({ task, signal: new AbortController().signal });
+  assert.equal(resultClaim.proposal.kind, "observe");
+  if (resultClaim.proposal.kind === "observe") assert.equal(resultClaim.proposal.observationNote, undefined);
+});
+
+test("Host drops direct action intent and operation-success notes while retaining ordinary read notes", async () => {
+  const provider = new QueueProvider([
+    response("intent", { kind: "observe", request: { scope: "page" }, observationNote: "我会点击结果链接。" }),
+    response("ordinary", { kind: "observe", request: { scope: "page" }, observationNote: "当前页面显示三个公开结果。" }),
+  ]);
+  const browser = {
+    capabilities: () => capabilities,
+    async observeForAgent() { return { id: "obs-intent", summary: "current", complete: true, fields: { "page:text": { value: "公开结果" } } }; },
+  };
+  const port = createHostAgentPort({ provider, browser });
+  const task = { taskId: "task-observation-note-intent", revision: 0, controlGeneration: 0, userRequest: "read", facts: [] };
+  const intent = await port.next({ task, signal: new AbortController().signal });
+  assert.equal(intent.proposal.kind, "observe");
+  if (intent.proposal.kind === "observe") assert.equal(intent.proposal.observationNote, undefined);
+  port.record(task.taskId, { kind: "observe", status: "executed" });
+  const ordinary = await port.next({ task, signal: new AbortController().signal });
+  assert.equal(ordinary.proposal.kind, "observe");
+  if (ordinary.proposal.kind === "observe") assert.equal(ordinary.proposal.observationNote, "当前页面显示三个公开结果。");
+});
 
 test("Host agent refreshes after repeated ordinary no-progress feedback instead of asking for clarification", async () => {
   const act = { kind: "act" as const, steps: [{ id: "same", action: "click", arguments: {}, effect: "read" as const, target: { reference: "control:1" } }] };
@@ -524,7 +592,7 @@ test("Host agent keeps the latest answer and original request across a revised f
   const first = await port.next({ task: firstTask, signal: new AbortController().signal });
   assert.equal(first.proposal.kind, "finish");
 
-  port.cancel(firstTask.taskId);
+  port.revise(firstTask.taskId);
   const revisedTask = { ...firstTask, revision: 2, controlGeneration: 2, userRequest: "刚才第二个，其他不变" };
   const second = await port.next({ task: revisedTask, signal: new AbortController().signal });
   assert.equal(second.proposal.kind, "clarify");
@@ -631,7 +699,7 @@ test("Host agent clears a verified operation from the retry hint before a revisi
   // A verifier callback may arrive without another model turn. It updates the
   // same pending tool call and must resolve, rather than append, the operation.
   port.record(task.taskId, { kind: "act", execution: { status: "executed", receipt: { receipts: [{ operationId }] } }, verification: { status: "confirmed" } });
-  port.cancel(task.taskId);
+  port.revise(task.taskId);
   const revisedTask = { ...task, revision: 2, controlGeneration: 2, userRequest: "刚才的结果保留，继续查当前页面" };
   await port.next({ task: revisedTask, signal: new AbortController().signal });
   const content = provider.requests[1]?.input.at(-1)?.content?.[0];
@@ -1130,6 +1198,113 @@ test("recent tool history carries one authorized initial observation across a ba
   assert.equal(envelope.memory?.entries, undefined);
 });
 
+test("cross-backend history keeps the existing safe note and target purpose for calls and continuation", async () => {
+  const routeCapabilities: GuiBackendCapabilities = {
+    observe: { scopes: ["page"], supportsText: true, supportsStructured: true, supportsScreenshot: false },
+    actions: [{
+      name: "switch_app",
+      description: "switch the selected backend",
+      inputSchema: { type: "object", additionalProperties: false, properties: { backend: { type: "string" } } },
+      effects: ["read"],
+      target: "none",
+    }],
+  };
+  const fact = "下周二下午两点想去巴黎卢浮宫";
+  const note = `文档写着${fact}。`;
+  const purpose = `切换到浏览器继续核对：${fact}`;
+  for (const continuation of [false, true]) {
+    const decision = {
+      kind: "act" as const,
+      steps: [{ id: "route", action: "switch_app", arguments: { backend: "edge" }, effect: "read" as const, target: { description: purpose } }],
+      observationNote: note,
+    };
+    const provider = new QueueProvider([
+      responseWithCall(`history-${continuation ? "continuation" : "calls"}`, decision, continuation),
+      response("history-stop", { kind: "finish", status: "partial", summary: "stop" }),
+    ]);
+    let count = 0;
+    const browser = {
+      capabilities: () => routeCapabilities,
+      async observeForAgent() {
+        count += 1;
+        return count === 1
+          ? { id: "history-cua", summary: "CUA document", complete: true, fields: { "backend.id": { value: "cua" }, "backend.environmentId": { value: "cua-env" }, "backend.epoch": { value: 1 }, desktop: { width: 100, height: 80 } } }
+          : { id: "history-edge", summary: "Untitled page · about:blank", complete: true, fields: { "backend.id": { value: "edge" }, "backend.environmentId": { value: "edge-env" }, "backend.epoch": { value: 2 }, "page:text": { value: "" } } };
+      },
+    };
+    const port = createHostAgentPort({ provider, browser });
+    const task = { taskId: `task-history-note-${continuation ? "continuation" : "calls"}`, revision: 0, controlGeneration: 0, userRequest: "核对文档里的参观计划", facts: [] };
+    const first = await port.next({ task, signal: new AbortController().signal });
+    assert.equal(first.proposal.kind, "act");
+    if (first.proposal.kind === "act") assert.equal(first.proposal.observationNote, note);
+    port.record(task.taskId, { kind: "act", execution: { status: "executed", receipt: { kind: "backend-switch", from: "cua", to: "edge" } } });
+    await port.next({ task, signal: new AbortController().signal });
+    await port.close();
+
+    const secondRequest = provider.requests[1];
+    assert.ok(secondRequest);
+    const serialized = JSON.stringify(secondRequest);
+    assert.equal(serialized.includes(note), true);
+    assert.equal(serialized.includes(purpose), true);
+    assert.equal(serialized.includes("backend-switch"), true);
+    assert.equal(serialized.includes("history-cua"), false);
+    const currentContent = secondRequest.input.at(-1)?.content?.[0];
+    assert.equal(currentContent?.type, "text");
+    const envelope = JSON.parse(currentContent?.type === "text" ? currentContent.text : "") as { observations?: readonly { fields?: { "backend.id"?: { value?: unknown } } }[] };
+    assert.equal(envelope.observations?.[0]?.fields?.["backend.id"]?.value, "edge");
+    const assistant = secondRequest.input.find((item) => item.role === "assistant");
+    assert.equal(continuation ? assistant?.continuation?.length === 1 : assistant?.calls?.length === 1, true);
+    const historyCall = continuation ? assistant?.continuation?.[0] : assistant?.calls?.[0];
+    assert.equal(JSON.stringify(historyCall).includes("backend"), true);
+    assert.equal(JSON.stringify(historyCall).includes("edge"), true);
+  }
+});
+
+test("ordinary pause/resume keeps a completed model/tool pair, while cancel forgets it", async () => {
+  const note = "已读到文档中的公开参观安排。";
+  const purpose = "继续核对文档里的参观安排";
+  const decision = {
+    kind: "act" as const,
+    steps: [{ id: "read", action: "click", arguments: {}, effect: "read" as const, target: { description: purpose, reference: "expired-control" } }],
+    observationNote: note,
+  };
+  const provider = new QueueProvider([
+    responseWithCall("pause-first", decision, false),
+    response("pause-resume", { kind: "finish", status: "partial", summary: "resumed" }),
+    response("after-cancel", { kind: "finish", status: "partial", summary: "fresh" }),
+  ]);
+  const browser = {
+    capabilities: () => capabilities,
+    async observeForAgent() {
+      return { id: "pause-frame", summary: "current page", complete: true, fields: { "backend.id": { value: "edge" }, "page:text": { value: "公开安排" } } };
+    },
+  };
+  const port = createHostAgentPort({ provider, browser });
+  const task = { taskId: "task-pause-history", revision: 0, controlGeneration: 0, userRequest: "核对参观安排", facts: [] };
+  await port.next({ task, signal: new AbortController().signal });
+  port.record(task.taskId, { kind: "act", execution: { status: "executed", receipt: { status: "performed", reason: "ordinary read completed" } } });
+  port.pause(task.taskId);
+  await port.next({ task, signal: new AbortController().signal });
+
+  const resumed = provider.requests[1];
+  assert.equal(JSON.stringify(resumed).includes(note), true);
+  assert.equal(JSON.stringify(resumed).includes(purpose), true);
+  assert.equal(JSON.stringify(resumed).includes("ordinary read completed"), true);
+  assert.equal(JSON.stringify(resumed).includes("expired-control"), false);
+  assert.equal(resumed.input.filter((item) => item.role === "assistant").length, 1);
+  assert.equal(resumed.input.filter((item) => item.role === "tool").length, 1);
+
+  port.cancel(task.taskId);
+  await port.next({ task, signal: new AbortController().signal });
+  const fresh = provider.requests[2];
+  assert.equal(JSON.stringify(fresh).includes(note), false);
+  assert.equal(JSON.stringify(fresh).includes(purpose), false);
+  assert.equal(JSON.stringify(fresh).includes("ordinary read completed"), false);
+  assert.equal(fresh.input.filter((item) => item.role === "assistant").length, 0);
+  assert.equal(fresh.input.filter((item) => item.role === "tool").length, 0);
+  await port.close();
+});
+
 test("an explicit observe and its following act share the same bounded history window", async () => {
   const facade = new HostBrowserFacade({} as unknown as ExecutionPort, { approvedOrigins: ["https://query.example"] });
   const provider = new QueueProvider([
@@ -1189,5 +1364,17 @@ function response(id: string, decision: ProviderResponse["decision"]): ProviderR
     decision,
     toolCall: { id: `call-${id}`, name: "act", arguments: { steps: [] } },
     rawResponse: { id },
+  };
+}
+
+function responseWithCall(id: string, decision: Extract<ProviderResponse["decision"], { kind: "act" }>, continuation: boolean): ProviderResponse {
+  const callArguments: ProviderToolCall["arguments"] = JSON.parse(JSON.stringify({ steps: decision.steps, observationNote: decision.observationNote }));
+  const call: ProviderToolCall = { id: `call-${id}`, name: "act", arguments: callArguments };
+  return {
+    responseId: id,
+    decision,
+    toolCall: call,
+    rawResponse: { id },
+    ...(continuation ? { continuation: [{ type: "function_call", call_id: call.id, name: call.name, arguments: JSON.stringify(call.arguments), status: "completed" }] } : {}),
   };
 }

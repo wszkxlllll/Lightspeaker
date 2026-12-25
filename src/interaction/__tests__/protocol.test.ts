@@ -146,6 +146,43 @@ test("uncertain pause and cancel keep the prior task status until Host confirmat
   }
 });
 
+test("uncertain resume keeps the paused generation and an explicit retry can continue once", async () => {
+  const controls: string[] = [];
+  let resumeCalls = 0;
+  const controller = new InteractionController("task-uncertain-resume", {
+    requestControl: async (request) => {
+      controls.push(request.kind);
+      if (request.kind === "resume") {
+        resumeCalls += 1;
+        return resumeCalls === 1 ? { applied: false, message: "电脑没有回传继续确认" } : { applied: true };
+      }
+      return { applied: true };
+    },
+  });
+  controller.setWorking();
+  const paused = await controller.handle(command("task-uncertain-resume", "pause-before-resume", "urgent_stop"));
+  assert.equal(paused.status, "applied");
+  assert.equal(controller.snapshot().controlGeneration, 1);
+
+  const unknown = await controller.handle(command("task-uncertain-resume", "resume-unknown", "resume"));
+  assert.equal(unknown.status, "outcome_unknown");
+  assert.equal(controller.snapshot().status, "paused");
+  assert.equal(controller.snapshot().controlPending, true);
+  assert.equal(controller.snapshot().controlGeneration, 1);
+
+  const duplicate = await controller.handle(command("task-uncertain-resume", "resume-unknown", "resume"));
+  assert.equal(duplicate.status, "outcome_unknown");
+  assert.equal(duplicate.duplicate, true);
+  assert.equal(resumeCalls, 1);
+
+  const retried = await controller.handle(command("task-uncertain-resume", "resume-retry", "resume"));
+  assert.equal(retried.status, "applied");
+  assert.equal(controller.snapshot().status, "working");
+  assert.equal(controller.snapshot().controlPending, false);
+  assert.equal(controller.snapshot().controlGeneration, 2);
+  assert.deepEqual(controls, ["urgent_stop", "resume", "resume"]);
+});
+
 test("speech onset after a complete approval playback stays bound to that approval", async () => {
   let now = 1_000;
   const decisions: string[] = [];
@@ -550,4 +587,73 @@ test("public progress is queryable without a model turn and stale generations ca
   const idle = new InteractionController("task-progress-idle");
   assert.equal(idle.setProgress({ phase: "error", text: "提示不能改变任务状态", revision: 0, controlGeneration: 0 }), true);
   assert.equal(idle.snapshot().status, "idle");
+});
+
+test("observation notes use the notice event lane without replacing the fixed program progress", () => {
+  const controller = new InteractionController("task-observation-notice");
+  controller.setWorking();
+  assert.equal(controller.setProgress({ phase: "thinking", text: "正在等待模型返回下一步。", revision: 0, controlGeneration: 0 }), true);
+  const before = controller.snapshot();
+  assert.equal(controller.setProgress({ phase: "observing", text: "当前页面已显示公开结果。", observationNote: true, revision: 0, controlGeneration: 0 }), true);
+  const after = controller.snapshot();
+  assert.deepEqual(after.progress, before.progress);
+  const note = controller.events().at(-1);
+  assert.equal(note?.type, "notice");
+  assert.equal(note?.data.observationNote, true);
+  assert.equal(note?.data.text, "当前页面已显示公开结果。");
+});
+
+test("cancelled terminal projection cannot regress to a paused clarification after reconnect", () => {
+  const controller = new InteractionController("task-cancel-reconnect-race");
+  controller.syncTaskView({
+    taskId: "task-cancel-reconnect-race",
+    status: "waiting_user",
+    revision: 0,
+    controlGeneration: 1,
+    pendingQuestion: { questionId: "old-question", question: "旧问题" },
+  });
+  controller.syncTaskView({
+    taskId: "task-cancel-reconnect-race",
+    status: "cancelled",
+    revision: 0,
+    controlGeneration: 1,
+    pendingQuestion: { questionId: "old-question", question: "旧问题" },
+  });
+  controller.setConnection("offline");
+  controller.setConnection("connected");
+  controller.syncTaskView({
+    taskId: "task-cancel-reconnect-race",
+    status: "paused",
+    revision: 0,
+    controlGeneration: 1,
+    pendingQuestion: { questionId: "old-question", question: "旧问题" },
+  });
+  assert.equal(controller.snapshot().status, "cancelled");
+  assert.equal(controller.snapshot().question, undefined);
+  assert.equal(controller.snapshot().controlPending, false);
+});
+
+test("authoritative cancelled view recovers a speculative control generation and drops progress", () => {
+  const controller = new InteractionController("task-cancel-terminal-recovery");
+  controller.setWorking();
+  assert.equal(controller.setProgress({ phase: "observing", text: "旧进度", revision: 0, controlGeneration: 0 }), true);
+  controller.setConnection("reconnecting");
+  controller.syncTaskView({
+    taskId: "task-cancel-terminal-recovery",
+    status: "paused",
+    revision: 0,
+    controlGeneration: 2,
+  });
+  assert.equal(controller.snapshot().controlPending, true);
+  controller.syncTaskView({
+    taskId: "task-cancel-terminal-recovery",
+    status: "cancelled",
+    revision: 0,
+    controlGeneration: 1,
+  });
+  assert.equal(controller.snapshot().status, "cancelled");
+  assert.equal(controller.snapshot().controlGeneration, 1);
+  assert.equal(controller.snapshot().progress, undefined);
+  assert.equal(controller.setProgress({ phase: "blocked", text: "迟到的旧进度", revision: 0, controlGeneration: 1 }), false);
+  assert.equal(controller.snapshot().progress, undefined);
 });

@@ -247,6 +247,51 @@ test("safe same-origin navigation is read, while exit, download, external, and a
   }
 });
 
+test("public-web fresh cross-origin hrefs are read without path-word false positives, while effect/download boundaries stay protected", async () => {
+  const current = { ...observation(), forms: [] };
+  const href = `https://www.baidu.com/link?url=${"x".repeat(700)}&mode=update`;
+  const link = {
+    ...current.elements[1]!,
+    tag: "a",
+    type: "a",
+    role: "link",
+    name: "中心馆地图 - 上海图书馆 更新",
+    navigationUrl: href,
+    actionSignals: ["href=http://www.baidu.com/link?url="],
+    opensNewContext: true,
+  };
+  const execution = { observe: async () => ({ status: "executed" as const, observation: { ...current, elements: [link] } }) } as unknown as ExecutionPort;
+  const facade = new HostBrowserFacade(execution, { publicWeb: true });
+  const read = await facade.evidenceFor({ action: "click", effect: "read", target: { reference: "control:0" }, arguments: {} }, task);
+  assert.equal(read.facts.observed, "read");
+  assert.equal(read.facts.submitBoundary, "absent");
+
+  const effect = { ...link, actionSignals: ["href=https://outside.example/update", "onclick=effect:update"] };
+  const effectEvidence = await new HostBrowserFacade({ observe: async () => ({ status: "executed" as const, observation: { ...current, elements: [effect] } }) } as unknown as ExecutionPort, { publicWeb: true }).evidenceFor({ action: "click", effect: "read", target: { reference: "control:0" }, arguments: {} }, task);
+  assert.equal(effectEvidence.facts.observed, "commit");
+  assert.equal(effectEvidence.facts.submitBoundary, "confirmed");
+
+  const download = { ...link, actionSignals: ["href=https://outside.example/update.pdf", "download=notice.pdf"] };
+  const downloadEvidence = await new HostBrowserFacade({ observe: async () => ({ status: "executed" as const, observation: { ...current, elements: [download] } }) } as unknown as ExecutionPort, { publicWeb: true }).evidenceFor({ action: "click", effect: "read", target: { reference: "control:0" }, arguments: {} }, task);
+  assert.equal(downloadEvidence.facts.observed, "unknown");
+  assert.equal(downloadEvidence.facts.submitBoundary, "unknown");
+
+  const dangerous = { ...link, navigationUrl: "https://outside.example/delete", actionSignals: ["href=https://outside.example/delete"] };
+  const dangerousEvidence = await new HostBrowserFacade({ observe: async () => ({ status: "executed" as const, observation: { ...current, elements: [dangerous] } }) } as unknown as ExecutionPort, { publicWeb: true }).evidenceFor({ action: "click", effect: "read", target: { reference: "control:0" }, arguments: {} }, task);
+  assert.equal(dangerousEvidence.facts.observed, "unknown");
+  assert.equal(dangerousEvidence.facts.submitBoundary, "unknown");
+
+  for (const route of ["delete-account", "sign-out", "save-settings", "remove-user"]) {
+    const compound = { ...link, navigationUrl: `https://outside.example/${route}`, actionSignals: [`href=https://outside.example/${route}`] };
+    const compoundEvidence = await new HostBrowserFacade({ observe: async () => ({ status: "executed" as const, observation: { ...current, elements: [compound] } }) } as unknown as ExecutionPort, { publicWeb: true }).evidenceFor({ action: "click", effect: "read", target: { reference: "control:0" }, arguments: {} }, task);
+    assert.equal(compoundEvidence.facts.observed, "unknown", route);
+  }
+
+  const articleSlug = { ...link, navigationUrl: "https://outside.example/posts/how-to-delete", actionSignals: ["href=https://outside.example/posts/how-to-delete"] };
+  const articleEvidence = await new HostBrowserFacade({ observe: async () => ({ status: "executed" as const, observation: { ...current, elements: [articleSlug] } }) } as unknown as ExecutionPort, { publicWeb: true }).evidenceFor({ action: "click", effect: "read", target: { reference: "control:0" }, arguments: {} }, task);
+  assert.equal(articleEvidence.facts.observed, "read");
+});
+
 test("model projection removes hidden tokens/options and avoids repeating visible rich-editor text", () => {
   const current = observation();
   const richBody = "visible rich editor body and signature that should be carried once";

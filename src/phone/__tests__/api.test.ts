@@ -62,6 +62,84 @@ test("phone API exposes a real pairing flow, guarded commands, and an explicit v
   await voice.close();
 });
 
+test("phone API forwards startBackend only when materializing the first task and keeps retries idempotent", async () => {
+  const pairing = new PairingService({ randomToken: () => "start-backend-token-abcdefghijklmnopqrstuvwxyz" });
+  const voice = new VoiceSessionManager(new UnavailableVoiceProvider());
+  const controllers = new Map<string, InteractionController>();
+  const routed: Array<string | undefined> = [];
+  const observedInputs: Array<Record<string, unknown>> = [];
+  const api = new PhoneApi({
+    pairing,
+    voice,
+    getInteraction: (_session, taskId) => controllers.get(taskId),
+    createTaskFromText: async (_session, _text, _scope, _continuation, startBackend) => {
+      routed.push(startBackend);
+      const controller = new InteractionController("task-start-backend", {
+        onUserText: (input) => { observedInputs.push(input as unknown as Record<string, unknown>); return { initial: true }; },
+      });
+      controllers.set(controller.taskId, controller);
+      return { taskId: controller.taskId };
+    },
+  });
+  const session = await pairPhone(api, "start-backend-phone");
+  const auth = phoneAuth(session);
+  const invalid = await api.handle({
+    method: "POST",
+    path: "/api/phone/commands",
+    headers: auth,
+    body: { commandId: "start-backend-invalid", taskId: "default", kind: "text", text: "打开网页", startBackend: "remote" },
+  });
+  assert.equal(invalid.status, 400);
+  assert.deepEqual(routed, []);
+  const first = await api.handle({
+    method: "POST",
+    path: "/api/phone/commands",
+    headers: auth,
+    body: { commandId: "start-backend-first", taskId: "default", kind: "text", text: "打开网页", startBackend: "cua" },
+  });
+  assert.equal(first.status, 200);
+  assert.deepEqual(routed, ["cua"]);
+  assert.equal("startBackend" in (observedInputs[0] ?? {}), false, "route selection must not enter the Interaction command");
+
+  const retry = await api.handle({
+    method: "POST",
+    path: "/api/phone/commands",
+    headers: auth,
+    body: { commandId: "start-backend-first", taskId: "default", kind: "text", text: "打开网页", startBackend: "cua" },
+  });
+  assert.equal(retry.status, 200);
+  assert.deepEqual(routed, ["cua"], "same command id must not create a second routed task");
+
+  const conflict = await api.handle({
+    method: "POST",
+    path: "/api/phone/commands",
+    headers: auth,
+    body: { commandId: "start-backend-first", taskId: "default", kind: "text", text: "打开网页", startBackend: "edge" },
+  });
+  assert.equal(conflict.status, 409);
+
+  const revised = await api.handle({
+    method: "POST",
+    path: "/api/phone/commands",
+    headers: auth,
+    body: { commandId: "start-backend-revise", taskId: "task-start-backend", kind: "text", text: "改看桌面", startBackend: "edge" },
+  });
+  assert.equal(revised.status, 200);
+  assert.deepEqual(routed, ["cua"], "a revise cannot change the task route");
+  assert.equal("startBackend" in (observedInputs.at(-1) ?? {}), false);
+
+  controllers.get("task-start-backend")!.setResult({ outcome: "succeeded", text: "已完成", checkedAt: Date.now(), verified: true });
+  const followup = await api.handle({
+    method: "POST",
+    path: "/api/phone/commands",
+    headers: auth,
+    body: { commandId: "start-backend-followup", taskId: "task-start-backend", kind: "text", text: "继续只读追问", startBackend: "auto" },
+  });
+  assert.equal(followup.status, 200);
+  assert.deepEqual(routed, ["cua", undefined], "terminal follow-up remains read-only compatibility and does not select a route");
+  await voice.close();
+});
+
 test("phone API never accepts a non-HTTPS pairing origin except loopback development", async () => {
   const pairing = new PairingService();
   const voice = new VoiceSessionManager(new UnavailableVoiceProvider());

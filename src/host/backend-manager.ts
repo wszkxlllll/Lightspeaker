@@ -1,6 +1,7 @@
 import type { AgentHandoff, AgentObservation } from "../agent/contracts.js";
+import type { ConfirmationImage } from "../desktop/screenshot-crop.js";
 import type { GuiActionCapability, GuiBackendCapabilities } from "../provider/contracts.js";
-import type { ExecutionContext, ExecutionPort, ExecutionResult, ReviewContext, ReviewDecision, ReviewPort, TaskView, VerifierPort } from "./contracts.js";
+import type { ExecutionContext, ExecutionPort, ExecutionResult, HostStartBackend, ReviewContext, ReviewDecision, ReviewPort, TaskView, VerifierPort } from "./contracts.js";
 import type { HostBackendDescriptor, HostBackendFactoryContext, HostBackendRegistry, HostBackendSession } from "./backend-contracts.js";
 
 export const BACKEND_SWITCH_ACTION = "switch_app";
@@ -38,47 +39,62 @@ type SwitchReceipt = {
 export class HostBackendManager {
   private readonly sessions = new Map<string, HostBackendSession>();
   private readonly operationSessions = new Map<string, { taskId: string; id: string; epoch: number }>();
-  private readonly taskBindings = new Map<string, { id: string; epoch: number }>();
+  private readonly taskBindings = new Map<string, { id?: string; epoch: number }>();
   private readonly initialId: string;
-  private activeId: string;
+  private readonly lazy: boolean;
+  /** Serialize shared desktop handoff/session startup across concurrent tasks. */
+  private routeTail: Promise<void> = Promise.resolve();
+  private activeId: string | undefined;
   private epoch = 0;
 
   public constructor(
     private readonly registry: HostBackendRegistry,
     private readonly context: HostBackendFactoryContext,
     initialId: string,
-    initial: HostBackendSession,
+    initial?: HostBackendSession,
+    options: { readonly lazy?: boolean } = {},
   ) {
-    this.activeId = initialId;
+    this.lazy = options.lazy === true || initial === undefined;
+    this.activeId = initial === undefined ? undefined : initialId;
     this.initialId = initialId;
-    this.sessions.set(initialId, initial);
+    if (initial !== undefined) this.sessions.set(initialId, initial);
   }
 
-  public descriptor(): HostBackendDescriptor { return this.active().descriptor; }
+  public descriptor(): HostBackendDescriptor { return this.active()?.descriptor ?? routeDescriptor(); }
   public epochId(taskId?: string): string {
     const binding = taskId === undefined ? { id: this.activeId, epoch: this.epoch } : this.binding(taskId);
-    return this.sessions.get(binding.id)!.descriptor.environmentId + ":" + binding.epoch;
+    const session = binding.id === undefined ? undefined : this.sessions.get(binding.id);
+    return (session?.descriptor.environmentId ?? routeDescriptor().environmentId) + ":" + binding.epoch;
   }
   public capabilities(taskId?: string): GuiBackendCapabilities {
     const binding = taskId === undefined ? { id: this.activeId } : this.binding(taskId);
-    const session = this.sessions.get(binding.id)!;
-    return addSwitch(session.capabilities, this.availableIds(binding.id));
+    const session = binding.id === undefined ? undefined : this.sessions.get(binding.id);
+    if (session === undefined) return routeCapabilities(this.switchableBackendIds(undefined));
+    return addSwitch(session.capabilities, this.availableIds(binding.id), binding.id === undefined);
   }
 
   public async observeForAgent(task: Pick<TaskView, "taskId" | "revision" | "controlGeneration" | "userRequest" | "facts" | "scope" | "continuation">, signal: AbortSignal): Promise<AgentObservation> {
     const binding = this.binding(task.taskId);
-    const session = this.sessions.get(binding.id)!;
+    const session = binding.id === undefined ? undefined : this.sessions.get(binding.id);
+    if (session === undefined) return this.pendingRouteObservation(task, binding.epoch);
     return addContext(await session.agentBrowser.observeForAgent(task, signal), session.descriptor, binding.epoch);
   }
   public cacheEpoch(taskId?: string): string { return this.epochId(taskId); }
   public rememberObservationForTaskId(taskId: string, observation: unknown): void {
     const binding = this.binding(taskId);
-    if (isAgentObservation(observation) && !agentObservationMatchesBinding(observation, this.sessions.get(binding.id)!.descriptor, binding.epoch)) return;
-    this.sessions.get(binding.id)!.agentBrowser.rememberObservationForTaskId?.(taskId, observation);
+    const session = binding.id === undefined ? undefined : this.sessions.get(binding.id);
+    if (session === undefined) return;
+    if (isAgentObservation(observation) && !agentObservationMatchesBinding(observation, session.descriptor, binding.epoch)) return;
+    session.agentBrowser.rememberObservationForTaskId?.(taskId, observation);
   }
   public projectObservation(observation: unknown, taskId?: string): AgentObservation | undefined {
     const binding = taskId === undefined ? undefined : this.binding(taskId);
-    const session = taskId === undefined ? this.active() : this.sessions.get(binding!.id)!;
+    const session = taskId === undefined
+      ? this.active()
+      : binding?.id === undefined
+        ? undefined
+        : this.sessions.get(binding.id);
+    if (session === undefined) return undefined;
     if (isAgentObservation(observation)) return binding === undefined || agentObservationMatchesBinding(observation, session.descriptor, binding.epoch) ? observation : undefined;
     const projected = session.agentBrowser.projectObservation?.(observation, taskId);
     if (projected === undefined) return undefined;
@@ -111,26 +127,43 @@ export class HostBackendManager {
       if (!target.ok) return { kind: "stop", reason: target.reason };
       return { kind: "allow", effect: "read", permit: { kind: BACKEND_SWITCH_ACTION, epoch: this.epochId(context.task.taskId), target: request } };
     }
-    return this.sessions.get(this.binding(context.task.taskId).id)!.review.evaluate(context);
+    const id = this.binding(context.task.taskId).id;
+    const session = id === undefined ? undefined : this.sessions.get(id);
+    if (session === undefined) return { kind: "stop", effect: "read", reason: "请先选择一个已授权的操作环境。" };
+    return session.review.evaluate(context);
   }
   public async evaluate(context: ReviewContext): Promise<ReviewDecision> { return this.review(context); }
   public async decide(input: Parameters<NonNullable<ReviewPort["decide"]>>[0]): Promise<Awaited<ReturnType<NonNullable<ReviewPort["decide"]>>>> {
-    const review = this.sessions.get(this.binding(input.task.taskId).id)!.review;
+    const id = this.binding(input.task.taskId).id;
+    const review = id === undefined ? undefined : this.sessions.get(id)?.review;
+    if (review === undefined) return { accepted: false, reason: "backend review is not ready" };
     return review.decide ? review.decide.call(review, input) : { accepted: false, reason: "backend review does not support decisions" };
   }
   public async authorize(input: Parameters<NonNullable<ReviewPort["authorize"]>>[0]): Promise<Awaited<ReturnType<NonNullable<ReviewPort["authorize"]>>>> {
-    const review = this.sessions.get(this.binding(input.task.taskId).id)!.review;
+    const id = this.binding(input.task.taskId).id;
+    const review = id === undefined ? undefined : this.sessions.get(id)?.review;
+    if (review === undefined) return { authorized: false, reason: "backend review is not ready" };
     return review.authorize ? review.authorize.call(review, input) : { authorized: false, reason: "backend review does not support live authorization" };
+  }
+  public async confirmationImage(input: { readonly taskId: string; readonly approvalId: string; readonly revision: number; readonly controlGeneration: number }, signal?: AbortSignal): Promise<ConfirmationImage | undefined> {
+    const id = this.binding(input.taskId).id;
+    const review = (id === undefined ? undefined : this.sessions.get(id)?.review) as ReviewPort & {
+      confirmationImage?: (value: typeof input, signal?: AbortSignal) => Promise<ConfirmationImage | undefined>;
+    } | undefined;
+    return review?.confirmationImage?.call(review, input, signal);
   }
 
   public async execute(context: ExecutionContext): Promise<ExecutionResult> {
     const first = firstStep(context.proposal.action);
     if (first?.action !== BACKEND_SWITCH_ACTION) {
       const binding = this.binding(context.task.taskId);
-      const session = this.sessions.get(binding.id)!;
+      if (binding.id === undefined) return { status: "blocked", reason: "请先选择一个已授权的操作环境。" };
+      const boundId = binding.id;
+      const session = this.sessions.get(boundId);
+      if (session === undefined) return { status: "blocked", reason: "当前操作环境尚未准备好，请重新选择。" };
       const execution = session.execution;
       const result = await execution.execute.call(execution, context);
-      for (const operationId of operationIds(context.proposal.action)) this.operationSessions.set(operationId, { taskId: context.task.taskId, id: binding.id, epoch: binding.epoch });
+      for (const operationId of operationIds(context.proposal.action)) this.operationSessions.set(operationId, { taskId: context.task.taskId, id: boundId, epoch: binding.epoch });
       return {
         ...result,
         receipt: result.receipt && typeof result.receipt === "object" && !Array.isArray(result.receipt)
@@ -171,12 +204,16 @@ export class HostBackendManager {
     }
   }
   public async observe(input: Parameters<NonNullable<ExecutionPort["observe"]>>[0]): Promise<ExecutionResult> {
-    const session = this.sessions.get(this.binding(input.task.taskId).id)!;
+    const id = this.binding(input.task.taskId).id;
+    const session = id === undefined ? undefined : this.sessions.get(id);
+    if (session === undefined) return { status: "blocked", reason: "请先选择一个已授权的操作环境。" };
     const observe = session.execution.observe;
     return observe ? observe.call(session.execution, input) : { status: "blocked", reason: "active backend cannot observe" };
   }
   public async prepareRead(input: Parameters<NonNullable<ExecutionPort["prepareRead"]>>[0]): Promise<ExecutionResult> {
-    const session = this.sessions.get(this.binding(input.taskId).id)!;
+    const id = this.binding(input.taskId).id;
+    const session = id === undefined ? undefined : this.sessions.get(id);
+    if (session === undefined) return { status: "blocked", reason: "请先选择一个已授权的操作环境。" };
     const prepareRead = session.execution.prepareRead;
     return prepareRead ? prepareRead.call(session.execution, input) : { status: "blocked", reason: "active backend cannot prepare a read" };
   }
@@ -216,7 +253,8 @@ export class HostBackendManager {
       // restart: another configured backend may own the old operation. Keep
       // the historical fallback only when the enabled switch set has exactly
       // one possible environment (the Edge-only recovery case).
-      if (this.switchableBackendIds().length === 1) return this.active().verifier.verify(input);
+      const active = this.active();
+      if (this.switchableBackendIds().length === 1 && active !== undefined) return active.verifier.verify(input);
       return { status: "unconfirmed", missing: ["backend session for operation is unavailable"] };
     }
     const session = this.sessions.get(binding.id);
@@ -224,34 +262,75 @@ export class HostBackendManager {
     return session.verifier.verify(input);
   }
   public async stop(taskId: string, generation: number): Promise<{ confirmed: boolean; reason?: string }> {
-    const session = this.sessions.get(this.binding(taskId).id)!;
+    const id = this.binding(taskId).id;
+    const session = id === undefined ? undefined : this.sessions.get(id);
+    if (session === undefined) return { confirmed: true };
     return session.execution.stop(taskId, generation).catch((error) => ({ confirmed: false, reason: error instanceof Error ? error.message : String(error) }));
   }
   public resume(generation: number, taskId?: string): void {
-    const session = taskId === undefined ? this.active() : this.sessions.get(this.binding(taskId).id);
+    const binding = taskId === undefined ? undefined : this.binding(taskId);
+    const session = taskId === undefined
+      ? this.active()
+      : binding?.id === undefined
+        ? undefined
+        : this.sessions.get(binding.id);
     session?.execution.resume?.(generation);
   }
   public async health(): Promise<Record<string, unknown>> {
-    const health = await this.active().execution.health();
+    const active = this.active();
+    if (active === undefined) return { backendId: routeDescriptor().id, environmentId: routeDescriptor().environmentId, epoch: this.epoch, availableBackends: this.switchableBackendIds(undefined), routePending: true };
+    const health = await active.execution.health();
     return { ...health, backendId: this.descriptor().id, environmentId: this.descriptor().environmentId, epoch: this.epoch, availableBackends: this.switchableBackendIds() };
   }
   public async close(): Promise<void> {
+    await this.routeTail.catch(() => undefined);
     const sessions = [...this.sessions.values()];
     this.sessions.clear();
     await Promise.all(sessions.map((session) => session.close().catch(() => undefined)));
   }
 
-  private active(): HostBackendSession {
-    const session = this.sessions.get(this.activeId);
-    if (session === undefined) throw new Error("HOST_BACKEND_SESSION_NOT_FOUND:" + this.activeId);
-    return session;
+  /** Select the first environment without adding a model decision. */
+  public async prepareTask(taskId: string, startBackend: HostStartBackend = "auto"): Promise<{ accepted: boolean; reason?: string }> {
+    const current = this.binding(taskId);
+    if (startBackend === "auto") {
+      if (current.id !== undefined || !this.lazy) return { accepted: true };
+      this.taskBindings.set(taskId, { id: undefined, epoch: current.epoch });
+      return { accepted: true };
+    }
+    if (startBackend !== "edge" && startBackend !== "cua") return { accepted: false, reason: "HOST_START_BACKEND_INVALID" };
+    if (!this.switchableBackendIds(current.id).includes(startBackend)) return { accepted: false, reason: `HOST_BACKEND_SWITCH_NOT_ENABLED:${startBackend}` };
+    if (current.id === startBackend) return { accepted: true };
+    try {
+      await this.switchTo(taskId, { backend: startBackend }, new AbortController().signal);
+      return { accepted: true };
+    } catch (error) {
+      return { accepted: false, reason: error instanceof Error ? error.message : String(error) };
+    }
   }
-  private binding(taskId: string): { id: string; epoch: number } {
+
+  private active(): HostBackendSession | undefined {
+    return this.activeId === undefined ? undefined : this.sessions.get(this.activeId);
+  }
+  private binding(taskId: string): { id?: string; epoch: number } {
     const existing = this.taskBindings.get(taskId);
     if (existing !== undefined) return existing;
-    const created = { id: this.initialId, epoch: 0 };
+    const created = { ...(this.lazy ? {} : { id: this.initialId }), epoch: 0 };
     this.taskBindings.set(taskId, created);
     return created;
+  }
+  private pendingRouteObservation(task: Pick<TaskView, "taskId" | "revision">, epoch: number): AgentObservation {
+    const available = this.switchableBackendIds(undefined);
+    return addContext({
+      id: `route-selection:${task.taskId}:${task.revision}:${epoch}`,
+      summary: available.length === 0
+        ? "尚未选择操作环境；当前没有已授权的环境可供启动。"
+        : "尚未选择操作环境；只可在已授权的 Edge 或本机桌面环境中选择一个。尚未读取网页或桌面。",
+      complete: true,
+      fields: {
+        "backend.selection": { value: "pending" },
+        "backend.available": { value: available.join(",") },
+      },
+    }, routeDescriptor(), epoch);
   }
   private availableIds(currentId = this.activeId): readonly string[] { return this.switchableBackendIds(currentId).filter((id) => id !== currentId); }
   /** Registry membership is not the same thing as a user-enabled switch target. */
@@ -261,17 +340,27 @@ export class HostBackendManager {
     const allowed = edgeCuaMode ? new Set(["edge", "cua"]) : new Set([configured]);
     return this.registry.list().map((factory) => factory.id).filter((id) => allowed.has(id));
   }
-  private async switchTo(taskId: string, request: SwitchRequest, signal: AbortSignal): Promise<SwitchTransition> {
+  private switchTo(taskId: string, request: SwitchRequest, signal: AbortSignal): Promise<SwitchTransition> {
+    const run = this.routeTail.then(() => this.switchToUnlocked(taskId, request, signal));
+    this.routeTail = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
+  private async switchToUnlocked(taskId: string, request: SwitchRequest, signal: AbortSignal): Promise<SwitchTransition> {
     if (signal.aborted) throw new Error("backend switch cancelled");
     const current = this.binding(taskId);
     const resolved = this.resolveSwitchTarget(taskId, request);
     if (!resolved.ok) throw new Error(resolved.reason);
     const id = resolved.id;
     const applicationRequested = request.app;
+    // A task may be unbound while another task already owns the active route.
+    // Use that live route for the managed Edge handoff, but keep the new task's
+    // receipt/binding rooted at `unselected` so no old observation is reused.
+    const handoffFrom = current.id ?? this.activeId;
     if (id === current.id && applicationRequested === undefined) throw new Error("HOST_BACKEND_ALREADY_ACTIVE");
     let managedWindow: SwitchTransition["managedWindow"];
     try {
-      if (current.id === "edge" && id === "cua") {
+      if (handoffFrom === "edge" && id === "cua") {
         managedWindow = await this.edgeWindowHandoff("prepareForDesktopSwitch", signal);
         if (signal.aborted) {
           if (managedWindow?.changed) await this.edgeWindowHandoff("restoreAfterDesktopSwitch");
@@ -294,12 +383,12 @@ export class HostBackendManager {
       // restored and activated. A real failure stays on CUA and is returned as
       // an ordinary recoverable result; the next model turn obtains one fresh
       // observation and may retry or choose another route.
-      if (current.id === "cua" && id === "edge") {
+      if (handoffFrom === "cua" && id === "edge") {
         managedWindow = await this.edgeWindowHandoff("restoreAfterDesktopSwitch", signal);
         if (managedWindow.activated === false) {
           return {
-            from: current.id,
-            to: current.id,
+            from: current.id ?? "unselected",
+            to: current.id ?? "unselected",
             routeChanged: false,
             foregroundChanged: "not-requested",
             managedWindow,
@@ -327,7 +416,7 @@ export class HostBackendManager {
             ? false
             : "unknown";
       return {
-        from: current.id,
+        from: current.id ?? "unselected",
         to: id,
         routeChanged,
         ...(applicationRequested === undefined ? {} : { applicationRequested }),
@@ -335,8 +424,8 @@ export class HostBackendManager {
         ...(managedWindow === undefined ? {} : { managedWindow }),
       };
     } catch (error) {
-      if (managedWindow?.changed && current.id === "edge" && id === "cua") await this.edgeWindowHandoff("restoreAfterDesktopSwitch");
-      else if (managedWindow !== undefined && current.id === "edge" && id === "cua") await this.edgeWindowCancel();
+      if (managedWindow?.changed && handoffFrom === "edge" && id === "cua") await this.edgeWindowHandoff("restoreAfterDesktopSwitch");
+      else if (managedWindow !== undefined && handoffFrom === "edge" && id === "cua") await this.edgeWindowCancel();
       throw error;
     }
   }
@@ -363,13 +452,61 @@ export class HostBackendManager {
   private resolveSwitchTarget(taskId: string, request: SwitchRequest): { ok: true; id: string } | { ok: false; reason: string } {
     const current = this.binding(taskId);
     const enabled = this.switchableBackendIds(current.id);
-    const backend = request.backend === undefined ? applicationBackendAlias(request.app) : normalizeTarget(request.backend, this.registry, enabled);
+    let backend: string | undefined;
+    try {
+      backend = request.backend === undefined ? applicationBackendAlias(request.app) : normalizeTarget(request.backend, this.registry, enabled);
+    } catch (error) {
+      return { ok: false, reason: error instanceof Error ? error.message : String(error) };
+    }
+    if (request.backend === undefined && request.app !== undefined && backend === undefined && current.id === undefined) {
+      return { ok: false, reason: "HOST_BACKEND_SELECTION_REQUIRED" };
+    }
     const id = backend ?? (current.id === "cua" ? current.id : enabled.includes("cua") ? "cua" : undefined);
     if (id === undefined) return { ok: false, reason: "HOST_APPLICATION_SWITCH_NOT_AVAILABLE" };
     if (!enabled.includes(id) && id !== current.id) return { ok: false, reason: `HOST_BACKEND_SWITCH_NOT_ENABLED:${id}` };
     if (id === current.id && request.app === undefined) return { ok: false, reason: "HOST_BACKEND_ALREADY_ACTIVE" };
     return { ok: true, id };
   }
+}
+
+const ROUTE_DESCRIPTOR: HostBackendDescriptor = {
+  id: "backend-selection",
+  version: "route-v1",
+  kind: "browser",
+  environmentId: "unselected",
+};
+
+function routeDescriptor(): HostBackendDescriptor { return ROUTE_DESCRIPTOR; }
+
+function routeCapabilities(available: readonly string[]): GuiBackendCapabilities {
+  const capabilities: GuiBackendCapabilities = {
+    backendId: ROUTE_DESCRIPTOR.id,
+    version: ROUTE_DESCRIPTOR.version,
+    observe: {
+      scopes: ["page"],
+      supportsText: true,
+      supportsStructured: true,
+      supportsScreenshot: false,
+      description: "操作环境尚未选择；先选择一个已授权环境，不会读取网页或桌面。",
+    },
+    actions: [],
+  };
+  return { ...capabilities, actions: available.length === 0 ? [] : [backendSelectionAction(available)] };
+}
+
+function backendSelectionAction(available: readonly string[]): GuiActionCapability {
+  return {
+    name: BACKEND_SWITCH_ACTION,
+    description: "选择一个已授权的 GUI 操作环境。选择后下一轮才会读取该环境；不要在未选择环境时结束任务。",
+    effects: ["read"],
+    target: "none",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: { backend: { type: "string", enum: available } },
+      required: ["backend"],
+    },
+  };
 }
 
 export function backendManagerAction(capabilities: GuiBackendCapabilities, available: readonly string[] = []): GuiActionCapability {
@@ -391,12 +528,12 @@ export function backendManagerAction(capabilities: GuiBackendCapabilities, avail
     },
   };
 }
-function addSwitch(capabilities: GuiBackendCapabilities, available: readonly string[]): GuiBackendCapabilities {
+function addSwitch(capabilities: GuiBackendCapabilities, available: readonly string[], selectionOnly = false): GuiBackendCapabilities {
   const actions = capabilities.actions.filter((action) => action.name !== BACKEND_SWITCH_ACTION);
   // No alternative environment means no manager-level switch action. A CUA
   // backend may still expose its own visual `switch` action.
   if (available.length === 0) return actions.length === capabilities.actions.length ? capabilities : { ...capabilities, actions };
-  return { ...capabilities, actions: [...actions, backendManagerAction(capabilities, available)] };
+  return { ...capabilities, actions: [...actions, selectionOnly ? backendSelectionAction(available) : backendManagerAction(capabilities, available)] };
 }
 function actionSteps(action: unknown): readonly { action?: unknown; operationId?: unknown; arguments?: unknown }[] {
   if (!action || typeof action !== "object" || Array.isArray(action)) return [];

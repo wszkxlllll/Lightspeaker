@@ -5,6 +5,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  activateOwnedVisibleWindow,
   buildIsolatedBrowserLaunchArgs,
   closeManagedBrowserResources,
   removeOwnedBrowserProfile,
@@ -144,6 +145,33 @@ test("browser launch defaults to headless and keeps visible mode explicit", () =
   const visible = buildIsolatedBrowserLaunchArgs("C:/temp/lightspeaker-profile", true);
   assert.ok(headless.includes("--headless=new"));
   assert.ok(!visible.includes("--headless=new"));
+});
+
+test("first visible managed Edge activation verifies the owned window and brings only its target forward", async () => {
+  const calls: string[] = [];
+  const control: ManagedBrowserControl = {
+    async command(method, params) {
+      calls.push(`${method}:${String(params?.targetId ?? "")}`);
+      if (method === "Browser.getWindowForTarget") return { windowId: 7, bounds: { windowState: "normal" } };
+      return {};
+    },
+    close: () => undefined,
+  };
+  await activateOwnedVisibleWindow(control, "owned-page");
+  assert.deepEqual(calls, ["Browser.getWindowForTarget:owned-page", "Target.activateTarget:owned-page"]);
+});
+
+test("first visible managed Edge activation refuses a minimized owned window", async () => {
+  const calls: string[] = [];
+  const control: ManagedBrowserControl = {
+    async command(method) {
+      calls.push(method);
+      return { bounds: { windowState: "minimized" } };
+    },
+    close: () => undefined,
+  };
+  await assert.rejects(() => activateOwnedVisibleWindow(control, "owned-page"), (error: unknown) => (error as { readonly code?: string }).code === "BROWSER_NOT_VISIBLE");
+  assert.deepEqual(calls, ["Browser.getWindowForTarget"]);
 });
 
 test("endpoint matching includes the profile token, not only the port", () => {

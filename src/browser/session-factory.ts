@@ -19,6 +19,7 @@ export async function createBrowserSession(options: BrowserSessionStartOptions, 
   const backend = options.backend ?? "managed-edge";
   if (backend === "managed-edge") return ManagedBrowserHost.start(options, signal);
   if (backend === "remote-cdp") {
+    if (options.publicWeb === true) throw new Error("PUBLIC_WEB_REMOTE_CDP_UNSUPPORTED");
     if (options.cdpEndpoint === undefined || options.cdpEndpoint.trim() === "") throw new Error("remote-cdp backend requires an explicit cdpEndpoint");
     return RemoteCdpBrowserHost.start({
       endpoint: options.cdpEndpoint,

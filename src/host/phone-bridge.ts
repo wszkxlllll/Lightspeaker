@@ -3,15 +3,17 @@ import { dirname, join, normalize, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import type { HostConfig } from "./config.js";
-import type { HostCommand, HostServices, InteractionPort, TaskView } from "./contracts.js";
+import type { HostBackendBinding } from "./backend-contracts.js";
+import type { HostCommand, HostServices, HostStartBackend, InteractionPort, TaskView } from "./contracts.js";
 import type { HostRuntime } from "./runtime.js";
 import { createInteractionPort, type InteractionPort as PhoneInteractionPort } from "../interaction/port.js";
 import type { InteractionCallbacks, TaskScopeSelection } from "../interaction/protocol.js";
 import type { VoiceProvider } from "../phone/audio.js";
-import type { SessionExpiryReason } from "../phone/api.js";
+import type { PhoneStartBackend, SessionExpiryReason } from "../phone/api.js";
 import { createQwenRealtimeVoiceProvider, type QwenVoiceEnvironment } from "../phone/qwen.js";
 import type { PairingSession } from "../phone/pairing.js";
 import type { PublicTaskContinuation, TaskScopeInput } from "../task/types.js";
+import type { ConfirmationImage } from "../desktop/screenshot-crop.js";
 import { contentTypeForAsset, isHostStaticAssetName } from "./static-assets.js";
 
 /** Framework-neutral static response for the integration HTTP listener. */
@@ -25,7 +27,7 @@ export interface PhoneBridgeOptions {
     readonly answerClarification?: (input: { taskId: string; questionId: string; text: string; pairingId?: string }) => Promise<{ accepted: boolean; view: TaskView; reason?: string }>;
   };
   readonly services: HostServices;
-  readonly config: Pick<HostConfig, "phoneOrigin" | "port"> & { readonly envFile?: string; readonly allowCommit?: boolean };
+  readonly config: Pick<HostConfig, "phoneOrigin" | "port"> & { readonly envFile?: string; readonly allowCommit?: boolean; readonly autoStartBackend?: boolean };
   readonly voiceProvider?: VoiceProvider;
   /** Primarily for deterministic Host integration tests; production defaults to 30s. */
   readonly controlLeaseMs?: number;
@@ -59,7 +61,19 @@ export class PhoneBridge {
     composed = createInteractionPort({
       config: { phoneOrigin: options.config.phoneOrigin, port: options.config.port },
       voiceProvider: options.voiceProvider ?? createQwenRealtimeVoiceProvider(readVoiceEnvironment(options.config.envFile)),
-      getPublicBootstrap: () => ({ scope: { maxEffect: options.config.allowCommit === true ? "commit" : "draft", allowCommit: options.config.allowCommit === true, explicit: true } }),
+      getPublicBootstrap: () => {
+        const startBackends = availableStartBackends(options.config.autoStartBackend, options.services.backend);
+        return {
+          scope: { maxEffect: options.config.allowCommit === true ? "commit" : "draft", allowCommit: options.config.allowCommit === true, explicit: true },
+          ...(startBackends === undefined ? {} : { startBackends }),
+        };
+      },
+      getApprovalImage: async ({ taskId, approvalId, revision, controlGeneration }): Promise<ConfirmationImage | undefined> => {
+        const resolver = (this.services.review as HostServices["review"] & {
+          confirmationImage?: (input: { taskId: string; approvalId: string; revision: number; controlGeneration: number }) => Promise<ConfirmationImage | undefined>;
+        }).confirmationImage;
+        return resolver?.call(this.services.review, { taskId, approvalId, revision, controlGeneration });
+      },
       controlLeaseMs: options.controlLeaseMs ?? 30_000,
       onSessionConnected: (session) => this.handleSessionConnected(session),
       onSessionExpired: (session, reason) => this.handleSessionExpired(session, reason),
@@ -69,8 +83,8 @@ export class PhoneBridge {
       interactionCallbacks: (taskId) => this.callbacksFor(taskId),
       getTaskContinuation: (session, taskId) => this.getTaskContinuation(session, taskId),
       canStartNewTask: (session, scope) => this.canStartNewTask(session, scope),
-      createTaskFromText: async (session, text, scope, continuation) => {
-        const view = await this.createTaskFromPhone(session, text, scope, continuation);
+      createTaskFromText: async (session, text, scope, continuation, startBackend) => {
+        const view = await this.createTaskFromPhone(session, text, scope, continuation, startBackend);
         return { taskId: view.taskId };
       },
       createTask: async (session) => {
@@ -217,10 +231,22 @@ export class PhoneBridge {
     };
   }
 
-  private async createTaskFromPhone(session: PairingSession, text: string, scope?: TaskScopeSelection, continuation?: PublicTaskContinuation): Promise<TaskView> {
+  private async createTaskFromPhone(session: PairingSession, text: string, scope?: TaskScopeSelection, continuation?: PublicTaskContinuation, startBackend?: PhoneStartBackend): Promise<TaskView> {
     const taskScope = scope === undefined ? undefined : taskScopeFromSelection(scope);
-    const view = await this.runtime.createTask({ text, pairingId: session.deviceId, ...(taskScope === undefined ? {} : { scope: taskScope }), ...(continuation === undefined ? {} : { continuation }) });
-    this.initialTexts.set(view.taskId, text);
+    type RuntimeCreateTaskInput = Parameters<PhoneBridgeOptions["runtime"]["createTask"]>[0] & { readonly startBackend?: HostStartBackend };
+    const input = {
+      text,
+      pairingId: session.deviceId,
+      ...(taskScope === undefined ? {} : { scope: taskScope }),
+      ...(continuation === undefined ? {} : { continuation }),
+      ...(startBackend === undefined ? {} : { startBackend }),
+    } as RuntimeCreateTaskInput;
+    const view = await this.runtime.createTask(input);
+    // A rejected initial backend route is already a failed Host task. Do not
+    // bind its text as if the Host had accepted the first requirement: the
+    // next command must remain a fresh retry/new-task decision, never receive
+    // the `{ initial: true }` shortcut.
+    if (!failedInitialTaskView(view)) this.initialTexts.set(view.taskId, text);
     return view;
   }
 
@@ -343,7 +369,29 @@ export class PhoneBridge {
       // makes the first text look like a revise of a task that does not
       // exist, and the real createTaskFromText path is then bypassed.
       if (taskId.startsWith("pending-")) continue;
-      this.interaction.controller(taskId).setConnection("connected");
+      // Reconnection used to turn every disconnected controller into a
+      // synthetic paused snapshot. That snapshot could win the race with a
+      // durable cancelled view and make a refresh look resumable again. Read
+      // the Task source of truth first, then reconnect and project that view;
+      // the protocol layer also rejects any late non-terminal projection.
+      void this.refreshTaskOnReconnect(session, taskId);
+    }
+  }
+
+  private async refreshTaskOnReconnect(session: PairingSession, taskId: string): Promise<void> {
+    const controller = this.interaction.controller(taskId);
+    try {
+      const view = await this.runtime.view(taskId);
+      // A revoke/disconnect may happen while the durable read is in flight.
+      // Do not let that old session restore a controller or project its view
+      // after ownership has been removed.
+      if (!(this.tasksByDevice.get(session.deviceId)?.has(taskId) ?? false)) return;
+      controller.setConnection("connected");
+      if (view !== undefined) await this.interaction.publish(view);
+    } catch {
+      // Keep the disconnected projection when the durable view cannot be
+      // read. The next authenticated state request will retry the same task;
+      // it must not invent a paused or terminal state locally.
     }
   }
 
@@ -420,6 +468,40 @@ export class PhoneBridge {
 function taskScopeFromSelection(selection: TaskScopeSelection): TaskScopeInput {
   const maxEffect = selection.mode === "ask_before_commit" ? "commit" : selection.mode;
   return { maxEffect, allowCommit: selection.allowCommit, explicit: true };
+}
+
+function availableStartBackends(enabled: boolean | undefined, binding?: HostBackendBinding): readonly HostStartBackend[] | undefined {
+  if (enabled !== true || binding === undefined) return undefined;
+  const available = new Set<Exclude<HostStartBackend, "auto">>();
+  const descriptor = binding.descriptor.id.toLocaleLowerCase();
+  if (descriptor.includes("edge")) available.add("edge");
+  if (descriptor.includes("cua")) available.add("cua");
+  const switchAction = binding.capabilities.actions.find((action) => action.name === "switch_app");
+  const schema = switchAction?.inputSchema;
+  const properties = schema && typeof schema === "object" && !Array.isArray(schema)
+    ? (schema as { properties?: unknown }).properties
+    : undefined;
+  const backend = properties && typeof properties === "object" && !Array.isArray(properties)
+    ? (properties as { backend?: unknown }).backend
+    : undefined;
+  const values = backend && typeof backend === "object" && !Array.isArray(backend)
+    ? (backend as { enum?: unknown }).enum
+    : undefined;
+  if (Array.isArray(values)) {
+    for (const value of values) if (value === "edge" || value === "cua") available.add(value);
+  }
+  if (available.size === 0) return undefined;
+  return ["auto", ...(available.has("edge") ? ["edge" as const] : []), ...(available.has("cua") ? ["cua" as const] : [])];
+}
+
+function failedInitialTaskView(view: TaskView): boolean {
+  const status = String(view.status || "").toLocaleLowerCase();
+  if (status === "failed" || status === "error") return true;
+  const result = view.lastResult;
+  return result !== null
+    && typeof result === "object"
+    && !Array.isArray(result)
+    && (result as { outcome?: unknown }).outcome === "failed";
 }
 
 function publicContinuationFromView(taskId: string, view: TaskView): PublicTaskContinuation | undefined {

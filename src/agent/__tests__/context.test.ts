@@ -401,23 +401,35 @@ test("old GUI history keeps action/effect facts but drops private values, contro
     id: "call-private-history",
     name: "act",
     arguments: {
-      steps: [{ id: "old-private-control", action: "type", effect: "draft", arguments: { text: "private@example.test", token: "PRIVATE_TOKEN_SENTINEL" }, target: { reference: "expired-control", coordinates: [91, 37] } }],
+      observationNote: "文档显示下周二下午两点去巴黎卢浮宫。",
+      steps: [{ id: "old-private-control", action: "type", effect: "draft", arguments: { text: "private@example.test", token: "PRIVATE_TOKEN_SENTINEL" }, target: { description: "文档显示下周二下午两点去巴黎卢浮宫。", reference: "expired-control", coordinates: [91, 37] } }],
     },
   });
   const serialized = JSON.stringify(compacted);
-  const step = (compacted.arguments.steps as readonly { action?: string; effect?: string }[])[0];
+  const step = (compacted.arguments.steps as readonly { action?: string; effect?: string; arguments?: { backend?: string } }[])[0];
   assert.equal(step?.action, "type");
   assert.equal(step?.effect, "draft");
+  assert.equal(step?.arguments?.backend, undefined);
+  assert.equal(serialized.includes("文档显示下周二下午两点去巴黎卢浮宫。"), true);
   assert.equal(serialized.includes("private@example.test"), false);
   assert.equal(serialized.includes("PRIVATE_TOKEN_SENTINEL"), false);
   assert.equal(serialized.includes("expired-control"), false);
   assert.equal(serialized.includes("91"), false);
   assert.equal(serialized.includes("old-private-control"), false);
+
+  const route = compactModelCallForHistory({
+    id: "call-route-history",
+    name: "act",
+    arguments: { steps: [{ action: "switch_app", effect: "read", arguments: { backend: "edge", app: "document" }, target: { description: "继续查公开页面", reference: "expired-route" } }] },
+  });
+  const routeStep = (route.arguments.steps as readonly { arguments?: { backend?: string } }[])[0];
+  assert.equal(routeStep?.arguments?.backend, "edge");
+
 });
 
 test("continuation history keeps tool pairing and opaque reasoning but drops old plaintext output", () => {
   const compacted = compactModelContinuationForHistory([
-    { type: "function_call", id: "fc-1", call_id: "call-1", name: "act", arguments: JSON.stringify({ steps: [{ id: "old", action: "type", effect: "draft", arguments: { text: "PRIVATE_CONTINUATION_SENTINEL" }, target: { reference: "expired-control", coordinates: [3, 4] } }] }) },
+    { type: "function_call", id: "fc-1", call_id: "call-1", name: "act", arguments: JSON.stringify({ observationNote: "当前文档显示下周二下午两点去巴黎卢浮宫。", steps: [{ id: "old", action: "type", effect: "draft", arguments: { text: "PRIVATE_CONTINUATION_SENTINEL" }, target: { description: "当前文档显示下周二下午两点去巴黎卢浮宫。", reference: "expired-control", coordinates: [3, 4] } }] }) },
     { type: "message", content: [{ type: "output_text", text: "PRIVATE_OUTPUT_TEXT_SENTINEL" }] },
     { type: "reasoning", id: "reason-plain", summary: [{ type: "summary_text", text: "PRIVATE_REASONING_SUMMARY_SENTINEL" }] },
     { type: "reasoning", id: "reason-opaque", summary: [{ type: "summary_text", text: "PRIVATE_REASONING_SUMMARY_SENTINEL" }], encrypted_content: "opaque-reasoning-token" },
@@ -426,6 +438,7 @@ test("continuation history keeps tool pairing and opaque reasoning but drops old
   assert.equal(compacted.length, 2);
   assert.equal(compacted[0]?.type, "function_call");
   assert.equal(compacted[1]?.type, "reasoning");
+  assert.equal(serialized.includes("当前文档显示下周二下午两点去巴黎卢浮宫。"), true);
   assert.equal(serialized.includes("PRIVATE_CONTINUATION_SENTINEL"), false);
   assert.equal(serialized.includes("PRIVATE_OUTPUT_TEXT_SENTINEL"), false);
   assert.equal(serialized.includes("PRIVATE_REASONING_SUMMARY_SENTINEL"), false);

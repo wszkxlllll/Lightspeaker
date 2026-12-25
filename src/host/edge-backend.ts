@@ -79,6 +79,7 @@ async function createBrowserBackendSession(
   descriptorBase: { readonly id: string; readonly version: string; readonly kind: "browser" | "cloud" },
 ): Promise<HostBackendSession> {
   const mailbox = context.mailbox;
+  const publicWeb = (context.config as HostConfig & { readonly publicWeb?: boolean }).publicWeb === true;
   const descriptor = {
     ...descriptorBase,
     environmentId: `${browserBackend}-session:${randomUUID()}`,
@@ -92,6 +93,7 @@ async function createBrowserBackendSession(
       browserMode: context.config.browserMode,
       openBrowser: context.config.openBrowser,
       allowSensitiveFields: context.config.allowSensitiveFields === true,
+      publicWeb,
       browserBackend,
       ...(context.config.browserCdpEndpoint === undefined ? {} : { browserCdpEndpoint: context.config.browserCdpEndpoint }),
       ...(context.config.browserProfileRoot === undefined ? {} : { browserProfileRoot: context.config.browserProfileRoot }),
@@ -108,6 +110,7 @@ async function createBrowserBackendSession(
   browser = new HostBrowserFacade(execution, {
     approvedOrigins: context.config.approvedOrigins,
     allowSensitiveFields: context.config.allowSensitiveFields === true,
+    publicWeb,
     handoffEnabled: context.config.browserProfileRoot === undefined,
   });
   review = new BrowserReviewPort(browser, context.config);

@@ -655,6 +655,7 @@ async function checkFormalEntryAssets(baseUrl) {
     ["/app.js", "text/javascript"],
     ["/mobile-feedback.js", "text/javascript"],
     ["/mobile-feedback-presenter.js", "text/javascript"],
+    ["/voice-confirmation.js", "text/javascript"],
     ["/manage.js", "text/javascript"],
     ["/styles.css", "text/css"],
   ]);

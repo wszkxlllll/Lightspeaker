@@ -2,8 +2,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { ActStepProposal } from "../../provider/contracts.js";
 import { validateDesktopDriverContract, type DesktopTaskIdentity } from "../contracts.js";
-import { CuaDesktopDriver } from "./driver.js";
+import { CuaDesktopDriver, screenConfirmationBinding } from "./driver.js";
 import type { CuaSdkDriver, CuaSdkModule, CuaSdkToolResult } from "./types.js";
+import type { CuaObservation } from "./types.js";
 
 const PNG_1X1 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
 const PNG_100X80 = (() => {
@@ -118,6 +119,20 @@ test("CUA advertises the native pointer, keyboard, hover, scroll, drag, focus, a
   assert.equal(driver.safety.targeting, "explicit-single-target");
 });
 
+test("screen confirmation binds viewport and foreground owner, not unrelated desktop pixels", () => {
+  const base = {
+    fields: { desktop: { foregroundWindowId: 42 }, desktopRevision: "desktop-1" },
+    viewport: { width: 1_600, height: 1_000, coordinateSpace: "screen-pixels" },
+    screenshot: { dataBase64: "frame-one", width: 1_600, height: 1_000, mediaType: "image/png" },
+  } as unknown as CuaObservation;
+  const changedPixels = { ...base, fields: { desktop: { foregroundWindowId: 42 }, desktopRevision: "desktop-2" }, screenshot: { ...base.screenshot!, dataBase64: "frame-two" } } as CuaObservation;
+  const otherWindow = { ...changedPixels, fields: { desktop: { foregroundWindowId: 43 }, desktopRevision: "desktop-3" } } as CuaObservation;
+  const otherViewport = { ...changedPixels, viewport: { width: 1_280, height: 800, coordinateSpace: "screen-pixels" } } as CuaObservation;
+  assert.equal(screenConfirmationBinding(base), screenConfirmationBinding(changedPixels));
+  assert.notEqual(screenConfirmationBinding(base), screenConfirmationBinding(otherWindow));
+  assert.notEqual(screenConfirmationBinding(base), screenConfirmationBinding(otherViewport));
+});
+
 test("CUA desktop mode captures the primary display and sends desktop-targeted input", async () => {
   const { driver, fake } = desktopRig();
   assert.deepEqual(driver.capabilities().actions.map((action) => action.name), ["click", "type", "press", "scroll", "hover", "drag", "switch"]);
@@ -183,6 +198,56 @@ test("CUA desktop preserves an unstructured native action error as uncertain", a
   assert.equal(execution.status, "possibly-dispatched");
   assert.equal((execution.receipt as { status?: string }).status, "possibly-dispatched");
   assert.equal(fake.calls.filter((call) => call.name === "click").length, 1);
+  await driver.close();
+});
+
+test("CUA full desktop preserves the native uncertainty when focus naturally changes after a click", async () => {
+  const { driver, fake } = desktopRig();
+  const original = fake.callTool.bind(fake);
+  fake.callTool = async (name, argumentsJson) => {
+    if (name === "click") {
+      fake.calls.push({ name, input: JSON.parse(argumentsJson) as Record<string, unknown> });
+      return {
+        isError: true,
+        text: "foreground_unavailable: exact target HWND 0x9015f2 or a verified same-process post-action window was not foreground after the click (actual foreground HWND 0xc260e22)",
+      };
+    }
+    return original(name, argumentsJson);
+  };
+  const signal = new AbortController().signal;
+  const observation = await driver.observe({ task, scope: "workspace" }, signal);
+  const proposed = step("click", { x: 40, y: 50 }, { coordinates: [40, 50] });
+  const inspection = await driver.inspect({ task, step: proposed, observation }, signal);
+  assert.equal(inspection.live, true);
+  const execution = await driver.execute({ task, step: proposed, observation, inspection }, signal);
+  assert.equal(execution.status, "possibly-dispatched");
+  assert.equal((execution.receipt as { status?: string }).status, "possibly-dispatched");
+  assert.match((execution.receipt as { message?: string }).message ?? "", /after the click/u);
+  assert.equal(fake.calls.filter((call) => call.name === "click").length, 1);
+  await driver.close();
+});
+
+test("CUA exact-window mode keeps post-click foreground diagnostics out of the desktop promotion", async () => {
+  const { driver, fake } = rig();
+  const original = fake.callTool.bind(fake);
+  fake.callTool = async (name, argumentsJson) => {
+    if (name === "click") {
+      fake.calls.push({ name, input: JSON.parse(argumentsJson) as Record<string, unknown> });
+      return {
+        isError: true,
+        text: "foreground_unavailable: exact target HWND 0x9015f2 or a verified same-process post-action window was not foreground after the click (actual foreground HWND 0xc260e22)",
+      };
+    }
+    return original(name, argumentsJson);
+  };
+  const signal = new AbortController().signal;
+  const observation = await driver.observe({ task, scope: "window", includeScreenshot: true }, signal);
+  const proposed = step("click", { x: 40, y: 50 }, { coordinates: [40, 50] });
+  const inspection = await driver.inspect({ task, step: proposed, observation }, signal);
+  assert.equal(inspection.live, true);
+  const execution = await driver.execute({ task, step: proposed, observation, inspection }, signal);
+  assert.equal(execution.status, "failed");
+  assert.notEqual((execution.receipt as { status?: string }).status, "performed");
   await driver.close();
 });
 

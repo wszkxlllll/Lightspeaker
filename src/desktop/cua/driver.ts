@@ -342,6 +342,17 @@ export class CuaDesktopDriver implements DesktopDriver {
         return notDispatched(operationId, input.observation.observationId, errorCode(error), action.kind);
       }
       const result = await this.dispatch(operationId, input.observation.observationId, action, operationSignal);
+      if (this.desktopMode && action.kind === "type" && (result.status === "performed" || result.status === "possibly-dispatched")) {
+        // A native type_text call can have crossed the input boundary while
+        // the target application is still painting the edited field. Keep the
+        // real receipt, but give the next model observation a short settle
+        // window. Cancellation after dispatch must not rewrite that receipt.
+        try {
+          await delay(3000, { signal: operationSignal });
+        } catch (error) {
+          if (!operationSignal.aborted) throw error;
+        }
+      }
       // A dispatched desktop action may change the foreground or layout even
       // when the native receipt is successful. Do not reuse the old coordinate
       // frame for a later action; the next inspect will take one fresh frame.
@@ -524,13 +535,16 @@ export class CuaDesktopDriver implements DesktopDriver {
 
   private async dispatch(operationId: string, observationId: string, action: Exclude<CuaAction, { kind: "switch" }>, signal: AbortSignal): Promise<DesktopActionResult> {
     try {
-      if (action.kind === "type" && action.focusMode !== "current" && action.point !== undefined && action.elementToken === undefined && action.elementIndex === undefined) {
+      if (isCoordinateTypeAction(action)) {
         // Native type_text consumes the foreground caret and may ignore an
         // optional point. Land on the already-authorized observed point first
         // so coordinate-only typing cannot silently fall back to an old caret.
         await this.assertTargetLive(signal);
-        const focusResult = await this.callTool("click", actionArguments({ kind: "click", point: action.point, button: "left", count: 1 }, this.requireHandle().session, this.currentTarget, this.options.windowDeliveryMode ?? "foreground"), signal);
+        const point = action.point;
+        if (point === undefined) throw new CuaError("CUA_POINT_FOCUS_REQUIRED", "CUA coordinate type focus requires an observed point");
+        const focusResult = await this.callTool("click", actionArguments({ kind: "click", point, button: "left", count: 1 }, this.requireHandle().session, this.currentTarget, this.options.windowDeliveryMode ?? "foreground"), signal);
         if (focusResult.isError === true) throw new CuaError(focusResult.errorCode ?? "CUA_POINT_FOCUS_FAILED", resultErrorMessage(focusResult));
+        if (this.desktopMode) await delay(100, { signal });
         await this.assertTargetLive(signal);
       }
       let result = await this.callTool(actionToolName(action), actionArguments(action, this.requireHandle().session, this.currentTarget, this.options.windowDeliveryMode ?? "foreground"), signal);
@@ -1267,6 +1281,14 @@ function actionToolName(action: Exclude<CuaAction, { kind: "switch" }>): string 
   }
 }
 
+function isCoordinateTypeAction(action: Exclude<CuaAction, { kind: "switch" }>): action is Extract<CuaAction, { kind: "type" }> & { readonly point: CuaPoint } {
+  return action.kind === "type"
+    && action.focusMode !== "current"
+    && action.point !== undefined
+    && action.elementToken === undefined
+    && action.elementIndex === undefined;
+}
+
 function actionArguments(action: Exclude<CuaAction, { kind: "switch" }>, session: string, target: CuaWindowTarget, deliveryMode: "background" | "foreground"): Record<string, unknown> {
   const base = target.kind === "desktop"
     ? { session, target: { kind: "desktop", display_id: target.displayId ?? "primary" }, delivery_mode: "foreground" }
@@ -1556,10 +1578,16 @@ function screenActionDescription(step: ActStepProposal): string {
   return `${pointText}按下${modifiers.length === 0 ? "" : `${modifiers.join("+")}+`}${key}`;
 }
 
-function screenConfirmationBinding(observation: CuaObservation): string {
-  const revision = observation.fields.desktopRevision ?? "";
-  const screenshot = observation.screenshot?.dataBase64 ?? "";
-  return createHash("sha256").update(`${revision}:${observation.viewport.width}x${observation.viewport.height}:${screenshot}`).digest("hex");
+export function screenConfirmationBinding(observation: CuaObservation): string {
+  // A human screen confirmation binds the one coordinate/key action to the
+  // current viewport and trusted foreground owner. Pixels outside that owner
+  // can change while the phone card is waiting (caret, clock, notifications,
+  // or another desktop region); those changes must not silently revoke the
+  // already approved action. The final CUA pre-dispatch guard still checks the
+  // live foreground window and coordinate frame, while DesktopReview keeps
+  // task revision/generation and exact step fingerprints.
+  const foregroundWindowId = desktopForegroundOf(observation) ?? "unknown";
+  return createHash("sha256").update(`viewport:${observation.viewport.width}x${observation.viewport.height}:foreground:${foregroundWindowId}`).digest("hex");
 }
 
 function elementForStep(observation: CuaObservation, step: ActStepProposal): Record<string, unknown> | undefined {

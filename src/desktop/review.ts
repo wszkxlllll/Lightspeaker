@@ -4,6 +4,7 @@ import type { ActProposal, ActStepProposal } from "../provider/contracts.js";
 import type { HostConfig } from "../host/config.js";
 import type { DecisionReadback, AgentProposal, ReviewContext, ReviewDecision, ReviewPort, TaskView } from "../host/contracts.js";
 import { DesktopHostFacade } from "./facade.js";
+import type { ConfirmationImage } from "./screenshot-crop.js";
 import { stableDigest } from "../shared/ids.js";
 
 interface PendingReview {
@@ -11,6 +12,7 @@ interface PendingReview {
   readonly operationId: string;
   readonly revision: number;
   readonly controlGeneration: number;
+  readonly observationId: string;
   readonly step: ActStepProposal;
   readonly stepFingerprint: string;
   readonly screenConfirmation?: boolean;
@@ -98,10 +100,14 @@ export class DesktopReviewPort implements ReviewPort {
       operationId,
       revision: context.task.revision,
       controlGeneration: context.task.controlGeneration,
+      observationId: inspection.observationId,
       step: canonicalStep,
       stepFingerprint: stableDigest(canonicalStep),
       ...(inspection.evidence.userConfirmable === true ? { screenConfirmation: true } : {}),
     });
+    const confirmation = inspection.evidence.userConfirmable === true
+      ? { ...outcome.confirmation, screenImage: { available: true as const, label: "请求确认时的画面" } }
+      : outcome.confirmation;
     return {
       kind: "approval",
       effect: "commit",
@@ -109,9 +115,30 @@ export class DesktopReviewPort implements ReviewPort {
         approvalId: outcome.confirmation.approvalId,
         operationId,
         summary: outcome.confirmation.speech.text,
-        confirmation: outcome.confirmation,
+        confirmation,
       },
     };
+  }
+
+  /**
+   * Resolve a confirmation image only while the exact pending Review binding
+   * is still current. The facade resizes the already-bound observation; this
+   * method never asks the desktop driver for another frame.
+   */
+  public async confirmationImage(
+    input: { readonly taskId: string; readonly approvalId: string; readonly revision: number; readonly controlGeneration: number },
+    signal?: AbortSignal,
+  ): Promise<ConfirmationImage | undefined> {
+    const pending = this.pending.get(input.approvalId);
+    if (pending === undefined
+      || pending.taskId !== input.taskId
+      || pending.revision !== input.revision
+      || pending.controlGeneration !== input.controlGeneration
+      || pending.screenConfirmation !== true) return undefined;
+    const image = await this.facade.confirmationImage({ taskId: input.taskId, revision: input.revision, controlGeneration: input.controlGeneration, observationId: pending.observationId }, signal);
+    const stillPending = this.pending.get(input.approvalId);
+    if (stillPending !== pending) return undefined;
+    return image;
   }
 
   public async decide(input: { task: TaskView; approvalId: string; decision: "approve" | "reject"; channel?: "button" | "voice" | "text"; readback?: DecisionReadback }): Promise<{ accepted: boolean; permit?: unknown; reason?: string }> {

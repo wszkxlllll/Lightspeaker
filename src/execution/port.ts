@@ -82,6 +82,8 @@ interface BrowserConfig {
   readonly browserBackend?: BrowserBackendKind;
   /** Browser-level websocket supplied by a trusted loopback CDP tunnel. */
   readonly browserCdpEndpoint?: string;
+  /** Explicit managed-Edge opt-in for dynamic public HTTP(S) pages. */
+  readonly publicWeb?: boolean;
 }
 
 interface FactoryContext {
@@ -104,8 +106,9 @@ export interface BrowserExecutionHooks {
 
 /**
  * Host adapter for the browser/executor boundary. It intentionally refuses to
- * start a page until the operator supplies a URL and an explicit origin list.
- * That keeps a model proposal from becoming an implicit navigation grant.
+ * start a page until the operator supplies a URL and an explicit origin list,
+ * except for the separately enabled public-web mode. That mode still requires
+ * BrowserPage's public URL/DNS checks before any request reaches CDP.
  */
 export async function createExecutionPort(context: FactoryContext = {}): Promise<ExecutionPort> {
   return new BrowserExecutionPort(context.config ?? {}, context.executionHooks);
@@ -243,7 +246,7 @@ export class BrowserExecutionPort implements ExecutionPort {
       : { ...context, task: executionTask, proposal: { ...context.proposal, generation: liveGeneration } };
     const actions: ExecutionAction[] = [];
     for (const step of steps) {
-      const action = toExecutionAction(step, executionContext, context.permit);
+      const action = toExecutionAction(step, executionContext, context.permit, this.config.publicWeb === true);
       if (action === undefined) return { status: "blocked", reason: `unsupported or incomplete browser action: ${step.action}` };
       actions.push(action);
       this.steps.set(action.operationId, { task: executionTask, step, ...(context.permit === undefined ? {} : { permit: context.permit }) });
@@ -326,11 +329,11 @@ export class BrowserExecutionPort implements ExecutionPort {
     signal.throwIfAborted();
     if (this.session !== undefined) return waitForSignal(Promise.resolve(this.session), signal);
     if (this.closed) return undefined;
-    const url = this.config.browserUrl ?? process.env.LIGHTSPEAKER_BROWSER_URL;
+    const url = this.config.browserUrl ?? process.env.LIGHTSPEAKER_BROWSER_URL ?? (this.config.publicWeb === true ? "about:blank" : undefined);
     const envOrigins = process.env.LIGHTSPEAKER_BROWSER_ORIGINS?.split(",").map((item) => item.trim()).filter(Boolean);
     const origins = this.config.browserOrigins ?? envOrigins ?? (url === undefined ? undefined : [new URL(url).origin]);
-    if (url === undefined || url === "about:blank" || origins === undefined || origins.length === 0) return undefined;
-    const starting = this.sessionStart ?? this.beginSession(url, origins);
+    if (url === undefined || (url === "about:blank" && this.config.publicWeb !== true) || (this.config.publicWeb !== true && (origins === undefined || origins.length === 0))) return undefined;
+    const starting = this.sessionStart ?? this.beginSession(url, origins ?? []);
     return waitForSignal(starting, signal);
   }
 
@@ -359,6 +362,7 @@ export class BrowserExecutionPort implements ExecutionPort {
         executablePath: this.config.browserExecutablePath ?? process.env.LIGHTSPEAKER_EDGE_PATH,
         profileRoot: this.config.browserProfileRoot,
         allowSensitiveFields: this.config.allowSensitiveFields === true,
+        publicWeb: this.config.publicWeb === true,
         visible: this.config.browserMode === "visible",
         ...(backend === undefined ? {} : { backend }),
         ...(cdpEndpoint === undefined ? {} : { cdpEndpoint }),
@@ -483,7 +487,7 @@ function stepTargets(step: ExecutionStep): readonly ExecutionTarget[] {
   return from !== undefined && to !== undefined ? [from, to] : [step.target];
 }
 
-function toExecutionAction(step: ExecutionStep, context: BrowserExecutionContext, permit: unknown): ExecutionAction | undefined {
+function toExecutionAction(step: ExecutionStep, context: BrowserExecutionContext, permit: unknown, publicWeb = false): ExecutionAction | undefined {
   const operationId = step.operationId?.trim() || `${context.task.taskId}:${step.id}`;
   const approval = toApproval(permit, context);
   // An explicit operation id is the durable business-operation key. A model
@@ -566,8 +570,13 @@ function toExecutionAction(step: ExecutionStep, context: BrowserExecutionContext
     if (target === undefined) return undefined;
     if (mode === "open") {
       const explicit = explicitUserNavigationUrl(context.task.userRequest, url!);
-      if (explicit === undefined) return undefined;
-      return { kind: "navigate", ...base, target, request: { mode, url: explicit, source: "explicit" } };
+      if (explicit !== undefined) return { kind: "navigate", ...base, target, request: { mode, url: explicit, source: "explicit" } };
+      // In public-web mode a model may choose a safe public HTTP(S) starting
+      // page (for example an ordinary search page) after a blank cold start,
+      // or supply a freshly observed result/link. BrowserPage performs the
+      // URL/DNS preflight; the action parser never grants scripts or writes.
+      if (!publicWeb) return undefined;
+      return { kind: "navigate", ...base, target, request: { mode, url, source: "public" } };
     }
     return { kind: "navigate", ...base, target, request: { mode } };
   }

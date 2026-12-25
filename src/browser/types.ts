@@ -85,7 +85,7 @@ export interface BrowserNavigationRequest {
   /** Optional current-page reference, normally `page:viewport`, for stale checks. */
   readonly target?: BrowserTarget;
   /** Host-owned provenance; model text/tool arguments never grant this value. */
-  readonly source?: "explicit" | "startup" | "observed";
+  readonly source?: "explicit" | "startup" | "observed" | "public";
 }
 
 export type BrowserMouseButton = "left" | "middle" | "right";
@@ -155,6 +155,8 @@ export interface BrowserElementSnapshot {
   readonly autoSaveSignals?: readonly string[];
   /** Sanitized DOM/application action markers (for example command=form submit). */
   readonly actionSignals?: readonly string[];
+  /** Host-local exact HTTP(S) href captured from this observation. */
+  readonly navigationUrl?: string;
   /** The observed link would otherwise open a new browsing context. */
   readonly opensNewContext?: boolean;
   readonly disabled: boolean;

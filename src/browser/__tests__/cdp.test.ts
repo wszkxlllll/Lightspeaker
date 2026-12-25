@@ -34,6 +34,13 @@ test("headless and visible launch modes share the isolated profile flags", () =>
   }
 });
 
+test("public-web launch routes browser network and disables non-proxied WebRTC UDP", () => {
+  const args = buildIsolatedBrowserLaunchArgs("C:/temp/lightspeaker-public-profile", false, "about:blank", "http://127.0.0.1:43123");
+  assert.ok(args.includes("--proxy-server=http://127.0.0.1:43123"));
+  assert.ok(args.includes("--disable-quic"));
+  assert.ok(args.includes("--force-webrtc-ip-handling-policy=disable_non_proxied_udp"));
+});
+
 test("CDP page sockets cannot leave loopback", () => {
   assert.doesNotThrow(() => assertLoopbackWebSocket("ws://127.0.0.1:9222/devtools/page/x"));
   assert.throws(() => assertLoopbackWebSocket("ws://192.0.2.1:9222/devtools/page/x"), /loopback/u);

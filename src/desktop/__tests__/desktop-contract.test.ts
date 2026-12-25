@@ -8,6 +8,8 @@ import type { HostBackendFactoryContext } from "../../host/backend-contracts.js"
 import type { TaskPort, TaskView } from "../../host/contracts.js";
 import type { GuiBackendCapabilities } from "../../provider/contracts.js";
 import { validateDesktopDriverContract, type DesktopActionResult, type DesktopDriver, type DesktopInspection, type DesktopObservation, type DesktopVerification } from "../contracts.js";
+import { DesktopExecutionPort } from "../execution.js";
+import { DesktopHostFacade } from "../facade.js";
 
 const baseTask: TaskView = {
   taskId: "desktop-contract-task",
@@ -54,6 +56,8 @@ class FakeDesktopDriver implements DesktopDriver {
   public verifications = 0;
   public closed = false;
   public nextStatus: DesktopActionResult["status"] = "performed";
+  public nextReason: string | undefined;
+  public nextReceiptTargetKind: "desktop" | "window" | undefined;
   public omitAfter = false;
   public inspectionObservationIds: string[] = [];
 
@@ -92,8 +96,12 @@ class FakeDesktopDriver implements DesktopDriver {
       observationId: input.observation.observationId,
       before: input.observation,
       ...(status === "performed" && !this.omitAfter ? { after } : {}),
-      receipt: { driver: status, ...(status === "not-dispatched" ? { status: "not-dispatched" } : {}) },
-      ...(status === "failed" ? { reason: "driver outcome is unknown" } : {}),
+      receipt: {
+        driver: status,
+        ...(this.nextReceiptTargetKind === undefined ? {} : { target: { kind: this.nextReceiptTargetKind } }),
+        ...(status === "not-dispatched" ? { status: "not-dispatched" } : {}),
+      },
+      ...(this.nextReason === undefined ? (status === "failed" ? { reason: "driver outcome is unknown" } : {}) : { reason: this.nextReason }),
     };
   }
 
@@ -185,6 +193,59 @@ test("desktop factory binds one driver to the shared Host session and verifies a
     await session.close();
   }
   assert.equal(driver.closed, true);
+});
+
+test("desktop execution continues only a declared read click after a known foreground handoff and keeps the native receipt", async () => {
+  const driver = new FakeDesktopDriver();
+  driver.nextStatus = "possibly-dispatched";
+  driver.nextReason = "foreground_unavailable: exact target HWND 0x9015f2 or a verified same-process post-action window was not foreground after the click (actual foreground HWND 0xc260e22)";
+  driver.nextReceiptTargetKind = "desktop";
+  const intents: unknown[] = [];
+  const receipts: unknown[] = [];
+  const task = taskPort(baseTask, intents, receipts);
+  const facade = new DesktopHostFacade(driver);
+  const execution = new DesktopExecutionPort(
+    facade,
+    task,
+    { id: "desktop-test", version: "v1", kind: "native", environmentId: driver.environmentId },
+    { evaluate: async () => ({ kind: "allow" as const, permit: {} }), authorize: async () => ({ authorized: true }) },
+  );
+  const signal = new AbortController().signal;
+  try {
+    await execution.observe({ task: baseTask, proposal: { kind: "observe", taskId: baseTask.taskId, revision: 0, generation: 0, request: {} }, signal });
+    const readStep = { id: "read-handoff", action: "click", arguments: {}, effect: "read" as const, target: { reference: "desktop-ref:editor-instance-1" } };
+    const readResult = await execution.execute({ task: baseTask, proposal: { kind: "act", taskId: baseTask.taskId, revision: 0, generation: 0, action: { steps: [readStep] } }, signal });
+    assert.equal(readResult.status, "executed");
+    assert.equal((readResult.receipt as { status?: string }).status, "possibly-dispatched");
+    assert.equal((readResult.receipt as { dispatched?: boolean }).dispatched, true);
+    assert.match(JSON.stringify(readResult.receipt), /foreground_unavailable/u);
+    assert.ok(readResult.observation);
+
+    for (const effect of ["commit", "unknown"] as const) {
+      const step = { id: `${effect}-handoff`, action: "click", arguments: {}, effect, target: { reference: "desktop-ref:editor-instance-1" } };
+      const result = await execution.execute({
+        task: baseTask,
+        proposal: { kind: "act", taskId: baseTask.taskId, revision: 0, generation: 0, action: { steps: [step] } },
+        permit: { approvalId: `${effect}-approval` },
+        signal,
+      });
+      assert.equal(result.status, "uncertain", effect);
+      assert.equal((result.receipt as { status?: string }).status, "possibly-dispatched", effect);
+    }
+    assert.equal(driver.executions, 3);
+    assert.equal(intents.length, 2);
+
+    const missingEffect = { id: "missing-effect", action: "click", arguments: {}, target: { reference: "desktop-ref:editor-instance-1" } };
+    const malformed = await execution.execute({
+      task: baseTask,
+      proposal: { kind: "act", taskId: baseTask.taskId, revision: 0, generation: 0, action: { steps: [missingEffect] } } as never,
+      signal,
+    });
+    assert.equal(malformed.status, "blocked");
+    assert.equal(driver.executions, 3);
+  } finally {
+    await execution.close();
+  }
 });
 
 test("desktop protected writes keep the existing approval, intent, pre-dispatch and verification gates", async () => {

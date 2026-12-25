@@ -86,6 +86,8 @@ export interface ApprovalView {
   readonly buttonAvailable: boolean;
   /** Voice requires a completed playback bound to this approval. */
   readonly voiceAvailable: boolean;
+  /** Metadata only; the phone fetches the bounded image on demand. */
+  readonly screenImage?: { readonly available: true; readonly label: string };
 }
 
 export type TaskScopeMode = "read" | "draft" | "ask_before_commit";
@@ -198,6 +200,8 @@ export type ProgressInput = Omit<ProgressView, "revision" | "controlGeneration" 
   readonly revision?: number;
   readonly controlGeneration?: number;
   readonly updatedAt?: number;
+  /** Marks a model observation note so presentation can keep it low priority. */
+  readonly observationNote?: boolean;
 };
 
 export interface PublicInteractionSnapshot {
@@ -386,6 +390,7 @@ export class InteractionController {
   private transcriptValue: TranscriptView | undefined;
   private speechOnsetValue: AcceptedSpeechOnset | undefined;
   private resultValue: ResultView | undefined;
+  private observationNoteValue: { readonly revision: number; readonly controlGeneration: number; readonly text: string } | undefined;
   private readonly retiredQuestionIds = new Set<string>();
   private sequence = 0;
   private revisionValue = 0;
@@ -464,6 +469,7 @@ export class InteractionController {
     // Progress is not an authority for either counter.  A delayed projection
     // may be ignored, while a future projection waits for Task's next view.
     if (revision !== this.revisionValue || controlGeneration !== this.generationValue) return false;
+    if (isTerminalInteractionStatus(this.snapshotValue.status)) return false;
     const previous = this.snapshotValue.progress;
     if (
       previous?.phase === input.phase
@@ -479,6 +485,13 @@ export class InteractionController {
       updatedAt: input.updatedAt ?? this.now(),
     };
     if (this.snapshotValue.status === "disconnected" && input.phase !== "paused") return false;
+    if (input.observationNote === true) {
+      const previousNote = this.observationNoteValue;
+      if (previousNote?.revision === revision && previousNote.controlGeneration === controlGeneration && previousNote.text === text) return true;
+      this.observationNoteValue = { revision, controlGeneration, text };
+      this.emit("notice", { text, delivery: "polite", observationNote: true, phase: input.phase });
+      return true;
+    }
     // Progress is presentation only.  Task sync remains the sole authority
     // for status/terminal transitions; a notice must never open a new task or
     // hide a durable cancellation while it is still being persisted.
@@ -530,6 +543,7 @@ export class InteractionController {
         readonly fields?: readonly ApprovalField[];
         readonly differences?: readonly ApprovalDifference[];
         readonly consequences?: readonly ApprovalConsequence[];
+        readonly screenImage?: { readonly available: true; readonly label: string };
       };
     };
     readonly scope?: TaskScopeView;
@@ -538,18 +552,41 @@ export class InteractionController {
     if (view.taskId !== this.taskId) throw new Error("task view belongs to another interaction task");
     const nextRevision = Number.isSafeInteger(view.revision) && view.revision! >= 0 ? view.revision! : this.revisionValue;
     const nextGeneration = Number.isSafeInteger(view.controlGeneration) && view.controlGeneration! >= 0 ? view.controlGeneration! : this.generationValue;
+    const status = normalizeStatus(view.status, this.snapshotValue.status);
     // Task is the authority for both counters. A delayed projection must not
     // reopen an old clarification or regress a terminal/working state while a
     // reconnect is catching up.
-    if (nextRevision < this.revisionValue || nextGeneration < this.generationValue) return;
+    // A terminal task is immutable from the phone's point of view. Runtime
+    // work can finish an already-aborted model turn and publish its older
+    // paused/clarification projection after cancel has committed. Accepting
+    // that same-generation projection would make a refresh reopen the old
+    // task and its question. A new task gets a new controller/task id, so it
+    // does not need an escape hatch here.
+    if (isTerminalInteractionStatus(this.snapshotValue.status) && status !== this.snapshotValue.status) return;
+    const terminalRecovery = isTerminalInteractionStatus(status)
+      && !isTerminalInteractionStatus(this.snapshotValue.status)
+      && (this.snapshotValue.controlPending || this.snapshotValue.connection !== "connected");
+    if ((nextRevision < this.revisionValue || nextGeneration < this.generationValue) && !terminalRecovery) return;
+    if (terminalRecovery && (nextRevision < this.revisionValue || nextGeneration < this.generationValue)) {
+      // A local pause/resume command may speculatively advance the generation
+      // before the durable Task view catches up. A terminal Task view is the
+      // one authoritative recovery allowed to roll that optimistic counter
+      // back; ordinary delayed non-terminal views remain rejected above.
+      this.revisionValue = nextRevision;
+      this.generationValue = nextGeneration;
+      this.approvalValue = undefined;
+      this.invalidatePlayback("task_terminal_recovery");
+      this.snapshotValue = { ...this.snapshotValue, progress: undefined };
+      this.observationNoteValue = undefined;
+    }
     if (nextRevision > this.revisionValue || nextGeneration > this.generationValue) {
       this.revisionValue = Math.max(this.revisionValue, nextRevision);
       this.generationValue = Math.max(this.generationValue, nextGeneration);
       this.approvalValue = undefined;
       this.invalidatePlayback("task_view_changed");
       this.snapshotValue = { ...this.snapshotValue, progress: undefined };
+      this.observationNoteValue = undefined;
     }
-    const status = normalizeStatus(view.status, this.snapshotValue.status);
     const priorNotice = this.snapshotValue.latestNotice;
     const progress = status === "completed" || status === "cancelled" || status === "error"
       ? undefined
@@ -616,6 +653,7 @@ export class InteractionController {
         ...(pending.speech?.segments === undefined ? {} : { speechSegments: pending.speech.segments }),
         ...(pending.speech?.complete === undefined ? {} : { speechComplete: pending.speech.complete }),
         ...(completeness === undefined ? {} : { completeness }),
+        ...(pending.confirmation?.screenImage === undefined ? {} : { screenImage: pending.confirmation.screenImage }),
         speakText,
         expiresAt: pending.expiresAt ?? this.now() + 5 * 60_000,
         buttonAvailable: publicApprovalAllowsButton({ completeness, fields, differences, consequences }),
@@ -678,12 +716,15 @@ export class InteractionController {
 
   public setConnection(connection: ConnectionState): void {
     if (this.snapshotValue.connection === connection) return;
-    const recoveredStatus = connection === "connected" && this.snapshotValue.status === "disconnected" ? "paused" : this.snapshotValue.status;
+    const terminal = isTerminalInteractionStatus(this.snapshotValue.status);
+    const recoveredStatus = terminal
+      ? this.snapshotValue.status
+      : connection === "connected" && this.snapshotValue.status === "disconnected" ? "paused" : this.snapshotValue.status;
     this.snapshotValue = {
       ...this.snapshotValue,
       connection,
-      status: connection === "offline" ? "disconnected" : recoveredStatus,
-      controlPending: connection !== "connected" || this.snapshotValue.controlPending,
+      status: connection === "offline" && !terminal ? "disconnected" : recoveredStatus,
+      controlPending: terminal ? false : connection !== "connected" || this.snapshotValue.controlPending,
     };
     if (connection !== "connected") {
       this.invalidatePlayback("connection");
@@ -895,6 +936,7 @@ export class InteractionController {
     }
     const priorStatus = this.snapshotValue.status;
     this.generationValue += 1;
+    this.observationNoteValue = undefined;
     this.speechOnsetValue = undefined;
     this.invalidatePlayback("control");
     this.snapshotValue = {
@@ -936,13 +978,19 @@ export class InteractionController {
 
   private async applyResume(command: InteractionCommand): Promise<CommandReceipt> {
     if (this.snapshotValue.connection !== "connected") return this.rejected(command.commandId, "连接尚未恢复，不能继续。", "connection_unavailable");
+    const priorGeneration = this.generationValue;
     this.generationValue += 1;
+    this.observationNoteValue = undefined;
     this.snapshotValue = { ...this.snapshotValue, controlGeneration: this.generationValue, status: "working", controlPending: true, progress: undefined, latestNotice: "正在恢复任务。" };
     this.emit("control.requested", { kind: "resume", reason: "user" });
     const receipt = await this.callbacks.requestControl?.({ taskId: this.taskId, pairingId: command.pairingId, revision: this.revisionValue, controlGeneration: this.generationValue, kind: "resume", reason: "user" });
     if (!receipt?.applied) {
       const message = receipt?.message ?? "电脑还没确认继续。";
-      this.snapshotValue = { ...this.snapshotValue, status: "paused", controlPending: true, latestNotice: message };
+      // Task remains at the prior control generation when Host did not accept
+      // the resume. Roll back the speculative generation so an explicit user
+      // retry can target Task's current generation without replaying this id.
+      this.generationValue = priorGeneration;
+      this.snapshotValue = { ...this.snapshotValue, controlGeneration: priorGeneration, status: "paused", controlPending: true, latestNotice: message };
       this.emit("control.uncertain", { kind: "resume", message });
       return { commandId: command.commandId, status: "outcome_unknown", message, eventSequence: this.sequence };
     }
@@ -1104,6 +1152,7 @@ export class InteractionController {
     const nextGeneration = Math.max(this.generationValue, question.controlGeneration + 1);
     this.revisionValue = nextRevision;
     this.generationValue = nextGeneration;
+    this.observationNoteValue = undefined;
     this.retireQuestion(question.questionId);
     this.speechOnsetValue = undefined;
     this.snapshotValue = { ...this.snapshotValue, revision: nextRevision, controlGeneration: nextGeneration, status: "working", question: undefined, controlPending: false };
@@ -1144,6 +1193,7 @@ export class InteractionController {
     }
     this.revisionValue = nextRevision;
     this.generationValue = nextGeneration;
+    this.observationNoteValue = undefined;
     this.approvalValue = undefined;
     this.speechOnsetValue = undefined;
     this.invalidatePlayback("revision");
@@ -1298,6 +1348,10 @@ function digestCommand(command: InteractionCommand): string {
 
 function isSafeId(value: string): boolean {
   return /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u.test(value);
+}
+
+function isTerminalInteractionStatus(status: InteractionStatus): boolean {
+  return status === "completed" || status === "cancelled" || status === "error";
 }
 
 function normalizeStatus(value: string | undefined, fallback: InteractionStatus): InteractionStatus {

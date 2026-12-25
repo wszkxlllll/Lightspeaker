@@ -2,8 +2,9 @@ import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { CdpClient } from "./cdp.js";
 import { clampScrollDelta, isAllowedBrowserKeyChord, normalizeClickOptions, normalizeModifiers, normalizeTextMode } from "./actions.js";
-import { adjacentHistoryEntry, assertApprovedNavigationUrl, assertSafeHistoryEntry, isSafeGetMethod, navigationError, normalizeNavigationRequest, parseNavigationHistory, type BrowserHistoryEntry, type NavigationMethodEvidence } from "./navigation.js";
+import { adjacentHistoryEntry, assertApprovedNavigationUrl, assertPublicWebUrl, assertSafeHistoryEntry, isSafeGetMethod, isSensitivePublicQueryKey, navigationError, normalizeNavigationRequest, parseNavigationHistory, resolveAndAssertPublicWebUrl, type BrowserHistoryEntry, type NavigationMethodEvidence, type PublicWebAddressResolver } from "./navigation.js";
 import { ambiguousNameCounts, countTextMatches, paginateBrowserElements, paginateRankedBrowserElements, rankBrowserElements, textNeighborhoods } from "./query-ranking.js";
+import { browserActionSignalKind } from "./types.js";
 import type {
   BrowserBackend,
   BrowserClickOptions,
@@ -28,6 +29,8 @@ import type {
 
 type RawObservation = {
   readonly url: string;
+  /** The document base URI used by the browser to resolve relative hrefs. */
+  readonly baseUrl?: string;
   readonly origin: string;
   readonly title: string;
   readonly text: string;
@@ -62,7 +65,20 @@ type RawResolution = {
 
 type RawLightInspection = RawResolution & {
   readonly url: string;
+  readonly baseUrl?: string;
   readonly domMutationVersion: number;
+};
+
+type PendingPublicNavigationRecovery = {
+  readonly token: number;
+  readonly requestedUrl: string;
+  readonly failureCode: string;
+  promise?: Promise<boolean>;
+};
+
+type ActivePublicNavigation = {
+  readonly token: number;
+  readonly requestedUrl: string;
 };
 
 const SENSITIVE_FIELD_PATTERN = /password|passcode|secret|token|credential|authorization|cookie|csrf|session(?:id)?|api[_-]?key|private[_-]?key|密码/iu;
@@ -81,14 +97,16 @@ function redactBrowserText(value: string, limit = 16_000): string {
     .slice(0, limit);
 }
 
-function redactBrowserUrl(value: string): string {
+function redactBrowserUrl(value: string, preservePublicQuery = false): string {
   try {
     const parsed = new URL(value);
     if (!(["http:", "https:"].includes(parsed.protocol))) return value.split(/[?#]/u, 1)[0].slice(0, 2_000);
     const query = [...parsed.searchParams.entries()]
-      .filter(([key]) => !SENSITIVE_FIELD_PATTERN.test(key))
+      .filter(([key]) => !SENSITIVE_FIELD_PATTERN.test(key) && !isSensitivePublicQueryKey(key))
       .map(([key, queryValue]) => {
-        const safeValue = /^(?:send|share|submit|save|publish|delete|post|upload|attach|download|approve|confirm|activate|deactivate|enable|disable|revoke|remove|create|update|logout|logoff|signout)$/iu.test(queryValue) ? queryValue : "";
+        const safeValue = preservePublicQuery && queryValue.length <= 512 && !SENSITIVE_FIELD_PATTERN.test(queryValue)
+          ? queryValue
+          : /^(?:send|share|submit|save|publish|delete|post|upload|attach|download|approve|confirm|activate|deactivate|enable|disable|revoke|remove|create|update|logout|logoff|signout)$/iu.test(queryValue) ? queryValue : "";
         return `${encodeURIComponent(key)}=${encodeURIComponent(safeValue)}`;
       });
     return `${parsed.origin}${parsed.pathname || "/"}${query.length ? `?${query.join("&")}` : ""}`;
@@ -97,13 +115,13 @@ function redactBrowserUrl(value: string): string {
   }
 }
 
-function sanitizeActionSignal(signal: string, baseUrl: string): string {
+function sanitizeActionSignal(signal: string, baseUrl: string, preservePublicQuery = false): string {
   const separator = signal.indexOf("=");
   if (separator < 1) return "action=present";
   const name = signal.slice(0, separator).toLowerCase();
   const value = signal.slice(separator + 1);
   if (name === "href" || name === "formaction") {
-    try { return `${name}=${redactBrowserUrl(new URL(value, baseUrl).href)}`; }
+    try { return `${name}=${redactBrowserUrl(new URL(value, baseUrl).href, preservePublicQuery)}`; }
     catch { return `${name}=[invalid]`; }
   }
   if (name === "download") return "download=true";
@@ -123,24 +141,47 @@ function sanitizeActionSignal(signal: string, baseUrl: string): string {
   return `${name}=present`;
 }
 
-function sanitizeElementSnapshot(element: BrowserElementSnapshot, baseUrl: string): BrowserElementSnapshot {
+function exactNavigationUrl(element: BrowserElementSnapshot, baseUrl: string, preservePublicQuery: boolean): string | undefined {
+  if (!preservePublicQuery) return undefined;
+  if (element.navigationUrl !== undefined) {
+    try {
+      const parsed = new URL(element.navigationUrl, baseUrl);
+      if ((parsed.protocol === "http:" || parsed.protocol === "https:") && !parsed.username && !parsed.password) return parsed.href;
+    } catch {
+      // Fall back to the raw href below.
+    }
+  }
+  const hrefSignal = element.actionSignals?.find((signal) => /^href=/iu.test(signal));
+  if (hrefSignal === undefined) return undefined;
+  try {
+    const parsed = new URL(hrefSignal.slice("href=".length), baseUrl);
+    if (!(parsed.protocol === "http:" || parsed.protocol === "https:") || parsed.username || parsed.password) return undefined;
+    return parsed.href;
+  } catch {
+    return undefined;
+  }
+}
+
+function sanitizeElementSnapshot(element: BrowserElementSnapshot, baseUrl: string, preservePublicQuery = false): BrowserElementSnapshot {
   const sensitive = isSensitiveSnapshot(element);
   const safeName = element.name === undefined ? undefined : redactBrowserText(element.name, 300);
   const safeValue = sensitive || !element.visible || element.value === undefined ? undefined : element.value;
   const safeSelected = sensitive || !element.visible || element.selected === undefined ? undefined : element.selected;
-  const { name: _name, value: _value, selected: _selected, actionSignals: _signals, sensitive: _sensitive, ...rest } = element;
+  const navigationUrl = exactNavigationUrl(element, baseUrl, preservePublicQuery);
+  const { name: _name, value: _value, selected: _selected, actionSignals: _signals, sensitive: _sensitive, navigationUrl: _navigationUrl, ...rest } = element;
   return {
     ...rest,
     ...(safeName === undefined ? {} : { name: safeName }),
     ...(safeValue === undefined ? {} : { value: safeValue }),
     ...(safeSelected === undefined ? {} : { selected: safeSelected }),
     ...(sensitive ? { sensitive: true } : {}),
-    ...((element.actionSignals ?? []).length ? { actionSignals: element.actionSignals!.map((signal) => sanitizeActionSignal(signal, baseUrl)) } : {}),
+    ...(navigationUrl === undefined ? {} : { navigationUrl }),
+    ...((element.actionSignals ?? []).length ? { actionSignals: element.actionSignals!.map((signal) => sanitizeActionSignal(signal, baseUrl, preservePublicQuery)) } : {}),
   };
 }
 
-function sanitizeObservation(raw: RawObservation): RawObservation {
-  const baseUrl = raw.url;
+function sanitizeObservation(raw: RawObservation, preservePublicQuery = false): RawObservation {
+  const baseUrl = raw.baseUrl ?? raw.url;
   const screenshotSensitiveVisible = raw.elements.some((element) => isScreenshotSensitiveVisible(element, raw.viewport));
   const focused = raw.focused === undefined ? undefined : {
     ...raw.focused,
@@ -148,15 +189,15 @@ function sanitizeObservation(raw: RawObservation): RawObservation {
   };
   return {
     ...raw,
-    url: redactBrowserUrl(raw.url),
+    url: redactBrowserUrl(raw.url, preservePublicQuery),
     title: redactBrowserText(raw.title, 300),
     text: redactBrowserText(raw.text, MAX_CAPTURE_TEXT_CHARS),
     ...(raw.textLength === undefined ? {} : { textLength: raw.textLength }),
     ...(raw.textComplete === undefined ? {} : { textComplete: raw.textComplete }),
     screenshotSensitiveVisible,
     ...(focused === undefined ? {} : { focused }),
-    elements: raw.elements.map((element) => sanitizeElementSnapshot(element, baseUrl)),
-    forms: raw.forms.map((form) => ({ ...form, action: redactBrowserUrl(form.action) })),
+    elements: raw.elements.map((element) => sanitizeElementSnapshot(element, baseUrl, preservePublicQuery)),
+    forms: raw.forms.map((form) => ({ ...form, action: redactBrowserUrl(form.action, preservePublicQuery) })),
   };
 }
 
@@ -182,6 +223,43 @@ function fail(code: string, message: string): Error & { readonly code: string } 
   return error;
 }
 
+function errorCode(error: unknown): string | undefined {
+  return error && typeof error === "object" && typeof (error as { readonly code?: unknown }).code === "string"
+    ? (error as { readonly code: string }).code
+    : undefined;
+}
+
+/** Keep the network recovery allow-list narrow; policy/security failures stay fail-closed. */
+function publicNetworkFailureCode(value: unknown): string | undefined {
+  const text = typeof value === "string" ? value : value instanceof Error ? value.message : "";
+  const match = /net::ERR_[A-Z0-9_]+/iu.exec(text);
+  if (match === null) return undefined;
+  const code = match[0].toUpperCase();
+  return /^(?:NET::ERR_CONNECTION_(?:CLOSED|RESET|REFUSED|TIMED_OUT)|NET::ERR_NAME_NOT_RESOLVED|NET::ERR_INTERNET_DISCONNECTED|NET::ERR_NETWORK_CHANGED|NET::ERR_ADDRESS_UNREACHABLE|NET::ERR_TIMED_OUT|NET::ERR_EMPTY_RESPONSE|NET::ERR_HTTP2_PROTOCOL_ERROR|NET::ERR_QUIC_PROTOCOL_ERROR|NET::ERR_SSL_PROTOCOL_ERROR)$/u.test(code)
+    ? code
+    : undefined;
+}
+
+function isChromeErrorUrl(value: unknown): value is string {
+  return typeof value === "string" && /^chrome-error:/iu.test(value);
+}
+
+function publicNavigationNetworkError(failureCode: string, reset: boolean): Error & { readonly code: string } {
+  const state = reset
+    ? "the managed tab was reset to about:blank"
+    : "the current authorized page was preserved";
+  return navigationError(
+    "BROWSER_NAVIGATION_FAILED",
+    `public web navigation failed (${failureCode}); ${state}; no request was replayed; choose another public HTTP(S) URL`,
+  );
+}
+
+function isRecoveredPublicNavigationError(error: unknown): boolean {
+  return errorCode(error) === "BROWSER_NAVIGATION_FAILED"
+    && error instanceof Error
+    && /^public web navigation failed \(NET::ERR_[A-Z0-9_]+\)/u.test(error.message);
+}
+
 function locatorExpression(locator: BrowserLocator): string {
   const encoded = JSON.stringify(locator);
   return `(${resolveLocator.toString()})(${encoded})`;
@@ -189,7 +267,7 @@ function locatorExpression(locator: BrowserLocator): string {
 
 function lightweightLocatorExpression(locator: BrowserLocator): string {
   const encoded = JSON.stringify(locator);
-  return `(() => { const result = (${resolveLocator.toString()})(${encoded}); return { ...result, url: location.href, domMutationVersion: Number(window.__lightspeakerDomMutationVersion ?? 0) }; })()`;
+  return `(() => { const result = (${resolveLocator.toString()})(${encoded}); return { ...result, url: location.href, baseUrl: document.baseURI, domMutationVersion: Number(window.__lightspeakerDomMutationVersion ?? 0) }; })()`;
 }
 
 /** This function is serialized into the authorized page; it never receives arbitrary code. */
@@ -372,8 +450,8 @@ function snapshotExpression(): string {
     const nameOf = (element) => { const aria = element.getAttribute("aria-label")?.trim(); if (aria) return aria; const by = element.getAttribute("aria-labelledby")?.trim(); if (by) { const text = by.split(/\\s+/u).map((id) => document.getElementById(id)?.textContent ?? "").join(" ").trim(); if (text) return text; } const html = element; if ("labels" in html && html.labels?.length) { const text = Array.from(html.labels).map((label) => label.textContent ?? "").join(" ").trim(); if (text) return text; } const title = element.getAttribute("title")?.trim(); if (title) return title; const placeholder = element.getAttribute("placeholder")?.trim(); if (placeholder) return placeholder; const text = (element.textContent ?? "").replace(/\\s+/gu, " ").trim(); if (text) return text.slice(0,300); if (element instanceof HTMLInputElement && element.value && ["button","submit","reset"].includes(element.type.toLowerCase())) return element.value.slice(0,300); return ""; };
     const valueOf = (element) => { if (sensitiveOf(element)) return undefined; if (element instanceof HTMLInputElement) return element.value; if (element instanceof HTMLTextAreaElement) return element.value; if (element instanceof HTMLSelectElement) return Array.from(element.selectedOptions).map((option) => option.textContent?.trim() ?? option.value).join(", "); if (element.isContentEditable) return element.textContent ?? ""; return undefined; };
     const editableOf = (element) => element.isContentEditable || element instanceof HTMLInputElement && !["button","submit","reset","checkbox","radio","file","hidden","password"].includes(element.type.toLowerCase()) || element instanceof HTMLTextAreaElement || element instanceof HTMLSelectElement;
-    const one = (element, index) => { const r = element.getBoundingClientRect(); const style = getComputedStyle(element); const visible = r.width > 0 && r.height > 0 && style.visibility !== "hidden" && style.display !== "none" && style.opacity !== "0"; const inViewport = visible && r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth; const x = Math.min(Math.max(r.x + r.width/2,0),Math.max(innerWidth-1,0)); const y = Math.min(Math.max(r.y + r.height/2,0),Math.max(innerHeight-1,0)); const hit = inViewport ? document.elementFromPoint(x,y) : null; const topmost = inViewport && (hit === element || hit instanceof Node && element.contains(hit)); const role = roleOf(element); const name = nameOf(element); const fieldName = element.getAttribute("name") ?? undefined; const controlledIds = (element.getAttribute("aria-controls") || "").trim().split(/\s+/u).filter(Boolean); const displayRelation = controlledIds.length > 0 && controlledIds.every((id) => { const controlled = document.getElementById(id); const controlledRole = controlled?.getAttribute("role")?.trim().toLowerCase(); const controlledTag = controlled?.tagName.toLowerCase(); return controlled !== null && (["region", "tabpanel", "dialog", "menu", "listbox", "tree", "grid", "group"].includes(controlledRole || "") || ["section", "dialog", "details"].includes(controlledTag || "")); }); const type = element instanceof HTMLInputElement ? element.type.toLowerCase() : element instanceof HTMLButtonElement ? element.type.toLowerCase() : element.tagName.toLowerCase(); const sensitive = sensitiveOf(element); const value = valueOf(element); const javascriptHref = /^javascript:/iu.test(element.getAttribute("href") || ""); const opensNewContext = element instanceof HTMLAnchorElement && (element.target.toLowerCase() === "_blank" || javascriptHref); const autoSaveSignals = ["data-autosave","data-auto-save","hx-post","formaction","oninput","onchange"].filter((name) => element.hasAttribute(name)); const actionSignals = ["command","data-command","data-action","data-event","onclick","formaction","href","download","class","data-content-button","aria-controls","aria-expanded","aria-selected"].flatMap((name) => { const value = element.getAttribute(name)?.trim(); return value ? [name+(name === "href" ? "="+value : "="+value.slice(0,160))] : []; }); const fingerprint = JSON.stringify({tag:element.tagName.toLowerCase(),id:element.id||undefined,fieldName,type,role,target:opensNewContext?"_blank":undefined,form:element.closest("form")?.id||element.closest("form")?.getAttribute("name")||undefined}); return {index,tag:element.tagName.toLowerCase(),role,...(name?{name}:{}),...(element.id?{id:element.id}:{}),...(fieldName?{fieldName}:{}),...(displayRelation?{displayRelation:true}:{}),...(type?{type}:{}),...(sensitive?{sensitive:true}:{}),...(opensNewContext?{opensNewContext:true}:{}),...(value===undefined?{}:{value}),...(element instanceof HTMLInputElement && ["checkbox","radio"].includes(type)?{checked:element.checked}:{}),...(element instanceof HTMLSelectElement?{selected:value??""}:{}),...(autoSaveSignals.length?{autoSaveSignals}:{}),...(actionSignals.length?{actionSignals}:{}),disabled:element.disabled===true,editable:editableOf(element),rect:{x:r.x,y:r.y,width:r.width,height:r.height},visible,inViewport,obstructed:inViewport&&visible&&!topmost,...(!topmost&&hit instanceof HTMLElement?{obstruction:{tag:hit.tagName.toLowerCase(),...(hit.id?{id:hit.id}:{}),...(hit.getAttribute("role")?{role:hit.getAttribute("role")}: {})}}:{}),fingerprint}; };
-    const elements = controls.map(one); const forms = Array.from(document.forms).map((form,index) => ({index,...(form.id?{id:form.id}:{}),...(form.getAttribute("name")?{name:form.getAttribute("name")}:{}),action:form.action,method:(form.method||"get").toLowerCase(),controls:Array.from(form.elements).map((element)=>controls.indexOf(element)).filter((item)=>item>=0)})); const active = document.activeElement; const focused = active instanceof HTMLElement ? (() => { const i = controls.indexOf(active); const item = i >= 0 ? elements[i] : undefined; return item === undefined ? {tag:active.tagName.toLowerCase(),...(active.id?{id:active.id}: {})} : {tag:item.tag,...(item.id?{id:item.id}:{}),...(item.fieldName?{fieldName:item.fieldName}:{}),...(item.value===undefined?{}:{value:item.value})}; })() : undefined; const viewport = {width:innerWidth,height:innerHeight,deviceScaleFactor:devicePixelRatio||1,zoom:visualViewport?.scale||1}; const bodyText = (document.body?.innerText || "").replace(/\\s+/gu, " ").trim(); const text = bodyText.slice(0, ${MAX_CAPTURE_TEXT_CHARS}); return {url:location.href,origin:location.origin,title:document.title,text,textLength:bodyText.length,textComplete:bodyText.length <= ${MAX_CAPTURE_TEXT_CHARS},readyState:document.readyState,viewport,scroll:{x:scrollX,y:scrollY},domMutationVersion:Number(window.__lightspeakerDomMutationVersion||0),...(focused?{focused}:{}),elements,forms,complete:document.readyState === "complete",pageFingerprint:JSON.stringify({url:location.href,title:document.title,readyState:document.readyState,viewport,scroll:{x:scrollX,y:scrollY},elements:elements.map((item)=>({fingerprint:item.fingerprint,value:item.value,checked:item.checked,selected:item.selected,rect:item.rect,visible:item.visible,obstructed:item.obstructed})),forms})};
+    const one = (element, index) => { const r = element.getBoundingClientRect(); const style = getComputedStyle(element); const visible = r.width > 0 && r.height > 0 && style.visibility !== "hidden" && style.display !== "none" && style.opacity !== "0"; const inViewport = visible && r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth; const x = Math.min(Math.max(r.x + r.width/2,0),Math.max(innerWidth-1,0)); const y = Math.min(Math.max(r.y + r.height/2,0),Math.max(innerHeight-1,0)); const hit = inViewport ? document.elementFromPoint(x,y) : null; const topmost = inViewport && (hit === element || hit instanceof Node && element.contains(hit)); const role = roleOf(element); const name = nameOf(element); const fieldName = element.getAttribute("name") ?? undefined; const controlledIds = (element.getAttribute("aria-controls") || "").trim().split(/\s+/u).filter(Boolean); const displayRelation = controlledIds.length > 0 && controlledIds.every((id) => { const controlled = document.getElementById(id); const controlledRole = controlled?.getAttribute("role")?.trim().toLowerCase(); const controlledTag = controlled?.tagName.toLowerCase(); return controlled !== null && (["region", "tabpanel", "dialog", "menu", "listbox", "tree", "grid", "group"].includes(controlledRole || "") || ["section", "dialog", "details"].includes(controlledTag || "")); }); const type = element instanceof HTMLInputElement ? element.type.toLowerCase() : element instanceof HTMLButtonElement ? element.type.toLowerCase() : element.tagName.toLowerCase(); const sensitive = sensitiveOf(element); const value = valueOf(element); const javascriptHref = /^javascript:/iu.test(element.getAttribute("href") || ""); const navigationUrl = element instanceof HTMLAnchorElement ? element.href : undefined; const opensNewContext = element instanceof HTMLAnchorElement && (element.target.toLowerCase() === "_blank" || javascriptHref); const autoSaveSignals = ["data-autosave","data-auto-save","hx-post","formaction","oninput","onchange"].filter((name) => element.hasAttribute(name)); const actionSignals = ["command","data-command","data-action","data-event","onclick","formaction","href","download","class","data-content-button","aria-controls","aria-expanded","aria-selected"].flatMap((name) => { const value = element.getAttribute(name)?.trim(); return value ? [name+(name === "href" ? "="+value : "="+value.slice(0,160))] : []; }); const fingerprint = JSON.stringify({tag:element.tagName.toLowerCase(),id:element.id||undefined,fieldName,type,role,target:opensNewContext?"_blank":undefined,form:element.closest("form")?.id||element.closest("form")?.getAttribute("name")||undefined}); return {index,tag:element.tagName.toLowerCase(),role,...(name?{name}:{}),...(element.id?{id:element.id}:{}),...(fieldName?{fieldName}:{}),...(displayRelation?{displayRelation:true}:{}),...(type?{type}:{}),...(sensitive?{sensitive:true}:{}),...(navigationUrl?{navigationUrl}:{}),...(opensNewContext?{opensNewContext:true}:{}),...(value===undefined?{}:{value}),...(element instanceof HTMLInputElement && ["checkbox","radio"].includes(type)?{checked:element.checked}:{}),...(element instanceof HTMLSelectElement?{selected:value??""}:{}),...(autoSaveSignals.length?{autoSaveSignals}:{}),...(actionSignals.length?{actionSignals}:{}),disabled:element.disabled===true,editable:editableOf(element),rect:{x:r.x,y:r.y,width:r.width,height:r.height},visible,inViewport,obstructed:inViewport&&visible&&!topmost,...(!topmost&&hit instanceof HTMLElement?{obstruction:{tag:hit.tagName.toLowerCase(),...(hit.id?{id:hit.id}:{}),...(hit.getAttribute("role")?{role:hit.getAttribute("role")}:{})}}:{}),fingerprint}; };
+    const elements = controls.map(one); const forms = Array.from(document.forms).map((form,index) => ({index,...(form.id?{id:form.id}:{}),...(form.getAttribute("name")?{name:form.getAttribute("name")}:{}),action:form.action,method:(form.method||"get").toLowerCase(),controls:Array.from(form.elements).map((element)=>controls.indexOf(element)).filter((item)=>item>=0)})); const active = document.activeElement; const focused = active instanceof HTMLElement ? (() => { const i = controls.indexOf(active); const item = i >= 0 ? elements[i] : undefined; return item === undefined ? {tag:active.tagName.toLowerCase(),...(active.id?{id:active.id}: {})} : {tag:item.tag,...(item.id?{id:item.id}:{}),...(item.fieldName?{fieldName:item.fieldName}:{}),...(item.value===undefined?{}:{value:item.value})}; })() : undefined; const viewport = {width:innerWidth,height:innerHeight,deviceScaleFactor:devicePixelRatio||1,zoom:visualViewport?.scale||1}; const bodyText = (document.body?.innerText || "").replace(/\\s+/gu, " ").trim(); const text = bodyText.slice(0, ${MAX_CAPTURE_TEXT_CHARS}); return {url:location.href,baseUrl:document.baseURI,origin:location.origin,title:document.title,text,textLength:bodyText.length,textComplete:bodyText.length <= ${MAX_CAPTURE_TEXT_CHARS},readyState:document.readyState,viewport,scroll:{x:scrollX,y:scrollY},domMutationVersion:Number(window.__lightspeakerDomMutationVersion||0),...(focused?{focused}:{}),elements,forms,complete:document.readyState === "complete",pageFingerprint:JSON.stringify({url:location.href,title:document.title,readyState:document.readyState,viewport,scroll:{x:scrollX,y:scrollY},elements:elements.map((item)=>({fingerprint:item.fingerprint,value:item.value,checked:item.checked,selected:item.selected,rect:item.rect,visible:item.visible,obstructed:item.obstructed})),forms})};
   })()`;
 }
 
@@ -530,10 +608,16 @@ export interface BrowserPageOptions {
   readonly cdp: CdpClient;
   readonly initialUrl?: string;
   readonly allowSensitiveFields?: boolean;
+  /** Explicit opt-in for dynamic public HTTP(S) browsing in a managed Edge page. */
+  readonly publicWeb?: boolean;
+  /** Injectable DNS resolver for offline public-web policy tests. */
+  readonly publicWebResolver?: PublicWebAddressResolver;
 }
 
 export class BrowserPage implements BrowserBackend {
   private readonly approvedOrigins: ReadonlySet<string>;
+  private readonly publicWeb: boolean;
+  private readonly publicWebResolver: PublicWebAddressResolver;
   private readonly unsubscribe: () => void;
   private observationSequence = 0;
   private pageGeneration = 0;
@@ -541,6 +625,10 @@ export class BrowserPage implements BrowserBackend {
   private modal: { readonly type: string; readonly message?: string } | undefined;
   private mainFrameId: string | undefined;
   private readonly navigationMethods = new Map<string, NavigationMethodEvidence>();
+  private publicNavigationFailure: Error | undefined;
+  private navigationToken = 0;
+  private activePublicNavigation: ActivePublicNavigation | undefined;
+  private pendingPublicNavigationRecovery: PendingPublicNavigationRecovery | undefined;
   private closed = false;
 
   public readonly environmentId: string;
@@ -552,11 +640,26 @@ export class BrowserPage implements BrowserBackend {
     this.environmentId = options.environmentId;
     this.pageId = options.pageId;
     this.approvedOrigins = new Set(options.approvedOrigins);
+    this.publicWeb = options.publicWeb === true;
+    this.publicWebResolver = options.publicWebResolver ?? (async (hostname) => (await import("node:dns/promises")).lookup(hostname, { all: true, verbatim: true }));
     this.unsubscribe = options.cdp.onEvent((event) => {
+      if (event.method === "Fetch.requestPaused" && this.publicWeb) {
+        void this.handlePublicRequest(event.params);
+      }
       if (event.method === "Network.requestWillBeSent") {
         const request = event.params.request;
         if (isRecord(request) && event.params.type === "Document" && typeof request.url === "string" && typeof request.method === "string") {
           this.recordNavigationEvidence(request.url, isSafeGetMethod(request.method));
+        }
+      }
+      if (event.method === "Network.loadingFailed" && this.publicWeb) {
+        const active = this.activePublicNavigation;
+        const failureCode = publicNetworkFailureCode(event.params.errorText);
+        if (active !== undefined && event.params.type === "Document" && failureCode !== undefined && active.token === this.navigationToken) {
+          const pending = this.pendingPublicNavigationRecovery;
+          if (pending === undefined || pending.token !== active.token) {
+            this.pendingPublicNavigationRecovery = { token: active.token, requestedUrl: active.requestedUrl, failureCode };
+          }
         }
       }
       if (event.method === "Page.frameNavigated") {
@@ -565,11 +668,16 @@ export class BrowserPage implements BrowserBackend {
           this.mainFrameId = typeof frame.id === "string" ? frame.id : this.mainFrameId;
           this.pageGeneration += 1;
           const url = asString(frame.url);
+          const pending = this.pendingPublicNavigationRecovery;
+          if (pending !== undefined && pending.token === this.navigationToken) {
+            if (isChromeErrorUrl(url)) void this.recoverPublicNavigationFailure(pending.token, pending.requestedUrl, pending.failureCode).catch(() => false);
+            else if (url !== pending.requestedUrl && url !== "about:blank" && this.isAuthorizedUrlShape(url)) this.pendingPublicNavigationRecovery = undefined;
+          }
           // A new profile can emit data:/new-tab while the requested page is
           // attaching. Do not stop that startup placeholder; the explicit
           // initial URL is still checked once it becomes the document. Real
           // HTTP(S) origins outside the allow-list remain stopped immediately.
-          if (!isStartupPlaceholder(url) && url !== "about:blank" && !this.approvedOrigins.has(new URL(url).origin)) void options.cdp.command("Page.stopLoading").catch(() => undefined);
+          if (!isStartupPlaceholder(url) && url !== "about:blank" && !this.isAuthorizedUrlShape(url)) void options.cdp.command("Page.stopLoading").catch(() => undefined);
         }
       }
       if (event.method === "Page.navigatedWithinDocument") {
@@ -577,7 +685,9 @@ export class BrowserPage implements BrowserBackend {
         if (this.mainFrameId === undefined || frameId === this.mainFrameId) {
           this.pageGeneration += 1;
           const url = asString(event.params.url);
-          if (url && !isStartupPlaceholder(url) && !this.approvedOrigins.has(new URL(url).origin)) void options.cdp.command("Page.stopLoading").catch(() => undefined);
+          const pending = this.pendingPublicNavigationRecovery;
+          if (pending !== undefined && pending.token === this.navigationToken && isChromeErrorUrl(url)) void this.recoverPublicNavigationFailure(pending.token, pending.requestedUrl, pending.failureCode).catch(() => false);
+          if (url && !isStartupPlaceholder(url) && !this.isAuthorizedUrlShape(url)) void options.cdp.command("Page.stopLoading").catch(() => undefined);
         }
       }
       if (event.method === "Page.javascriptDialogOpening") {
@@ -594,6 +704,13 @@ export class BrowserPage implements BrowserBackend {
     // Without Network evidence, reload/history stay fail-closed unless this
     // session explicitly opened the current URL as a GET.
     await this.options.cdp.command("Network.enable", {}, signal).catch(() => undefined);
+    if (this.publicWeb) {
+      // Fetch.requestPaused is the pre-network boundary for navigations and
+      // redirects.  The handler resolves DNS before continuing each request;
+      // without this interception a browser redirect could escape the policy
+      // between Page.navigate and the next frame event.
+      await this.options.cdp.command("Fetch.enable", { patterns: [{ urlPattern: "*", requestStage: "Request" }] }, signal);
+    }
     await this.options.cdp.command("Page.setLifecycleEventsEnabled", { enabled: true }, signal).catch(() => undefined);
     await this.options.cdp.command("Page.setDownloadBehavior", { behavior: "deny" }, signal).catch(() => undefined);
     await this.installDomMutationObserver(signal);
@@ -605,55 +722,185 @@ export class BrowserPage implements BrowserBackend {
   public async navigate(url: string, signal?: AbortSignal): Promise<BrowserObservation>;
   public async navigate(request: BrowserNavigationRequest | string, signal?: AbortSignal): Promise<BrowserObservation> {
     const normalized = normalizeNavigationRequest(request);
-    if (normalized.mode === "open") return this.navigateOpen(normalized, signal);
-    if (normalized.mode === "reload") return this.navigateReload(signal);
-    return this.navigateHistory(normalized.mode, signal);
+    const token = ++this.navigationToken;
+    if (normalized.mode === "open") return this.navigateOpen(normalized, signal, token);
+    if (normalized.mode === "reload") return this.navigateReload(signal, token);
+    return this.navigateHistory(normalized.mode, signal, token);
   }
 
-  private async navigateOpen(request: BrowserNavigationRequest, signal?: AbortSignal): Promise<BrowserObservation> {
-    const parsed = this.assertNavigable(request.url!);
+  private async navigateOpen(request: BrowserNavigationRequest, signal: AbortSignal | undefined, token: number): Promise<BrowserObservation> {
     if (request.source === undefined) throw navigationError("NAVIGATION_PROVENANCE_REQUIRED", "open navigation requires Host-owned URL provenance");
+    if (request.source === "public" && !this.publicWeb) throw navigationError("BROWSER_SOURCE_NOT_AUTHORIZED", "model-selected public navigation requires public web mode");
     if (request.source === "startup" && request.url !== this.options.initialUrl) throw navigationError("NAVIGATION_STARTUP_URL_MISMATCH", "startup navigation must use the configured initial URL");
+    // about:blank is an isolated startup placeholder, not a public network
+    // destination. Keep it usable for the managed Edge cold-start path while
+    // requiring HTTP(S) for every actual public-web navigation.
+    const parsed = this.publicWeb && request.source === "startup" && request.url === "about:blank"
+      ? new URL("about:blank")
+      : await this.assertNavigable(request.url!, signal);
     if (request.source === "observed" && request.target === undefined) throw navigationError("NAVIGATION_TARGET_REQUIRED", "observed navigation requires a current page reference");
+    if (request.source === "public" && request.target === undefined) throw navigationError("NAVIGATION_TARGET_REQUIRED", "public navigation requires a current page reference");
     if (request.target !== undefined) {
       if (request.target.locator.kind !== "page") throw navigationError("NAVIGATION_TARGET_INVALID", "navigation target must be page:viewport");
       const current = await this.observe(signal);
       this.assertTargetContext(request.target, current);
-      if (request.source === "observed" && !this.approvedOrigins.has(parsed.origin)) throw navigationError("BROWSER_SOURCE_NOT_AUTHORIZED", "observed navigation must stay within the approved browser origins");
+      if (request.source === "observed") await this.assertObservedNavigation(parsed, current, signal);
     }
-    this.recordNavigationEvidence(parsed.href, "get");
-    const beforeGeneration = this.pageGeneration;
-    const result = await this.options.cdp.command("Page.navigate", { url: parsed.href }, signal);
-    const errorText = typeof result.errorText === "string" ? result.errorText : undefined;
-    if (errorText) throw navigationError("BROWSER_NAVIGATION_FAILED", errorText);
-    await this.waitForReady(signal, beforeGeneration + 1, 10_000, parsed.href);
-    await this.installDomMutationObserver(signal);
-    return this.observe(signal);
+    this.publicNavigationFailure = undefined;
+    this.preparePublicNavigation(token, parsed.href);
+    return this.runNavigationWithRecovery(token, parsed.href, async () => {
+      this.recordNavigationEvidence(parsed.href, "get");
+      const beforeGeneration = this.pageGeneration;
+      const result = await this.options.cdp.command("Page.navigate", { url: parsed.href }, signal);
+      const errorText = typeof result.errorText === "string" ? result.errorText : undefined;
+      if (errorText) throw navigationError("BROWSER_NAVIGATION_FAILED", errorText);
+      await this.waitForReady(signal, beforeGeneration + 1, 10_000, parsed.href);
+      await this.installDomMutationObserver(signal);
+      return this.observe(signal);
+    });
   }
 
-  private async navigateHistory(mode: Extract<BrowserNavigationRequest["mode"], "back" | "forward">, signal?: AbortSignal): Promise<BrowserObservation> {
+  private async navigateHistory(mode: Extract<BrowserNavigationRequest["mode"], "back" | "forward">, signal: AbortSignal | undefined, token: number): Promise<BrowserObservation> {
     const history = parseNavigationHistory(await this.options.cdp.command("Page.getNavigationHistory", {}, signal));
     const entry = adjacentHistoryEntry(mode, history);
-    assertSafeHistoryEntry(entry, this.approvedOrigins, this.navigationMethodFor(entry));
-    const beforeGeneration = this.pageGeneration;
-    const result = await this.options.cdp.command("Page.navigateToHistoryEntry", { entryId: entry.id }, signal);
-    const errorText = typeof result.errorText === "string" ? result.errorText : undefined;
-    if (errorText) throw navigationError("BROWSER_NAVIGATION_FAILED", errorText);
-    await this.waitForReady(signal, beforeGeneration + 1, 10_000, entry.url);
-    await this.installDomMutationObserver(signal);
-    return this.observe(signal);
+    if (this.publicWeb) {
+      if (this.navigationMethodFor(entry) !== "get") throw navigationError("BROWSER_HISTORY_METHOD_UNSAFE", "history entry has no proven safe GET navigation");
+      await resolveAndAssertPublicWebUrl(entry.url, this.publicWebResolver, { allowSensitiveQuery: true });
+    } else assertSafeHistoryEntry(entry, this.approvedOrigins, this.navigationMethodFor(entry));
+    this.publicNavigationFailure = undefined;
+    this.preparePublicNavigation(token, entry.url);
+    return this.runNavigationWithRecovery(token, entry.url, async () => {
+      const beforeGeneration = this.pageGeneration;
+      const result = await this.options.cdp.command("Page.navigateToHistoryEntry", { entryId: entry.id }, signal);
+      const errorText = typeof result.errorText === "string" ? result.errorText : undefined;
+      if (errorText) throw navigationError("BROWSER_NAVIGATION_FAILED", errorText);
+      await this.waitForReady(signal, beforeGeneration + 1, 10_000, entry.url);
+      await this.installDomMutationObserver(signal);
+      return this.observe(signal);
+    });
   }
 
-  private async navigateReload(signal?: AbortSignal): Promise<BrowserObservation> {
+  private async navigateReload(signal: AbortSignal | undefined, token: number): Promise<BrowserObservation> {
     const current = await this.observe(signal);
     if (this.navigationMethodFor({ url: current.url }) !== "get") throw navigationError("BROWSER_RELOAD_METHOD_UNSAFE", "reload requires proven GET navigation evidence");
-    const beforeGeneration = this.pageGeneration;
-    const result = await this.options.cdp.command("Page.reload", { ignoreCache: false }, signal);
-    const errorText = typeof result.errorText === "string" ? result.errorText : undefined;
-    if (errorText) throw navigationError("BROWSER_NAVIGATION_FAILED", errorText);
-    await this.waitForReady(signal, beforeGeneration + 1, 10_000, current.url);
-    await this.installDomMutationObserver(signal);
-    return this.observe(signal);
+    if (this.publicWeb) await resolveAndAssertPublicWebUrl(current.url, this.publicWebResolver, { allowSensitiveQuery: true });
+    this.publicNavigationFailure = undefined;
+    this.preparePublicNavigation(token, current.url);
+    return this.runNavigationWithRecovery(token, current.url, async () => {
+      const beforeGeneration = this.pageGeneration;
+      const result = await this.options.cdp.command("Page.reload", { ignoreCache: false }, signal);
+      const errorText = typeof result.errorText === "string" ? result.errorText : undefined;
+      if (errorText) throw navigationError("BROWSER_NAVIGATION_FAILED", errorText);
+      await this.waitForReady(signal, beforeGeneration + 1, 10_000, current.url);
+      await this.installDomMutationObserver(signal);
+      return this.observe(signal);
+    });
+  }
+
+  private preparePublicNavigation(token: number, requestedUrl: string): void {
+    if (!this.publicWeb) return;
+    this.activePublicNavigation = { token, requestedUrl };
+    this.pendingPublicNavigationRecovery = undefined;
+  }
+
+  private async runNavigationWithRecovery<T>(token: number, requestedUrl: string, operation: () => Promise<T>): Promise<T> {
+    try {
+      const result = await operation();
+      if (this.activePublicNavigation?.token === token) this.activePublicNavigation = undefined;
+      if (this.pendingPublicNavigationRecovery?.token === token) this.pendingPublicNavigationRecovery = undefined;
+      return result;
+    } catch (error) {
+      const taggedFailure = isRecoveredPublicNavigationError(error);
+      const failureCode = this.publicWeb && !taggedFailure ? publicNetworkFailureCode(error) : undefined;
+      if (failureCode !== undefined) {
+        const reset = await this.recoverPublicNavigationFailure(token, requestedUrl, failureCode);
+        if (this.activePublicNavigation?.token === token) this.activePublicNavigation = undefined;
+        throw publicNavigationNetworkError(failureCode, reset);
+      }
+
+      // A browser error document is never captured. If the network event was
+      // delivered just after Page.navigate rejected, let that event establish
+      // the narrow network-failure evidence before attempting the safe reset.
+      if (this.publicWeb && !taggedFailure && errorCode(error) === "BROWSER_SOURCE_NOT_AUTHORIZED" && this.publicNavigationFailure === undefined) {
+        const currentUrl = await this.readCurrentPageUrl();
+        if (isChromeErrorUrl(currentUrl)) {
+          await delay(50);
+          const pending = this.pendingPublicNavigationRecovery;
+          if (pending?.token === token) {
+            const reset = await this.recoverPublicNavigationFailure(token, requestedUrl, pending.failureCode);
+            if (this.activePublicNavigation?.token === token) this.activePublicNavigation = undefined;
+            throw publicNavigationNetworkError(pending.failureCode, reset);
+          }
+        }
+      }
+
+      if (this.activePublicNavigation?.token === token) this.activePublicNavigation = undefined;
+      if (this.pendingPublicNavigationRecovery?.token === token) this.pendingPublicNavigationRecovery = undefined;
+      throw error;
+    }
+  }
+
+  /**
+   * Recover only a known public-web network failure. The current URL is read
+   * as metadata; no DOM/screenshot/text is ever evaluated while it is a
+   * chrome-error document. A newer navigation token always wins.
+   */
+  private async recoverPublicNavigationFailure(token: number, requestedUrl: string, failureCode: string): Promise<boolean> {
+    if (!this.publicWeb || this.closed || token !== this.navigationToken) return false;
+    let pending = this.pendingPublicNavigationRecovery;
+    if (pending === undefined || pending.token !== token) {
+      pending = { token, requestedUrl, failureCode };
+      this.pendingPublicNavigationRecovery = pending;
+    }
+    if (pending.promise !== undefined) return pending.promise;
+    const recovery = (async (): Promise<boolean> => {
+      let reset = false;
+      try {
+        const currentUrl = await this.readCurrentPageUrl();
+        if (token !== this.navigationToken || this.closed) return false;
+        if (!isChromeErrorUrl(currentUrl)) {
+          // The failed request can report after the browser has already put a
+          // new legal page in the tab. Never replace that page with blank.
+          if (currentUrl !== undefined && currentUrl !== requestedUrl && currentUrl !== "about:blank" && this.isAuthorizedUrlShape(currentUrl)) this.pendingPublicNavigationRecovery = undefined;
+          return false;
+        }
+
+        this.publicNavigationFailure = undefined;
+        const beforeGeneration = this.pageGeneration;
+        if (token !== this.navigationToken || this.closed) return false;
+        const result = await this.options.cdp.command("Page.navigate", { url: "about:blank" });
+        if (token !== this.navigationToken || this.closed) return false;
+        if (typeof result.errorText === "string" && result.errorText.length > 0) return false;
+        try {
+          await this.waitForReady(undefined, beforeGeneration + 1, 2_000, "about:blank");
+        } catch {
+          return false;
+        }
+        if (token !== this.navigationToken || this.closed) return false;
+        await this.installDomMutationObserver();
+        this.publicNavigationFailure = undefined;
+        if (this.pendingPublicNavigationRecovery?.token === token) this.pendingPublicNavigationRecovery = undefined;
+        reset = true;
+        return reset;
+      } catch {
+        return false;
+      } finally {
+        // A failure before chrome-error landed must be retryable when the
+        // corresponding frame event arrives later; do not memoize `false`.
+        if (!reset && this.pendingPublicNavigationRecovery?.token === token) this.pendingPublicNavigationRecovery.promise = undefined;
+      }
+    })();
+    pending.promise = recovery;
+    return recovery;
+  }
+
+  private async readCurrentPageUrl(): Promise<string | undefined> {
+    try {
+      const url = await this.options.cdp.evaluate<string>("location.href");
+      return typeof url === "string" ? url : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   private async installDomMutationObserver(signal?: AbortSignal): Promise<void> {
@@ -667,9 +914,18 @@ export class BrowserPage implements BrowserBackend {
   /** Read-only, compact observation for the model loop; never dispatches input. */
   public async observeWithOptions(options: BrowserObserveOptions = {}, signal?: AbortSignal): Promise<BrowserObservation> {
     this.assertOpen();
+    // Edge's internal network error page is not an authorized document. Check
+    // only its URL before evaluating the snapshot expression so its inner
+    // error text can never reach the model.
+    const currentUrl = await this.options.cdp.evaluate<string>("location.href", signal);
+    if (isChromeErrorUrl(currentUrl)) {
+      void this.options.cdp.command("Page.stopLoading").catch(() => undefined);
+      throw fail("BROWSER_SOURCE_NOT_AUTHORIZED", "browser page is an internal chrome-error document; its content is not readable");
+    }
+    if (typeof currentUrl === "string") this.assertAuthorizedUrl(currentUrl);
     const raw = await this.options.cdp.evaluate<RawObservation>(snapshotExpression(), signal);
     this.assertAuthorizedUrl(raw.url);
-    const publicRaw = sanitizeObservation(raw);
+    const publicRaw = sanitizeObservation(raw, this.publicWeb);
     const selected = selectObservation(publicRaw, options);
     const observationId = `${this.pageId}:${this.pageGeneration}:${++this.observationSequence}`;
     const observation: BrowserObservation = {
@@ -717,7 +973,7 @@ export class BrowserPage implements BrowserBackend {
     if (raw.error !== undefined || raw.element === undefined) throw fail("TARGET_NOT_FOUND", raw.error ?? "browser target not found");
     if (target.fingerprint !== undefined && target.fingerprint !== raw.element.fingerprint) throw fail("TARGET_STALE", "browser target identity changed");
     if (target.expectedFocused === true && !raw.focused) throw fail("TARGET_STALE", "the observed control lost focus; refresh the browser observation");
-    const element = sanitizeElementSnapshot(raw.element, observation.url);
+    const element = sanitizeElementSnapshot(raw.element, observation.url, this.publicWeb);
     return {
       observationId: observation.observationId,
       pageId: this.pageId,
@@ -744,7 +1000,7 @@ export class BrowserPage implements BrowserBackend {
     if (raw.error !== undefined || raw.element === undefined) throw fail("TARGET_NOT_FOUND", raw.error ?? "browser target not found");
     if (target.fingerprint !== undefined && target.fingerprint !== raw.element.fingerprint) throw fail("TARGET_STALE", "browser target identity changed");
     if (target.expectedFocused === true && !raw.focused) throw fail("TARGET_STALE", "the observed control lost focus; refresh the browser observation");
-    const element = sanitizeElementSnapshot(raw.element, raw.url);
+    const element = sanitizeElementSnapshot(raw.element, raw.baseUrl ?? raw.url, this.publicWeb);
     return {
       observationId: cached.observationId,
       pageId: this.pageId,
@@ -768,11 +1024,12 @@ export class BrowserPage implements BrowserBackend {
     this.assertTargetContext(target, before);
     const inspection = await this.inspect(target, signal);
     this.assertDispatchable(inspection, target);
-    const observedNavigation = observedNavigationTarget(inspection.element.actionSignals, before.url);
-    if (inspection.element.opensNewContext) {
+    const observedNavigation = observedNavigationTarget(inspection.element.actionSignals, before.url, inspection.element.navigationUrl);
+    const directPublicHref = this.publicWeb && isPublicHrefLink(inspection.element, observedNavigation);
+    if (inspection.element.opensNewContext || directPublicHref) {
       if (observedNavigation === undefined) throw fail("BROWSER_NAVIGATION_TARGET_UNREADABLE", "new-context link did not expose a safe HTTP(S) href");
       const parsed = new URL(observedNavigation.url, before.url);
-      if (!this.approvedOrigins.has(parsed.origin)) throw fail("BROWSER_SOURCE_NOT_AUTHORIZED", "new-context navigation stayed outside the approved browser origins");
+      if (!this.publicWeb && !this.approvedOrigins.has(parsed.origin)) throw fail("BROWSER_SOURCE_NOT_AUTHORIZED", "new-context navigation stayed outside the approved browser origins");
       const pageTarget: BrowserTarget = { locator: { kind: "page" }, expectedPageId: this.pageId, expectedObservationId: before.observationId };
       const after = await this.navigate({ mode: "open", url: parsed.href, source: "observed", target: pageTarget }, signal);
       return { status: "performed", pageId: this.pageId, observationId: before.observationId, pageGeneration: inspection.pageGeneration, before, after };
@@ -1059,6 +1316,7 @@ export class BrowserPage implements BrowserBackend {
     let lastGeneration = this.pageGeneration;
     while (Date.now() < deadline) {
       signal?.throwIfAborted();
+      if (this.publicNavigationFailure !== undefined) throw this.publicNavigationFailure;
       let observation: BrowserObservation;
       try {
         observation = await this.observe(signal);
@@ -1076,7 +1334,7 @@ export class BrowserPage implements BrowserBackend {
       lastReadyState = observation.readyState;
       lastGeneration = this.pageGeneration;
       if (observation.modal !== undefined) throw navigationError("BROWSER_MODAL_BLOCKED", "browser dialog blocks navigation; no dialog decision was dispatched");
-      const sameRequestedPage = expectedUrl !== undefined && observation.url === expectedUrl && this.approvedOrigins.has(new URL(observation.url).origin);
+      const sameRequestedPage = expectedUrl !== undefined && observation.url === expectedUrl && this.isAuthorizedUrlShape(observation.url);
       if ((this.pageGeneration >= minimumGeneration || sameRequestedPage) && isBrowserPageReady(observation) && observation.modal === undefined) return;
       await delay(50, undefined, { signal });
     }
@@ -1114,14 +1372,76 @@ export class BrowserPage implements BrowserBackend {
     try { parsed = new URL(url); }
     catch { throw fail("BROWSER_SOURCE_NOT_AUTHORIZED", "browser page URL is invalid"); }
     if (parsed.href === "about:blank") return;
-    if (!this.approvedOrigins.has(parsed.origin)) {
+    if (!this.isAuthorizedUrlShape(url)) {
       void this.options.cdp.command("Page.stopLoading").catch(() => undefined);
-      throw fail("BROWSER_SOURCE_NOT_AUTHORIZED", `browser page origin is not authorized: ${parsed.origin}`);
+      throw fail("BROWSER_SOURCE_NOT_AUTHORIZED", this.publicWeb ? `browser page is not an authorized public HTTP(S) URL: ${parsed.href}` : `browser page origin is not authorized: ${parsed.origin}`);
     }
   }
 
-  private assertNavigable(url: string): URL {
-    return assertApprovedNavigationUrl(url, this.approvedOrigins);
+  private async assertNavigable(url: string, signal?: AbortSignal): Promise<URL> {
+    if (!this.publicWeb) return assertApprovedNavigationUrl(url, this.approvedOrigins);
+    signal?.throwIfAborted();
+    return resolveAndAssertPublicWebUrl(url, this.publicWebResolver);
+  }
+
+  private isAuthorizedUrlShape(url: string): boolean {
+    try {
+      const parsed = new URL(url);
+      if (parsed.href === "about:blank") return true;
+      if (this.publicWeb) {
+        assertPublicWebUrl(url, { allowSensitiveQuery: true });
+        return true;
+      }
+      return this.approvedOrigins.has(parsed.origin);
+    } catch {
+      return false;
+    }
+  }
+
+  private async assertObservedNavigation(parsed: URL, current: BrowserObservation, signal?: AbortSignal): Promise<void> {
+    if (!this.publicWeb) {
+      if (!this.approvedOrigins.has(parsed.origin)) throw navigationError("BROWSER_SOURCE_NOT_AUTHORIZED", "observed navigation must stay within the approved browser origins");
+      return;
+    }
+    const observed = current.elements.some((element) => {
+      if (element.navigationUrl === parsed.href) return true;
+      return (element.actionSignals ?? []).some((signalValue) => {
+        const [name, ...valueParts] = signalValue.split("=");
+        if (name?.toLowerCase() !== "href") return false;
+        try {
+          const candidate = new URL(valueParts.join("="), current.url);
+          return candidate.origin === parsed.origin && candidate.pathname === parsed.pathname && candidate.search === parsed.search;
+        } catch { return false; }
+      });
+    });
+    const currentUrl = new URL(current.url);
+    const sameCurrentDocument = parsed.origin === currentUrl.origin && parsed.pathname === currentUrl.pathname && parsed.search === currentUrl.search;
+    if (!observed && !sameCurrentDocument) {
+      throw navigationError("BROWSER_NAVIGATION_LINK_NOT_OBSERVED", "public navigation URL was not present in the current browser observation");
+    }
+    signal?.throwIfAborted();
+    await resolveAndAssertPublicWebUrl(parsed.href, this.publicWebResolver, { allowSensitiveQuery: true });
+  }
+
+  private async handlePublicRequest(params: Record<string, unknown>): Promise<void> {
+    const requestId = typeof params.requestId === "string" ? params.requestId : undefined;
+    const request = isRecord(params.request) ? params.request : undefined;
+    const url = typeof request?.url === "string" ? request.url : undefined;
+    if (requestId === undefined || url === undefined) return;
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") await resolveAndAssertPublicWebUrl(url, this.publicWebResolver, { allowSensitiveQuery: true });
+      else if (parsed.href === "about:blank") {
+        // Isolated startup placeholder; it has no network destination.
+      }
+      else if (params.resourceType === "Document") throw navigationError("BROWSER_PUBLIC_URL_UNSUPPORTED", "public web document navigation requires an HTTP(S) URL");
+      if (!this.closed) await this.options.cdp.command("Fetch.continueRequest", { requestId });
+    } catch (error) {
+      const reason = error instanceof Error ? error : new Error(String(error));
+      if (params.resourceType === "Document") this.publicNavigationFailure = reason;
+      if (!this.closed) await this.options.cdp.command("Fetch.failRequest", { requestId, errorReason: "BlockedByClient" }).catch(() => undefined);
+      if (params.resourceType === "Document") await this.options.cdp.command("Page.stopLoading").catch(() => undefined);
+    }
   }
 
   private recordNavigationEvidence(url: string, method: NavigationMethodEvidence): void {
@@ -1163,7 +1483,8 @@ export function isBrowserPageReady(observation: Pick<BrowserObservation, "readyS
   return observation.readyState === "complete" || observation.readyState === "interactive";
 }
 
-function observedNavigationTarget(actionSignals: readonly string[] | undefined, baseUrl?: string): { readonly url: string } | undefined {
+function observedNavigationTarget(actionSignals: readonly string[] | undefined, baseUrl?: string, exactUrl?: string): { readonly url: string } | undefined {
+  if (exactUrl !== undefined) return { url: exactUrl };
   const signal = actionSignals?.find((value) => value.startsWith("href="));
   if (signal === undefined) return undefined;
   const href = signal.slice("href=".length).trim();
@@ -1175,6 +1496,15 @@ function observedNavigationTarget(actionSignals: readonly string[] | undefined, 
   }
 }
 
+function isPublicHrefLink(element: BrowserElementSnapshot, observedNavigation: { readonly url: string } | undefined): boolean {
+  if (observedNavigation === undefined || (element.tag !== "a" && element.role !== "link")) return false;
+  const signals = element.actionSignals ?? [];
+  if (signals.some((signal) => /^(?:download|formaction)=/iu.test(signal))) return false;
+  // Follow only the exact href in public read mode; never execute arbitrary
+  // page JavaScript. Explicit effect markers remain a protected write path.
+  return !signals.some((signal) => browserActionSignalKind(signal) === "effect");
+}
+
 function isStartupPlaceholder(url: string): boolean {
   return url === "about:blank" || url.startsWith("data:") || url === "chrome://newtab/" || url === "edge://newtab/";
 }
@@ -1182,7 +1512,7 @@ function isStartupPlaceholder(url: string): boolean {
 function isTransientStartupOriginError(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
   const code = (error as Error & { code?: unknown }).code;
-  return code === "BROWSER_SOURCE_NOT_AUTHORIZED" && /origin is not authorized: null$/u.test(error.message);
+  return code === "BROWSER_SOURCE_NOT_AUTHORIZED" && (/origin is not authorized: null$/u.test(error.message) || /not an authorized public HTTP\(S\) URL: (?:data:|chrome:|edge:)/u.test(error.message));
 }
 
 /** An observation capture id changes on every read; the page generation is the invalidation boundary. */

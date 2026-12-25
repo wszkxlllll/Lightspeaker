@@ -27,6 +27,8 @@ export interface TaskApprovalCard {
   consequences: readonly { kind: string; label: string; value: string; status: "confirmed" | "possible" | "unknown"; requiresSeparateDecision: boolean; redacted?: boolean; truncated?: boolean; segments?: readonly string[] }[];
   completeness: { complete: boolean; missing: readonly string[]; uncertain: readonly string[] };
   speech: { text: string; segments: readonly string[]; complete: boolean };
+  /** Metadata only; the screenshot is fetched via the authenticated phone route. */
+  screenImage?: { available: true; label: string };
 }
 
 export type TaskLifecycle =

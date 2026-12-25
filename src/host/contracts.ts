@@ -88,8 +88,8 @@ export interface TaskPort {
 }
 
 export type AgentProposal =
-  | { kind: "observe"; taskId: string; revision: number; generation: number; request?: unknown }
-  | { kind: "act"; taskId: string; revision: number; generation: number; action: unknown }
+  | { kind: "observe"; taskId: string; revision: number; generation: number; request?: unknown; observationNote?: string }
+  | { kind: "act"; taskId: string; revision: number; generation: number; action: unknown; observationNote?: string }
   | { kind: "clarify"; taskId: string; revision: number; generation: number; question: string }
   | { kind: "finish"; taskId: string; revision: number; generation: number; result: unknown };
 
@@ -108,7 +108,13 @@ export interface AgentTurn {
 
 export interface AgentPort {
   next(input: AgentTurnInput): Promise<AgentTurn>;
+  /** Stop an in-flight turn for a normal pause while keeping completed history. */
+  pause?(taskId: string): void;
+  /** Invalidate old executable history for a revised requirement, retaining only compact task memory. */
+  revise?(taskId: string): void;
   cancel(taskId: string): void;
+  /** Drop all continuation state once a task is terminal or revoked. */
+  forget?(taskId: string): void;
   /** Re-dispatch the exact pending proposal after its one-shot approval. */
   resumeApproved?(taskId: string): void;
   record?(taskId: string, output: unknown): void;
@@ -156,7 +162,16 @@ export interface ExecutionResult {
   reason?: string;
 }
 
+/**
+ * Initial environment selection for a newly created task. `auto` deliberately
+ * leaves the first decision to the model after it has received only the user
+ * request and the environments already authorized for this Host.
+ */
+export type HostStartBackend = "auto" | "edge" | "cua";
+
 export interface ExecutionPort {
+  /** Optional task-start hook used by the lazy backend router. */
+  prepareTask?(taskId: string, startBackend?: HostStartBackend): Promise<{ accepted: boolean; reason?: string } | void>;
   observe?(input: {
     task: TaskView;
     proposal: Extract<AgentProposal, { kind: "observe" }>;

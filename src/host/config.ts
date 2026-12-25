@@ -7,6 +7,10 @@ export type HostE2bInitialApplication = "google-chrome" | "firefox" | "libreoffi
 export interface HostConfig {
   /** Host backend registry key. Defaults to the explicitly built-in Edge path. */
   backend?: string;
+  /** Allow the runtime to select a backend from the task when explicitly enabled. */
+  autoStartBackend?: boolean;
+  /** Allow the browser backend to use its public-web policy when explicitly enabled. */
+  publicWeb?: boolean;
   host: string;
   port: number;
   model: string;
@@ -70,6 +74,8 @@ const allowedEnvKeys = new Set([
   "LIGHTSPEAKER_MODEL",
   "LIGHTSPEAKER_MODEL_SOFT_DEADLINE_MS",
   "LIGHTSPEAKER_BACKEND",
+  "LIGHTSPEAKER_AUTO_START_BACKEND",
+  "LIGHTSPEAKER_PUBLIC_WEB",
   "LIGHTSPEAKER_PORT",
   "LIGHTSPEAKER_HOST",
   "LIGHTSPEAKER_DATA_DIR",
@@ -112,6 +118,8 @@ const allowedEnvKeys = new Set([
   "MAIL_LAB_PASSWORD",
   "MAIL_LAB_IMAP_PORT",
 ]);
+const openAiKeySelectorEnv = "LIGHTSPEAKER_OPENAI_KEY_NAME";
+const openAiKeyNamePattern = /^OPENAI_API_KEY(?:\d+)?$/u;
 
 /**
  * Read only the explicitly requested provider settings.  In particular, the
@@ -120,11 +128,17 @@ const allowedEnvKeys = new Set([
  */
 export function loadHostConfig(args: readonly string[], cwd = process.cwd()): HostConfig {
   const values = parseArgs(args);
-  const envValues = values.envFile ? readSelectedEnv(values.envFile) : {};
+  const selectedOpenAiKeyName = selectOpenAiKeyName(process.env[openAiKeySelectorEnv]);
+  if (selectedOpenAiKeyName !== undefined && values.envFile === undefined) {
+    throw new Error(`${openAiKeySelectorEnv} requires --env-file so the selected key stays scoped to that file`);
+  }
+  const envValues = values.envFile ? readSelectedEnv(values.envFile, selectedOpenAiKeyName) : {};
   const env = (key: string): string | undefined => values[key] ?? envValues[key] ?? process.env[key];
   const configuredBackend = env("LIGHTSPEAKER_BACKEND");
   const backend = (configuredBackend ?? "edge").trim().toLowerCase();
   if (!backend) throw new Error("LIGHTSPEAKER_BACKEND must not be empty");
+  const autoStartBackend = parseOptionalBoolean(env("LIGHTSPEAKER_AUTO_START_BACKEND"), "LIGHTSPEAKER_AUTO_START_BACKEND");
+  const publicWeb = parseOptionalBoolean(env("LIGHTSPEAKER_PUBLIC_WEB"), "LIGHTSPEAKER_PUBLIC_WEB");
   const portValue = env("LIGHTSPEAKER_PORT") ?? "4780";
   const port = Number(portValue);
   if (!Number.isInteger(port) || port < 1 || port > 65_535) throw new Error("Invalid --port/LIGHTSPEAKER_PORT");
@@ -159,6 +173,8 @@ export function loadHostConfig(args: readonly string[], cwd = process.cwd()): Ho
     : undefined;
   return {
     backend,
+    ...(autoStartBackend === undefined ? {} : { autoStartBackend }),
+    ...(publicWeb === undefined ? {} : { publicWeb }),
     host: env("LIGHTSPEAKER_HOST") ?? "127.0.0.1",
     port,
     model: env("LIGHTSPEAKER_MODEL") ?? "gpt-6.1-terra",
@@ -227,6 +243,8 @@ export function parseArgs(args: readonly string[]): Record<string, string> {
   if (values.host !== undefined) values.LIGHTSPEAKER_HOST = values.host;
   if (values.model !== undefined) values.LIGHTSPEAKER_MODEL = values.model;
   if (values.backend !== undefined) values.LIGHTSPEAKER_BACKEND = values.backend;
+  if (values["auto-start-backend"] !== undefined) values.LIGHTSPEAKER_AUTO_START_BACKEND = values["auto-start-backend"];
+  if (values["public-web"] !== undefined) values.LIGHTSPEAKER_PUBLIC_WEB = values["public-web"];
   if (values["model-usage-file"] !== undefined) values.LIGHTSPEAKER_MODEL_USAGE_FILE = values["model-usage-file"];
   if (values["model-soft-deadline-ms"] !== undefined) values.LIGHTSPEAKER_MODEL_SOFT_DEADLINE_MS = values["model-soft-deadline-ms"];
   if (values["agent-trace-file"] !== undefined) values.LIGHTSPEAKER_AGENT_TRACE_FILE = values["agent-trace-file"];
@@ -267,18 +285,42 @@ export function parseArgs(args: readonly string[]): Record<string, string> {
   return values;
 }
 
-function readSelectedEnv(file: string): Record<string, string> {
+function readSelectedEnv(file: string, selectedOpenAiKeyName?: string): Record<string, string> {
   const resolved = path.resolve(file);
   if (!existsSync(resolved)) throw new Error(`Env file not found: ${resolved}`);
   const selected: Record<string, string> = {};
   const text = readFileSync(resolved, "utf8");
+  let selectedOpenAiKeyValue: string | undefined;
   for (const line of text.split(/\r?\n/u)) {
     const match = /^\s*([A-Z][A-Z0-9_]*)\s*=\s*(.*?)\s*$/u.exec(line);
-    if (!match || !allowedEnvKeys.has(match[1])) continue;
+    if (!match) continue;
+    if (selectedOpenAiKeyName !== undefined && match[1] === selectedOpenAiKeyName) {
+      selectedOpenAiKeyValue = stripQuotes(match[2]);
+      continue;
+    }
+    if (selectedOpenAiKeyName !== undefined && match[1].startsWith("OPENAI_API_KEY")) {
+      continue;
+    }
+    if (!allowedEnvKeys.has(match[1])) continue;
     const value = stripQuotes(match[2]);
     if (value) selected[match[1]] = value;
   }
+  if (selectedOpenAiKeyName !== undefined) {
+    if (!selectedOpenAiKeyValue) {
+      throw new Error(`Selected OpenAI key ${selectedOpenAiKeyName} was not found or is empty in --env-file`);
+    }
+    selected.OPENAI_API_KEY = selectedOpenAiKeyValue;
+  }
   return selected;
+}
+
+function selectOpenAiKeyName(value: string | undefined): string | undefined {
+  if (value === undefined) return undefined;
+  const name = value.trim();
+  if (!openAiKeyNamePattern.test(name)) {
+    throw new Error(`${openAiKeySelectorEnv} must be OPENAI_API_KEY or OPENAI_API_KEY followed by digits`);
+  }
+  return name;
 }
 
 function stripQuotes(value: string): string {
@@ -302,6 +344,13 @@ function parseOptionalPositiveInteger(value: string | undefined, label: string):
   const parsed = Number(value);
   if (!Number.isSafeInteger(parsed) || parsed < 1) throw new Error(`Invalid ${label}: expected a positive integer`);
   return parsed;
+}
+
+function parseOptionalBoolean(value: string | undefined, label: string): boolean | undefined {
+  if (value === undefined) return undefined;
+  const normalized = value.trim().toLowerCase();
+  if (normalized !== "true" && normalized !== "false") throw new Error(`Invalid ${label}: expected true or false`);
+  return normalized === "true";
 }
 
 function parseResolution(value: string | undefined): readonly [number, number] | undefined {

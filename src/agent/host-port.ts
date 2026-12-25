@@ -2,6 +2,7 @@ import { appendFile } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
 import { applyModelState, buildProviderRequest, compactModelCallForHistory, compactModelContinuationForHistory, projectExperienceHints, projectObservationForHistory, projectObservationForModel } from "./context.js";
 import { checkStatusClaims } from "./evidence.js";
+import { AgentTraceImageSink } from "./trace-image-sink.js";
 import { validateActProposal } from "./tool-schema.js";
 import { stableDigest } from "../shared/ids.js";
 import { isJsonObject } from "../provider/contracts.js";
@@ -39,7 +40,7 @@ interface HostBrowserPort {
 interface HostAgentContext {
   readonly provider: ModelProvider;
   readonly browser: HostBrowserPort;
-  readonly config?: { readonly agentTraceFile?: string };
+  readonly config?: { readonly agentTraceFile?: string; readonly agentTraceImageDir?: string };
 }
 
 interface PendingTurn {
@@ -132,7 +133,13 @@ export const REPEAT_STALE_LIMIT = 2;
  */
 export function createHostAgentPort(context: unknown): HostAgentPort {
   if (!isHostAgentContext(context)) throw new Error("AGENT_HOST_CONTEXT_INVALID");
-  return new HostAgentPort(context.provider, context.browser, context.config?.agentTraceFile ?? process.env.LIGHTSPEAKER_AGENT_TRACE_FILE);
+  return new HostAgentPort(
+    context.provider,
+    context.browser,
+    context.config?.agentTraceFile ?? process.env.LIGHTSPEAKER_AGENT_TRACE_FILE,
+    context.config?.agentTraceImageDir
+      ?? (process.env.LIGHTSPEAKER_ACCEPTANCE_IMAGE_EVIDENCE === "1" ? process.env.LIGHTSPEAKER_AGENT_TRACE_IMAGE_DIR : undefined),
+  );
 }
 
 export class HostAgentPort {
@@ -149,12 +156,16 @@ export class HostAgentPort {
   private readonly memories = new Map<string, TaskMemoryState>();
   /** Latest task version seen by Host; late model responses cannot mutate newer context. */
   private readonly taskVersions = new Map<string, { revision: number; controlGeneration: number }>();
+  private readonly traceImageSink: AgentTraceImageSink;
 
   public constructor(
     private readonly provider: ModelProvider,
     private readonly browser: HostBrowserPort,
     private readonly traceFile?: string,
-  ) {}
+    traceImageDir?: string,
+  ) {
+    this.traceImageSink = new AgentTraceImageSink(traceFile, traceImageDir);
+  }
 
   public async next(input: { readonly task: HostTaskView; readonly signal: AbortSignal; readonly experienceHints?: readonly AgentExperienceHint[] }): Promise<{ requestId: string; proposal: HostProposal }> {
     const task = input.task;
@@ -248,6 +259,15 @@ export class HostAgentPort {
     const requestId = `model-${randomUUID()}`;
     const request = buildProviderRequest(taskInput, taskInput.history ?? [], requestId);
     const projectedExperienceHints = projectExperienceHints(input.experienceHints);
+    // The sink sees the same projected observation that buildProviderRequest
+    // just placed in the provider request. It never captures another frame and
+    // never stores an image when the request suppressed a repeated frame.
+    const imageAttached = modelObservation.image !== undefined
+      && request.input.at(-1)?.content?.some((content) => content.type === "image" && content.dataBase64 === modelObservation.image!.dataBase64) === true;
+    const preparedImageEvidence = this.traceImageSink.prepare(observation.id, observation.image, imageAttached);
+    const imageRegistration = preparedImageEvidence?.evidence.attached === true && preparedImageEvidence.source !== undefined
+      ? this.traceImageSink.register(preparedImageEvidence)
+      : undefined;
     await this.trace({
       type: "model.request",
       taskId: task.taskId,
@@ -266,14 +286,27 @@ export class HostAgentPort {
         complete: observation.complete,
         fieldKeys: Object.keys(observation.fields ?? {}),
         textLength: observationTextLength(observation),
-        imageAttached: modelObservation.image !== undefined,
+        imageAttached,
         ...(observationState.imageBytes === undefined ? {} : { imageBytes: observationState.imageBytes }),
         ...(observationState.imageDigest === undefined ? {} : { imageDigest: observationState.imageDigest }),
+        ...(preparedImageEvidence === undefined ? {} : { imageEvidence: preparedImageEvidence.evidence }),
         repeated: repeatedObservation,
         unchanged: observationState.unchangedCount > 0,
         unchangedCount: observationState.unchangedCount,
       },
     });
+    // Thumbnail encoding is best-effort and never delays or changes the model
+    // request. Bind its one completion record to the exact request/frame.
+    if (imageRegistration !== undefined && preparedImageEvidence !== undefined) {
+      void imageRegistration.then((imageEvidence) => this.trace({
+        type: "model.image_evidence",
+        taskId: task.taskId,
+        revision: task.revision,
+        requestId,
+        observationId: observation.id,
+        imageEvidence,
+      }), () => undefined);
+    }
     const response = await this.provider.decide(request, { signal: input.signal });
     this.sentObservations.set(task.taskId, { revision: task.revision, generation: task.controlGeneration, observationId: observation.id });
     if (response.decision.kind === "finish") {
@@ -335,7 +368,16 @@ export class HostAgentPort {
       ...(historyObservation === undefined ? {} : { historyObservation }),
       historyRecorded: false,
     });
-    await this.trace({ type: "model.response", taskId: task.taskId, revision: task.revision, requestId, responseId: response.responseId, usage: response.usage ?? null, decision: decisionSummary(response.decision) });
+    await this.trace({
+      type: "model.response",
+      taskId: task.taskId,
+      revision: task.revision,
+      requestId,
+      responseId: response.responseId,
+      usage: response.usage ?? null,
+      decision: decisionSummary(response.decision),
+      observationNote: observationNoteDiagnostic(response.decision, observation),
+    });
     return { requestId, proposal: toHostProposal(task.taskId, task.revision, task.controlGeneration, response.decision, observation, task) };
   }
 
@@ -412,9 +454,10 @@ export class HostAgentPort {
       ? turn.feedbackOutputs[0]!
       : { kind: "batch", steps: [...turn.feedbackOutputs] };
     if (!turn.historyRecorded) {
+      const historyObservationNote = historyObservationNoteForTurn(turn);
       history.push({ role: "assistant", ...(turn.response.continuation?.length
-        ? { continuation: compactModelContinuationForHistory(turn.response.continuation) }
-        : { calls: [compactModelCallForHistory(call)] }) });
+        ? { continuation: compactModelContinuationForHistory(turn.response.continuation, call.id, historyObservationNote) }
+        : { calls: [compactModelCallForHistory(call, historyObservationNote)] }) });
       history.push({ role: "tool", content: [{ type: "tool_result", result: { callId: call.id, output: outputValue } }] });
       turn.historyRecorded = true;
     } else {
@@ -424,12 +467,27 @@ export class HostAgentPort {
     this.histories.set(taskId, history.slice(-MAX_HISTORY_ITEMS));
   }
 
+  public pause(taskId: string): void {
+    // A normal pause invalidates only the in-flight proposal. Completed
+    // assistant/tool pairs remain available when the same task resumes.
+    this.invalidateTurn(taskId, false);
+  }
+
+  public revise(taskId: string): void {
+    // A revised request must not replay executable history, but compact task
+    // memory (latest answer, safe progress, plan when the revision rules keep
+    // it) remains available to the next current observation.
+    this.invalidateTurn(taskId, true);
+  }
+
   public cancel(taskId: string): void {
-    // Cancel the in-flight proposal and all one-shot state.  Do not carry the
-    // provider's raw continuation across a revision: compact memory below is
-    // the single cross-revision context and avoids sending the same page and
-    // old tool receipts twice.  `forget` is available for terminal cleanup.
-    this.histories.delete(taskId);
+    // Cancellation/termination is a privacy and lifecycle boundary. Do not
+    // retain either the compact history or task memory for a later reuse.
+    this.forget(taskId);
+  }
+
+  private invalidateTurn(taskId: string, clearHistory: boolean): void {
+    if (clearHistory) this.histories.delete(taskId);
     this.pending.delete(taskId);
     this.progress.delete(taskId);
     this.sentObservations.delete(taskId);
@@ -761,8 +819,8 @@ export class HostAgentPort {
 }
 
 type HostProposal =
-  | { readonly kind: "observe"; readonly taskId: string; readonly revision: number; readonly generation: number; readonly request: unknown }
-  | { readonly kind: "act"; readonly taskId: string; readonly revision: number; readonly generation: number; readonly action: unknown }
+  | { readonly kind: "observe"; readonly taskId: string; readonly revision: number; readonly generation: number; readonly request: unknown; readonly observationNote?: string }
+  | { readonly kind: "act"; readonly taskId: string; readonly revision: number; readonly generation: number; readonly action: unknown; readonly observationNote?: string }
   | { readonly kind: "clarify"; readonly taskId: string; readonly revision: number; readonly generation: number; readonly question: string }
   | { readonly kind: "finish"; readonly taskId: string; readonly revision: number; readonly generation: number; readonly result: unknown };
 
@@ -999,7 +1057,10 @@ function isHostAgentContext(value: unknown): value is HostAgentContext {
 }
 
 function toHostProposal(taskId: string, revision: number, generation: number, decision: ProviderResponse["decision"], observation?: AgentObservation, task?: HostTaskView): HostProposal {
-  if (decision.kind === "observe") return { kind: "observe", taskId, revision, generation, request: decision.request };
+  const observationNote = decision.kind === "observe" || decision.kind === "act"
+    ? safeObservationNote(decision.observationNote, observation)
+    : undefined;
+  if (decision.kind === "observe") return { kind: "observe", taskId, revision, generation, request: decision.request, ...(observationNote === undefined ? {} : { observationNote }) };
   if (decision.kind === "clarify") {
     const question = isApprovalRequest(decision.question)
       ? SUBMISSION_NOT_SENT_MESSAGE
@@ -1090,7 +1151,59 @@ function toHostProposal(taskId: string, revision: number, generation: number, de
       ...(decision.goals === undefined ? {} : { goals: decision.goals }),
       ...(decision.remaining === undefined ? {} : { remaining: decision.remaining }),
     },
+    ...(observationNote === undefined ? {} : { observationNote }),
   };
+}
+
+/** Never turn a model's free-form note into a credential or result readback. */
+function safeObservationNote(value: string | undefined, observation?: AgentObservation): string | undefined {
+  return observationNoteEvaluation(value, observation).text;
+}
+
+function historyObservationNoteForTurn(turn: PendingTurn): string | null | undefined {
+  const decision = turn.response.decision;
+  if (decision.kind !== "observe" && decision.kind !== "act") return undefined;
+  if (decision.observationNote === undefined) return undefined;
+  return safeObservationNote(decision.observationNote, turn.observation) ?? null;
+}
+
+function observationNoteDiagnostic(
+  decision: ProviderResponse["decision"],
+  observation: AgentObservation | undefined,
+): { readonly contract: "v1"; readonly applicable: boolean; readonly provided: boolean; readonly accepted: boolean; readonly reason: string } {
+  if (decision.kind !== "observe" && decision.kind !== "act") return { contract: "v1", applicable: false, provided: false, accepted: false, reason: "not_applicable" };
+  const evaluation = observationNoteEvaluation(decision.observationNote, observation);
+  return { contract: "v1", applicable: true, provided: evaluation.provided, accepted: evaluation.accepted, reason: evaluation.reason };
+}
+
+function observationNoteEvaluation(
+  value: string | undefined,
+  observation: AgentObservation | undefined,
+): { readonly provided: boolean; readonly accepted: boolean; readonly reason: string; readonly text?: string } {
+  if (value === undefined) return { provided: false, accepted: false, reason: "absent" };
+  // `toHostProposal` is called with the exact observation used for this model
+  // response. Require that existing association before exposing any note.
+  if (observation === undefined || !observation.id.trim()) return { provided: true, accepted: false, reason: "no_observation" };
+  if (observationHasSensitiveMaterial(observation)) return { provided: true, accepted: false, reason: "sensitive_observation" };
+  const note = compactNoticeText(value, 240);
+  if (note === undefined) return { provided: true, accepted: false, reason: "empty" };
+  if (/(?:验证码|动态码|一次性密码|短信码|校验码|口令|密码|密钥|令牌|登录码|verification\s+code|one[- ]time\s+password|authentication\s+code|auth\s+code|passcode|password|secret|token|api[_ -]?key|authorization|cookie|session\s*(?:id)?)/iu.test(note)) return { provided: true, accepted: false, reason: "sensitive_note" };
+  if (/(?:已|已经|刚刚)?(?:发送|提交|保存|删除|付款|核验|验证)(?:成功|完成|了|状态)?|(?:任务|操作|请求|结果)\s*(?:已|已经|刚刚)?(?:完成|成功|失败|核验|验证)(?:了|状态)?|(?:我(?:将|会)(?:点击|输入|查看|打开|滚动|发送|提交|保存|删除|准备)|准备|下一步|请确认|请批准|消息正文|邮件正文|收件人|联系人|联系方式|手机号|电话号码|邮箱|recipient|phone|email|message\s+body|subject)/iu.test(note)) return { provided: true, accepted: false, reason: "result_or_intent" };
+  if (/(?:code|码)\D{0,16}\d{4,8}/iu.test(note)) return { provided: true, accepted: false, reason: "code_pattern" };
+  return { provided: true, accepted: true, reason: "accepted", text: note };
+}
+
+function observationHasSensitiveMaterial(observation: AgentObservation): boolean {
+  const summary = observation.summary;
+  if (/(?:验证码|动态码|一次性密码|短信码|校验码|口令|密码|密钥|令牌|登录码|verification\s+code|one[- ]time\s+password|passcode|password|secret|token|authorization|cookie|session\s*(?:id)?)/iu.test(summary)) return true;
+  for (const [key, raw] of Object.entries(observation.fields ?? {})) {
+    if (/(?:password|passcode|secret|token|credential|authorization|cookie|csrf|验证码|口令|密钥|令牌)/iu.test(key)) return true;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+    const field = raw as Record<string, unknown>;
+    const descriptor = [field.type, field.role, field.name, field.id, field.fieldName].filter((part): part is string => typeof part === "string").join(" ");
+    if (/(?:password|passcode|secret|token|credential|authorization|cookie|csrf|验证码|口令|密钥|令牌)/iu.test(descriptor)) return true;
+  }
+  return false;
 }
 
 function isApprovalRequest(question: string): boolean {

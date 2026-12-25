@@ -16,11 +16,13 @@ export class HostBrowserFacade {
   private readonly approvedOrigins: ReadonlySet<string>;
   private readonly allowSensitiveFields: boolean;
   private readonly handoffEnabled: boolean;
+  private readonly publicWeb: boolean;
 
-  public constructor(private readonly execution: ExecutionPort, options: { readonly approvedOrigins?: readonly string[]; readonly allowSensitiveFields?: boolean; readonly handoffEnabled?: boolean } = {}) {
+  public constructor(private readonly execution: ExecutionPort, options: { readonly approvedOrigins?: readonly string[]; readonly allowSensitiveFields?: boolean; readonly handoffEnabled?: boolean; readonly publicWeb?: boolean } = {}) {
     this.approvedOrigins = new Set(options.approvedOrigins ?? []);
     this.allowSensitiveFields = options.allowSensitiveFields === true;
     this.handoffEnabled = options.handoffEnabled !== false;
+    this.publicWeb = options.publicWeb === true;
   }
 
   public capabilities(): GuiBackendCapabilities {
@@ -40,7 +42,7 @@ export class HostBrowserFacade {
           { type: "object", additionalProperties: false, properties: { value: { type: "string", minLength: 1 } }, required: ["value"] },
         ] } },
         { name: "drag", description: "Drag from one current target to another using two observed endpoints. Drag is never assumed read-only; Review/Execution retain its actual effect.", effects: ["draft", "unknown"], target: "dual", inputSchema: { type: "object", additionalProperties: false, properties: {} } },
-        { name: "navigate", description: "Navigate the current authorized page viewport. Use mode=open with an explicit user-provided URL, or mode=back/forward/reload without a URL; this never grants a new origin or write permission.", effects: ["read"], target: "reference", inputSchema: { oneOf: [
+        { name: "navigate", description: this.publicWeb ? "Navigate the current public HTTP(S) page. mode=open accepts a user-provided URL, a safe URL freshly observed as a link, or a model-selected public URL after blank cold start; back/forward/reload use current history. Public navigation never grants write permission." : "Navigate the current authorized page viewport. Use mode=open with an explicit user-provided URL, or mode=back/forward/reload without a URL; this never grants a new origin or write permission.", effects: ["read"], target: "reference", inputSchema: { oneOf: [
           { type: "object", additionalProperties: false, properties: { mode: { const: "open" }, url: { type: "string", minLength: 1 } }, required: ["mode", "url"] },
           { type: "object", additionalProperties: false, properties: { mode: { enum: ["back", "forward", "reload"] } }, required: ["mode"] },
         ] } },
@@ -235,7 +237,7 @@ export class HostBrowserFacade {
     // whole editor context but only the edited control is required; commit
     // keeps the complete form for its hard missing-field checks.
     const controls = editing || submit ? formControls : [element];
-    const safeNavigation = !editing && !submit && isSafeReadNavigation(element, observation);
+    const safeNavigation = !editing && !submit && isSafeReadNavigation(element, observation, this.publicWeb);
     // A custom trigger has no defensible effect class from its label, role, or
     // arbitrary script marker. Keep it unknown until an application adapter
     // supplies a stable structural fact; never treat opening an editor as a
@@ -384,7 +386,7 @@ export class HostBrowserFacade {
     }
     if (!sameObservationGeneration(inspection.observationId, remembered.observationId)) return undefined;
     const merged = observationWithInspection(remembered, inspection);
-    return locallySafeEvidenceStep(step, inspection, merged) ? merged : undefined;
+    return locallySafeEvidenceStep(step, inspection, merged, this.publicWeb) ? merged : undefined;
   }
 
   private rememberObservationInternal(taskId: string, observation: BrowserObservation, revision?: number, controlGeneration?: number): void {
@@ -800,7 +802,7 @@ function browserTargetForStep(step: any, observation: BrowserObservation): Brows
   return undefined;
 }
 
-function locallySafeEvidenceStep(step: any, inspection: BrowserInspection, observation: BrowserObservation): boolean {
+function locallySafeEvidenceStep(step: any, inspection: BrowserInspection, observation: BrowserObservation, publicWeb = false): boolean {
   const element = inspection.element;
   if (!inspection.targetIsTopmost || element.obstructed || element.disabled || !element.visible || element.inViewport === false) return false;
   if (step.effect === "commit") return false;
@@ -822,7 +824,7 @@ function locallySafeEvidenceStep(step: any, inspection: BrowserInspection, obser
   if (editing && (step.effect === "draft" || step.effect === "unknown")) return element.editable || action === "select" && element.tag === "select";
   if (step.effect !== "read" && step.effect !== "unknown") return false;
   const submit = isSubmit(step, element, form, observation);
-  const safeNavigation = !editing && !submit && isSafeReadNavigation(element, observation);
+  const safeNavigation = !editing && !submit && isSafeReadNavigation(element, observation, publicWeb);
   const displayInteraction = !editing && !submit && isDisplayInteraction(element);
   return isOrdinaryVisualRead(step, element, form, observation, editing, submit, readOnlyAid, safeNavigation, displayInteraction)
     || safeNavigation
@@ -1025,38 +1027,86 @@ function hasCommitSignal(element: BrowserElementSnapshot): boolean {
   return (element.actionSignals ?? []).some((signal) => browserActionSignalKind(signal) === "effect");
 }
 
-function isSafeReadNavigation(element: BrowserElementSnapshot, observation: BrowserObservation): boolean {
+function isSafeReadNavigation(element: BrowserElementSnapshot, observation: BrowserObservation, publicWeb = false): boolean {
   if (!((element.tag === "a" || element.role === "link" || element.role === "button") && !hasCommitSignal(element))) return false;
   const signals = element.actionSignals ?? [];
   const hrefSignal = signals.find((signal) => /^href=/iu.test(signal));
-  if (hrefSignal === undefined) return false;
-  const href = hrefSignal.slice("href=".length).trim();
+  if (hrefSignal === undefined && element.navigationUrl === undefined) return false;
+  const href = hrefSignal === undefined ? "" : hrefSignal.slice("href=".length).trim();
   let target: URL;
   let current: URL;
   try {
     current = new URL(observation.url);
-    target = new URL(href, current.href);
+    target = new URL(element.navigationUrl ?? href, current.href);
   } catch {
     return false;
   }
-  if (target.origin !== observation.origin || !["http:", "https:"].includes(target.protocol)) return false;
+  if ((!publicWeb && target.origin !== observation.origin) || !["http:", "https:"].includes(target.protocol)) return false;
   // A same-document hash or javascript-like UI trigger is not proven as a
   // read. It needs its own observed consequence instead of inheriting href.
   if (target.pathname === current.pathname && target.search === current.search && target.hash !== current.hash) return false;
-  const routeText = `${target.pathname} ${target.search}`;
   // The download attribute changes a normal-looking same-origin anchor into
   // a file transfer.  Its href may still be a harmless-looking read route,
   // so keep this explicit signal unknown instead of treating it as navigation.
   if (signals.some((signal) => /^download=/iu.test(signal))) return false;
-  if (/(?:send|share|submit|save|publish|delete|post|upload|attach|download|approve|confirm|activate|deactivate|enable|disable|revoke|remove|create|update|logout|logoff|signout)/iu.test(routeText)) return false;
-  if (/\.(?:pdf|zip|docx?|xlsx?|pptx?|ics|csv)(?:$|[?#])/iu.test(target.pathname)) return false;
+  if (publicWeb) {
+    // Public links keep actual action endpoints protected, but match complete
+    // route/action tokens instead of arbitrary words inside an article slug or
+    // search query. The restricted path retains its historical allow-list.
+    if (hasDangerousNavigationRoute(target)) return false;
+  } else {
+    const routeText = `${target.pathname} ${target.search}`;
+    if (/(?:send|share|submit|save|publish|delete|post|upload|attach|download|approve|confirm|activate|deactivate|enable|disable|revoke|remove|create|update|logout|logoff|signout)/iu.test(routeText)) return false;
+    if (/\.(?:pdf|zip|docx?|xlsx?|pptx?|ics|csv)(?:$|[?#])/iu.test(target.pathname)) return false;
+  }
   const scripts = signals.filter((signal) => /^(?:command|data-command|data-action|data-event|onclick|formaction)=/iu.test(signal));
   if (scripts.length === 0) return true;
   const scriptText = scripts.join(" ");
   if (/(?:send|share|submit|save|publish|delete|post|upload|attach|download|approve|confirm|activate|deactivate|enable|disable|revoke|remove|create|update|logout|logoff|signout)/iu.test(scriptText)) return false;
   // Allow an explicit navigation expression or a command carrying a route;
   // arbitrary JavaScript next to a same-origin href remains unknown.
+  if (publicWeb) return true;
   return /(?:location|window\.open|navigate|redirect|route|switch-task|command\s*\(\s*['"]|(?:^|=)nav:)/iu.test(scriptText);
+}
+
+const DANGEROUS_NAVIGATION_TOKENS = new Set([
+  "send", "share", "submit", "save", "publish", "delete", "post", "upload", "attach", "download",
+  "approve", "confirm", "activate", "deactivate", "enable", "disable", "revoke", "remove", "create",
+  "update", "logout", "logoff", "signout",
+]);
+const NAVIGATION_ACTION_KEYS = new Set(["action", "command", "method", "operation", "intent", "task", "route", "do", "_task"]);
+
+function normalizedNavigationToken(value: string): string {
+  try { return decodeURIComponent(value).trim().toLowerCase().replace(/[^a-z0-9]+/gu, "-").replace(/^-|-$/gu, ""); }
+  catch { return value.trim().toLowerCase().replace(/[^a-z0-9]+/gu, "-").replace(/^-|-$/gu, ""); }
+}
+
+function hasDangerousNavigationRoute(target: URL): boolean {
+  if (/\.(?:pdf|zip|docx?|xlsx?|pptx?|ics|csv)(?:$|[?#])/iu.test(target.pathname)) return true;
+  const pathTokens = target.pathname.split("/").map(normalizedNavigationToken).filter(Boolean);
+  if (pathTokens.some(isDangerousNavigationToken)) return true;
+  for (const [key, value] of target.searchParams) {
+    const normalizedKey = normalizedNavigationToken(key);
+    const normalizedValue = normalizedNavigationToken(value);
+    if (isDangerousNavigationToken(normalizedKey) && (!value || /^(?:1|true|yes)$/iu.test(value))) return true;
+    if (NAVIGATION_ACTION_KEYS.has(normalizedKey) && isDangerousNavigationToken(normalizedValue)) return true;
+  }
+  return false;
+}
+
+function isDangerousNavigationToken(token: string): boolean {
+  if (DANGEROUS_NAVIGATION_TOKENS.has(token)) return true;
+  const compact = token.replace(/-/gu, "");
+  if ([...DANGEROUS_NAVIGATION_TOKENS].some((action) => action.replace(/-/gu, "") === compact)) return true;
+  // Compound endpoint names such as delete-account, sign-out, save-settings,
+  // and remove-user retain an action prefix. Avoid broad suffix matching so a
+  // normal article slug such as how-to-delete remains readable.
+  return [...DANGEROUS_NAVIGATION_TOKENS]
+    .filter((action) => action !== "post" && action !== "share")
+    .some((action) => {
+      const compactAction = action.replace(/-/gu, "");
+      return compact.startsWith(compactAction) && compact.length > compactAction.length;
+    });
 }
 
 function isBusinessField(element: BrowserElementSnapshot): boolean {

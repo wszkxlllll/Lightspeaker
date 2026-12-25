@@ -118,6 +118,60 @@ test("network transport failures carry a stable redacted category", async () => 
   );
 });
 
+test("quota exhaustion is friendly, diagnostic, and non-retryable on the complete HTTP path", async () => {
+  const fetchImpl = (async () => new Response(JSON.stringify({ error: { code: "creditbalanceexhausted" } }), {
+    status: 429,
+    headers: { "content-type": "application/json" },
+  })) as typeof fetch;
+  const client = new FetchResponsesHttpClient({ requestTimeoutMs: 100, fetchImpl });
+  await assert.rejects(
+    () => client.post("https://gateway.test/v1/responses", { model: "fixture" }, {}, new AbortController().signal),
+    (error: unknown) => error instanceof ProviderError
+      && error.message === "模型服务的可用额度已用完，请检查电脑端的模型配置。"
+      && error.code === "OPENAI_HTTP_429_CREDITBALANCEEXHAUSTED"
+      && error.httpStatus === 429
+      && error.retryable === false,
+  );
+});
+
+test("ordinary rate limiting stays retryable and uses the busy message", async () => {
+  const fetchImpl = (async () => new Response(JSON.stringify({ error: { code: "rate_limit_exceeded" } }), {
+    status: 429,
+    headers: { "content-type": "application/json" },
+  })) as typeof fetch;
+  const client = new FetchResponsesHttpClient({ requestTimeoutMs: 100, fetchImpl });
+  await assert.rejects(
+    () => client.post("https://gateway.test/v1/responses", { model: "fixture" }, {}, new AbortController().signal),
+    (error: unknown) => error instanceof ProviderError
+      && error.message === "模型服务暂时繁忙，请稍后再试。"
+      && error.code === "OPENAI_HTTP_429"
+      && error.httpStatus === 429
+      && error.retryable === true,
+  );
+});
+
+test("quota exhaustion uses the same non-retryable boundary for streaming HTTP errors", async () => {
+  let fetchCalls = 0;
+  const fetchImpl = (async () => {
+    fetchCalls += 1;
+    return new Response(JSON.stringify({ error: { code: "creditbalanceexhausted" } }), {
+      status: 429,
+      headers: { "content-type": "application/json" },
+    });
+  }) as typeof fetch;
+  const client = new FetchResponsesHttpClient({ requestTimeoutMs: 100, fetchImpl });
+  const provider = new OpenAiResponsesProvider({ apiKey: "fixture-key", httpClient: client, streaming: true });
+  await assert.rejects(
+    () => provider.decide(request(), { signal: new AbortController().signal }),
+    (error: unknown) => error instanceof ProviderError
+      && error.message === "模型服务的可用额度已用完，请检查电脑端的模型配置。"
+      && error.code === "OPENAI_HTTP_429_CREDITBALANCEEXHAUSTED"
+      && error.httpStatus === 429
+      && error.retryable === false,
+  );
+  assert.equal(fetchCalls, 1);
+});
+
 test("stream first-response timeout safely falls back once to non-streaming", async () => {
   let fetchCalls = 0;
   const fetchImpl = (async (_input, init) => {
@@ -244,6 +298,26 @@ test("provider preserves a real observe query offset instead of dropping it duri
   });
   const result = await new OpenAiResponsesProvider({ apiKey: "fixture-key", httpClient: http }).decide(request(), { signal: new AbortController().signal });
   assert.deepEqual(result.decision, { kind: "observe", request: { query: "results", scope: "page", offset: 160 } });
+});
+
+test("provider parses an optional observation note on the same observe/act call", async () => {
+  const observeHttp = new FakeHttp({
+    id: "resp-observation-note",
+    status: "completed",
+    output: [{ type: "function_call", call_id: "call-observation-note", name: "observe", arguments: JSON.stringify({ scope: "page", observationNote: "当前页面已显示周六开放安排。" }) }],
+  });
+  const observed = await new OpenAiResponsesProvider({ apiKey: "fixture-key", httpClient: observeHttp }).decide(request(), { signal: new AbortController().signal });
+  assert.equal(observed.decision.kind, "observe");
+  if (observed.decision.kind === "observe") assert.equal(observed.decision.observationNote, "当前页面已显示周六开放安排。");
+
+  const actHttp = new FakeHttp({
+    id: "resp-act-observation-note",
+    status: "completed",
+    output: [{ type: "function_call", call_id: "call-act-observation-note", name: "act", arguments: JSON.stringify({ observationNote: "当前可见结果区域已展开。", steps: [{ id: "read", action: "readText", arguments: {}, effect: "read", target: { reference: "field-1" } }] }) }],
+  });
+  const acted = await new OpenAiResponsesProvider({ apiKey: "fixture-key", httpClient: actHttp }).decide(request(), { signal: new AbortController().signal });
+  assert.equal(acted.decision.kind, "act");
+  if (acted.decision.kind === "act") assert.equal(acted.decision.observationNote, "当前可见结果区域已展开。");
 });
 
 test("provider parses model plan and memory writes without adding a third GUI tool", async () => {

@@ -10,12 +10,14 @@ function task(taskId: string): TaskView {
 test("phone bridge exposes the formal page, pairing, and first text task through one Host path", async () => {
   let createdText = "";
   let createdScope: unknown;
+  let createdStartBackend: unknown;
   const commands: Array<{ type: string; taskId: string }> = [];
   const views = new Map<string, TaskView>();
   const fakeTask = {
     async create(input: { text: string; scope?: unknown }) {
       createdText = input.text;
       createdScope = input.scope;
+      createdStartBackend = (input as { startBackend?: unknown }).startBackend;
       const view = task("task-phone-1");
       view.userRequest = input.text;
       views.set(view.taskId, view);
@@ -55,6 +57,7 @@ test("phone bridge exposes the formal page, pairing, and first text task through
   assert.ok(page?.body.includes("开启边播边听"));
   assert.equal(bridge.staticAsset("/phone/mobile-feedback.js")?.contentType, "text/javascript; charset=utf-8");
   assert.equal(bridge.staticAsset("/phone/mobile-feedback-presenter.js")?.contentType, "text/javascript; charset=utf-8");
+  assert.equal(bridge.staticAsset("/phone/voice-confirmation.js")?.contentType, "text/javascript; charset=utf-8");
   assert.equal(bridge.staticAsset("/phone/mobile-recap.js")?.contentType, "text/javascript; charset=utf-8");
   const handoff = bridge.staticAsset("/phone/result-handoff.js");
   assert.equal(handoff?.contentType, "text/javascript; charset=utf-8");
@@ -85,13 +88,14 @@ test("phone bridge exposes the formal page, pairing, and first text task through
     method: "POST",
     path: "/api/phone/commands",
     headers: auth,
-    body: { commandId: "phone-command-1", taskId: reservedTaskId, kind: "text", text: "查一下东馆安排" },
+    body: { commandId: "phone-command-1", taskId: reservedTaskId, kind: "text", text: "查一下东馆安排", startBackend: "cua" },
   });
   assert.equal(command.status, 200);
   assert.notEqual((command.body as { receipt: { status: string } }).receipt.status, "outcome_unknown");
   assert.equal((command.body as { snapshot: { revision: number } }).snapshot.revision, 0);
   assert.equal(createdText, "查一下东馆安排");
   assert.deepEqual(createdScope, { maxEffect: "draft", allowCommit: false, explicit: true });
+  assert.equal(createdStartBackend, "cua");
   const revised = await bridge.phoneApi.handle({
     method: "POST",
     path: "/api/phone/commands",
@@ -116,6 +120,93 @@ test("phone bridge exposes the formal page, pairing, and first text task through
   });
   assert.equal(cancel.status, 200);
   assert.equal(commands.at(-1)?.type, "cancel");
+  await bridge.close();
+});
+
+test("phone bootstrap exposes only explicitly enabled and available start backends", async () => {
+  const view = task("bootstrap-start-backend");
+  const fakeTask = {
+    async create() { return view; },
+    async view() { return view; },
+    async command(_command: unknown) { return { accepted: true, view }; },
+    async requestApproval() {},
+    async recordExecution() {},
+    async close() {},
+  };
+  const services = {
+    task: fakeTask,
+    agent: { cancel() {}, async close() {} },
+    review: { async evaluate() { return { kind: "stop" as const, reason: "test" }; }, async decide() { return { accepted: true }; } },
+    execution: { async stop() { return { confirmed: true }; }, resume() {}, async execute() { return { status: "blocked" as const }; }, async health() { return {}; }, async close() {} },
+    verifier: { async verify() { return { status: "unconfirmed" as const }; } },
+    backend: {
+      descriptor: { id: "lightspeaker-managed-edge", version: "test", kind: "browser", environmentId: "edge-env" },
+      capabilities: { actions: [{ name: "switch_app", inputSchema: { properties: { backend: { enum: ["edge", "cua"] } } } }] },
+      async close() {},
+    },
+  } as unknown as HostServices;
+  const runtime = {
+    async createTask() { return view; },
+    async view() { return view; },
+    async command(command: Parameters<HostServices["task"]["command"]>[0]) { return fakeTask.command(command); },
+  };
+  const enabled = createPhoneBridge({ runtime, services, config: { phoneOrigin: "https://localhost:4780", port: 4780, autoStartBackend: true } });
+  const enabledBootstrap = await enabled.phoneApi.handle({ method: "GET", path: "/api/phone/bootstrap" });
+  assert.deepEqual((enabledBootstrap.body as { startBackends?: string[] }).startBackends, ["auto", "edge", "cua"]);
+  await enabled.close();
+
+  const disabled = createPhoneBridge({ runtime, services, config: { phoneOrigin: "https://localhost:4780", port: 4780, autoStartBackend: false } });
+  const disabledBootstrap = await disabled.phoneApi.handle({ method: "GET", path: "/api/phone/bootstrap" });
+  assert.equal("startBackends" in (disabledBootstrap.body as Record<string, unknown>), false);
+  await disabled.close();
+});
+
+test("failed initial backend selection is retryable but never acknowledged as an initial requirement", async () => {
+  const failedView = { ...task("failed-route-task"), status: "failed", lastResult: { outcome: "unknown", text: "route unavailable", checkedAt: Date.now() } } as TaskView;
+  let creations = 0;
+  let commands = 0;
+  const fakeTask = {
+    async create() { return failedView; },
+    async view() { return failedView; },
+    async command(_command: unknown) { commands += 1; return { accepted: true, view: failedView }; },
+    async requestApproval() {},
+    async recordExecution() {},
+    async close() {},
+  };
+  const services = {
+    task: fakeTask,
+    agent: { cancel() {}, async close() {} },
+    review: { async evaluate() { return { kind: "stop" as const, reason: "test" }; }, async decide() { return { accepted: true }; } },
+    execution: { async stop() { return { confirmed: true }; }, resume() {}, async execute() { return { status: "blocked" as const }; }, async health() { return {}; }, async close() {} },
+    verifier: { async verify() { return { status: "unconfirmed" as const }; } },
+  } as unknown as HostServices;
+  const runtime = {
+    async createTask(input: { text: string }) { creations += 1; await services.interaction?.publish(failedView); return { ...failedView, userRequest: input.text }; },
+    async view() { return failedView; },
+    async command(command: Parameters<HostServices["task"]["command"]>[0]) { return fakeTask.command(command); },
+  };
+  const bridge = createPhoneBridge({ runtime, services, config: { phoneOrigin: "https://localhost:4780", port: 4780, autoStartBackend: true } });
+  const challenge = await bridge.phoneApi.handle({ method: "GET", path: "/api/pairing/challenge", local: true, origin: "https://localhost:4780" });
+  const token = new URL((challenge.body as { pairingUrl: string }).pairingUrl).searchParams.get("pair")!;
+  const pending = await bridge.phoneApi.handle({ method: "POST", path: "/api/pairing/request", body: { token, deviceName: "失败重试手机" } });
+  const requestId = (pending.body as { requestId: string }).requestId;
+  await bridge.phoneApi.handle({ method: "POST", path: `/api/pairing/requests/${requestId}`, local: true, body: { action: "approve" } });
+  const status = await bridge.phoneApi.handle({ method: "GET", path: `/api/pairing/requests/${requestId}?token=${encodeURIComponent(token)}` });
+  const session = (status.body as { session: { sessionToken: string; csrfToken: string } }).session;
+  const headers = { authorization: `Bearer ${session.sessionToken}`, "x-csrf-token": session.csrfToken };
+  const commandBody = () => ({ commandId: "failed-route-command", taskId: "default", kind: "text", text: "查公开安排", startBackend: "cua" });
+  const first = await bridge.phoneApi.handle({ method: "POST", path: "/api/phone/commands", headers, body: commandBody() });
+  assert.equal(first.status, 503, JSON.stringify(first.body));
+  assert.equal((first.body as { error: { code: string; retryable?: boolean } }).error.code, "TASK_START_FAILED");
+  assert.equal((first.body as { error: { retryable?: boolean } }).error.retryable, true);
+  assert.equal((first.body as { snapshot: { status: string } }).snapshot.status, "error");
+  assert.equal(creations, 1);
+  assert.equal(commands, 0, "failed creation must not enter Interaction as an initial requirement");
+  const retry = await bridge.phoneApi.handle({ method: "POST", path: "/api/phone/commands", headers, body: commandBody() });
+  assert.equal(retry.status, 503);
+  assert.equal((retry.body as { error: { code: string } }).error.code, "TASK_START_FAILED");
+  assert.equal(creations, 1, "same command id must not create or send again");
+  assert.equal(commands, 0);
   await bridge.close();
 });
 

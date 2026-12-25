@@ -239,14 +239,35 @@ export function createTaskPort(context: TaskPortContext = {}) {
     async recordReceiptFact(taskId: string, value: unknown): Promise<void> {
       const record = objectRecord(value);
       const result = objectRecord(record.result ?? value);
-      const receipts = Array.isArray(result.receipts) ? result.receipts : [];
+      // HostRuntime passes the typed ExecutionResult as `{ result }`; its
+      // public receipt lives at `result.receipt`, while older adapters passed
+      // the compact receipt object directly. Accept both shapes so a durable
+      // intent is not left at `intent_registered` merely because the driver
+      // returned an uncertain nested receipt.
+      const receipt = objectRecord(result.receipt ?? record.receipt);
+      const receipts = Array.isArray(result.receipts)
+        ? result.receipts
+        : Array.isArray(receipt.receipts)
+          ? receipt.receipts
+          : [];
       const last = objectRecord(receipts.at(-1));
-      const operationId = stringValue(last.operationId) || stringValue(record.operationId) || stringValue(objectRecord(record.proposal).operationId);
+      // Host-bound proposal steps carry the durable business operation. A
+      // concrete driver may put a different native request id in its receipt;
+      // prefer the bound step whenever the proposal is present, and only use
+      // receipt ids for legacy compact receipts without a proposal.
+      const proposal = objectRecord(record.proposal);
+      const action = objectRecord(proposal.action);
+      const steps = Array.isArray(action.steps) ? action.steps : [];
+      const proposalStep = objectRecord(steps[0]);
+      const operationId = stringValue(proposalStep.operationId)
+        || stringValue(proposal.operationId)
+        || stringValue(record.operationId)
+        || stringValue(last.operationId);
       if (!operationId) return;
       const state = store.getTaskState(asTaskId(taskId));
       const operation = state?.operations[operationId];
       if (!operation) return;
-      const status = stringValue(last.status) || stringValue(result.status);
+      const status = stringValue(last.status) || stringValue(receipt.status) || stringValue(result.status);
       const outcome = status === "performed" || status === "accepted"
         ? "accepted"
         : status === "possibly-dispatched" || status === "uncertain"
@@ -652,6 +673,7 @@ function toTaskApprovalCard(card: TaskApprovalCard): TaskApprovalCard {
     })),
     completeness: { complete: card.completeness.complete, missing: [...card.completeness.missing], uncertain: [...card.completeness.uncertain] },
     speech: { text: card.speech.text, segments: [...card.speech.segments], complete: card.speech.complete },
+    ...(card.screenImage === undefined ? {} : { screenImage: { available: true as const, label: card.screenImage.label } }),
   };
 }
 

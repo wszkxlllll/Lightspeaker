@@ -263,3 +263,130 @@ test("phone entry accepts a canonical task after an empty default bootstrap for 
   assert.equal(fixture.elements.get("#approvalCard")?.classList.contains("hidden"), false);
   assert.ok(fixture.calls.some((call) => call.path === "/api/phone/commands" && call.body?.kind === "speech_final"));
 });
+
+test("approval image is eager so a hidden confirmation card does not deadlock image decoding", () => {
+  const html = readFileSync(join(process.cwd(), "web", "index.html"), "utf8");
+  assert.match(html, /<img[^>]+id="approvalImage"[^>]+loading="eager"/u);
+  assert.doesNotMatch(html, /<img[^>]+id="approvalImage"[^>]+loading="lazy"/u);
+});
+
+test("approval image fetch is keyed once while the current image is still decoding", async () => {
+  const fixture = createPhoneContext("text");
+  await flushApp();
+  let imageRequests = 0;
+  fixture.context.fetch = async (input: unknown) => {
+    const parsed = new URL(String(input), "https://phone.test");
+    if (parsed.pathname === "/api/phone/approval-image") {
+      imageRequests += 1;
+      return { ok: true, status: 200, json: async () => ({ mediaType: "image/jpeg", dataBase64: "/9j/AA==", width: 800, height: 533 }) };
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  };
+  const approval = {
+    approvalId: "approval-image-test",
+    operationId: "operation-image-test",
+    revision: 0,
+    title: "确认这一步",
+    consequence: "请确认当前操作。",
+    fields: [],
+    differences: [],
+    consequences: [],
+    speechComplete: true,
+    buttonAvailable: true,
+    voiceAvailable: false,
+    expiresAt: Date.now() + 60_000,
+    screenImage: { available: true, label: "请求确认时的画面" },
+  };
+  const snapshot = { taskId: fixture.canonicalTaskId, status: "waiting_user", connection: "connected", revision: 0, controlGeneration: 0, eventSequence: 1, scope: { mode: "ask_before_commit", allowCommit: true }, approval };
+  (fixture.context as any).renderSnapshot(snapshot);
+  await flushApp();
+  (fixture.context as any).renderSnapshot(snapshot);
+  await flushApp();
+  assert.equal(imageRequests, 1);
+});
+
+test("unknown resume receipts stay queryable and require an explicit retry", async () => {
+  const fixture = createPhoneContext("text");
+  await flushApp();
+  const posts: Array<Record<string, unknown>> = [];
+  let receiptQueries = 0;
+  const pausedSnapshot = {
+    taskId: fixture.canonicalTaskId,
+    status: "paused",
+    connection: "connected",
+    revision: 0,
+    controlGeneration: 0,
+    eventSequence: 2,
+    scope: { mode: "read", allowCommit: false },
+    controlPending: true,
+  };
+  const response = (payload: unknown, status = 200) => ({
+    ok: status >= 200 && status < 300,
+    status,
+    json: async () => payload,
+  });
+  fixture.context.fetch = async (input: unknown, options: { method?: string; body?: string } = {}) => {
+    const parsed = new URL(String(input), "https://phone.test");
+    if (parsed.pathname === "/api/phone/commands" && options.method === "POST") {
+      const body = JSON.parse(options.body || "{}") as Record<string, unknown>;
+      posts.push(body);
+      const applied = posts.length > 1;
+      return response({
+        receipt: { commandId: body.commandId, status: applied ? "applied" : "outcome_unknown", message: applied ? "继续" : "仍未确认" },
+        snapshot: applied ? { ...pausedSnapshot, status: "working", controlPending: false, controlGeneration: 1, eventSequence: 3 } : pausedSnapshot,
+        events: [],
+      });
+    }
+    if (parsed.pathname.startsWith("/api/phone/commands/") && (options.method ?? "GET") === "GET") {
+      receiptQueries += 1;
+      return response({ receipt: { commandId: "old-resume", status: "outcome_unknown", message: "仍未确认" }, snapshot: pausedSnapshot, events: [] });
+    }
+    throw new Error(`unexpected resume route: ${parsed.pathname}`);
+  };
+
+  const initialPaused = { ...pausedSnapshot, controlPending: false };
+  new Script(`state.taskId = ${JSON.stringify(fixture.canonicalTaskId)}; sessionStorage.setItem(${JSON.stringify(TASK_KEY)}, ${JSON.stringify(fixture.canonicalTaskId)});`).runInNewContext(fixture.context);
+  (fixture.context as any).renderSnapshot(initialPaused);
+  await new Script("sendCommand('resume', { revision: 0, controlGeneration: 0 })").runInNewContext(fixture.context);
+  await flushApp();
+  assert.equal(posts.length, 1);
+  assert.equal(new Script("state.pendingCommands.size").runInNewContext(fixture.context), 1);
+
+  await new Script("syncPendingReceipts()").runInNewContext(fixture.context);
+  await flushApp();
+  assert.equal(receiptQueries, 1);
+  assert.equal(new Script("state.pendingCommands.size").runInNewContext(fixture.context), 1);
+  assert.equal(fixture.elements.get("#resumeButton")?.classList.contains("hidden"), false);
+
+  await new Script("resumeTask()").runInNewContext(fixture.context);
+  await flushApp();
+  assert.equal(posts.length, 2);
+  assert.notEqual(posts[0].commandId, posts[1].commandId);
+  assert.equal(new Script("state.pendingCommands.size").runInNewContext(fixture.context), 0);
+  assert.equal(fixture.elements.get("#resumeButton")?.classList.contains("hidden"), true);
+});
+
+test("result speech keeps an existing source or link without appending a duplicate URL", async () => {
+  const fixture = createPhoneContext("text");
+  await flushApp();
+  const announcement = (result: Record<string, unknown>) => {
+    fixture.context.__resultFixture = result;
+    return new Script("resultAnnouncementText({ result: globalThis.__resultFixture })").runInNewContext(fixture.context) as string;
+  };
+  assert.equal(
+    announcement({ text: "卢浮宫每周二闭馆。来源：卢浮宫官网参观信息。", sourceUrl: "https://www.louvre.fr" }),
+    "任务结果：卢浮宫每周二闭馆。来源：卢浮宫官网参观信息。",
+  );
+  assert.equal(
+    announcement({ text: "请打开 https://www.louvre.fr/visit", sourceUrl: "https://www.louvre.fr" }),
+    "任务结果：请打开 https://www.louvre.fr/visit",
+  );
+  assert.equal(
+    announcement({ text: "答案。", sourceUrl: "https://example.test/page" }),
+    "任务结果：答案。",
+  );
+  assert.equal(
+    announcement({ text: "答案。来源：", sourceUrl: "https://example.test/page" }),
+    "任务结果：答案。来源：",
+  );
+});

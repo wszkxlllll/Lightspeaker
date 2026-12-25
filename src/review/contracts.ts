@@ -225,6 +225,11 @@ export interface PublicConfirmation {
     readonly segments: readonly string[];
     readonly complete: boolean;
   };
+  /** Metadata only; the image is fetched through an authenticated ephemeral route. */
+  readonly screenImage?: {
+    readonly available: true;
+    readonly label: string;
+  };
   /** Opaque reference only; raw values and binding conditions remain Host-local. */
   readonly privateBindingId: string;
 }

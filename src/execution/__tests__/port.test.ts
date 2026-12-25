@@ -15,6 +15,32 @@ test("formal execution port requires an authorized non-blank entry URL", async (
   assert.match(blank.reason ?? "", /authorization|blank/u);
 });
 
+test("public-web execution can cold-start on about:blank and pass a model-selected read-only URL", async () => {
+  const session = fakeSession("public-cold-start-env");
+  let started: Record<string, unknown> | undefined;
+  let navigation: { readonly mode?: string; readonly url?: string; readonly source?: string } | undefined;
+  const publicPage = session.page as unknown as { navigate: (request: { readonly mode?: string; readonly url?: string; readonly source?: string }) => Promise<BrowserObservation>; observe: () => Promise<BrowserObservation> };
+  publicPage.navigate = async (request: { readonly mode?: string; readonly url?: string; readonly source?: string }) => {
+    navigation = request;
+    return await publicPage.observe();
+  };
+  const port = new BrowserExecutionPort({ browserOrigins: [], publicWeb: true }, {}, async (options) => {
+    started = options as unknown as Record<string, unknown>;
+    return session;
+  });
+  const observed = await port.prepareRead({ taskId: task.taskId, revision: task.revision, controlGeneration: task.controlGeneration, signal: new AbortController().signal });
+  assert.equal(observed.status, "executed");
+  const result = await port.execute({
+    task,
+    proposal: { kind: "act", taskId: task.taskId, revision: task.revision, generation: task.controlGeneration, action: { steps: [{ id: "start-search", action: "navigate", effect: "read", arguments: { mode: "open", url: "https://www.example.com/" }, target: { reference: "page:viewport" } }] } },
+    signal: new AbortController().signal,
+  });
+  assert.equal(result.status, "executed");
+  assert.equal(started?.publicWeb, true);
+  assert.deepEqual(navigation, { mode: "open", url: "https://www.example.com/", source: "public", target: { locator: { kind: "page" } } });
+  await port.close();
+});
+
 test("remote backend never falls back to the managed Edge launcher without an endpoint", async () => {
   await assert.rejects(
     new BrowserExecutionPort({

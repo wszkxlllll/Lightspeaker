@@ -103,6 +103,49 @@ test("email confirmation is a Chinese structured card built from live fields and
   assert.equal(card.speech.complete, true);
 });
 
+test("full-desktop visual confirmation is short, asks for a screen check, and does not echo an untrusted object", () => {
+  const engine = new ReviewEngine();
+  const evidence = {
+    ...adaptFormEvidence({
+      surface: { ...surface, origin: "windows-cua-desktop", path: "/desktop" },
+      target: { kind: "windows-cua-desktop", identity: "desktop-target", proof: "form-instance", displayName: "Primary desktop" },
+      fields: [
+        { key: "cua.desktop", label: "授权桌面", value: "Primary desktop", publicValue: "Primary desktop", visibility: "public", source: "accessibility", stable: true },
+        { key: "cua.confirmation.action", label: "本次操作", value: "屏幕坐标 (1558, 777)点击", publicValue: "屏幕坐标 (1558, 777)点击", visibility: "public", source: "accessibility", stable: true },
+        { key: "cua.confirmation.note", label: "核对说明", value: "模型请求执行提交或写入操作；具体对象和后果尚未核实，请本人对照电脑画面确认", publicValue: "模型请求执行提交或写入操作；具体对象和后果尚未核实，请本人对照电脑画面确认", visibility: "public", source: "user", stable: true },
+      ],
+      facts: { observed: "commit", submitBoundary: "confirmed", automaticPersistence: "absent", consequences: [] },
+      control: { kind: "commit", enabled: true, located: true, activation: "click" },
+      source: { kind: "accessibility", direct: true, authoritative: true },
+    }),
+    userConfirmable: true,
+    userConfirmationBinding: "screen-binding",
+  } satisfies SurfaceEvidence;
+  const result = engine.prepare(commitInput(evidence, { proposal: proposal({ operationId: "desktop-send", description: "click the send control for jokersun" }) }));
+  assert.equal(result.status, "approval_required");
+  if (result.status !== "approval_required") return;
+  assert.deepEqual(result.confirmation.speech.segments, [
+    "电脑准备点击，尚未执行。",
+    "请核对画面中的对象和操作，选择“确认执行”或“不执行”。",
+  ]);
+  assert.equal(result.confirmation.speech.complete, true);
+  assert.ok(result.confirmation.speech.text.length < 180);
+  assert.doesNotMatch(result.confirmation.speech.text, /windows-cua-desktop|Primary desktop|jokersun|1558|777|变化|附带后果/u);
+  assert.match(result.confirmation.speech.text, /请核对画面中的对象和操作/u);
+  assert.match(result.confirmation.speech.text, /确认执行/u);
+  assert.match(result.confirmation.speech.text, /不执行/u);
+
+  const keyEvidence = {
+    ...evidence,
+    fields: evidence.fields.map((field) => field.key === "cua.confirmation.action"
+      ? { ...field, value: "当前焦点按下ENTER", publicValue: "当前焦点按下ENTER" }
+      : field),
+  } satisfies SurfaceEvidence;
+  const keyResult = engine.prepare(commitInput(keyEvidence, { proposal: proposal({ operationId: "desktop-key" }) }));
+  assert.equal(keyResult.status, "approval_required");
+  if (keyResult.status === "approval_required") assert.match(keyResult.confirmation.speech.text, /电脑准备按键/u);
+});
+
 test("generic form confirmation splits a long public value into complete playback segments", () => {
   const engine = new ReviewEngine();
   const longBody = "正文".repeat(220);

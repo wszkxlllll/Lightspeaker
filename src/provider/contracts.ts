@@ -98,6 +98,8 @@ export interface GuiBackendCapabilities {
 export interface ObserveProposal {
   readonly kind: "observe";
   readonly request: ObserveRequest;
+  /** Optional short fact about the current visible observation only. */
+  readonly observationNote?: string;
   /** Optional model-owned plan revision carried with this normal GUI call. */
   readonly plan?: ModelPlanUpdate;
   /** Optional model-owned task memory revision carried with this normal GUI call. */
@@ -145,6 +147,8 @@ export interface ActStepProposal {
 export interface ActProposal {
   readonly kind: "act";
   readonly steps: readonly ActStepProposal[];
+  /** Optional short fact about the current visible observation only. */
+  readonly observationNote?: string;
   /** Optional user-goal projection carried with the normal action turn. */
   readonly goals?: readonly string[];
   readonly remaining?: readonly string[];

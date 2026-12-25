@@ -1,6 +1,7 @@
 "use strict";
 
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
 const { buildSetupConfig, collectSetupConfig } = require("./portable-launch.cjs");
 
 function scriptedInput(answers) {
@@ -30,6 +31,8 @@ const current = {
   e2bTemplate: "old-template",
   e2bInitialApplication: "libreoffice-writer",
   privateMarker: "keep-this-setting",
+  autoStartBackend: true,
+  publicWeb: true,
 };
 
 const e2bInput = scriptedInput([
@@ -60,6 +63,8 @@ assert.equal(e2bConfig.browserMode, "headless");
 assert.equal(e2bConfig.dataDir, "private-data");
 assert.equal(e2bConfig.privateMarker, "keep-this-setting");
 assert.equal(e2bConfig.allowCommit, false);
+assert.equal(e2bConfig.autoStartBackend, true);
+assert.equal(e2bConfig.publicWeb, true);
 
 const cuaInput = scriptedInput(["", "cua", "", "", "4782", "visible"]);
 const cuaConfig = await collectSetupConfig(cuaInput, e2bConfig);
@@ -78,6 +83,8 @@ assert.equal(edgeConfig.e2bTemplate, "new-template");
 assert.equal(edgeConfig.e2bInitialApplication, "libreoffice-calc");
 assert.equal(edgeConfig.port, 4783);
 assert.equal(edgeConfig.cuaDesktopMode, false);
+assert.equal(edgeConfig.autoStartBackend, true);
+assert.equal(edgeConfig.publicWeb, true);
 
 const beforeCancel = JSON.stringify(current);
 const cancelInput = scriptedInput(["", new Error("cancelled by test")]);
@@ -96,6 +103,10 @@ const clearedApplication = buildSetupConfig({
 });
 assert.equal("model" in clearedApplication, false);
 assert.equal("e2bInitialApplication" in clearedApplication, false);
+
+const launcherSource = fs.readFileSync(require.resolve("./portable-launch.cjs"), "utf8");
+assert.match(launcherSource, /--auto-start-backend/u);
+assert.match(launcherSource, /--public-web/u);
 
 console.log("portable-launch setup mock: ordered E2B prompts, preservation, backend switching, and cancellation passed");
 })().catch((error) => {

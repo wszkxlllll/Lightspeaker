@@ -220,16 +220,12 @@ export class FetchResponsesHttpClient implements ResponsesHttpClient {
       try {
         payload = text.length ? JSON.parse(text) : undefined;
       } catch {
-        if (!response.ok) {
-          throw new ProviderError(`OpenAI returned HTTP ${response.status}.`, `OPENAI_HTTP_${response.status}`, response.status === 429 || response.status >= 500, response.status);
-        }
+        if (!response.ok) throw openAiHttpError(response.status);
         throw new ProviderError("OpenAI response body is not valid JSON.", "OPENAI_BODY_DECODE_FAILED", false, response.status);
       }
       if (!response.ok) {
         const errorCode = readSafeErrorCode(payload);
-        const suffix = errorCode ? ` (${errorCode})` : "";
-        const retryable = (response.status === 429 && errorCode !== "insufficient_quota") || response.status >= 500;
-        throw new ProviderError(`OpenAI returned HTTP ${response.status}${suffix}.`, `OPENAI_HTTP_${response.status}`, retryable, response.status);
+        throw openAiHttpError(response.status, errorCode);
       }
       return payload;
     } catch (error) {
@@ -268,9 +264,7 @@ export class FetchResponsesHttpClient implements ResponsesHttpClient {
         let payload: unknown;
         try { payload = text.length ? JSON.parse(text) : undefined; } catch { payload = undefined; }
         const errorCode = readSafeErrorCode(payload);
-        const suffix = errorCode ? ` (${errorCode})` : "";
-        const retryable = (response.status === 429 && errorCode !== "insufficient_quota") || response.status >= 500;
-        throw new ProviderError(`OpenAI returned HTTP ${response.status}${suffix}.`, `OPENAI_HTTP_${response.status}`, retryable, response.status);
+        throw openAiHttpError(response.status, errorCode);
       }
       if (response.body === null) throw new ProviderError("OpenAI streaming response had no body.", "OPENAI_STREAM_BODY_MISSING", true);
       const reader = response.body.getReader();
@@ -847,6 +841,7 @@ function parseObserve(args: JsonObject): ObserveProposal {
   const offset = args.offset === undefined ? undefined : nonNegativeIntegerOrThrow(args.offset, "observe.offset");
   const includeScreenshot = args.includeScreenshot === undefined ? undefined : requireBoolean(args.includeScreenshot, "observe.includeScreenshot");
   const screenshotReason = optionalString(args.screenshotReason, "observe.screenshotReason");
+  const observationNote = optionalString(args.observationNote, "observe.observationNote");
   if (includeScreenshot === true && !screenshotReason?.trim()) throw invalidResponse("A screenshot request needs a reason.");
   const plan = parsePlanUpdate(args.plan, "observe.plan");
   const memory = parseMemoryUpdate(args.memory, "observe.memory");
@@ -857,7 +852,7 @@ function parseObserve(args: JsonObject): ObserveProposal {
     ...(includeScreenshot === undefined ? {} : { includeScreenshot }),
     ...(screenshotReason === undefined ? {} : { screenshotReason }),
   };
-  return { kind: "observe", request, ...(plan === undefined ? {} : { plan }), ...(memory === undefined ? {} : { memory }) };
+  return { kind: "observe", request, ...(observationNote === undefined ? {} : { observationNote: observationNote.slice(0, 240) }), ...(plan === undefined ? {} : { plan }), ...(memory === undefined ? {} : { memory }) };
 }
 
 function parseAct(args: JsonObject): ActProposal {
@@ -865,9 +860,10 @@ function parseAct(args: JsonObject): ActProposal {
   const steps: ActStepProposal[] = args.steps.map((value, index) => parseActStep(value, index));
   const goals = parseGoalList(args.goals, "act.goals");
   const remaining = parseGoalList(args.remaining, "act.remaining");
+  const observationNote = optionalString(args.observationNote, "act.observationNote");
   const plan = parsePlanUpdate(args.plan, "act.plan");
   const memory = parseMemoryUpdate(args.memory, "act.memory");
-  return { kind: "act", steps, ...(goals === undefined ? {} : { goals }), ...(remaining === undefined ? {} : { remaining }), ...(plan === undefined ? {} : { plan }), ...(memory === undefined ? {} : { memory }) };
+  return { kind: "act", steps, ...(observationNote === undefined ? {} : { observationNote: observationNote.slice(0, 240) }), ...(goals === undefined ? {} : { goals }), ...(remaining === undefined ? {} : { remaining }), ...(plan === undefined ? {} : { plan }), ...(memory === undefined ? {} : { memory }) };
 }
 
 function parsePlanUpdate(value: unknown, label: string): ModelPlanUpdate | undefined {
@@ -1067,6 +1063,24 @@ function parseUsage(value: JsonValue | undefined): ProviderUsage | undefined {
 function readSafeErrorCode(value: unknown): string | undefined {
   if (!isJsonObject(value) || !isJsonObject(value.error) || typeof value.error.code !== "string") return undefined;
   return /^[a-zA-Z0-9_.-]{1,100}$/u.test(value.error.code) ? value.error.code : undefined;
+}
+
+function openAiHttpError(status: number, providerCode?: string): ProviderError {
+  if (status === 429) {
+    const normalizedCode = providerCode?.toLowerCase();
+    if (normalizedCode === "creditbalanceexhausted" || normalizedCode === "insufficient_quota") {
+      const diagnosticCode = providerCode?.toUpperCase() ?? "QUOTA_EXHAUSTED";
+      return new ProviderError(
+        "模型服务的可用额度已用完，请检查电脑端的模型配置。",
+        `OPENAI_HTTP_429_${diagnosticCode}`,
+        false,
+        status,
+      );
+    }
+    return new ProviderError("模型服务暂时繁忙，请稍后再试。", "OPENAI_HTTP_429", true, status);
+  }
+  const suffix = providerCode ? ` (${providerCode})` : "";
+  return new ProviderError(`OpenAI returned HTTP ${status}${suffix}.`, `OPENAI_HTTP_${status}`, status >= 500, status);
 }
 
 function parseObjectArguments(value: string): JsonObject {

@@ -6,9 +6,14 @@ import { SerialExecutor, type ExecutionBackend } from "../../execution/serial-ex
 import {
   adjacentHistoryEntry,
   assertApprovedNavigationUrl,
+  assertPublicWebUrl,
   assertSafeHistoryEntry,
+  isSensitivePublicQueryKey,
+  isPrivateOrLocalAddress,
   normalizeNavigationRequest,
   parseNavigationHistory,
+  resolveAndAssertPublicWebUrl,
+  resolvePublicWebAddress,
 } from "../navigation.js";
 
 const approved = new Set(["https://example.test"]);
@@ -21,6 +26,62 @@ test("navigation requests are one typed read-only contract", () => {
   assert.equal(assertApprovedNavigationUrl("https://example.test/a#b", approved).origin, "https://example.test");
   assert.throws(() => assertApprovedNavigationUrl("https://other.test/a", approved), /not authorized/u);
   assert.throws(() => assertApprovedNavigationUrl("https://user:secret@example.test/a", approved), /credentials/u);
+});
+
+test("public-web policy accepts public DNS and rejects local, credentialed, non-web, and sensitive URLs", async () => {
+  const resolver = async () => [{ address: "93.184.216.34", family: 4 as const }];
+  await assert.doesNotReject(() => resolveAndAssertPublicWebUrl("https://www.example.com/search?design=1", resolver));
+  assert.equal(isPrivateOrLocalAddress("::ffff:192.168.1.3"), true);
+  assert.equal(isPrivateOrLocalAddress("fe80::1"), true);
+  assert.throws(() => assertPublicWebUrl("http://127.0.0.1/"), /local|private/u);
+  assert.throws(() => assertPublicWebUrl("https://user:secret@www.example.com/"), /credentials/u);
+  assert.throws(() => assertPublicWebUrl("ftp://www.example.com/"), /HTTP\(S\)/u);
+  assert.throws(() => assertPublicWebUrl("https://www.example.com/?token=secret"), /sensitive/u);
+  assert.throws(() => assertPublicWebUrl("https://www.example.com/?code=oauth-code"), /sensitive/u);
+  assert.throws(() => assertPublicWebUrl("https://www.example.com/?X-Amz-Signature=abc"), /sensitive/u);
+  assert.throws(() => assertPublicWebUrl("https://www.example.com/?key=abc"), /sensitive/u);
+  assert.throws(() => assertPublicWebUrl("https://www.example.com/?sign=abc"), /sensitive/u);
+  assert.throws(() => assertPublicWebUrl("https://www.example.com/?ak=abc"), /sensitive/u);
+  assert.equal(isSensitivePublicQueryKey("design"), false);
+  assert.equal(isSensitivePublicQueryKey("sign"), true);
+  assert.equal(isSensitivePublicQueryKey("ak"), true);
+});
+
+test("public-web DNS validates the complete answer, prefers IPv4, and keeps IPv6 fallbacks", async () => {
+  const resolved = await resolvePublicWebAddress("https://dualstack.example.com/", async () => [
+    { address: "2402:1f00:8001:320::80", family: 6 },
+    { address: "93.184.216.34", family: 4 },
+    { address: "93.184.216.35", family: 4 },
+    { address: "2402:1f00:8001:320::90", family: 6 },
+  ]);
+  assert.equal(resolved.address, "93.184.216.34");
+  assert.equal(resolved.family, 4);
+  assert.deepEqual(resolved.addresses, [
+    { address: "93.184.216.34", family: 4 },
+    { address: "93.184.216.35", family: 4 },
+    { address: "2402:1f00:8001:320::80", family: 6 },
+    { address: "2402:1f00:8001:320::90", family: 6 },
+  ]);
+});
+
+test("public-web DNS rejects any mixed private answer and transition-encoded local targets", async () => {
+  await assert.rejects(
+    () => resolvePublicWebAddress("https://mixed.example.com/", async () => [
+      { address: "93.184.216.34", family: 4 },
+      { address: "192.168.1.8", family: 4 },
+    ]),
+    (error: unknown) => (error as { code?: string }).code === "BROWSER_PUBLIC_DNS_PRIVATE",
+  );
+  assert.equal(isPrivateOrLocalAddress("64:ff9b::c000:0204"), true);
+  assert.equal(isPrivateOrLocalAddress("2002:c000:0204::1"), true);
+  assert.equal(isPrivateOrLocalAddress("198.51.99.1"), false);
+  assert.equal(isPrivateOrLocalAddress("198.51.100.1"), true);
+});
+
+test("public-web DNS preserves an IPv6-only public answer", async () => {
+  const resolved = await resolvePublicWebAddress("https://v6.example.com/", async () => [{ address: "2001:db8::80", family: 6 }]);
+  assert.equal(resolved.address, "2001:db8::80");
+  assert.equal(resolved.family, 6);
 });
 
 test("history chooses only the adjacent approved GET entry", () => {
@@ -91,6 +152,75 @@ test("BrowserPage blocks unsafe history, unauthorized redirects, and dialog resu
   page.close();
 });
 
+test("public-web BrowserPage allows a DNS-checked cross-site navigate and blocks a private redirect", async () => {
+  const resolver = async () => [{ address: "93.184.216.34", family: 4 as const }];
+  const fake = new FakeCdp("https://public.example.com/start");
+  const page = new BrowserPage({ environmentId: "public", pageId: "page-public", approvedOrigins: [], cdp: fake as unknown as CdpClient, initialUrl: fake.url, publicWeb: true, publicWebResolver: resolver });
+  const first = await page.observe();
+  const next = await page.navigate({ mode: "open", url: "https://other.example.com/search?design=1", source: "public", target: { locator: { kind: "page" }, expectedPageId: "page-public", expectedObservationId: first.observationId } });
+  assert.equal(next.url, "https://other.example.com/search?design=1");
+  fake.redirectTo = "http://10.0.0.8/private";
+  await assert.rejects(() => page.navigate({ mode: "open", url: "https://public.example.com/redirect", source: "public", target: { locator: { kind: "page" }, expectedPageId: "page-public" } }), (error: unknown) => (error as { code?: string }).code === "BROWSER_SOURCE_NOT_AUTHORIZED");
+  page.close();
+});
+
+test("public-web startup converts an Edge new-tab placeholder to isolated about:blank", async () => {
+  const fake = new FakeCdp("edge://newtab/");
+  const page = new BrowserPage({ environmentId: "public-startup", pageId: "page-public-startup", approvedOrigins: [], cdp: fake as unknown as CdpClient, initialUrl: "about:blank", publicWeb: true, publicWebResolver: async () => [{ address: "93.184.216.34", family: 4 as const }] });
+  await page.initialize();
+  const observation = await page.observe();
+  assert.equal(observation.url, "about:blank");
+  page.close();
+});
+
+test("public-web observation redacts sign and ak query values from page, links, and forms", async () => {
+  const fake = new FakeCdp("https://public.example.com/page?sign=secret&ak=access-key&design=ok");
+  fake.projectedElements = [{ index: 0, tag: "a", actionSignals: ["href=https://public.example.com/result?sign=secret&design=ok"], disabled: false, editable: false, rect: { x: 0, y: 0, width: 10, height: 10 }, visible: true, inViewport: true, obstructed: false, fingerprint: "link" }];
+  fake.projectedForms = [{ index: 0, action: "https://public.example.com/submit?ak=secret&design=ok", method: "get", controls: [0] }];
+  const page = new BrowserPage({ environmentId: "public-redaction", pageId: "page-public-redaction", approvedOrigins: [], cdp: fake as unknown as CdpClient, initialUrl: fake.url, publicWeb: true, publicWebResolver: async () => [{ address: "93.184.216.34", family: 4 as const }] });
+  const observation = await page.observe();
+  assert.equal(observation.url, "https://public.example.com/page?design=ok");
+  assert.deepEqual(observation.elements[0]?.actionSignals, ["href=https://public.example.com/result?design=ok"]);
+  assert.equal(observation.forms[0]?.action, "https://public.example.com/submit?design=ok");
+  page.close();
+});
+
+test("public-web observed navigation keeps the exact fresh href internally when the projected query is redacted", async () => {
+  const fake = new FakeCdp("https://public.example.com/search");
+  const href = `https://www.baidu.com/link?url=${"x".repeat(700)}&mode=update`;
+  fake.projectedElements = [{ index: 0, tag: "a", role: "link", actionSignals: [`href=${href}`], disabled: false, editable: false, rect: { x: 0, y: 0, width: 80, height: 20 }, visible: true, inViewport: true, obstructed: false, fingerprint: "link" }];
+  const page = new BrowserPage({ environmentId: "public-href", pageId: "page-public-href", approvedOrigins: [], cdp: fake as unknown as CdpClient, initialUrl: fake.url, publicWeb: true, publicWebResolver: async () => [{ address: "93.184.216.34", family: 4 as const }] });
+  const first = await page.observe();
+  assert.equal(first.elements[0]?.navigationUrl, href);
+  assert.equal(first.elements[0]?.actionSignals?.[0], "href=https://www.baidu.com/link?url=&mode=update");
+  const next = await page.navigate({ mode: "open", url: href, source: "observed", target: { locator: { kind: "page" }, expectedPageId: "page-public-href", expectedObservationId: first.observationId } });
+  assert.equal(next.url, "https://www.baidu.com/link?url=&mode=update");
+  assert.equal(fake.url, href);
+  page.close();
+});
+
+test("public-web relative href resolution follows the document base URI", async () => {
+  const fake = new FakeCdp("https://public.example.com/page");
+  fake.baseUrl = "https://other.example.com/docs/";
+  fake.projectedElements = [{ index: 0, tag: "a", role: "link", actionSignals: ["href=guide?mode=update"], disabled: false, editable: false, rect: { x: 0, y: 0, width: 80, height: 20 }, visible: true, inViewport: true, obstructed: false, fingerprint: "base-link" }];
+  const page = new BrowserPage({ environmentId: "public-base", pageId: "page-public-base", approvedOrigins: [], cdp: fake as unknown as CdpClient, initialUrl: fake.url, publicWeb: true, publicWebResolver: async () => [{ address: "93.184.216.34", family: 4 as const }] });
+  const observation = await page.observe();
+  assert.equal(observation.elements[0]?.navigationUrl, "https://other.example.com/docs/guide?mode=update");
+  page.close();
+});
+
+test("public-web click follows the exact observed href instead of executing link JavaScript", async () => {
+  const fake = new FakeCdp("https://public.example.com/search");
+  const href = `https://www.baidu.com/link?url=${"x".repeat(700)}&mode=update`;
+  fake.projectedElements = [{ index: 0, tag: "a", role: "link", actionSignals: [`href=${href}`, "onclick=custom"], disabled: false, editable: false, rect: { x: 0, y: 0, width: 80, height: 20 }, visible: true, inViewport: true, obstructed: false, fingerprint: "click-link" }];
+  const page = new BrowserPage({ environmentId: "public-click", pageId: "page-public-click", approvedOrigins: [], cdp: fake as unknown as CdpClient, initialUrl: fake.url, publicWeb: true, publicWebResolver: async () => [{ address: "93.184.216.34", family: 4 as const }] });
+  const observation = await page.observe();
+  const result = await page.click({ locator: { kind: "control", observationId: observation.observationId, index: 0, fingerprint: "click-link" }, expectedPageId: "page-public-click", expectedObservationId: observation.observationId, fingerprint: "click-link" });
+  assert.equal(result.status, "performed");
+  assert.equal(fake.url, href);
+  page.close();
+});
+
 test("navigation goes through the serial final gate and keeps the before observation", async () => {
   const before = browserObservation("https://example.test/current", "page-gate:0:1", "page-gate");
   const after = browserObservation("https://example.test/previous", "page-gate:1:1", "page-gate");
@@ -122,8 +252,11 @@ class FakeCdp {
   public url: string;
   public history = { currentIndex: 0, entries: [{ id: 1, url: "https://example.test/current" }] };
   public redirectTo: string | undefined;
+  public baseUrl: string | undefined;
   public openDialogOnReload = false;
   public readonly commands: string[] = [];
+  public projectedElements: readonly Record<string, unknown>[] = [];
+  public projectedForms: readonly Record<string, unknown>[] = [];
   private listener: ((event: CdpEvent) => void) | undefined;
 
   public constructor(url: string) { this.url = url; }
@@ -157,7 +290,15 @@ class FakeCdp {
   public async evaluate<T>(expression: string): Promise<T> {
     if (expression === "location.href") return this.url as T;
     if (expression.includes("if (!Number.isInteger(window.__lightspeakerDomMutationVersion))")) return 0 as T;
-    return rawObservation(this.url) as T;
+    if (expression.includes("return { ...result, url: location.href")) {
+      const element = this.projectedElements[0];
+      return { url: this.url, domMutationVersion: 0, element, focused: false, targetIsTopmost: true, pageComplete: true } as T;
+    }
+    const raw = rawObservation(this.url);
+    raw.baseUrl = this.baseUrl ?? this.url;
+    raw.elements = this.projectedElements;
+    raw.forms = this.projectedForms;
+    return raw as T;
   }
 
   public close(): void { this.listener = undefined; }
@@ -166,6 +307,7 @@ class FakeCdp {
 function rawObservation(url: string) {
   return {
     url,
+    baseUrl: url,
     origin: new URL(url).origin,
     title: "Navigation test",
     text: "",
@@ -173,8 +315,8 @@ function rawObservation(url: string) {
     viewport: { width: 800, height: 600, deviceScaleFactor: 1, zoom: 1 },
     scroll: { x: 0, y: 0 },
     domMutationVersion: 0,
-    elements: [],
-    forms: [],
+    elements: [] as readonly Record<string, unknown>[],
+    forms: [] as readonly Record<string, unknown>[],
     complete: true,
     pageFingerprint: url,
   };

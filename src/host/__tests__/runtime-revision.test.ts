@@ -292,7 +292,8 @@ test("uncertain result and cancellation never replay an old batch step", async (
   await runtime.close();
 });
 
-test("uncertain protected dispatch keeps reconciliation pending but allows a fresh read-only turn", async () => {
+for (const executionStatus of ["uncertain", "executed"] as const) {
+test(`${executionStatus} protected dispatch with no business confirmation allows a fresh read-only turn`, async () => {
   let current: TaskView = { taskId: "task-protected-uncertain-read", status: "active", revision: 0, controlGeneration: 0, userRequest: "send once", scope: { maxEffect: "commit", allowCommit: true, explicit: true } };
   let modelCalls = 0;
   let executionCalls = 0;
@@ -329,12 +330,12 @@ test("uncertain protected dispatch keeps reconciliation pending but allows a fre
     review: { async evaluate() { return { kind: "allow" as const, permit: { approvalId: "permit-uncertain" } }; } },
     execution: {
       async stop() { return { confirmed: true }; },
-      async execute() { executionCalls += 1; return { status: "uncertain" as const, receipt: { status: "possibly-dispatched", dispatched: true } }; },
+      async execute() { executionCalls += 1; return { status: executionStatus, receipt: { status: executionStatus === "executed" ? "performed" : "possibly-dispatched", dispatched: true } }; },
       async observe() { observeCalls += 1; return { status: "executed" as const, observation: { observationId: "fresh-readback", text: "当前页面" }, receipt: { status: "performed" } }; },
       async health() { return {}; },
       async close() {},
     },
-    verifier: { async verify() { verifierCalls += 1; return { status: "confirmed" as const }; } },
+    verifier: { async verify() { verifierCalls += 1; return { status: "unconfirmed" as const }; } },
     interaction: {
       async publish() {},
       publishProgress(_taskId: string, value: { phase: string; text: string }) { progress.push({ phase: value.phase, text: value.text }); },
@@ -346,7 +347,7 @@ test("uncertain protected dispatch keeps reconciliation pending but allows a fre
   await waitFor(() => finishCalls === 1);
   assert.equal(executionCalls, 1);
   assert.equal(observeCalls, 1);
-  assert.equal(verifierCalls, 0);
+  assert.equal(verifierCalls, executionStatus === "executed" ? 1 : 0);
   assert.equal(modelCalls >= 2, true);
   assert.equal(current.status, "waiting_verification");
   assert.equal(failCalls, 0);
@@ -354,6 +355,7 @@ test("uncertain protected dispatch keeps reconciliation pending but allows a fre
   assert.equal(progress.some((entry) => entry.text.includes("提交结果仍待核对")), false);
   await runtime.close();
 });
+}
 
 test("an execution-chain exception becomes a durable failure instead of leaving the task working", async () => {
   let current: TaskView = { taskId: "task-runtime-exception", status: "active", revision: 0, controlGeneration: 0, userRequest: "read once" };
@@ -1229,13 +1231,20 @@ test("a write receipt binds verification to its operation and publishes waiting_
 test("an unconfirmed execution stop does not commit the Host pause or revision", async () => {
   let current: TaskView = { taskId: "task-stop-unknown", status: "active", revision: 0, controlGeneration: 0 };
   let taskCommands = 0;
+  const controls: string[] = [];
   const services = {
     task: {
       async view() { return current; },
       async command() { taskCommands += 1; return { accepted: true, view: current }; },
       async close() {},
     },
-    agent: { async next() { throw new Error("not reached"); }, cancel() {}, async close() {} },
+    agent: {
+      async next() { throw new Error("not reached"); },
+      pause() { controls.push("pause"); },
+      revise() { controls.push("revise"); },
+      cancel() { controls.push("cancel"); },
+      async close() {},
+    },
     review: { async evaluate() { return { kind: "stop" as const, reason: "not reached" }; } },
     execution: {
       async stop() { return { confirmed: false, reason: "driver did not acknowledge" }; },
@@ -1252,6 +1261,41 @@ test("an unconfirmed execution stop does not commit the Host pause or revision",
   assert.equal(paused.reason, "EXECUTION_STOP_UNCONFIRMED");
   assert.equal(taskCommands, 0);
   assert.equal(current.status, "active");
+  assert.deepEqual(controls, ["pause"]);
+  await runtime.close();
+});
+
+test("a rejected revise keeps completed history by stopping only the live proposal", async () => {
+  let current: TaskView = { taskId: "task-revise-rejected", status: "active", revision: 0, controlGeneration: 0, userRequest: "first" };
+  const controls: string[] = [];
+  const services = {
+    task: {
+      async view() { return current; },
+      async command() { return { accepted: false, reason: "STALE_COMMAND", view: current }; },
+      async close() {},
+    },
+    agent: {
+      async next() { throw new Error("not reached"); },
+      pause() { controls.push("pause"); },
+      revise() { controls.push("revise"); },
+      cancel() { controls.push("cancel"); },
+      async close() {},
+    },
+    review: { async evaluate() { return { kind: "stop" as const, reason: "not reached" }; } },
+    execution: {
+      async stop() { return { confirmed: true }; },
+      async execute() { return { status: "blocked" as const }; },
+      async health() { return {}; },
+      async close() {},
+    },
+    verifier: { async verify() { return { status: "unconfirmed" as const }; } },
+    interaction: { async publish() {}, async close() {} },
+  } as unknown as HostServices;
+  const runtime = new HostRuntime(services);
+  const result = await runtime.command({ type: "revise", taskId: current.taskId, commandId: "revise-stale", pairingId: "device-revise-stale", text: "second" });
+  assert.equal(result.accepted, false);
+  assert.equal(result.reason, "STALE_COMMAND");
+  assert.deepEqual(controls, ["pause"]);
   await runtime.close();
 });
 

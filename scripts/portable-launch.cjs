@@ -160,6 +160,7 @@ async function check() {
     "web/manage.js",
     "web/styles.css",
     "web/mobile-feedback.js",
+    "web/voice-confirmation.js",
     "web/mobile-feedback-presenter.js",
   ];
   for (const relative of requiredFiles) {
@@ -180,6 +181,11 @@ async function check() {
   }
   if (storedConfig?.backend) {
     try { validateBackend(storedConfig.backend); } catch (error) { problems.push(error.message); }
+  }
+  for (const field of ["autoStartBackend", "publicWeb"]) {
+    if (storedConfig?.[field] !== undefined && typeof storedConfig[field] !== "boolean") {
+      problems.push(`${field} 必须是 true 或 false`);
+    }
   }
   if (containsSecretFile(root)) problems.push("包目录发现 .env 或密钥文件；请移出后再分发");
   const edge = findEdge();
@@ -258,6 +264,8 @@ async function start(coreOnly, options = {}) {
   if (config.envFile) args.push("--env-file", config.envFile);
   if (config.model) args.push("--model", config.model);
   if (config.backend) args.push("--backend", config.backend);
+  if (config.autoStartBackend !== undefined) args.push("--auto-start-backend", String(config.autoStartBackend));
+  if (config.publicWeb !== undefined) args.push("--public-web", String(config.publicWeb));
   if (config.cuaDriverPath) args.push("--cua-driver-path", config.cuaDriverPath);
   if (config.cuaSdkEntryPath) args.push("--cua-sdk-entry", config.cuaSdkEntryPath);
   if (config.cuaDesktopMode !== undefined) args.push("--cua-desktop-mode", String(config.cuaDesktopMode));
