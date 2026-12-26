@@ -3,7 +3,8 @@ param(
   [string]$ConfigFile,
   [switch]$CheckOnly,
   [switch]$NoStart,
-  [switch]$Stop
+  [switch]$Stop,
+  [switch]$RequireE2b
 )
 
 $ErrorActionPreference = 'Stop'
@@ -129,6 +130,69 @@ $backend = if ($publicBackendExplicit) { [string]$config.backend.Trim().ToLowerI
 $backendSource = if ($publicBackendExplicit) { 'config/public-phone.json（显式覆盖）' } elseif ($userBackendExplicit) { 'config/user.json（继承）' } else { 'config/user.json（旧配置缺省 edge）' }
 if ($backend -notin @('edge', 'cua', 'e2b')) { throw 'backend 只能选择 edge、cua 或 e2b。' }
 
+function ResolveProductPath([string]$value) {
+  if ([System.IO.Path]::IsPathRooted($value)) { return [System.IO.Path]::GetFullPath($value) }
+  return [System.IO.Path]::GetFullPath((Join-Path $productDirectory $value))
+}
+
+function Test-ExternalEnvValueConfigured([string]$file, [string]$name) {
+  if (-not [string]::IsNullOrWhiteSpace($file)) {
+    $candidate = ResolveProductPath $file
+    if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+      $escapedName = [regex]::Escape($name)
+      foreach ($line in @(Get-Content -LiteralPath $candidate -Encoding UTF8)) {
+        if ($line -notmatch "^\s*(?:export\s+)?$escapedName\s*=\s*(.*?)\s*$") { continue }
+        $value = [string]$Matches[1].Trim()
+        if (($value.StartsWith('"') -and $value.EndsWith('"')) -or ($value.StartsWith("'") -and $value.EndsWith("'"))) {
+          if ($value.Length -gt 1) { $value = $value.Substring(1, $value.Length - 2) } else { $value = '' }
+        }
+        if (-not [string]::IsNullOrWhiteSpace($value)) { return $true }
+      }
+    }
+  }
+  # Host config uses the selected env file first and the inherited process
+  # environment second. Keep this preflight on the same two sources without
+  # ever printing the value.
+  return -not [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name, 'Process'))
+}
+
+function Get-E2bReadiness {
+  $e2bRoot = Join-Path $productDirectory 'runtime\optional\e2b'
+  $moduleEntry = @(
+    (Join-Path $e2bRoot 'node_modules\@e2b\desktop\dist\index.js'),
+    (Join-Path $e2bRoot 'dist\index.js'),
+    (Join-Path $e2bRoot 'index.js')
+  ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+  $desktopPackage = Join-Path $e2bRoot 'node_modules\@e2b\desktop\package.json'
+  $sdkPackage = Join-Path $e2bRoot 'node_modules\e2b\package.json'
+  [pscustomobject]@{
+    runtimeComplete = ($null -ne $moduleEntry -and (Test-Path -LiteralPath $desktopPackage -PathType Leaf) -and (Test-Path -LiteralPath $sdkPackage -PathType Leaf))
+    apiKeyConfigured = (Test-ExternalEnvValueConfigured $envFileValue 'E2B_API_KEY')
+    # portable-launch reads this existing user config value and forwards it as
+    # --e2b-template. The public-phone config is intentionally not a second
+    # template source.
+    templateConfigured = ((-not [string]::IsNullOrWhiteSpace([string]$userConfig.e2bTemplate)) -or (Test-ExternalEnvValueConfigured $envFileValue 'LIGHTSPEAKER_E2B_TEMPLATE'))
+  }
+}
+
+function Get-E2bMissing([object]$readiness, [switch]$TemplateRequired) {
+  $missing = @()
+  if (-not $readiness.runtimeComplete) { $missing += '包内 E2B Desktop 与 e2b 运行树' }
+  if (-not $readiness.apiKeyConfigured) { $missing += '外部 env 的 E2B_API_KEY' }
+  if ($TemplateRequired -and -not $readiness.templateConfigured) { $missing += '外部配置中的 E2B prepared template' }
+  return $missing
+}
+
+$e2bRequired = $RequireE2b -or ($backend -eq 'e2b')
+$e2bReadiness = Get-E2bReadiness
+$e2bMissing = @(Get-E2bMissing $e2bReadiness -TemplateRequired:$e2bRequired)
+if ($e2bMissing.Count -gt 0 -and $e2bRequired) {
+  throw "E2B 配置/运行能力不完整：$($e2bMissing -join '、')。未启动 Host，也未建立 SSH 隧道或创建沙箱。"
+}
+if ($e2bMissing.Count -gt 0 -and ($e2bReadiness.apiKeyConfigured -or $e2bReadiness.templateConfigured)) {
+  Write-Host "E2B 可选能力尚未就绪：$($e2bMissing -join '、')；本次不静默改回其他后端。"
+}
+
 if ($server -notmatch '^[A-Za-z0-9.-]+$') { throw 'server 只能包含 DNS 主机名字符。' }
 if ($user -notmatch '^[A-Za-z0-9._-]+$') { throw 'user 只能包含 SSH 用户名字符。' }
 if ($remotePort -eq $localPort) { throw 'remotePort 与 localPort 必须分开；前者是服务器回环 upstream，后者是 Host 手机 listener。' }
@@ -145,10 +209,6 @@ try {
   throw "publicOrigin 无效：$($_.Exception.Message)"
 }
 
-function ResolveProductPath([string]$value) {
-  if ([System.IO.Path]::IsPathRooted($value)) { return [System.IO.Path]::GetFullPath($value) }
-  return [System.IO.Path]::GetFullPath((Join-Path $productDirectory $value))
-}
 $identity = ResolveProductPath $identityValue
 $knownHosts = ResolveProductPath $knownHostsValue
 if (-not (Test-Path -LiteralPath $identity -PathType Leaf)) { throw "找不到 SSH identity file：$identity" }
@@ -185,6 +245,7 @@ if (-not $NoStart -and -not $CheckOnly) {
   }
   $hostArgs = @('start', '--backend', $backend, '--phone-mode', 'public-reverse', '--bind-host', '127.0.0.1', '--phone-origin', $publicOrigin, '--port', [string]$localPort)
   if (-not [string]::IsNullOrWhiteSpace($envFileValue)) { $hostArgs += @('--env-file', (ResolveProductPath $envFileValue)) }
+  if ($RequireE2b) { $hostArgs += '--require-e2b' }
   Write-Host "正在通过便携启动器启动显式 public-reverse Host（backend=$backend）；用户既有后端选择不会被静默改写。"
   Invoke-Portable $hostArgs
   if ($publicPhoneStopEvent.WaitOne(0)) {
@@ -250,6 +311,11 @@ if ($CheckOnly) {
     managementPort = $managementPort
     backend = $backend
     backendSource = $backendSource
+    requireE2b = $e2bRequired
+    e2bReady = (@(Get-E2bMissing $e2bReadiness -TemplateRequired).Count -eq 0)
+    e2bRuntimeComplete = $e2bReadiness.runtimeComplete
+    e2bApiKeyConfigured = $e2bReadiness.apiKeyConfigured
+    e2bTemplateConfigured = $e2bReadiness.templateConfigured
     publicOrigin = $origin.GetLeftPart([System.UriPartial]::Authority) + $origin.AbsolutePath.TrimEnd('/')
     identityFile = $identity
     knownHostsFile = $knownHosts

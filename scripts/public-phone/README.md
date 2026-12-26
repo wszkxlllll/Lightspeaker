@@ -45,6 +45,8 @@ location ^~ /lightspeaker-phone/ {
 
 部署完成后不要把私钥、known_hosts 内容、`.env` 内容、配对 URL 或手机 token 写入工单/日志。先用 `public-phone.cmd -CheckOnly` 做本机静态检查，再由运维在专用验收时段双击启动；如端口、证书、SSH 身份或现役反代任一项不匹配，保持停止并修正配置。
 
+进行手机云文档短测时可显式使用 `public-phone.cmd -CheckOnly -RequireE2b`，再使用 `public-phone.cmd -RequireE2b` 启动。该开关只检查 optional runtime、外部 env 中 key/template 是否存在，不创建沙箱、不连接模型、不静默改用 Edge；手机页面仍需在每个新任务开始前选择 E2B，云文档下载由产品页面触发并按当次能力提供的任务文档路由完成。
+
 ## Host 侧准备
 
 产品包内由运维预置 `config/public-phone.json`（格式见 [`public-phone.example.json`](./public-phone.example.json)），其中只保存服务器地址、端口、HTTPS 前缀、私钥路径和 known_hosts 路径，不保存私钥内容。用户双击 `public-phone.cmd` 即可：它会显式启动 `public-reverse` Host、等待本机管理页确认后以前台运行受限 SSH，并打开隔离的电脑管理页；管理页生成的链接才是给手机的入口。

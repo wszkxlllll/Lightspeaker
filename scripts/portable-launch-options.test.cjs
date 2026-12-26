@@ -4,7 +4,9 @@ const assert = require("node:assert/strict");
 const { applyLaunchOptions, chooseBrowserMode, parseLaunchOptions } = require("./portable-launch-options.cjs");
 
 assert.equal(parseLaunchOptions([]).headless, false);
+assert.equal(parseLaunchOptions([]).requireE2b, false);
 assert.equal(parseLaunchOptions(["--headless"]).headless, true);
+assert.equal(parseLaunchOptions(["--require-e2b"]).requireE2b, true);
 assert.throws(() => parseLaunchOptions(["--open"]), /未知便携启动选项/);
 const original = { browserMode: "visible", openBrowser: true, allowCommit: false };
 const effective = applyLaunchOptions(original, { headless: true });

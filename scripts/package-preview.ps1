@@ -124,6 +124,14 @@ if (Test-Path -LiteralPath $demoGuideSource -PathType Leaf) {
   Copy-Item -LiteralPath $demoGuideSource -Destination (Join-Path $docsTarget 'demo-tasks.md')
   $demoGuideCopied = $true
 }
+$cloudGuideSource = Join-Path $repoRoot 'docs/cloud-e2b-acceptance.md'
+$cloudGuideCopied = $false
+if (Test-Path -LiteralPath $cloudGuideSource -PathType Leaf) {
+  $docsTarget = Join-Path $target 'docs'
+  New-Item -ItemType Directory -Force -Path $docsTarget | Out-Null
+  Copy-Item -LiteralPath $cloudGuideSource -Destination (Join-Path $docsTarget 'cloud-e2b-acceptance.md')
+  $cloudGuideCopied = $true
+}
 $demoRelativePaths = @()
 if ($DemoAssetsRoot) {
   $demoRoot = (Resolve-Path -LiteralPath $DemoAssetsRoot -ErrorAction Stop).Path
@@ -318,6 +326,7 @@ $requiredFiles = @(
   'web/mobile-recap.js',
   'web/saved-methods.js',
   'web/result-handoff.js',
+  'web/cloud-delivery.js',
   'setup.cmd',
   'start.cmd',
   'check.cmd',
@@ -336,6 +345,7 @@ $requiredFiles = @(
   '停止隔离邮箱.cmd'
 )
 if ($demoGuideCopied) { $requiredFiles += 'docs/demo-tasks.md' }
+if ($cloudGuideCopied) { $requiredFiles += 'docs/cloud-e2b-acceptance.md' }
 foreach ($demoRelativePath in $demoRelativePaths) { $requiredFiles += "voice-demos/$demoRelativePath" }
 if ($proxyEnvRequired) { $requiredFiles += 'scripts/proxy-env.cjs' }
 foreach ($relative in $requiredFiles) {
@@ -365,6 +375,8 @@ $guide = @'
 电脑端默认只监听 127.0.0.1。打印出的 http://127.0.0.1:<端口>/phone 只能在这台电脑使用；真实 iPhone/Android 需另行用 scripts/phone-access/phone-wizard.cmd 配置用户自有 LAN HTTPS 证书。向导不会复制或打印私钥、安装证书、关闭 TLS 校验、改防火墙/路由器或打开公网入口。没有实体手机时只记录电脑端和协议证据，不把本机页面当成真机通过。
 
 包内只包含 Node 24、编译后的 Host、web 页面和必要启动脚本，不需要 npm、源码仓库或全局 Node。页面的 app.js、manage.js、styles.css、mobile-feedback.js、mobile-feedback-presenter.js 以及 voice-confirmation.js 都随包提供；包内 Host 会按正式路由加载它们。
+
+手机云文档短测需在手机页面选择 E2B 起始环境并开启云文档选项，再从产品页面下载 DOCX；`检查公网手机.cmd -RequireE2b` 只做外部配置和 optional runtime 预检，不启动 Host、SSH 或沙箱。验收步骤和增量发布边界见 `docs/cloud-e2b-acceptance.md`。
 
 若包内有 `docs/demo-tasks.md` 和 `voice-demos`，它们只是离线展示任务与演示稿入口；请使用演示副本，不保存、不发送，不把演示材料当作真实业务验收。
 
@@ -410,8 +422,9 @@ $manifest = [ordered]@{
   restart = 'restart.cmd'
   check = 'check.cmd'
   chineseEntrypoints = @('启动光语者.cmd', '首次设置光语者.cmd', '检查光语者.cmd', '核心自检光语者.cmd', '停止光语者.cmd', '重开光语者.cmd')
-  webAssets = @('index.html', 'app.js', 'manage.html', 'manage.js', 'styles.css', 'mobile-feedback.js', 'mobile-feedback-presenter.js', 'voice-confirmation.js', 'mobile-recap.js', 'saved-methods.js', 'result-handoff.js')
+  webAssets = @('index.html', 'app.js', 'manage.html', 'manage.js', 'styles.css', 'mobile-feedback.js', 'mobile-feedback-presenter.js', 'voice-confirmation.js', 'mobile-recap.js', 'saved-methods.js', 'result-handoff.js', 'cloud-delivery.js')
   demoGuide = if ($demoGuideCopied) { 'docs/demo-tasks.md' } else { $null }
+  cloudDocumentGuide = if ($cloudGuideCopied) { 'docs/cloud-e2b-acceptance.md' } else { $null }
   voiceDemoAssets = $demoRelativePaths
   publicWebDirectFallback = [bool]$EnableDailyPublicWeb
   compiledEntries = @('dist/src/host/main.js', 'dist/src/task/standalone.js')

@@ -60,11 +60,26 @@ function makeFixture() {
   return fixtureRoot;
 }
 
-function invokePowerShellFile(powershell, script, fixtureRoot) {
-  return spawnSync(powershell, [
+function addE2bRuntimeFixture(fixtureRoot) {
+  const e2bRoot = path.join(fixtureRoot, "runtime", "optional", "e2b");
+  for (const relative of [
+    "node_modules/@e2b/desktop/dist/index.js",
+    "node_modules/@e2b/desktop/package.json",
+    "node_modules/e2b/package.json",
+  ]) {
+    const target = path.join(e2bRoot, relative);
+    mkdirSync(path.dirname(target), { recursive: true });
+    writeFileSync(target, "fixture\n", "utf8");
+  }
+}
+
+function invokePowerShellFile(powershell, script, fixtureRoot, environment = process.env, requireE2b = false) {
+  const argumentsList = [
     "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
     "-File", script, "-CheckOnly", "-NoStart",
-  ], { cwd: fixtureRoot, windowsHide: true, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  ];
+  if (requireE2b) argumentsList.push("-RequireE2b");
+  return spawnSync(powershell, argumentsList, { cwd: fixtureRoot, env: environment, windowsHide: true, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
 }
 
 function invokePowerShellWithUtf8Output(powershell, script, fixtureRoot) {
@@ -135,6 +150,57 @@ test("daily packager injection writes a BOM-bearing script that WinPS 5.1 can ru
       true,
       `BOM=false control must fail or visibly corrupt the Chinese script (direct=${falseDirectResult.status}, utf8=${falseUtf8Result.status}, marker=${falseOutput.includes("公网入口后端")})`,
     );
+  } finally {
+    rmSync(fixtureRoot, { recursive: true, force: true });
+  }
+});
+
+test("RequireE2b preflight follows inherited env sources and rejects a config-only template", (t) => {
+  const powershell = powershell51Path();
+  if (!powershell) {
+    t.skip("Windows PowerShell 5.1 is not available");
+    return;
+  }
+  const fixtureRoot = makeFixture();
+  const script = path.join(fixtureRoot, "scripts", "public-phone", "public-phone.ps1");
+  try {
+    addE2bRuntimeFixture(fixtureRoot);
+    const configPath = path.join(fixtureRoot, "config", "public-phone.json");
+    const config = JSON.parse(readFileSync(configPath, "utf8"));
+    config.e2bTemplate = "config-only-template";
+    writeFileSync(configPath, `${JSON.stringify(config)}\n`, "utf8");
+
+    const keyOnlyEnv = { ...process.env };
+    delete keyOnlyEnv.LIGHTSPEAKER_E2B_API_KEY;
+    delete keyOnlyEnv.E2B_API_KEY;
+    delete keyOnlyEnv.LIGHTSPEAKER_E2B_TEMPLATE;
+    keyOnlyEnv.E2B_API_KEY = "fixture-e2b-key";
+    const missingTemplate = invokePowerShellFile(powershell, script, fixtureRoot, keyOnlyEnv, true);
+    assert.notEqual(missingTemplate.status, 0, "a template present only in public-phone.json must not satisfy the actual Host env contract");
+    const missingOutput = `${missingTemplate.stdout || ""}\n${missingTemplate.stderr || ""}`;
+    assert.match(missingOutput, /E2B/u);
+    assert.equal(missingOutput.includes("fixture-e2b-key"), false, "preflight errors must not print the API key");
+
+    const userConfigPath = path.join(fixtureRoot, "config", "user.json");
+    const userConfig = JSON.parse(readFileSync(userConfigPath, "utf8"));
+    userConfig.e2bTemplate = "user-config-template";
+    writeFileSync(userConfigPath, `${JSON.stringify(userConfig)}\n`, "utf8");
+    const userConfigReady = invokePowerShellFile(powershell, script, fixtureRoot, keyOnlyEnv, true);
+    assert.equal(userConfigReady.status, 0, `user config template was not accepted:\n${userConfigReady.stderr || userConfigReady.stdout}`);
+
+    delete userConfig.e2bTemplate;
+    writeFileSync(userConfigPath, `${JSON.stringify(userConfig)}\n`, "utf8");
+    const readyEnv = { ...keyOnlyEnv, LIGHTSPEAKER_E2B_TEMPLATE: "fixture-env-template" };
+    const ready = invokePowerShellFile(powershell, script, fixtureRoot, readyEnv, true);
+    assert.equal(ready.error, undefined, ready.error?.message);
+    assert.equal(ready.status, 0, `RequireE2b preflight failed:\n${ready.stderr || ready.stdout}`);
+    const jsonStart = String(ready.stdout || "").indexOf("{");
+    assert.ok(jsonStart >= 0, `RequireE2b preflight did not return JSON:\n${ready.stdout || ready.stderr}`);
+    const payload = JSON.parse(String(ready.stdout).slice(jsonStart));
+    assert.equal(payload.requireE2b, true);
+    assert.equal(payload.e2bRuntimeComplete, true);
+    assert.equal(payload.e2bApiKeyConfigured, true);
+    assert.equal(payload.e2bTemplateConfigured, true);
   } finally {
     rmSync(fixtureRoot, { recursive: true, force: true });
   }

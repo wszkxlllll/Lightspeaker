@@ -35,7 +35,7 @@ if (require.main === module) {
 async function main() {
   switch (command) {
     case "setup": await withLifecycleLock("setup", () => setup()); return;
-    case "check": await check(); return;
+    case "check": await check(launchOptions); return;
     case "start": await withLifecycleLock("start", () => start(false, launchOptions)); return;
     case "core": await withLifecycleLock("core", () => start(true, launchOptions)); return;
     case "stop": await withLifecycleLock("stop", () => stop()); return;
@@ -144,7 +144,7 @@ function buildSetupConfig({ current = {}, envFile, backend, browserUrl, model, p
   return next;
 }
 
-async function check() {
+async function check(options = {}) {
   const problems = [];
   const warnings = [];
   if (!fs.existsSync(runtimePath)) problems.push("包内 runtime/node/node.exe 不存在");
@@ -162,6 +162,7 @@ async function check() {
     "web/mobile-feedback.js",
     "web/voice-confirmation.js",
     "web/mobile-feedback-presenter.js",
+    "web/cloud-delivery.js",
   ];
   for (const relative of requiredFiles) {
     if (!fs.existsSync(path.join(root, relative))) problems.push(`缺少包文件: ${relative}`);
@@ -181,6 +182,13 @@ async function check() {
   }
   if (storedConfig?.backend) {
     try { validateBackend(storedConfig.backend); } catch (error) { problems.push(error.message); }
+  }
+  const e2bRequired = options.requireE2b === true || storedConfig?.backend === "e2b";
+  const e2bReadiness = config ? inspectE2bReadiness(config) : undefined;
+  if (e2bReadiness) {
+    const missing = missingE2bRequirements(e2bReadiness, { requireTemplate: e2bRequired });
+    if (missing.length && e2bRequired) problems.push(`E2B 配置/运行能力不完整：${missing.join("、")}。未启动 Host，也未创建沙箱。`);
+    else if (missing.length && (e2bReadiness.apiKeyConfigured || e2bReadiness.templateConfigured)) warnings.push(`E2B 可选能力尚未就绪：${missing.join("、")}；不会静默改回其他后端。`);
   }
   for (const field of ["autoStartBackend", "publicWeb"]) {
     if (storedConfig?.[field] !== undefined && typeof storedConfig[field] !== "boolean") {
@@ -207,6 +215,7 @@ async function check() {
     managementUrl: config ? managementUrl(config) : null,
     host,
     phoneTransport: config?.phoneOrigin?.startsWith("https://") ? "https-configured" : "http-local-only",
+    e2b: e2bReadiness ? { required: e2bRequired, runtimeComplete: e2bReadiness.runtimeComplete, apiKeyConfigured: e2bReadiness.apiKeyConfigured, templateConfigured: e2bReadiness.templateConfigured, moduleConfigured: e2bReadiness.moduleConfigured } : { required: e2bRequired, runtimeComplete: false, apiKeyConfigured: false, templateConfigured: false, moduleConfigured: false },
     problems,
     warnings,
   }, null, 2));
@@ -228,6 +237,9 @@ async function start(coreOnly, options = {}) {
   const storedConfig = readConfig() ?? { dataDir: "data" };
   const effectiveStoredConfig = applyLaunchOptions(storedConfig, options);
   let config = resolveRuntimeConfig(effectiveStoredConfig);
+  if (options.requireE2b === true || config.backend === "e2b") {
+    assertE2bReady(config, { requireTemplate: true });
+  }
   if (!coreOnly && config.backend === "cua" && config.cuaDesktopMode === false) {
     const cuaTarget = chooseCuaTarget();
     config = {
@@ -453,6 +465,54 @@ function backendRuntimeDefaults(backend) {
   return {};
 }
 
+/** Inspect optional E2B files and external env names without importing the SDK or allocating a sandbox. */
+function inspectE2bReadiness(config = {}) {
+  const e2bRoot = path.join(root, "runtime", "optional", "e2b");
+  const moduleEntry = firstExisting([
+    path.join(e2bRoot, "node_modules", "@e2b", "desktop", "dist", "index.js"),
+    path.join(e2bRoot, "dist", "index.js"),
+    path.join(e2bRoot, "index.js"),
+  ]);
+  const desktopPackage = path.join(e2bRoot, "node_modules", "@e2b", "desktop", "package.json");
+  const sdkPackage = path.join(e2bRoot, "node_modules", "e2b", "package.json");
+  const apiKeyConfigured = Boolean(readExternalEnvValue(config.envFile, "E2B_API_KEY") || process.env.E2B_API_KEY);
+  const templateConfigured = Boolean((typeof config.e2bTemplate === "string" && config.e2bTemplate.trim()) || readExternalEnvValue(config.envFile, "LIGHTSPEAKER_E2B_TEMPLATE") || process.env.LIGHTSPEAKER_E2B_TEMPLATE);
+  const moduleConfigured = Boolean((typeof config.e2bModulePath === "string" && config.e2bModulePath.trim()) || readExternalEnvValue(config.envFile, "LIGHTSPEAKER_E2B_MODULE") || process.env.LIGHTSPEAKER_E2B_MODULE);
+  return { runtimeComplete: moduleEntry !== undefined && fs.existsSync(desktopPackage) && fs.existsSync(sdkPackage), apiKeyConfigured, templateConfigured, moduleConfigured: moduleConfigured || moduleEntry !== undefined };
+}
+
+function missingE2bRequirements(readiness, { requireTemplate = false } = {}) {
+  const missing = [];
+  if (!readiness.runtimeComplete) missing.push("包内 E2B Desktop 与 e2b 运行树");
+  if (!readiness.apiKeyConfigured) missing.push("外部 env 的 E2B_API_KEY");
+  if (requireTemplate && !readiness.templateConfigured) missing.push("外部配置中的 E2B prepared template");
+  return missing;
+}
+
+function assertE2bReady(config, options = {}) {
+  const readiness = inspectE2bReadiness(config);
+  const missing = missingE2bRequirements(readiness, options);
+  if (missing.length) throw new Error(`E2B 配置/运行能力不完整：${missing.join("、")}。未启动 Host，也未创建沙箱；请补齐后重试。`);
+  return readiness;
+}
+
+function readExternalEnvValue(file, key) {
+  if (typeof file !== "string" || !file.trim()) return undefined;
+  const candidate = path.resolve(file);
+  if (!fs.existsSync(candidate)) return undefined;
+  let text;
+  try { text = fs.readFileSync(candidate, "utf8"); } catch { return undefined; }
+  const safeKey = String(key).replace(/[^A-Za-z0-9_]/gu, "\\$&");
+  const pattern = new RegExp(`^\\s*(?:export\\s+)?${safeKey}\\s*=\\s*(.*?)\\s*$`, "u");
+  for (const line of text.split(/\r?\n/u)) {
+    const match = pattern.exec(line);
+    if (!match) continue;
+    const value = stripQuotes(match[1]);
+    if (value) return value;
+  }
+  return undefined;
+}
+
 function chooseCuaTarget() {
   const picker = path.join(root, "scripts", "portable-cua-picker.ps1");
   if (!fs.existsSync(picker)) throw new Error("缺少本机 CUA 窗口选择器；未启动 Host。");
@@ -515,7 +575,9 @@ function resolveRuntimeConfig(config) {
   const bindHost = transport.LIGHTSPEAKER_BIND_HOST ?? config.host ?? "127.0.0.1";
   const phoneOrigin = transport.LIGHTSPEAKER_PHONE_ORIGIN
     ?? (mode === "lan-https" ? `https://${formatOriginHost(bindHost)}:${port}` : config.phoneOrigin ?? `http://127.0.0.1:${port}`);
-  return { ...config, port, phoneOrigin };
+  const e2bModule = backendRuntimeDefaults("e2b");
+  const e2bRequested = config.backend === "e2b" || config.e2bModulePath !== undefined || config.e2bTemplate !== undefined || Boolean(readExternalEnvValue(config.envFile, "E2B_API_KEY")) || Boolean(process.env.E2B_API_KEY);
+  return { ...config, ...(e2bRequested && config.e2bModulePath === undefined ? e2bModule : {}), port, phoneOrigin };
 }
 
 function readPortableTransportEnv(config) {

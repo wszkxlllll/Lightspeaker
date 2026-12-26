@@ -3,7 +3,7 @@
 function parseLaunchOptions(args) {
   const values = Array.from(args ?? []);
   const valueOptions = new Set(["--backend", "--env-file", "--phone-mode", "--phone-origin", "--bind-host", "--port", "--e2b-template", "--e2b-initial-application", "--e2b-allow-coordinate", "--cua-desktop-mode", "--auto-start-backend", "--public-web"]);
-  const unsupported = values.filter((value, index) => value !== "--headless" && !valueOptions.has(value) && !valueOptions.has(values[index - 1] ?? ""));
+  const unsupported = values.filter((value, index) => !["--headless", "--require-e2b"].includes(value) && !valueOptions.has(value) && !valueOptions.has(values[index - 1] ?? ""));
   if (unsupported.length) throw new Error(`未知便携启动选项：${unsupported.join(", ")}`);
   const value = (name) => { const index = values.indexOf(name); return index < 0 ? undefined : values[index + 1]; };
   const backend = value("--backend")?.toLowerCase();
@@ -24,6 +24,7 @@ function parseLaunchOptions(args) {
   if (publicWeb !== undefined && publicWeb !== "true" && publicWeb !== "false") throw new Error("--public-web 需要 true 或 false");
   return Object.freeze({
     headless: values.includes("--headless"),
+    requireE2b: values.includes("--require-e2b"),
     ...(backend === undefined ? {} : { backend }),
     ...(value("--env-file") === undefined ? {} : { envFile: value("--env-file") }),
     ...(phoneMode === undefined ? {} : { phoneMode }),

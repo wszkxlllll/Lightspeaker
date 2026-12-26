@@ -1,8 +1,52 @@
 "use strict";
 
 const assert = require("node:assert/strict");
+const path = require("node:path");
+const { spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const { buildSetupConfig, collectSetupConfig } = require("./portable-launch.cjs");
+
+function runPortableCheckFixture(includeCloudDelivery) {
+  const projectRoot = path.resolve(__dirname, "..");
+  const fixtureRoot = fs.mkdtempSync(path.join(projectRoot, ".tmp-portable-check-"));
+  try {
+    const fixtureScripts = path.join(fixtureRoot, "scripts");
+    const helperNames = ["portable-launch.cjs", "portable-launch-options.cjs", "portable-stop-policy.cjs", "portable-lifecycle-lock.cjs", "proxy-env.cjs"];
+    fs.mkdirSync(fixtureScripts, { recursive: true });
+    for (const name of helperNames) fs.copyFileSync(path.join(__dirname, name), path.join(fixtureScripts, name));
+    const required = [
+      "runtime/node/node.exe",
+      "dist/src/host/main.js",
+      "dist/src/task/standalone.js",
+      "scripts/run-host.cjs",
+      "web/index.html",
+      "web/app.js",
+      "web/manage.html",
+      "web/manage.js",
+      "web/styles.css",
+      "web/mobile-feedback.js",
+      "web/voice-confirmation.js",
+      "web/mobile-feedback-presenter.js",
+    ];
+    if (includeCloudDelivery) required.push("web/cloud-delivery.js");
+    for (const relative of required) {
+      const target = path.join(fixtureRoot, relative);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, "fixture\n", "utf8");
+    }
+    const result = spawnSync(process.execPath, [path.join(fixtureScripts, "portable-launch.cjs"), "check"], {
+      cwd: fixtureRoot,
+      env: { ...process.env, NODE_USE_ENV_PROXY: "0" },
+      encoding: "utf8",
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    assert.equal(result.error, undefined, result.error?.message);
+    return { status: result.status, payload: JSON.parse(result.stdout) };
+  } finally {
+    fs.rmSync(fixtureRoot, { recursive: true, force: true });
+  }
+}
 
 function scriptedInput(answers) {
   let index = 0;
@@ -90,6 +134,11 @@ const beforeCancel = JSON.stringify(current);
 const cancelInput = scriptedInput(["", new Error("cancelled by test")]);
 await assert.rejects(() => collectSetupConfig(cancelInput, current), /cancelled by test/);
 assert.equal(JSON.stringify(current), beforeCancel, "cancelled setup must not mutate the stored config object");
+
+const missingCloudDelivery = runPortableCheckFixture(false);
+assert.ok(missingCloudDelivery.payload.problems.includes("缺少包文件: web/cloud-delivery.js"), "portable check must reject a package without the cloud handoff asset");
+const completeCloudDelivery = runPortableCheckFixture(true);
+assert.equal(completeCloudDelivery.payload.problems.includes("缺少包文件: web/cloud-delivery.js"), false, "portable check must accept the cloud handoff asset when present");
 
 const clearedApplication = buildSetupConfig({
   current,
