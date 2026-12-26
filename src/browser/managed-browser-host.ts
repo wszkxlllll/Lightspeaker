@@ -7,6 +7,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { CdpClient, assertLoopbackWebSocket, listDevToolsPages, readDevToolsActivePort, waitForDevToolsActivePort, type DevToolsEndpoint } from "./cdp.js";
 import { BrowserPage } from "./page.js";
 import { resolveAndAssertPublicWebUrl, type PublicWebAddressResolver } from "./navigation.js";
+import { showOwnedManagedEdgeWindow, type NativeManagedWindowState } from "./native-managed-window.js";
 import { PublicWebProxy } from "./public-web-proxy.js";
 import type { BrowserSession, BrowserWindowHandoffResult } from "./session.js";
 import type { BrowserObservation } from "./types.js";
@@ -66,7 +67,11 @@ export class ManagedBrowserWindowController {
   private state: WindowHandoffState | undefined;
   private serial: Promise<unknown> = Promise.resolve();
 
-  public constructor(private readonly control: ManagedBrowserControl, private readonly targetId: string) {}
+  public constructor(
+    private readonly control: ManagedBrowserControl,
+    private readonly targetId: string,
+    private readonly ensureNativeVisible?: (signal?: AbortSignal) => Promise<NativeManagedWindowState | undefined>,
+  ) {}
 
   public prepareForDesktopSwitch(signal?: AbortSignal): Promise<BrowserWindowHandoffResult> {
     return this.enqueue(() => this.minimize(signal));
@@ -134,7 +139,7 @@ export class ManagedBrowserWindowController {
       if (state !== undefined && info.state !== "minimized") {
         this.state = undefined;
         await this.control.command("Target.activateTarget", { targetId: this.targetId }, signal);
-        return { action: "unchanged", changed: false, activated: true, reason: "managed window state changed outside Host" };
+        return { action: "unchanged", changed: false, ...await this.nativeActivation(signal), reason: "managed window state changed outside Host" };
       }
       if (info.state === "minimized") {
         const previousState = state?.previousState === "normal" || state?.previousState === "maximized" || state?.previousState === "fullscreen" || state?.previousState === "docked"
@@ -153,8 +158,9 @@ export class ManagedBrowserWindowController {
         changed = true;
       }
       await this.control.command("Target.activateTarget", { targetId: this.targetId }, signal);
+      const native = await this.nativeActivation(signal);
       this.state = undefined;
-      return { action: changed ? "restored" : "unchanged", changed, activated: true };
+      return { action: changed ? "restored" : "unchanged", changed, ...native };
     } catch (error) {
       // Once bounds restoration succeeded, keep no stale handoff marker: the
       // next explicit return can retry activation against the same target
@@ -162,6 +168,17 @@ export class ManagedBrowserWindowController {
       if (changed) this.state = undefined;
       return { action: changed ? "restored" : "unchanged", changed, activated: false, reason: `managed window restore unavailable: ${safeError(error)}` };
     }
+  }
+
+  private async nativeActivation(signal?: AbortSignal): Promise<Pick<BrowserWindowHandoffResult, "activated" | "visible" | "foreground" | "reason">> {
+    if (this.ensureNativeVisible === undefined) return { activated: true };
+    const state = await this.ensureNativeVisible(signal);
+    if (state === undefined) return { activated: false, reason: "managed Edge native window state could not be verified" };
+    const visible = state.found && state.visible && !state.minimized;
+    const foreground = visible && state.foreground;
+    if (!visible) return { activated: false, visible: false, foreground: false, reason: "managed Edge window is not visible" };
+    if (!foreground) return { activated: false, visible: true, foreground: false, reason: "managed Edge window is visible but not foreground" };
+    return { activated: true, visible: true, foreground: true };
   }
 }
 
@@ -580,7 +597,12 @@ export class ManagedBrowserHost {
     const launchUrl = this.options.publicWeb === true ? "about:blank" : this.options.url ?? "about:blank";
     if (this.options.publicWeb === true) this.publicWebProxy = await PublicWebProxy.start({ resolver: this.options.publicWebResolver });
     const args = buildLaunchArgs(this.profileRoot, this.visible, launchUrl, this.publicWebProxy?.endpoint);
-    const child = spawn(this.executablePath, args, { stdio: "ignore", windowsHide: true });
+    // `windowsHide` also applies to a visible GUI launch on Windows.  Keeping
+    // it enabled there leaves the owned Edge window hidden/minimized even
+    // though the launch arguments deliberately omit headless mode.  Hidden
+    // isolation launches retain the old behavior; an explicitly visible
+    // browser must be allowed to create a visible OS window.
+    const child = spawn(this.executablePath, args, { stdio: "ignore", windowsHide: !this.visible });
     this.child = child;
     const startupTimeout = this.options.startupTimeoutMs ?? 15_000;
     let processError: Error | undefined;
@@ -623,7 +645,7 @@ export class ManagedBrowserHost {
     if (pageId === undefined || webSocketDebuggerUrl === undefined) throw new Error("browser page target did not expose a websocket endpoint");
     assertLoopbackWebSocket(webSocketDebuggerUrl);
     const pageCdp = await CdpClient.connect(webSocketDebuggerUrl, signal, { timeoutMs: this.options.commandTimeoutMs ?? 10_000 });
-    if (this.visible) this.windowController = new ManagedBrowserWindowController(this.browserCdp, pageId);
+    if (this.visible) this.windowController = new ManagedBrowserWindowController(this.browserCdp, pageId, (handoffSignal) => this.ensureNativeVisibleWindow(handoffSignal));
     const page = new BrowserPage({ environmentId: this.environmentId, pageId, approvedOrigins, cdp: pageCdp, initialUrl: requestedUrl, allowSensitiveFields: this.options.allowSensitiveFields === true, publicWeb: this.options.publicWeb === true, publicWebResolver: this.options.publicWebResolver });
     this.page = page;
     await page.initialize(signal);
@@ -638,7 +660,26 @@ export class ManagedBrowserHost {
 
   private async verifyVisibleWindow(targetId: string, signal?: AbortSignal): Promise<void> {
     if (this.browserCdp === undefined) return;
-    await activateOwnedVisibleWindow(this.browserCdp, targetId, signal);
+    // CDP activation selects a tab but does not guarantee that Windows has
+    // restored or foregrounded the top-level window.  Scope the native action
+    // to the PID spawned by this Host, then keep CDP's ownership check as the
+    // authoritative target binding.  A focus refusal is best effort; an
+    // otherwise healthy browser must still be usable.
+    await this.ensureNativeVisibleWindow(signal);
+    try {
+      await activateOwnedVisibleWindow(this.browserCdp, targetId, signal);
+    } catch (error) {
+      const nativeState = await this.ensureNativeVisibleWindow(signal);
+      if (nativeState?.found === true && nativeState.visible && !nativeState.minimized) await activateOwnedVisibleWindow(this.browserCdp, targetId, signal);
+      else if (errorCode(error) !== "BROWSER_NOT_VISIBLE") throw error;
+    }
+    await this.ensureNativeVisibleWindow(signal);
+  }
+
+  private async ensureNativeVisibleWindow(signal?: AbortSignal): Promise<NativeManagedWindowState | undefined> {
+    const processId = this.child?.pid;
+    if (processId === undefined) return undefined;
+    return showOwnedManagedEdgeWindow(processId, signal);
   }
 
   public async prepareForDesktopSwitch(signal?: AbortSignal): Promise<BrowserWindowHandoffResult> {
@@ -717,6 +758,12 @@ export async function activateOwnedVisibleWindow(control: ManagedBrowserControl,
 
 function safeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function errorCode(error: unknown): string | undefined {
+  return error && typeof error === "object" && "code" in error && typeof (error as { readonly code?: unknown }).code === "string"
+    ? (error as { readonly code: string }).code
+    : undefined;
 }
 
 function sameProfileIdentity(left: ProfileIdentity | { readonly dev: number; readonly ino: number }, right: ProfileIdentity | { readonly dev: number; readonly ino: number }): boolean {

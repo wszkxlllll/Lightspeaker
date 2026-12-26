@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ManagedBrowserWindowController, type ManagedBrowserControl } from "../managed-browser-host.js";
+import { parseNativeManagedWindowState } from "../native-managed-window.js";
 
 type FakeWindowState = "normal" | "minimized" | "maximized" | "fullscreen" | "docked" | "unknown";
 
@@ -175,4 +176,60 @@ test("activation failure never claims focus and can be retried without replaying
   const retried = await controller.restoreAfterDesktopSwitch();
   assert.deepEqual(retried, { action: "unchanged", changed: false, activated: true });
   assert.equal(control.calls.filter((call) => call.method === "Browser.setWindowBounds").length, 2);
+});
+
+test("visible Edge restoration invokes the PID-scoped native foreground hook after CDP activation", async () => {
+  const control = new FakeBrowserControl();
+  let nativeCalls = 0;
+  const controller = new ManagedBrowserWindowController(control, "target-owned", async () => {
+    nativeCalls += 1;
+    return { found: true, visible: true, minimized: false, foreground: true };
+  });
+  await controller.prepareForDesktopSwitch();
+  const restored = await controller.restoreAfterDesktopSwitch();
+  assert.deepEqual(restored, { action: "restored", changed: true, activated: true, visible: true, foreground: true });
+  assert.equal(nativeCalls, 1);
+  assert.equal(control.calls.at(-1)?.method, "Target.activateTarget");
+});
+
+test("native foreground refusal is reported without blocking the managed browser route", async () => {
+  const control = new FakeBrowserControl();
+  const controller = new ManagedBrowserWindowController(control, "target-owned", async () => ({
+    found: true,
+    visible: true,
+    minimized: false,
+    foreground: false,
+  }));
+  await controller.prepareForDesktopSwitch();
+  assert.deepEqual(await controller.restoreAfterDesktopSwitch(), {
+    action: "restored",
+    changed: true,
+    activated: false,
+    visible: true,
+    foreground: false,
+    reason: "managed Edge window is visible but not foreground",
+  });
+});
+
+test("native helper absence is conservative and does not claim activation", async () => {
+  const control = new FakeBrowserControl();
+  const controller = new ManagedBrowserWindowController(control, "target-owned", async () => undefined);
+  await controller.prepareForDesktopSwitch();
+  assert.deepEqual(await controller.restoreAfterDesktopSwitch(), {
+    action: "restored",
+    changed: true,
+    activated: false,
+    reason: "managed Edge native window state could not be verified",
+  });
+});
+
+test("native helper parser rejects malformed or non-boolean state", () => {
+  assert.equal(parseNativeManagedWindowState("not-json"), undefined);
+  assert.equal(parseNativeManagedWindowState(JSON.stringify({ found: true, visible: true, minimized: false })), undefined);
+  assert.deepEqual(parseNativeManagedWindowState(JSON.stringify({ found: true, visible: true, minimized: false, foreground: false })), {
+    found: true,
+    visible: true,
+    minimized: false,
+    foreground: false,
+  });
 });

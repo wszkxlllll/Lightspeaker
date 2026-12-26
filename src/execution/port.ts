@@ -302,13 +302,17 @@ export class BrowserExecutionPort implements ExecutionPort {
   }
 
   public async prepareForDesktopSwitch(signal?: AbortSignal): Promise<BrowserWindowHandoffResult> {
+    // Do not cold-start an Edge window merely because the route is leaving it;
+    // an unobserved lazy session has no user-visible window to minimize.
     const session = this.session;
     if (session === undefined || session.visible !== true || session.prepareForDesktopSwitch === undefined) return { action: "unchanged", changed: false, reason: "browser session is not a visible managed Edge window" };
     return session.prepareForDesktopSwitch(signal);
   }
 
   public async restoreAfterDesktopSwitch(signal?: AbortSignal): Promise<BrowserWindowHandoffResult> {
-    const session = this.session;
+    // CUA -> Edge may happen before Edge has observed a page. Cold-start the
+    // configured visible session before restoring/activating its owned window.
+    const session = this.session ?? await this.ensureSession(signal ?? new AbortController().signal);
     if (session === undefined || session.visible !== true || session.restoreAfterDesktopSwitch === undefined) return { action: "unchanged", changed: false, reason: "browser session is not a visible managed Edge window" };
     return session.restoreAfterDesktopSwitch(signal);
   }

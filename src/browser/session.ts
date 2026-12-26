@@ -4,8 +4,11 @@ import type { BrowserPage } from "./page.js";
 export interface BrowserWindowHandoffResult {
   readonly action: "minimized" | "restored" | "unchanged";
   readonly changed: boolean;
-  /** True only after the trusted managed target accepted an activation command. */
+  /** True only after the trusted target accepted CDP activation and native state confirms it is foreground. */
   readonly activated?: boolean;
+  /** Native state of the one Host-owned top-level window, when verified. */
+  readonly visible?: boolean;
+  readonly foreground?: boolean;
   readonly reason?: string;
 }
 

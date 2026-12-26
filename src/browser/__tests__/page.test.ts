@@ -144,6 +144,119 @@ test("a late error frame cannot replace a newer normal public page", async () =>
   page.close();
 });
 
+test("a timed-out public navigate quarantines a late chrome-error and keeps the next observe usable", async () => {
+  const failedUrl = "https://public.example.com/timeout";
+  const fake = new TimeoutRecoveryFakeCdp("https://public.example.com/start", failedUrl);
+  const page = new BrowserPage({
+    environmentId: "public-recovery-timeout",
+    pageId: "public-recovery-timeout",
+    approvedOrigins: [],
+    cdp: fake as unknown as CdpClient,
+    initialUrl: fake.url,
+    publicWeb: true,
+    publicWebResolver: async () => [{ address: "93.184.216.34", family: 4 as const }],
+  });
+  const before = await page.observe();
+
+  await assert.rejects(
+    () => page.navigate({ mode: "open", url: failedUrl, source: "public", target: { locator: { kind: "page" }, expectedPageId: page.pageId, expectedObservationId: before.observationId } }),
+    (error: unknown) => {
+      const record = error as { readonly code?: string; readonly message?: string };
+      return record.code === "BROWSER_NAVIGATION_FAILED"
+        && record.message?.includes("NET::ERR_TIMED_OUT") === true
+        && record.message.includes("about:blank")
+        && !record.message.includes("chrome-error");
+    },
+  );
+
+  assert.equal(fake.navigateCount(failedUrl), 1);
+  assert.equal(fake.navigateCount("about:blank"), 1);
+
+  // Edge can deliver the error document after the command timeout and after
+  // the first safe reset.  The old failed URL is never replayed; the late
+  // frame is folded into the same token-scoped quarantine.
+  fake.url = "chrome-error://chromewebdata/";
+  fake.emit({ method: "Page.frameNavigated", params: { frame: { id: "main", url: fake.url } } });
+  const next = await page.observe();
+  assert.equal(next.url, "about:blank");
+  const repeated = await page.observe();
+  assert.equal(repeated.url, "about:blank");
+  assert.equal(fake.navigateCount(failedUrl), 1);
+  assert.equal(fake.navigateCount("about:blank"), 2);
+  assert.equal(fake.chromeErrorSnapshotEvaluations, 0);
+  page.close();
+});
+
+test("a timed-out public navigate does not blank a newer legal page", async () => {
+  const failedUrl = "https://public.example.com/timeout-newer";
+  const newerUrl = "https://public.example.com/newer";
+  const fake = new TimeoutRecoveryFakeCdp("https://public.example.com/start", failedUrl);
+  const page = new BrowserPage({
+    environmentId: "public-recovery-timeout-newer",
+    pageId: "public-recovery-timeout-newer",
+    approvedOrigins: [],
+    cdp: fake as unknown as CdpClient,
+    initialUrl: fake.url,
+    publicWeb: true,
+    publicWebResolver: async () => [{ address: "93.184.216.34", family: 4 as const }],
+  });
+  const before = await page.observe();
+  await assert.rejects(() => page.navigate({ mode: "open", url: failedUrl, source: "public", target: { locator: { kind: "page" }, expectedPageId: page.pageId, expectedObservationId: before.observationId } }), /NET::ERR_TIMED_OUT/u);
+
+  fake.url = newerUrl;
+  fake.emit({ method: "Page.frameNavigated", params: { frame: { id: "main", url: newerUrl } } });
+  const observation = await page.observe();
+  assert.equal(observation.url, newerUrl);
+  assert.equal(fake.navigateCount("about:blank"), 1);
+  page.close();
+});
+
+test("a non-public navigation timeout keeps the existing fail-closed behavior", async () => {
+  const failedUrl = "https://example.test/timeout";
+  const fake = new TimeoutRecoveryFakeCdp("https://example.test/start", failedUrl);
+  const page = new BrowserPage({
+    environmentId: "private-recovery-timeout",
+    pageId: "private-recovery-timeout",
+    approvedOrigins: ["https://example.test"],
+    cdp: fake as unknown as CdpClient,
+    initialUrl: fake.url,
+    publicWeb: false,
+  });
+  const before = await page.observe();
+  await assert.rejects(
+    () => page.navigate({ mode: "open", url: failedUrl, source: "explicit", target: { locator: { kind: "page" }, expectedPageId: page.pageId, expectedObservationId: before.observationId } }),
+    /CDP command timed out: Page\.navigate/u,
+  );
+  assert.equal(fake.navigateCount("about:blank"), 0);
+  page.close();
+});
+
+test("a second explicit navigation clears timeout quarantine before a late frame", async () => {
+  const failedUrl = "https://public.example.com/timeout-next";
+  const nextUrl = "https://public.example.com/next";
+  const fake = new TimeoutRecoveryFakeCdp("https://public.example.com/start", failedUrl);
+  const page = new BrowserPage({
+    environmentId: "public-recovery-timeout-next",
+    pageId: "public-recovery-timeout-next",
+    approvedOrigins: [],
+    cdp: fake as unknown as CdpClient,
+    initialUrl: fake.url,
+    publicWeb: true,
+    publicWebResolver: async () => [{ address: "93.184.216.34", family: 4 as const }],
+  });
+  const before = await page.observe();
+  await assert.rejects(() => page.navigate({ mode: "open", url: failedUrl, source: "public", target: { locator: { kind: "page" }, expectedPageId: page.pageId, expectedObservationId: before.observationId } }), /NET::ERR_TIMED_OUT/u);
+
+  const blank = await page.observe();
+  const next = await page.navigate({ mode: "open", url: nextUrl, source: "public", target: { locator: { kind: "page" }, expectedPageId: page.pageId, expectedObservationId: blank.observationId } });
+  assert.equal(next.url, nextUrl);
+  fake.emit({ method: "Page.frameNavigated", params: { frame: { id: "main", url: "chrome-error://chromewebdata/" } } });
+  const current = await page.observe();
+  assert.equal(current.url, nextUrl);
+  assert.equal(fake.navigateCount(failedUrl), 1);
+  page.close();
+});
+
 class RecoveryFakeCdp {
   public url: string;
   public chromeErrorSnapshotEvaluations = 0;
@@ -182,6 +295,51 @@ class RecoveryFakeCdp {
         }
         return { errorText: "net::ERR_CONNECTION_CLOSED" };
       }
+      this.url = target;
+      this.emit({ method: "Page.frameNavigated", params: { frame: { id: "main", url: this.url } } });
+    }
+    return {};
+  }
+
+  public async evaluate<T>(expression: string): Promise<T> {
+    if (expression === "location.href") return this.url as T;
+    if (expression.includes("if (!Number.isInteger(window.__lightspeakerDomMutationVersion))")) return 0 as T;
+    if (expression.includes("const bodyText")) {
+      if (/^chrome-error:/iu.test(this.url)) this.chromeErrorSnapshotEvaluations += 1;
+      return rawRecoveryObservation(this.url) as T;
+    }
+    return rawRecoveryObservation(this.url) as T;
+  }
+
+  public close(): void { this.listener = undefined; }
+}
+
+class TimeoutRecoveryFakeCdp {
+  public url: string;
+  public chromeErrorSnapshotEvaluations = 0;
+  private readonly commandLog: { readonly method: string; readonly params: Record<string, unknown> }[] = [];
+  private listener: ((event: CdpEvent) => void) | undefined;
+
+  public constructor(initialUrl: string, private readonly failedUrl: string) {
+    this.url = initialUrl;
+  }
+
+  public onEvent(listener: (event: CdpEvent) => void): () => void {
+    this.listener = listener;
+    return () => { this.listener = undefined; };
+  }
+
+  public emit(event: CdpEvent): void { this.listener?.(event); }
+
+  public navigateCount(url: string): number {
+    return this.commandLog.filter((entry) => entry.method === "Page.navigate" && entry.params.url === url).length;
+  }
+
+  public async command(method: string, params: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
+    this.commandLog.push({ method, params });
+    if (method === "Page.navigate") {
+      const target = String(params.url);
+      if (target === this.failedUrl) return Promise.reject(new Error("CDP command timed out: Page.navigate"));
       this.url = target;
       this.emit({ method: "Page.frameNavigated", params: { frame: { id: "main", url: this.url } } });
     }

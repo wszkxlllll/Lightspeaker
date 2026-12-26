@@ -79,6 +79,19 @@ test("lazy auto route gives the model only a route placeholder and starts a back
   await manager.close();
 });
 
+test("first Edge selection performs the managed visible-window handoff", async () => {
+  const calls: string[] = [];
+  const manager = new HostBackendManager(registry(calls), { config: { backend: "edge", autoStartBackend: true } as any, task: {} as any }, "edge", undefined, { lazy: true });
+  const current = task("first-edge");
+  const routed = await manager.execute({ task: current, proposal: switchProposal(current.taskId, "edge"), signal: new AbortController().signal });
+  assert.equal(routed.status, "executed");
+  assert.deepEqual(calls, ["edge:create", "edge:restore"]);
+  assert.deepEqual((routed.receipt as any).managedWindow, { action: "restored", changed: true, activated: true });
+  assert.equal((routed.receipt as any).from, "unselected");
+  assert.equal((routed.receipt as any).to, "edge");
+  await manager.close();
+});
+
 test("direct task start chooses an environment without a model routing turn and invalid choices stay recoverable", async () => {
   const calls: string[] = [];
   const manager = new HostBackendManager(registry(calls), { config: { backend: "edge", autoStartBackend: true } as any, task: {} as any }, "edge", undefined, { lazy: true });

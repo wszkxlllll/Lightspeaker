@@ -73,12 +73,19 @@ type PendingPublicNavigationRecovery = {
   readonly token: number;
   readonly requestedUrl: string;
   readonly failureCode: string;
+  /** URL that was visible before this navigation was handed to CDP. */
+  readonly previousUrl?: string;
+  /** Page.navigate may time out locally while the browser is still settling. */
+  readonly commandTimedOut?: boolean;
+  /** Keep watching for a late error frame after a timeout was neutralized. */
+  readonly quarantine?: boolean;
   promise?: Promise<boolean>;
 };
 
 type ActivePublicNavigation = {
   readonly token: number;
   readonly requestedUrl: string;
+  readonly previousUrl?: string;
 };
 
 const SENSITIVE_FIELD_PATTERN = /password|passcode|secret|token|credential|authorization|cookie|csrf|session(?:id)?|api[_-]?key|private[_-]?key|密码/iu;
@@ -242,6 +249,11 @@ function publicNetworkFailureCode(value: unknown): string | undefined {
 
 function isChromeErrorUrl(value: unknown): value is string {
   return typeof value === "string" && /^chrome-error:/iu.test(value);
+}
+
+function isCdpNavigationTimeout(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /^CDP command timed out: Page\.(?:navigate|navigateToHistoryEntry|reload)$/u.test(message.trim());
 }
 
 function publicNavigationNetworkError(failureCode: string, reset: boolean): Error & { readonly code: string } {
@@ -629,6 +641,7 @@ export class BrowserPage implements BrowserBackend {
   private navigationToken = 0;
   private activePublicNavigation: ActivePublicNavigation | undefined;
   private pendingPublicNavigationRecovery: PendingPublicNavigationRecovery | undefined;
+  private navigationRecoveryDepth = 0;
   private closed = false;
 
   public readonly environmentId: string;
@@ -658,7 +671,17 @@ export class BrowserPage implements BrowserBackend {
         if (active !== undefined && event.params.type === "Document" && failureCode !== undefined && active.token === this.navigationToken) {
           const pending = this.pendingPublicNavigationRecovery;
           if (pending === undefined || pending.token !== active.token) {
-            this.pendingPublicNavigationRecovery = { token: active.token, requestedUrl: active.requestedUrl, failureCode };
+            this.pendingPublicNavigationRecovery = {
+              token: active.token,
+              requestedUrl: active.requestedUrl,
+              failureCode,
+              ...(active.previousUrl === undefined ? {} : { previousUrl: active.previousUrl }),
+            };
+          } else if (pending.failureCode !== failureCode) {
+            // Prefer the browser's concrete network evidence when it arrives
+            // after the local CDP command timeout.  Keep the timeout marker so
+            // a late chrome-error frame remains quarantined.
+            this.pendingPublicNavigationRecovery = { ...pending, failureCode };
           }
         }
       }
@@ -670,7 +693,8 @@ export class BrowserPage implements BrowserBackend {
           const url = asString(frame.url);
           const pending = this.pendingPublicNavigationRecovery;
           if (pending !== undefined && pending.token === this.navigationToken) {
-            if (isChromeErrorUrl(url)) void this.recoverPublicNavigationFailure(pending.token, pending.requestedUrl, pending.failureCode).catch(() => false);
+            if (isChromeErrorUrl(url)) void this.recoverPublicNavigationFailure(pending.token, pending.requestedUrl, pending.failureCode, pending.commandTimedOut === true).catch(() => false);
+            else if (pending.commandTimedOut === true && (url === pending.requestedUrl || url === pending.previousUrl)) void this.recoverPublicNavigationFailure(pending.token, pending.requestedUrl, pending.failureCode, true).catch(() => false);
             else if (url !== pending.requestedUrl && url !== "about:blank" && this.isAuthorizedUrlShape(url)) this.pendingPublicNavigationRecovery = undefined;
           }
           // A new profile can emit data:/new-tab while the requested page is
@@ -686,7 +710,7 @@ export class BrowserPage implements BrowserBackend {
           this.pageGeneration += 1;
           const url = asString(event.params.url);
           const pending = this.pendingPublicNavigationRecovery;
-          if (pending !== undefined && pending.token === this.navigationToken && isChromeErrorUrl(url)) void this.recoverPublicNavigationFailure(pending.token, pending.requestedUrl, pending.failureCode).catch(() => false);
+          if (pending !== undefined && pending.token === this.navigationToken && isChromeErrorUrl(url)) void this.recoverPublicNavigationFailure(pending.token, pending.requestedUrl, pending.failureCode, pending.commandTimedOut === true).catch(() => false);
           if (url && !isStartupPlaceholder(url) && !this.isAuthorizedUrlShape(url)) void options.cdp.command("Page.stopLoading").catch(() => undefined);
         }
       }
@@ -740,14 +764,16 @@ export class BrowserPage implements BrowserBackend {
       : await this.assertNavigable(request.url!, signal);
     if (request.source === "observed" && request.target === undefined) throw navigationError("NAVIGATION_TARGET_REQUIRED", "observed navigation requires a current page reference");
     if (request.source === "public" && request.target === undefined) throw navigationError("NAVIGATION_TARGET_REQUIRED", "public navigation requires a current page reference");
+    let previousUrl: string | undefined;
     if (request.target !== undefined) {
       if (request.target.locator.kind !== "page") throw navigationError("NAVIGATION_TARGET_INVALID", "navigation target must be page:viewport");
       const current = await this.observe(signal);
       this.assertTargetContext(request.target, current);
+      previousUrl = current.url;
       if (request.source === "observed") await this.assertObservedNavigation(parsed, current, signal);
     }
     this.publicNavigationFailure = undefined;
-    this.preparePublicNavigation(token, parsed.href);
+    this.preparePublicNavigation(token, parsed.href, previousUrl);
     return this.runNavigationWithRecovery(token, parsed.href, async () => {
       this.recordNavigationEvidence(parsed.href, "get");
       const beforeGeneration = this.pageGeneration;
@@ -785,7 +811,7 @@ export class BrowserPage implements BrowserBackend {
     if (this.navigationMethodFor({ url: current.url }) !== "get") throw navigationError("BROWSER_RELOAD_METHOD_UNSAFE", "reload requires proven GET navigation evidence");
     if (this.publicWeb) await resolveAndAssertPublicWebUrl(current.url, this.publicWebResolver, { allowSensitiveQuery: true });
     this.publicNavigationFailure = undefined;
-    this.preparePublicNavigation(token, current.url);
+    this.preparePublicNavigation(token, current.url, current.url);
     return this.runNavigationWithRecovery(token, current.url, async () => {
       const beforeGeneration = this.pageGeneration;
       const result = await this.options.cdp.command("Page.reload", { ignoreCache: false }, signal);
@@ -797,9 +823,9 @@ export class BrowserPage implements BrowserBackend {
     });
   }
 
-  private preparePublicNavigation(token: number, requestedUrl: string): void {
+  private preparePublicNavigation(token: number, requestedUrl: string, previousUrl?: string): void {
     if (!this.publicWeb) return;
-    this.activePublicNavigation = { token, requestedUrl };
+    this.activePublicNavigation = { token, requestedUrl, ...(previousUrl === undefined ? {} : { previousUrl }) };
     this.pendingPublicNavigationRecovery = undefined;
   }
 
@@ -816,6 +842,33 @@ export class BrowserPage implements BrowserBackend {
         const reset = await this.recoverPublicNavigationFailure(token, requestedUrl, failureCode);
         if (this.activePublicNavigation?.token === token) this.activePublicNavigation = undefined;
         throw publicNavigationNetworkError(failureCode, reset);
+      }
+
+      // CdpClient removes a Page.navigate request when its 10s command timer
+      // fires, but Edge can still deliver the corresponding loading failure or
+      // chrome-error frame afterwards.  Keep a token-scoped recovery record;
+      // otherwise the next model observation races the late frame and treats
+      // the internal document as an ordinary unauthorized page.
+      if (this.publicWeb && isCdpNavigationTimeout(error)) {
+        const pending = this.pendingPublicNavigationRecovery;
+        const timeoutFailureCode = pending?.token === token && pending.failureCode !== undefined
+          ? pending.failureCode
+          : "NET::ERR_TIMED_OUT";
+        if (pending?.token !== token) {
+          const active = this.activePublicNavigation;
+          this.pendingPublicNavigationRecovery = {
+            token,
+            requestedUrl,
+            failureCode: timeoutFailureCode,
+            commandTimedOut: true,
+            ...(active?.token === token && active.previousUrl !== undefined ? { previousUrl: active.previousUrl } : {}),
+          };
+        } else if (pending.commandTimedOut !== true) {
+          this.pendingPublicNavigationRecovery = { ...pending, commandTimedOut: true };
+        }
+        const reset = await this.recoverPublicNavigationFailure(token, requestedUrl, timeoutFailureCode, true);
+        if (this.activePublicNavigation?.token === token) this.activePublicNavigation = undefined;
+        throw publicNavigationNetworkError(timeoutFailureCode, reset);
       }
 
       // A browser error document is never captured. If the network event was
@@ -835,7 +888,7 @@ export class BrowserPage implements BrowserBackend {
       }
 
       if (this.activePublicNavigation?.token === token) this.activePublicNavigation = undefined;
-      if (this.pendingPublicNavigationRecovery?.token === token) this.pendingPublicNavigationRecovery = undefined;
+      if (this.pendingPublicNavigationRecovery?.token === token && this.pendingPublicNavigationRecovery.commandTimedOut !== true) this.pendingPublicNavigationRecovery = undefined;
       throw error;
     }
   }
@@ -845,7 +898,7 @@ export class BrowserPage implements BrowserBackend {
    * as metadata; no DOM/screenshot/text is ever evaluated while it is a
    * chrome-error document. A newer navigation token always wins.
    */
-  private async recoverPublicNavigationFailure(token: number, requestedUrl: string, failureCode: string): Promise<boolean> {
+  private async recoverPublicNavigationFailure(token: number, requestedUrl: string, failureCode: string, forceTimedOut = false): Promise<boolean> {
     if (!this.publicWeb || this.closed || token !== this.navigationToken) return false;
     let pending = this.pendingPublicNavigationRecovery;
     if (pending === undefined || pending.token !== token) {
@@ -859,10 +912,27 @@ export class BrowserPage implements BrowserBackend {
         const currentUrl = await this.readCurrentPageUrl();
         if (token !== this.navigationToken || this.closed) return false;
         if (!isChromeErrorUrl(currentUrl)) {
+          const timedOut = forceTimedOut || pending.commandTimedOut === true;
+          const sameAttemptUrl = currentUrl === undefined
+            || currentUrl === requestedUrl
+            || currentUrl === pending.previousUrl
+            || currentUrl === "about:blank";
+          if (timedOut && sameAttemptUrl) {
+            // The navigation was read-only and the command outcome is
+            // unknown. Stop the in-flight document and expose a neutral blank
+            // page; never replay the failed destination.
+            void this.options.cdp.command("Page.stopLoading").catch(() => undefined);
+          } else {
           // The failed request can report after the browser has already put a
           // new legal page in the tab. Never replace that page with blank.
-          if (currentUrl !== undefined && currentUrl !== requestedUrl && currentUrl !== "about:blank" && this.isAuthorizedUrlShape(currentUrl)) this.pendingPublicNavigationRecovery = undefined;
-          return false;
+            if (currentUrl !== undefined && currentUrl !== requestedUrl && currentUrl !== "about:blank" && this.isAuthorizedUrlShape(currentUrl)) this.pendingPublicNavigationRecovery = undefined;
+            return false;
+          }
+        }
+
+        if (currentUrl === "about:blank" && (pending.commandTimedOut === true || forceTimedOut) && pending.quarantine === true) {
+          reset = true;
+          return true;
         }
 
         this.publicNavigationFailure = undefined;
@@ -872,14 +942,23 @@ export class BrowserPage implements BrowserBackend {
         if (token !== this.navigationToken || this.closed) return false;
         if (typeof result.errorText === "string" && result.errorText.length > 0) return false;
         try {
+          this.navigationRecoveryDepth += 1;
           await this.waitForReady(undefined, beforeGeneration + 1, 2_000, "about:blank");
         } catch {
           return false;
+        } finally {
+          this.navigationRecoveryDepth -= 1;
         }
         if (token !== this.navigationToken || this.closed) return false;
         await this.installDomMutationObserver();
         this.publicNavigationFailure = undefined;
-        if (this.pendingPublicNavigationRecovery?.token === token) this.pendingPublicNavigationRecovery = undefined;
+        if (this.pendingPublicNavigationRecovery?.token === token) {
+          if (pending.commandTimedOut === true || forceTimedOut) {
+            this.pendingPublicNavigationRecovery = { ...pending, commandTimedOut: true, quarantine: true, promise: undefined };
+          } else {
+            this.pendingPublicNavigationRecovery = undefined;
+          }
+        }
         reset = true;
         return reset;
       } catch {
@@ -917,7 +996,41 @@ export class BrowserPage implements BrowserBackend {
     // Edge's internal network error page is not an authorized document. Check
     // only its URL before evaluating the snapshot expression so its inner
     // error text can never reach the model.
-    const currentUrl = await this.options.cdp.evaluate<string>("location.href", signal);
+    let currentUrl = await this.options.cdp.evaluate<string>("location.href", signal);
+    const timedOut = this.pendingPublicNavigationRecovery?.token === this.navigationToken
+      && this.pendingPublicNavigationRecovery.commandTimedOut === true;
+    const recoveryPending = this.pendingPublicNavigationRecovery;
+    if (this.publicWeb && recoveryPending?.token === this.navigationToken && recoveryPending.promise !== undefined && this.navigationRecoveryDepth === 0 && (timedOut || isChromeErrorUrl(currentUrl))) {
+      await recoveryPending.promise.catch(() => false);
+      currentUrl = await this.options.cdp.evaluate<string>("location.href", signal);
+    }
+    if (this.publicWeb && timedOut) {
+      // A timeout is an unresolved read-only navigation, not permission to
+      // inspect whatever document Edge may attach next.  Give the recovery
+      // path one synchronous chance to stop/reset the tab before the model's
+      // next observation.  A newer navigation token makes this a no-op.
+      const pending = this.pendingPublicNavigationRecovery!;
+      if (pending.promise === undefined) {
+        const reset = await this.recoverPublicNavigationFailure(this.navigationToken, pending.requestedUrl, pending.failureCode, true);
+        if (reset) currentUrl = await this.options.cdp.evaluate<string>("location.href", signal);
+      }
+    }
+    if (isChromeErrorUrl(currentUrl)) {
+      const pending = this.pendingPublicNavigationRecovery;
+      if (this.publicWeb && pending?.token === this.navigationToken) {
+        if (pending.promise === undefined) {
+          const reset = await this.recoverPublicNavigationFailure(pending.token, pending.requestedUrl, pending.failureCode, pending.commandTimedOut === true);
+          if (reset) currentUrl = await this.options.cdp.evaluate<string>("location.href", signal);
+        }
+        if (!isChromeErrorUrl(currentUrl)) {
+          // Recovery exposed a safe document; continue through the normal
+          // authorization and snapshot path without ever evaluating the
+          // internal error page.
+        } else {
+          throw publicNavigationNetworkError(pending.failureCode, false);
+        }
+      }
+    }
     if (isChromeErrorUrl(currentUrl)) {
       void this.options.cdp.command("Page.stopLoading").catch(() => undefined);
       throw fail("BROWSER_SOURCE_NOT_AUTHORIZED", "browser page is an internal chrome-error document; its content is not readable");

@@ -4,8 +4,8 @@ import { HostBackendManager } from "../backend-manager.js";
 import type { HostBackendFactory, HostBackendSession } from "../backend-contracts.js";
 
 interface HandoffOptions {
-  readonly prepare?: () => Promise<{ action: "minimized" | "unchanged"; changed: boolean; activated?: boolean; reason?: string }>;
-  readonly restore?: () => Promise<{ action: "restored" | "unchanged"; changed: boolean; activated?: boolean; reason?: string }>;
+  readonly prepare?: () => Promise<{ action: "minimized" | "unchanged"; changed: boolean; activated?: boolean; visible?: boolean; foreground?: boolean; reason?: string }>;
+  readonly restore?: () => Promise<{ action: "restored" | "unchanged"; changed: boolean; activated?: boolean; visible?: boolean; foreground?: boolean; reason?: string }>;
 }
 
 function makeSession(id: string, calls: string[], handoff: HandoffOptions = {}): HostBackendSession {
@@ -132,5 +132,33 @@ test("headless or external Edge execution has no window handoff capability", asy
   assert.deepEqual((result.receipt as any).managedWindow, { action: "unchanged", changed: false, reason: "managed visible Edge handoff is unavailable" });
   assert.equal(result.observation, undefined);
   assert.deepEqual(calls, []);
+  await manager.close();
+});
+
+test("visible but non-foreground Edge remains routable with truthful native state", async () => {
+  const calls: string[] = [];
+  const edge = makeSession("edge", calls, {
+    restore: async () => ({ action: "restored", changed: true, activated: false, visible: true, foreground: false, reason: "managed Edge window is visible but not foreground" }),
+  });
+  const cua = makeSession("cua", calls);
+  const factories: HostBackendFactory[] = [
+    { id: "edge", descriptor: { id: "edge", version: "test", kind: "browser" }, async create() { return edge; } },
+    { id: "cua", descriptor: { id: "cua", version: "test", kind: "native" }, async create() { return cua; } },
+  ];
+  const manager = new HostBackendManager(registryOf(factories), { config: { backend: "edge" } as any, task: {} as any }, "edge", edge);
+  const current = task("window-visible-background");
+  await manager.execute({ task: current, proposal: switchProposal(current.taskId, "cua"), signal: new AbortController().signal });
+  const toEdge = await manager.execute({ task: current, proposal: switchProposal(current.taskId, "edge"), signal: new AbortController().signal });
+  assert.equal(toEdge.status, "executed");
+  assert.equal((toEdge.receipt as any).routeChanged, true);
+  assert.deepEqual((toEdge.receipt as any).managedWindow, {
+    action: "restored",
+    changed: true,
+    activated: false,
+    visible: true,
+    foreground: false,
+    reason: "managed Edge window is visible but not foreground",
+  });
+  assert.equal(manager.capabilities(current.taskId).backendId, "edge");
   await manager.close();
 });

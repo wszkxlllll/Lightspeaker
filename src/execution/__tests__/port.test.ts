@@ -52,6 +52,39 @@ test("remote backend never falls back to the managed Edge launcher without an en
   );
 });
 
+test("visible Edge handoff cold-starts the session before restore and activation", async () => {
+  let starts = 0;
+  let restored = 0;
+  let startedOptions: Record<string, unknown> | undefined;
+  const session = fakeSession("visible-handoff-env", () => undefined, [], true, async () => {
+    restored += 1;
+    return { action: "restored" as const, changed: true, activated: true };
+  });
+  const port = new BrowserExecutionPort({ browserUrl: "https://example.test", browserOrigins: ["https://example.test"], browserMode: "visible" }, {}, async (options) => {
+    starts += 1;
+    startedOptions = options as unknown as Record<string, unknown>;
+    return session;
+  });
+  const result = await port.restoreAfterDesktopSwitch();
+  assert.deepEqual(result, { action: "restored", changed: true, activated: true });
+  assert.equal(starts, 1);
+  assert.equal(startedOptions?.visible, true);
+  assert.equal(restored, 1);
+  await port.close();
+});
+
+test("leaving an unstarted visible Edge route does not cold-start a flash window", async () => {
+  let starts = 0;
+  const port = new BrowserExecutionPort({ browserUrl: "https://example.test", browserOrigins: ["https://example.test"], browserMode: "visible" }, {}, async () => {
+    starts += 1;
+    return fakeSession("unexpected-prepare-start", () => undefined, [], true);
+  });
+  const result = await port.prepareForDesktopSwitch();
+  assert.equal(result.changed, false);
+  assert.equal(starts, 0);
+  await port.close();
+});
+
 test("read-only preparation requires an authorized source and does not invent a candidate action", async () => {
   const result = await new BrowserExecutionPort({}).prepareRead({
     taskId: task.taskId,
@@ -296,7 +329,7 @@ function observeProposal(taskView: typeof task, request: Record<string, unknown>
   return { kind: "observe" as const, taskId: taskView.taskId, revision: taskView.revision, generation: taskView.controlGeneration, request };
 }
 
-function fakeSession(environmentId: string, onClose: () => void = () => undefined, calls: string[] = []): ManagedBrowserSession {
+function fakeSession(environmentId: string, onClose: () => void = () => undefined, calls: string[] = [], visible = false, restoreAfterDesktopSwitch?: ManagedBrowserSession["restoreAfterDesktopSwitch"]): ManagedBrowserSession {
   const observation: BrowserObservation = {
     observationId: `page-${environmentId}:0:1`,
     pageId: `page-${environmentId}`,
@@ -336,6 +369,6 @@ function fakeSession(environmentId: string, onClose: () => void = () => undefine
     navigate: async (request: { mode?: string }) => { calls.push(`navigate:${request.mode}`); return observation; },
     screenshot: async () => new Uint8Array([1, 2, 3]),
   } as unknown as ManagedBrowserSession["page"];
-  return { page, visible: false, environmentId, pageId: observation.pageId, observe: async () => observation, navigate: async () => observation, close: async () => { onClose(); } } as unknown as ManagedBrowserSession;
+  return { page, visible, environmentId, pageId: observation.pageId, observe: async () => observation, navigate: async () => observation, ...(restoreAfterDesktopSwitch === undefined ? {} : { restoreAfterDesktopSwitch }), close: async () => { onClose(); } } as unknown as ManagedBrowserSession;
 }
 
