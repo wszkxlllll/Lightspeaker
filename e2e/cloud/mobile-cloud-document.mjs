@@ -176,13 +176,38 @@ try {
   assert.equal(cloudCommand.referenceMaterial?.mimeType, "text/plain; charset=utf-8");
   assert.equal(cloudCommand.referenceMaterial?.text, "会议日期：周六");
   await waitFor(browser.page.options.cdp, "!document.querySelector('#cloudDelivery').classList.contains('hidden') && document.querySelector('#cloudDelivery').innerText.includes('云端草稿.docx')", "cloud document metadata");
+  await waitFor(browser.page.options.cdp, "Boolean(document.querySelector('a.cloud-download-button[download]'))", "direct document link");
   const documentBefore = await evaluate(browser.page.options.cdp, "({ text: document.querySelector('#cloudDelivery')?.innerText || '', hasDownload: Boolean(document.querySelector('.cloud-download-button')) })");
   assert.match(documentBefore.text, /\d+ B|KB/u);
   assert.match(documentBefore.text, /可下载至/u);
   assert.equal(documentBefore.hasDownload, true);
+  const download = await evaluate(browser.page.options.cdp, "(() => { const a = document.querySelector('.cloud-download-button'); return { filename: a.download, target: a.target, scheme: a.protocol }; })()");
+  assert.deepEqual(download, { filename: "云端草稿.docx", target: "", scheme: "blob:" });
   await evaluate(browser.page.options.cdp, "document.querySelector('.cloud-download-button').click()");
   await waitFor(browser.page.options.cdp, "document.querySelector('.cloud-download-link') && /已准备下载文档|已读取|可以保存到手机/u.test(document.querySelector('#cloudDelivery')?.innerText || '')", "download handoff");
   assert.equal(documentDownloadRequests, 1);
+
+  const switched = await evaluate(browser.page.options.cdp, `(async () => {
+    const { createCloudDelivery } = await import("/cloud-delivery.js");
+    const root = document.createElement("div");
+    let release;
+    const oldInfo = new Promise(resolve => { release = resolve; });
+    const fetched = [];
+    const meta = name => ({ filename: name + ".docx", size: 1, available: true });
+    const panel = createCloudDelivery({
+      root, requestInfo: id => id === "first" ? oldInfo : meta(id),
+      download: async id => { fetched.push(id); return { blob: new Blob(["x"]) }; },
+    });
+    const render = taskId => panel.render({ taskId, status: "completed" }, { isCloudDocumentTask: true });
+    const first = render("first");
+    await render("second");
+    release(meta("first"));
+    await first;
+    const file = root.querySelector("a[download]")?.download;
+    panel.clear();
+    return { fetched, file };
+  })()`);
+  assert.deepEqual(switched, { fetched: ["second"], file: "second.docx" });
 
   deliveryOnlyProjection = true;
   await browser.page.options.cdp.command("Page.reload", { ignoreCache: true });

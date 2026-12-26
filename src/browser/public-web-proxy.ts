@@ -14,13 +14,13 @@ interface ProxyTarget {
   readonly port: number;
 }
 
-const PUBLIC_WEB_CONNECT_TIMEOUT_MS = 1_500;
+const PUBLIC_WEB_CONNECT_TIMEOUT_MS = 3_000;
 const PUBLIC_WEB_CONNECT_SETTLE_MS = 25;
 const PUBLIC_WEB_MAX_ADDRESS_ATTEMPTS = 8;
 // Keep all address attempts (including the explicitly authorized direct
 // fallback) below the browser navigation wait, while still allowing one
-// normal 1.5s connect timeout and a second-family attempt.
-const PUBLIC_WEB_CONNECT_BUDGET_MS = 3_000;
+// normal 3s connect timeout and a bounded address-family fallback window.
+const PUBLIC_WEB_CONNECT_BUDGET_MS = 10_000;
 
 type PublicWebTransportError = Error & {
   readonly code?: string;
@@ -172,6 +172,10 @@ export class PublicWebProxy {
     const deadline = Date.now() + PUBLIC_WEB_CONNECT_BUDGET_MS;
     if (upstream === undefined) return this.connectDirectCandidates(candidates, target.port, client, deadline);
 
+    // A stalled loopback proxy must not consume every second across DNS
+    // candidates. Reserve one attempt only when direct fallback is enabled.
+    const upstreamDeadline = this.allowDirectFallback && isLoopbackProxy(upstream.hostname)
+      ? deadline - PUBLIC_WEB_CONNECT_TIMEOUT_MS : deadline;
     // Try only transport failures while the browser is still waiting for its
     // local CONNECT response.  A proxy rejection, or a TLS error while
     // reaching the configured proxy, is an explicit policy/transport outcome
@@ -179,11 +183,11 @@ export class PublicWebProxy {
     let lastError: unknown;
     for (const candidate of candidates) {
       try {
-        assertConnectionCanContinue(client, deadline, this.closed);
-        return await this.connectThroughUpstream(upstream, target, candidate, client, deadline);
+        assertConnectionCanContinue(client, upstreamDeadline, this.closed);
+        return await this.connectThroughUpstream(upstream, target, candidate, client, upstreamDeadline);
       } catch (error) {
         lastError = error;
-        if (!isRetryableAddressFailure(error)) break;
+        if (!isRetryableAddressFailure(error) || Date.now() >= upstreamDeadline) break;
       }
     }
 

@@ -203,6 +203,7 @@ const state = {
   lastPlaybackId: undefined,
   sending: false,
   taskStarting: false,
+  taskStartFailureNotice: undefined,
   feedbackMode: normalizeFeedbackMode(sessionStorage.getItem(FEEDBACK_MODE_KEY) || "app"),
   lastFeedbackKey: undefined,
   lastPlaybackAnnouncedId: undefined,
@@ -217,6 +218,10 @@ const state = {
   scopeMode: "read",
   scopeLocked: false,
   scopeMaxEffect: "read",
+  // Keep the Host's system ceiling separate from the selected ceiling of the
+  // currently rendered task.  A completed read-only task must not make the
+  // next task permanently read-only when the Host still allows commit.
+  scopeSystemMaxEffect: "read",
   followupComposerOpen: false,
   voiceMetrics: {
     source: new URLSearchParams(location.search).get("voiceSource") === "synthetic" ? "synthetic" : "microphone",
@@ -359,6 +364,22 @@ function guardTerminalSnapshot(snapshot) {
   // the Host reconnects. Keep the terminal fact already observed for this
   // exact task/device and discard controls that could reopen it.
   return terminalSnapshotProjection(snapshot, marker.status);
+}
+
+function staleSnapshotForCurrentTask(snapshot) {
+  const prior = state.snapshot;
+  if (!snapshot || !prior || snapshot.taskId !== prior.taskId || terminalStatus(snapshot.status)) return false;
+  const nextSequence = Number(snapshot.eventSequence);
+  const priorSequence = Number(prior.eventSequence);
+  if (Number.isSafeInteger(nextSequence) && Number.isSafeInteger(priorSequence) && nextSequence < priorSequence) return true;
+  const nextRevision = Number(snapshot.revision);
+  const priorRevision = Number(prior.revision);
+  if (Number.isSafeInteger(nextRevision) && Number.isSafeInteger(priorRevision) && nextRevision < priorRevision) return true;
+  const nextGeneration = Number(snapshot.controlGeneration);
+  const priorGeneration = Number(prior.controlGeneration);
+  return Number.isSafeInteger(nextGeneration)
+    && Number.isSafeInteger(priorGeneration)
+    && nextGeneration < priorGeneration;
 }
 
 function readVoiceConfirmationEnabled() {
@@ -537,7 +558,8 @@ function statusText(snapshot) {
   if (snapshot.connection !== "connected") return "连接暂时中断，无法确认电脑是否停下；恢复后先核实当前状态。";
   if (snapshot.controlPending) {
     if (snapshot.status === "paused" && unknownPendingCommand("resume")) return "电脑还没确认继续，任务先保持暂停。";
-    return "正在请求电脑暂停，收到确认前不会继续提交。";
+    const pendingNotice = typeof snapshot.latestNotice === "string" ? snapshot.latestNotice.trim() : "";
+    return pendingNotice || "正在请求电脑暂停，收到确认前不会继续提交。";
   }
   if (typeof snapshot.progress?.text === "string" && snapshot.progress.text.trim()) {
     const text = snapshot.progress.text.trim();
@@ -554,6 +576,7 @@ function statusText(snapshot) {
   if (snapshot.status === "waiting_user") return "请听完当前确认内容，再批准、拒绝或说出修改。";
   if (snapshot.status === "completed") return "这项任务已有结果。需要下一项时，可以重新开始。";
   if (snapshot.status === "cancelled") return "任务已取消，电脑不会再继续操作。需要新任务时可以重新开始。";
+  if (snapshot.status === "error") return "任务失败，电脑没有完成这项委托。可以查看发生了什么，或开始新任务。";
   if (snapshot.status === "disconnected") return "手机与电脑暂时断开，旧确认不会自动恢复。";
   return "已连接，等待你的委托。";
 }
@@ -919,6 +942,11 @@ const TASK_SCOPE_COPY = {
 const TASK_SCOPE_LABELS = { read: "只查看", draft: "可编辑草稿", ask_before_commit: "提交前问我" };
 const FEEDBACK_MODE_LABELS = { app: "应用朗读", "screen-reader": "读屏朗读", silent: "只显示文字" };
 
+function voiceConfirmationScopeLabel(confirmation) {
+  const mode = confirmation?.draft?.commandExtras?.scope?.mode || state.scopeMode || "read";
+  return TASK_SCOPE_LABELS[mode] || TASK_SCOPE_LABELS.read;
+}
+
 function updateSettingsSummary() {
   if (!dom.settingsSummaryValue) return;
   const scope = TASK_SCOPE_LABELS[dom.taskScope?.value] || TASK_SCOPE_LABELS.read;
@@ -1147,11 +1175,12 @@ function updateCloudTaskUi() {
   dom.cloudMaterialField?.classList.toggle("hidden", !documentRequested || !state.cloudMaterialAvailable);
 }
 
-function applyScopeCapability(scope) {
+function applyScopeCapability(scope, { updateSystem = false } = {}) {
   const maxEffect = scope?.maxEffect === "commit" || scope?.allowCommit === true
     ? "commit"
     : scope?.maxEffect === "draft" ? "draft" : "read";
   state.scopeMaxEffect = maxEffect;
+  if (updateSystem) state.scopeSystemMaxEffect = maxEffect;
   if (!dom.taskScope) return;
   const rank = { read: 0, draft: 1, ask_before_commit: 2 };
   const maxRank = maxEffect === "commit" ? 2 : maxEffect === "draft" ? 1 : 0;
@@ -1161,7 +1190,10 @@ function applyScopeCapability(scope) {
 }
 
 function isInitialTaskInput() {
-  return state.taskId === "default" || state.pendingTask;
+  // A /tasks/new reservation is still waiting for its first command even if
+  // that command was rejected and the local pending gate has been released
+  // for polling/retry. Keep the explicit scope on the next attempt.
+  return state.taskId === "default" || state.pendingTask || state.taskId.startsWith("pending-");
 }
 
 // A clarification answer is valid only for the exact Host question and task
@@ -1186,7 +1218,10 @@ function renderTaskScope(snapshot) {
       ? saved.mode
       : saved.maxEffect === "draft" ? "draft" : saved.maxEffect === "commit" || saved.allowCommit === true ? "ask_before_commit" : "read";
     state.scopeMode = mode;
-    applyScopeCapability(saved);
+    // The saved scope is this task's immutable selection, not the Host-wide
+    // ceiling for the next task.  Do not let a read-only task poison the next
+    // task's available choices.
+    applyScopeCapability(saved, { updateSystem: false });
     state.scopeLocked = true;
     dom.taskScope.value = mode;
     dom.taskScope.disabled = true;
@@ -1197,6 +1232,7 @@ function renderTaskScope(snapshot) {
   const existingTask = snapshot && snapshot.taskId !== "default" && !state.pendingTask;
   if (existingTask) {
     state.scopeMode = "read";
+    applyScopeCapability({ maxEffect: "read", allowCommit: false });
     state.scopeLocked = true;
     dom.taskScope.value = "read";
     dom.taskScope.disabled = true;
@@ -1205,7 +1241,8 @@ function renderTaskScope(snapshot) {
     return;
   }
   state.scopeLocked = false;
-  applyScopeCapability({ maxEffect: state.scopeMaxEffect, allowCommit: state.scopeMaxEffect === "commit" });
+  const availableMaxEffect = state.scopeSystemMaxEffect || state.scopeMaxEffect;
+  applyScopeCapability({ maxEffect: availableMaxEffect, allowCommit: availableMaxEffect === "commit" });
   dom.taskScope.disabled = false;
   dom.taskScope.value = state.scopeMode;
   setTextIfChanged(dom.taskScopeStatus, taskScopeStatus(state.scopeMode));
@@ -1495,6 +1532,7 @@ function updateApprovalPlaybackStatus(approval, playback) {
 }
 
 function renderSnapshot(snapshot) {
+  if (staleSnapshotForCurrentTask(snapshot)) return;
   snapshot = guardTerminalSnapshot(snapshot);
   if (!snapshot) return;
   const priorSnapshot = state.snapshot;
@@ -1545,8 +1583,28 @@ function renderSnapshot(snapshot) {
     && (!snapshot.controlPending || unknownPendingCommand("resume") !== undefined);
   dom.resumeButton.classList.toggle("hidden", !canResume);
   dom.resumeButton.disabled = !canResume;
-  const canCancel = snapshot.taskId !== "default" && !["completed", "cancelled", "error"].includes(snapshot.status);
+  const unknownPause = unknownPendingCommand("urgent_stop");
+  const pauseBusy = pendingCommandKind("urgent_stop")
+    || (snapshot.controlPending === true && !unknownPause);
+  // Ending the task is the escape hatch when a pause request is still in
+  // flight.  Only a cancel already in flight (or a durable cancel pending
+  // receipt) disables the button; an earlier pause must not strand the user.
+  const unknownCancel = unknownPendingCommand("cancel");
+  const cancelBusy = pendingCommandKind("cancel")
+    || (snapshot.controlPending === true && state.lastControlReceipt?.kind === "cancel" && !unknownCancel);
+  const canPause = snapshot.taskId !== "default"
+    && snapshot.connection === "connected"
+    && !terminalStatus(snapshot.status)
+    && snapshot.status !== "paused"
+    && !pauseBusy;
+  dom.stopButton.disabled = !canPause;
+  dom.stopButton.setAttribute("aria-busy", String(pauseBusy));
+  const canCancel = snapshot.taskId !== "default"
+    && snapshot.connection === "connected"
+    && !terminalStatus(snapshot.status);
   dom.cancelButton.classList.toggle("hidden", !canCancel);
+  dom.cancelButton.disabled = !canCancel || cancelBusy;
+  dom.cancelButton.setAttribute("aria-busy", String(cancelBusy));
   const canStartNext = canStartAnotherTask(snapshot);
   dom.newTaskButton.disabled = !canStartNext;
   dom.nextTaskButton.disabled = !canStartNext;
@@ -1559,9 +1617,14 @@ function renderSnapshot(snapshot) {
   dom.nextTaskButton.textContent = nextTaskLabel;
   dom.sendTaskButton.disabled = state.taskStarting || state.sending;
   syncVoiceButtonInteractivity();
-  if (snapshot.transcript?.text) {
+  // Polls from the previous utterance must not paint over live ASR text.
+  const recording = state.voiceActive || state.voiceFinishing || state.voiceWanted;
+  if (snapshot.transcript?.text && !recording && !state.voiceConfirmation) {
     dom.transcriptBox.classList.remove("hidden");
     dom.transcriptText.textContent = snapshot.transcript.text;
+  } else if (snapshot.status === "paused" && !recording && priorSnapshot?.status !== "paused") {
+    dom.transcriptBox.classList.add("hidden");
+    dom.transcriptText.textContent = "";
   }
   renderApproval(snapshot.approval);
   applyPhoneView(view);
@@ -1732,6 +1795,8 @@ async function sendCommand(kind, extras = {}) {
     return undefined;
   }
   const command = { commandId: crypto.randomUUID(), taskId: state.taskId, kind, ...extras };
+  const initialTaskCommand = (kind === "text" || kind === "speech_final")
+    && (command.taskId === "default" || state.pendingTask);
   const controlCommand = kind === "pause" || kind === "urgent_stop" || kind === "speech_onset";
   const commandAt = controlCommand ? performance.now() : undefined;
   if (commandAt !== undefined) {
@@ -1762,6 +1827,7 @@ async function sendCommand(kind, extras = {}) {
     }
     state.reconnectFailures = 0;
     setConnection("connected", "已连接");
+    if (initialTaskCommand) state.taskStartFailureNotice = undefined;
     if (!canApplyTaskPayload(command, payload)) return undefined;
     applyPayload(payload);
     if (["pause", "urgent_stop", "speech_onset", "cancel", "resume"].includes(kind)) {
@@ -1792,12 +1858,11 @@ async function sendCommand(kind, extras = {}) {
       }
       return undefined;
     }
-    if ((kind === "text" || kind === "speech_final")
-      && command.taskId === "default"
-      && ![400, 401, 404, 409].includes(error.status)) {
-      // The first command may already have materialized a Host task even when
-      // its HTTP response was lost. Let pollState query this exact command
-      // receipt; keeping pendingTask=true would suppress that lookup.
+    if (initialTaskCommand) {
+      // The local draft must not suppress state polling after a rejected first
+      // command.  A 5xx still leaves the command in the receipt outbox, while
+      // a 4xx/409 means no new task was materialized; both need the page to
+      // leave the artificial pending-task state so the user can see/retry.
       state.pendingTask = false;
     }
     if (commandAt !== undefined) {
@@ -1821,9 +1886,23 @@ async function sendCommand(kind, extras = {}) {
       // authority for whether a new task may actually be created.
       settlePendingCommand(commandKey);
     }
-    handleNetworkError(error);
+    if (error.status === 0 || error.status >= 500) handleNetworkError(error);
+    else if (error.status !== 401) setConnection("connected", "已连接");
+    if (kind === "text" || kind === "speech_final") {
+      const unknown = error.status === 0 || error.status >= 500;
+      const notice = unknown
+        ? "委托回执尚未确认；连接恢复后会先核实，不会自动重发。"
+        : `这项委托没有开始：${error.message || "电脑没有接受这项委托。"}`;
+      if (initialTaskCommand) state.taskStartFailureNotice = notice;
+      setTaskStatus(notice);
+      if (kind === "speech_final") setVoiceStatus(unknown
+        ? "语音委托回执尚未确认；恢复后先核实，手机不会自动重发。"
+        : "电脑没有确认这项语音委托；本次没有自动重发。", "error");
+    }
     if (commandKey !== undefined && ![400, 401, 404, 409].includes(error.status)) {
       showNotice("命令收据尚未确认。连接恢复后会先查询同一编号，不会自动重发批准或提交。", "warning");
+    } else if (error.status !== 401) {
+      showNotice(error.message || "手机端操作没有完成，请稍后查看状态。", "warning");
     }
     if (error.status === 401) await enterPairing("手机授权已失效，请重新配对。");
     return undefined;
@@ -1912,6 +1991,7 @@ async function pollState() {
     if (error.status === 404 && error.code === "TASK_NOT_FOUND") {
       state.reconnectFailures = 0;
       setConnection("connected", "已连接");
+      if (state.taskStartFailureNotice) return;
       setTaskStatus("已连接，等待你的委托。");
       showNotice("");
       return;
@@ -2059,15 +2139,30 @@ function reviseFromApproval() {
 
 async function urgentStop() {
   if (pendingCommandKind("urgent_stop")) return;
+  const unknown = unknownPendingCommand("urgent_stop");
+  if (unknown) {
+    // A retry is only created by this explicit button click.  Keep the first
+    // command queryable until now; never resend it from polling or recovery.
+    state.pendingCommands.delete(unknown.key);
+    updatePendingAccessibility();
+  }
   dom.stopButton.disabled = true;
   stopLocalPlayback();
+  let payload;
   try {
-    const payload = await sendCommand("urgent_stop", { revision: state.snapshot?.revision, controlGeneration: state.snapshot?.controlGeneration });
-    setVoiceStatus(payload?.receipt?.status === "accepted" || payload?.receipt?.status === "applied"
+    payload = await sendCommand("urgent_stop", { revision: state.snapshot?.revision, controlGeneration: state.snapshot?.controlGeneration });
+    const paused = (payload?.receipt?.status === "accepted" || payload?.receipt?.status === "applied")
+      && state.snapshot?.status === "paused"
+      && state.snapshot?.controlPending !== true;
+    setVoiceStatus(paused
       ? "任务已暂停；手机播报也停了。"
       : "手机播报已停止，但电脑还没确认暂停。", "error");
   } finally {
-    dom.stopButton.disabled = false;
+    // An outcome_unknown/error has no authoritative snapshot. Re-rendering
+    // the old active snapshot here would erase the pending/connection notice;
+    // the normal receipt/state poll owns the eventual authoritative repaint.
+    if (payload && state.snapshot) renderSnapshot(state.snapshot);
+    else dom.stopButton.disabled = false;
   }
 }
 
@@ -2092,9 +2187,22 @@ async function cancelTask() {
   if (!snapshot || snapshot.taskId === "default" || ["completed", "cancelled", "error"].includes(snapshot.status)) return;
   if (typeof window.confirm === "function" && !window.confirm("确定取消当前任务吗？这会撤销当前确认，电脑不会再继续操作。")) return;
   if (pendingCommandKind("cancel")) return;
+  const unknown = unknownPendingCommand("cancel");
+  if (unknown) {
+    // Explicit user retry only; an outcome_unknown receipt is never replayed
+    // automatically and remains auditable until this click.
+    state.pendingCommands.delete(unknown.key);
+    updatePendingAccessibility();
+  }
   dom.cancelButton.disabled = true;
-  try { await sendCommand("cancel", { revision: snapshot.revision, controlGeneration: snapshot.controlGeneration }); }
-  finally { dom.cancelButton.disabled = false; }
+  let payload;
+  try { payload = await sendCommand("cancel", { revision: snapshot.revision, controlGeneration: snapshot.controlGeneration }); }
+  finally {
+    // Keep the unknown/error receipt and any explicit offline banner visible
+    // until a later command-receipt or state poll supplies the real outcome.
+    if (payload && state.snapshot) renderSnapshot(state.snapshot);
+    else dom.cancelButton.disabled = false;
+  }
 }
 
 function setVoiceStatus(text, mode = "idle") {
@@ -2252,6 +2360,7 @@ function voiceFinalCommandExtras(onset) {
   const cloudExtras = !revisionOnly && initial ? cloudInitialCommandExtras({ notify: false }) : {};
   if (cloudExtras === undefined) return undefined;
   return {
+    ...(onset?.correction ? { revision: onset.context.revision, controlGeneration: onset.context.controlGeneration } : {}),
     ...(revisionOnly ? {} : currentQuestionCommandExtras()),
     ...(revisionOnly || !initial ? {} : { scope: selectedTaskScope(), startBackend: selectedStartBackend(), ...cloudExtras }),
     ...(terminalFollowup ? { startBackend: "auto" } : {}),
@@ -2270,7 +2379,8 @@ function setVoiceConfirmationUi(confirmation, status, mode = confirmation?.phase
   if (dom.voiceConfirmCard?.dataset) dom.voiceConfirmCard.dataset.state = visualState;
   setTextIfChanged(dom.voiceConfirmText, confirmation.draft.text);
   setTextIfChanged(dom.voiceConfirmStatus, status);
-  setTextIfChanged(dom.voiceConfirmStateLabel, mode === "listening" ? "正在听确认" : mode === "reading" ? "正在复述" : mode === "submitting" ? "正在开始" : "等待确认");
+  const phaseLabel = mode === "listening" ? "正在听确认" : mode === "reading" ? "正在复述" : mode === "submitting" ? "正在开始" : "等待确认";
+  setTextIfChanged(dom.voiceConfirmStateLabel, `${phaseLabel} · 本项权限：${voiceConfirmationScopeLabel(confirmation)}`);
   if (dom.voiceConfirmPlaybackStatus && mode !== "reading") setTextIfChanged(dom.voiceConfirmPlaybackStatus, mode === "listening" ? "复述已结束；可以说“确认”。" : "可以重听这段委托。")
   const busy = mode === "submitting";
   if (dom.voiceConfirmStartButton) dom.voiceConfirmStartButton.disabled = busy;
@@ -2362,20 +2472,54 @@ function handleVoiceConfirmationTranscript(text) {
     void confirmVoiceTranscriptDraft({ fromVoice: true });
     return;
   }
+  if (result.status === "timeout") {
+    confirmationBoundaryExpired(confirmation);
+    return;
+  }
+  // A noise segment, an empty ASR final, or a first phrase other than the
+  // exact standalone “确认” rejects only that utterance.  The boundary has
+  // returned to its armed phase; keep the same deadline and start a fresh
+  // capture so a later real “确认” can still be heard without replaying the
+  // delegation or weakening the phrase classifier.
+  void restartVoiceConfirmationListening(confirmation);
+}
+
+async function restartVoiceConfirmationListening(confirmation) {
+  if (!voiceConfirmationContextMatches(confirmation)) return false;
+  const remaining = Number(confirmation.boundary?.remainingMs?.(Date.now()) ?? 0);
+  if (!Number.isFinite(remaining) || remaining <= 0) {
+    confirmationBoundaryExpired(confirmation);
+    return false;
+  }
+  confirmation.restarting = true;
+  confirmation.phase = "restarting";
   clearTimeout(state.voiceConfirmationTimer);
   state.voiceConfirmationTimer = undefined;
-  void stopVoiceConfirmationCapture();
-  confirmation.phase = "awaiting_button";
-  setVoiceConfirmationUi(confirmation, "没有听到单独的“确认”。请重新播放、点“确认开始”，或重新说。", "awaiting-confirmation");
-  setVoiceStatus("没有听到单独的“确认”；原委托仍未发送。", "error");
+  state.voiceWanted = false;
+  await stopVoiceConfirmationCapture();
+  if (!voiceConfirmationContextMatches(confirmation) || confirmation.restarting !== true) return false;
+  const started = beginVoiceConfirmationListening(confirmation);
+  confirmation.restarting = false;
+  if (started && voiceConfirmationContextMatches(confirmation)) {
+    setVoiceConfirmationUi(confirmation, "没有听到单独的“确认”；正在重新听，请再说一次“确认”。", "listening");
+    setVoiceStatus("没有听到单独的“确认”；正在重新听。", "listening");
+  }
+  return started;
 }
 
 function beginVoiceConfirmationListening(confirmation) {
   if (!voiceConfirmationContextMatches(confirmation)) return false;
   confirmation.phase = "listening";
-  confirmation.boundary = createConfirmationPhraseCapture({ playbackEndedAt: Date.now(), quietWindowMs: 450, timeoutMs: 8_000 });
+  if (!confirmation.boundary) {
+    confirmation.boundary = createConfirmationPhraseCapture({ playbackEndedAt: Date.now(), quietWindowMs: 450 });
+  }
+  const remaining = Number(confirmation.boundary.remainingMs?.(Date.now()) ?? 0);
+  if (!Number.isFinite(remaining) || remaining <= 0) {
+    confirmationBoundaryExpired(confirmation);
+    return false;
+  }
   clearTimeout(state.voiceConfirmationTimer);
-  state.voiceConfirmationTimer = window.setTimeout(() => confirmationBoundaryExpired(confirmation), 8_500);
+  state.voiceConfirmationTimer = window.setTimeout(() => confirmationBoundaryExpired(confirmation), remaining + 20);
   setVoiceConfirmationUi(confirmation, "复述已结束；正在听你说“确认”。", "listening");
   state.voiceConfirmationSpeechStarted = false;
   if (state.voiceCapabilities?.available && navigator.mediaDevices?.getUserMedia) {
@@ -2402,10 +2546,13 @@ function beginVoiceConfirmationListening(confirmation) {
 
 async function replayVoiceTranscriptDraft() {
   const confirmation = state.voiceConfirmation;
-  if (!voiceConfirmationContextMatches(confirmation) || confirmation.phase === "submitting" || confirmation.replayInFlight) return;
+  if (!voiceConfirmationContextMatches(confirmation) || confirmation.phase === "submitting" || confirmation.replayInFlight || confirmation.restarting) return;
   confirmation.replayInFlight = true;
   clearTimeout(state.voiceConfirmationTimer);
   confirmation.phase = "reading";
+  // Explicitly replaying the delegation is a new readback window.  Noise or
+  // a rejected phrase within one window reuses its boundary instead.
+  confirmation.boundary = undefined;
   confirmation.readbackId = undefined;
   feedbackPresenter.cancelDelegation?.(confirmation.delegationId);
   setVoiceConfirmationUi(confirmation, "正在停止上一轮确认收音，然后复述委托。", "reading");
@@ -2487,7 +2634,11 @@ function holdVoiceTranscriptForConfirmation(value, onset) {
 
 async function confirmVoiceTranscriptDraft({ fromVoice = false } = {}) {
   const confirmation = state.voiceConfirmation;
-  if (!voiceConfirmationContextMatches(confirmation) || confirmation.phase === "submitting" || confirmation.phase === "sent" || confirmation.replayInFlight) return false;
+  if (!voiceConfirmationContextMatches(confirmation)
+    || confirmation.phase === "submitting"
+    || confirmation.phase === "sent"
+    || confirmation.replayInFlight
+    || confirmation.restarting) return false;
   confirmation.actionInFlight = true;
   confirmation.phase = "submitting";
   setVoiceConfirmationUi(confirmation, fromVoice ? "已听到“确认”，正在开始这项委托。" : "正在开始这项委托。", "submitting");
@@ -2508,7 +2659,11 @@ async function confirmVoiceTranscriptDraft({ fromVoice = false } = {}) {
   if (payload && commandExtras.cloudDocument === true && state.snapshot?.result) void updateCloudDelivery(state.snapshot).catch(() => undefined);
   applyPhoneView(state.snapshot?.approval ? "approval" : state.snapshot?.result ? "result" : "task");
   if (payload) setVoiceStatus("已确认，委托开始执行。后续发送、付款或删除仍会单独询问。", "listening");
-  else setVoiceStatus("确认命令已发出，等待电脑回执；手机不会自动重发。", "error");
+  else if (unknownPendingCommand("speech_final")) {
+    setVoiceStatus("确认命令回执尚未确认；恢复后先核实，手机不会自动重发。", "error");
+  } else {
+    setVoiceStatus("电脑没有确认这项委托开始；本次没有自动重发。", "error");
+  }
   return true;
 }
 
@@ -2555,6 +2710,10 @@ function queueSpeechTranscript(text, onset = nextVoiceOnsetForFinal()) {
 
 async function drainVoiceFinalQueue() {
   if (state.voiceFinalDrainPromise) return state.voiceFinalDrainPromise;
+  // The first server transcript can go to readback without entering this
+  // queue. Never cache an already resolved empty drain: it would swallow the
+  // next correction for the remainder of the phone session.
+  if (!state.voiceFinalQueue.length) return;
   let drainPromise;
   drainPromise = (async () => {
     state.voiceFinalInFlight = true;
@@ -2667,6 +2826,10 @@ async function submitSpeechTranscript(text, record = {}) {
     return;
   }
   const payload = await sendCommand("speech_final", { utteranceId: onset.utteranceId, text: value, ...commandExtras });
+  if (onset.correction && state.taskId === onset.context.taskId) {
+    const accepted = payload?.receipt?.status === "applied" && state.snapshot?.revision > onset.context.revision;
+    setVoiceStatus(accepted ? "已收到改口，正在按新的要求继续。" : "改口尚未确认，请查看当前任务状态。", accepted ? "listening" : "error");
+  }
   if (initialTask && payload) {
     if (commandExtras.cloudDocument === true) state.cloudDocumentTaskId = state.taskId;
     lockStartBackend(true);
@@ -2765,6 +2928,22 @@ function onSpeechOnset() {
     setVoiceStatus("正在听取新的语音委托。", "listening");
     return;
   }
+  // A durable pause already stopped the old execution turn.  Speaking now is
+  // a correction to this same task, not another pause control request.  If we
+  // sent `speech_onset` here, Host would route it through applyControl again,
+  // leaving the task paused and the later final transcript unbound.
+  if (snapshot?.status === "paused" && snapshot.connection === "connected" && snapshot.controlPending !== true) {
+    const utteranceId = crypto.randomUUID();
+    state.voiceUtteranceGeneration += 1;
+    state.voiceOnset = { utteranceId, accepted: true, correction: true, context: currentVoiceContext() };
+    state.utteranceId = utteranceId;
+    state.voiceMetrics.onsetAt = performance.now();
+    state.voiceMetrics.uploadBacklogAtOnset = Math.max(0, state.voiceMetrics.chunksQueued - state.voiceMetrics.chunksSent);
+    publishVoiceMetrics();
+    stopLocalPlayback();
+    setVoiceStatus("任务仍保持暂停；正在听你对原要求的改口。", "listening");
+    return;
+  }
   if (isTerminalSnapshot(snapshot)) {
     const utteranceId = crypto.randomUUID();
     state.voiceUtteranceGeneration += 1;
@@ -2852,10 +3031,14 @@ function startRecognition({ purpose = "task" } = {}) {
     if (state.recognition !== recognition) return;
     let interim = "";
     let finalText = "";
+    let hasFinal = false;
     for (let index = event.resultIndex; index < event.results.length; index += 1) {
       const result = event.results[index];
       const text = result?.[0]?.transcript?.trim() || "";
-      if (result.isFinal) finalText += text;
+      if (result.isFinal) {
+        hasFinal = true;
+        finalText += text;
+      }
       else interim += text;
     }
     const visible = finalText || interim;
@@ -2864,7 +3047,19 @@ function startRecognition({ purpose = "task" } = {}) {
       else { dom.transcriptBox.classList.remove("hidden"); dom.transcriptText.textContent = visible; }
     }
     if (confirmationCapture) {
-      if (finalText) handleVoiceConfirmationTranscript(finalText);
+      // An empty/whitespace final is still a settled ASR segment.  Feed it to
+      // the bounded confirmation gate so the capture can restart for a fresh
+      // onset instead of silently waiting on a dead recognizer.
+      if (hasFinal) handleVoiceConfirmationTranscript(finalText);
+      return;
+    }
+    if (hasFinal && !finalText) {
+      if (state.snapshot?.status === "paused") {
+        setVoiceStatus("没有得到完整转写；原任务仍保持暂停。可以重新说，或改用文字输入。", "error");
+      } else {
+        setVoiceStatus("没有得到完整转写；这句没有提交。可以重新说，或改用文字输入。", "error");
+      }
+      clearVoiceOnset();
       return;
     }
     if (interim && !state.voiceFinalInFlight && state.voiceOnsetQueue.length === 0 && voiceOnsetConfirmed()) {
@@ -2877,6 +3072,7 @@ function startRecognition({ purpose = "task" } = {}) {
     // let a late final callback reuse the old approval or task generation.
     if (state.recognition !== recognition) return;
     if (!confirmationCapture) clearVoiceOnset();
+    if (!confirmationCapture && event.error !== "aborted") state.voiceWanted = false;
     if (event.error === "not-allowed" || event.error === "service-not-allowed") {
       state.voiceWanted = false;
       showNotice("浏览器没有授予麦克风或语音识别权限。请允许后重试，或直接输入文字。");
@@ -3125,6 +3321,7 @@ async function finishServerVoice() {
   const capturePurpose = state.voiceCapturePurpose;
   if (!sessionId) return;
   const taskCapture = capturePurpose === "task";
+  const isCorrection = taskCapture && state.voiceOnset?.correction === true;
   if (taskCapture) {
     state.voiceWanted = false;
     beginServerVoiceFinishUi();
@@ -3153,17 +3350,22 @@ async function finishServerVoice() {
       state.voiceEventCursor = 0;
       state.voiceChunkSequence = 0;
       state.voiceActive = false;
+      state.voiceWanted = false;
       state.voiceCapturePurpose = "task";
       clearTimeout(state.voiceConfirmationTimer);
       state.voiceConfirmationTimer = undefined;
       if (finished.transcript) handleVoiceConfirmationTranscript(finished.transcript);
       else if (state.voiceConfirmation) {
-        state.voiceConfirmation.phase = "awaiting_button";
-        setVoiceConfirmationUi(state.voiceConfirmation, "没有得到完整的确认转写；请点“确认开始”，或重听后再说。", "awaiting-confirmation");
+        void restartVoiceConfirmationListening(state.voiceConfirmation);
       }
     } else if (finished.transcript) {
       queueSpeechTranscript(finished.transcript);
       await drainVoiceFinalQueue();
+    } else if (taskCapture) {
+      clearVoiceOnset();
+      setVoiceStatus(state.snapshot?.status === "paused"
+        ? "没有得到完整转写；原任务仍保持暂停。可以重新说，或改用文字输入。"
+        : "没有得到完整转写；这句没有提交。可以重新说，或改用文字输入。", "error");
     }
   } catch (error) {
     finishFailed = true;
@@ -3184,7 +3386,7 @@ async function finishServerVoice() {
     state.voiceActive = false;
     state.voiceCapturePurpose = "task";
     clearVoiceOnset();
-    if (taskCapture && !state.voiceConfirmation && !finishFailed) setVoiceStatus("麦克风已关闭。你也可以直接输入文字。", "idle");
+    if (taskCapture && !isCorrection && !state.voiceConfirmation && !finishFailed) setVoiceStatus("麦克风已关闭。你也可以直接输入文字。", "idle");
   }
 }
 
@@ -3255,6 +3457,7 @@ async function enterPairing(message) {
   state.taskId = "default";
   state.snapshot = undefined;
   state.pendingTask = false;
+  state.taskStartFailureNotice = undefined;
   state.lastSequence = 0;
   state.pendingCommands.clear();
   updatePendingAccessibility();
@@ -3287,6 +3490,7 @@ async function enterPairing(message) {
   state.scopeMode = "read";
   state.scopeLocked = false;
   state.scopeMaxEffect = "read";
+  state.scopeSystemMaxEffect = "read";
   state.pairingDeviceName = undefined;
   if (state.voiceMode === "server") void cancelServerVoice();
   else stopRecognition();
@@ -3374,7 +3578,7 @@ async function enterTaskView() {
     setConnection("connected", "已连接");
     state.voiceCapabilities = bootstrap.voice;
     applyStartBackendCapabilities(bootstrap);
-    applyScopeCapability(bootstrap.scope);
+    applyScopeCapability(bootstrap.scope, { updateSystem: true });
     updateCloudTaskUi();
     state.voiceDisclosureAccepted = false;
     updateVoiceDisclosure(bootstrap.voice);
@@ -3417,15 +3621,17 @@ async function startNextTask({ focus = true } = {}) {
   // public methods only fill this ordinary read-only input; they never grant
   // draft/commit capability.
   const readOnlyEscape = canStartReadOnlyTask(state.snapshot);
+  state.taskStartFailureNotice = undefined;
   state.scopeMode = "read";
   state.startBackend = "auto";
   if (dom.startBackend) dom.startBackend.value = "auto";
   lockStartBackend(false);
   clearCloudSelection();
   state.scopeLocked = readOnlyEscape;
+  const availableMaxEffect = state.scopeSystemMaxEffect || state.scopeMaxEffect;
   applyScopeCapability(readOnlyEscape
     ? { maxEffect: "read", allowCommit: false }
-    : { maxEffect: state.scopeMaxEffect, allowCommit: state.scopeMaxEffect === "commit" });
+    : { maxEffect: availableMaxEffect, allowCommit: availableMaxEffect === "commit" });
   if (dom.taskScope) {
     dom.taskScope.disabled = readOnlyEscape;
     dom.taskScope.value = state.scopeMode;

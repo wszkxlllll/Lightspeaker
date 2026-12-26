@@ -1,5 +1,5 @@
 /**
- * One-shot gate for the spoken confirmation phrase.
+ * One confirmation per delegation, with multiple chances to be heard.
  *
  * This module deliberately does not know about tasks, approvals, commands, or
  * the microphone transport.  The caller feeds it a speech onset and the final
@@ -11,10 +11,10 @@
 
 export const CONFIRMATION_PHRASE = "确认";
 export const DEFAULT_CONFIRMATION_QUIET_MS = 450;
-export const DEFAULT_CONFIRMATION_TIMEOUT_MS = 8_000;
+export const DEFAULT_CONFIRMATION_TIMEOUT_MS = 12_000;
 
 const ZERO_WIDTH = /[\u200B-\u200D\uFEFF]/gu;
-const TRAILING_PUNCTUATION = /[。！？!?；;，,、]$/u;
+const TRAILING_PUNCTUATION = /[。！？!?.；;，,、]$/u;
 
 function finiteAt(value, fallback) {
   return Number.isFinite(value) ? Number(value) : fallback;
@@ -43,7 +43,8 @@ export function normalizeConfirmationTranscript(value) {
   if (typeof value !== "string") return "";
   let text = value.normalize("NFKC").replace(ZERO_WIDTH, "").trim();
   while (text && TRAILING_PUNCTUATION.test(text.at(-1))) text = text.slice(0, -1).trim();
-  return text;
+  // Some recognizers add a word boundary between the two characters.
+  return /^确\s+认$/u.test(text) ? CONFIRMATION_PHRASE : text;
 }
 
 /**
@@ -57,7 +58,7 @@ export function classifyConfirmationTranscript(value, { final = false } = {}) {
 }
 
 /**
- * Create a finite, one-shot transcript boundary.
+ * One bounded window for fresh utterances following the readback.
  *
  * `playbackEndedAt` is the local timestamp at which the委托/复述 finished.
  * A fresh speech onset is ignored until `quietWindowMs` has elapsed.  The
@@ -81,7 +82,7 @@ export function createConfirmationPhraseCapture({
   let onsetAt;
   let outcome;
 
-  const terminal = () => phase === "confirmed" || phase === "ignored" || phase === "timed_out" || phase === "cancelled";
+  const terminal = () => phase === "confirmed" || phase === "timed_out" || phase === "cancelled";
   const currentTime = (at) => finiteAt(at, clock());
   const waiting = (reason, at) => freezeResult({ status: "waiting", reason, readyAt, deadline, remainingMs: Math.max(0, deadline - currentTime(at)) });
 
@@ -124,8 +125,16 @@ export function createConfirmationPhraseCapture({
       return freezeResult({ status: "ignored", reason: phase === "waiting_quiet" ? "residual_audio" : "no_fresh_onset" });
     }
     const classified = classifyConfirmationTranscript(value, { final: true });
-    phase = classified.status === "confirmed" ? "confirmed" : "ignored";
-    outcome = freezeResult({ ...classified, onsetAt, settledAt: timestamp });
+    const segment = freezeResult({ ...classified, onsetAt, settledAt: timestamp });
+    if (classified.status !== "confirmed") {
+      // Reject just this utterance. Never carry an onset over to a late
+      // transcript, or extend the deadline because of background noise.
+      phase = "armed";
+      onsetAt = undefined;
+      return segment;
+    }
+    phase = "confirmed";
+    outcome = segment;
     return outcome;
   };
 

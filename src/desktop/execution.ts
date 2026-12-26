@@ -169,7 +169,13 @@ export class DesktopExecutionPort implements ExecutionPort {
     if (current !== undefined && current !== generation) return { confirmed: false, reason: "stale desktop stop generation" };
     for (const controller of this.active.get(taskId) ?? []) controller.abort(new Error("desktop execution stopped"));
     const stopped = await this.facade.stop(taskId, generation);
-    this.generations.set(taskId, generation + 1);
+    // The durable Task may advance its generation only after the driver has
+    // confirmed that no old operation can still cross the input boundary.  A
+    // read-only screenshot/inspection can report that confirmation immediately;
+    // an in-flight desktop action must leave the local generation unchanged so
+    // a later pause/cancel can retry with the same durable generation instead
+    // of being rejected as a stale control.
+    if (stopped.confirmed) this.generations.set(taskId, generation + 1);
     return stopped;
   }
 

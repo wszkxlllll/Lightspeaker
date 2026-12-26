@@ -54,12 +54,18 @@ export class CdpClient {
   private readonly pending = new Map<number, Pending>();
   private readonly listeners = new Set<(event: CdpEvent) => void>();
   private closed = false;
+  private evaluationTimedOut = false;
 
   private constructor(private readonly socket: CdpSocket, private readonly defaultTimeoutMs: number) {
     socket.addEventListener("message", (event) => this.onMessage(event.data));
     socket.addEventListener("close", () => this.fail(new Error("CDP socket closed")));
     socket.addEventListener("error", (event) => this.fail(new Error(`CDP socket error: ${String(event.error ?? "unknown")}`)));
   }
+
+  /** True after the websocket has failed or this client was explicitly closed. */
+  public get isClosed(): boolean { return this.closed; }
+  /** A lost renderer requires a new observation, never an input retry. */
+  public get needsReconnect(): boolean { return this.closed || this.evaluationTimedOut; }
 
   public static async connect(url: string, signal?: AbortSignal, options: CdpOptions = {}): Promise<CdpClient> {
     assertLoopback(url, "CDP endpoint");
@@ -92,15 +98,18 @@ export class CdpClient {
     return new CdpClient(socket, options.timeoutMs ?? 10_000);
   }
 
-  public command(method: string, params: Record<string, unknown> = {}, signal?: AbortSignal): Promise<Record<string, unknown>> {
+  public command(method: string, params: Record<string, unknown> = {}, signal?: AbortSignal, timeoutMs?: number): Promise<Record<string, unknown>> {
     if (this.closed) return Promise.reject(new Error("CDP client is closed"));
     signal?.throwIfAborted();
     const id = ++this.sequence;
+    const commandTimeoutMs = timeoutMs ?? this.defaultTimeoutMs;
     return new Promise<Record<string, unknown>>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
+        signal?.removeEventListener("abort", onAbort);
+        if (method === "Runtime.evaluate") this.evaluationTimedOut = true;
         reject(new Error(`CDP command timed out: ${method}`));
-      }, this.defaultTimeoutMs);
+      }, commandTimeoutMs);
       const onAbort = () => {
         clearTimeout(timer);
         this.pending.delete(id);
@@ -120,13 +129,15 @@ export class CdpClient {
     });
   }
 
-  public async evaluate<T>(expression: string, signal?: AbortSignal): Promise<T> {
+  public async evaluate<T>(expression: string, signal?: AbortSignal, timeoutMs?: number): Promise<T> {
     const response = await this.command("Runtime.evaluate", {
       expression,
       awaitPromise: true,
       returnByValue: true,
       userGesture: true,
-    }, signal);
+    }, signal, timeoutMs);
+    // A concurrent lightweight read can still finish after another one
+    // timed out. It does not restore the lost operation's binding.
     const exception = response.exceptionDetails;
     if (exception !== undefined) throw new Error(`page evaluation failed: ${errorText(exception)}`);
     const result = response.result;
@@ -141,9 +152,6 @@ export class CdpClient {
   }
 
   public close(): void {
-    if (this.closed) return;
-    this.closed = true;
-    try { this.socket.close(); } catch { /* already closed */ }
     this.fail(new Error("CDP client closed"));
   }
 
@@ -171,6 +179,10 @@ export class CdpClient {
   }
 
   private fail(error: Error): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.listeners.clear();
+    try { this.socket.close(); } catch { /* already closed */ }
     for (const [id, pending] of this.pending) {
       clearTimeout(pending.timer);
       if (pending.signal !== undefined && pending.onAbort !== undefined) pending.signal.removeEventListener("abort", pending.onAbort);

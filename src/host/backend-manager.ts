@@ -50,7 +50,8 @@ export class HostBackendManager {
   private readonly cloudArtifacts = new Map<string, CloudDocumentArtifact>();
   private readonly cloudArtifactExpiresAt = new Map<string, number>();
   private readonly cloudArtifactTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  private readonly operationSessions = new Map<string, { taskId: string; id: string; epoch: number }>();
+  private readonly operationSessions = new Map<string, { taskId: string; id: string; epoch: number; environmentId?: string }>();
+  private edgeDispatches = 0;
   private readonly taskBindings = new Map<string, { id?: string; epoch: number }>();
   private readonly initialId: string;
   private readonly lazy: boolean;
@@ -96,7 +97,26 @@ export class HostBackendManager {
     const binding = this.binding(task.taskId);
     const session = this.sessionFor(task.taskId, binding);
     if (session === undefined) return this.pendingRouteObservation(task, binding.epoch);
-    return addContext(await session.agentBrowser.observeForAgent(task, signal), session.descriptor, binding.epoch);
+    if (!session.needsReconnect) {
+      try {
+        const observation = await session.agentBrowser.observeForAgent(task, signal);
+        if (this.sessionFor(task.taskId, binding) === session) return addContext(observation, session.descriptor, binding.epoch);
+      } catch (error) {
+        if (!session.needsReconnect || binding.id !== "edge" || signal.aborted) throw error;
+      }
+    }
+    // Only repeat the read. A disconnected renderer may already have
+    // delivered the previous action, so never replay a stored operation.
+    if (binding.id !== "edge") throw new Error("HOST_BACKEND_UNAVAILABLE");
+    const fresh = await this.serializeRoute(async () => {
+      if (this.binding(task.taskId).id !== "edge") throw new Error("HOST_BACKEND_CHANGED");
+      return this.reconnectEdge(session, signal);
+    });
+    signal.throwIfAborted();
+    const observation = await fresh.agentBrowser.observeForAgent(task, signal);
+    const live = this.binding(task.taskId);
+    if (this.sessionFor(task.taskId, live) !== fresh) throw new Error("HOST_BACKEND_CHANGED");
+    return addContext(observation, fresh.descriptor, live.epoch);
   }
   public cacheEpoch(taskId?: string): string { return this.epochId(taskId); }
   public rememberObservationForTaskId(taskId: string, observation: unknown): void {
@@ -177,8 +197,12 @@ export class HostBackendManager {
       const session = this.sessionFor(context.task.taskId, binding);
       if (session === undefined) return { status: "blocked", reason: "当前操作环境尚未准备好，请重新选择。" };
       const execution = session.execution;
-      const result = await execution.execute.call(execution, context);
-      for (const operationId of operationIds(context.proposal.action)) this.operationSessions.set(operationId, { taskId: context.task.taskId, id: boundId, epoch: binding.epoch });
+      if (session.needsReconnect) return { status: "blocked", reason: "The browser disconnected. Observe the new page before acting." };
+      if (boundId === "edge") this.edgeDispatches++;
+      let result: ExecutionResult;
+      try { result = await execution.execute.call(execution, context); }
+      finally { if (boundId === "edge") this.edgeDispatches--; }
+      for (const operationId of operationIds(context.proposal.action)) this.operationSessions.set(operationId, { taskId: context.task.taskId, id: boundId, epoch: binding.epoch, environmentId: session.descriptor.environmentId });
       return {
         ...result,
         receipt: result.receipt && typeof result.receipt === "object" && !Array.isArray(result.receipt)
@@ -260,7 +284,7 @@ export class HostBackendManager {
       if (!receipt.routeChanged) return { status: "unconfirmed", missing: ["backend target did not change"] };
       return { status: "confirmed", result: { kind: "backend-switch", routeChanged: receipt.routeChanged, foregroundChanged: receipt.foregroundChanged, backendId: receipt.to, epoch: receipt.epoch } };
     }
-    const binding = operationIds(input.proposal.action).map((id) => this.operationSessions.get(id)).find((value): value is { taskId: string; id: string; epoch: number } => value !== undefined);
+    const binding = operationIds(input.proposal.action).map((id) => this.operationSessions.get(id)).find((value) => value !== undefined);
     if (binding === undefined) {
       // A single currently-created session is not enough evidence after a
       // restart: another configured backend may own the old operation. Keep
@@ -271,7 +295,7 @@ export class HostBackendManager {
       return { status: "unconfirmed", missing: ["backend session for operation is unavailable"] };
     }
     const session = this.sessionFor(binding.taskId, { id: binding.id, epoch: binding.epoch });
-    if (session === undefined) return { status: "unconfirmed", missing: ["backend session for operation is unavailable"] };
+    if (session === undefined || session.descriptor.environmentId !== binding.environmentId) return { status: "unconfirmed", missing: ["backend session for operation is unavailable"] };
     return session.verifier.verify(input);
   }
   public async stop(taskId: string, generation: number): Promise<{ confirmed: boolean; reason?: string }> {
@@ -350,7 +374,8 @@ export class HostBackendManager {
       return { accepted: true };
     }
     try {
-      await this.switchTo(taskId, { backend: startBackend }, new AbortController().signal, true);
+      const transition = await this.switchTo(taskId, { backend: startBackend }, new AbortController().signal, true);
+      if (transition.recoveryRequired) throw new Error("HOST_MANAGED_WINDOW_UNAVAILABLE");
       if (startBackend === "e2b" && cloudDocument) await this.prepareCloudDocument(taskId, this.sessionFor(taskId, this.binding(taskId)));
       return { accepted: true };
     } catch (error) {
@@ -496,10 +521,43 @@ export class HostBackendManager {
       ...(registered.has("e2b") ? ["e2b"] : []),
     ];
   }
-  private switchTo(taskId: string, request: SwitchRequest, signal: AbortSignal, includeCloud = false): Promise<SwitchTransition> {
-    const run = this.routeTail.then(() => this.switchToUnlocked(taskId, request, signal, includeCloud));
+  private serializeRoute<T>(operation: () => Promise<T>): Promise<T> {
+    const run = this.routeTail.then(operation);
     this.routeTail = run.then(() => undefined, () => undefined);
     return run;
+  }
+
+  private switchTo(taskId: string, request: SwitchRequest, signal: AbortSignal, includeCloud = false): Promise<SwitchTransition> {
+    return this.serializeRoute(() => this.switchToUnlocked(taskId, request, signal, includeCloud));
+  }
+
+  /** Called under routeTail. Rotate the whole owned backend so old element
+   * references, permit bindings and verifier results cannot cross sessions. */
+  private async reconnectEdge(previous: HostBackendSession, signal: AbortSignal): Promise<HostBackendSession> {
+    signal.throwIfAborted();
+    const current = this.sessions.get("edge");
+    if (current && current !== previous) return current;
+    if (this.edgeDispatches !== 0) throw new Error("HOST_BROWSER_ACTION_IN_FLIGHT");
+    this.sessions.delete("edge");
+    try {
+      await current?.close();
+      signal.throwIfAborted();
+      const fresh = await this.registry.create("edge", this.context);
+      if (signal.aborted) {
+        await fresh.close();
+        signal.throwIfAborted();
+      }
+      this.sessions.set("edge", fresh);
+      return fresh;
+    } finally {
+      // A failed or cancelled relaunch must leave the route selectable.
+      const id = this.sessions.has("edge") ? "edge" : undefined;
+      if (this.activeId === "edge") this.activeId = id;
+      this.epoch++;
+      for (const [key, route] of this.taskBindings) {
+        if (route.id === "edge") this.taskBindings.set(key, { id, epoch: route.epoch + 1 });
+      }
+    }
   }
 
   private async switchToUnlocked(taskId: string, request: SwitchRequest, signal: AbortSignal, includeCloud = false): Promise<SwitchTransition> {
@@ -537,12 +595,18 @@ export class HostBackendManager {
         if (cloud) this.taskSessions.set(taskId, session);
         else this.sessions.set(id, session);
       }
-      // The first unselected -> Edge choice also has to perform the native
-      // visible-window handoff.  Do not publish a route with no owned window;
-      // a visible-but-not-foreground window remains usable through CDP and is
-      // kept as the selected route with truthful native state in the receipt.
-      if ((handoffFrom === "cua" || handoffFrom === undefined) && id === "edge") {
+      // The last desktop route is not proof that the window still exists.
+      // Every new task entering Edge has to restore its owned target, even
+      // when the preceding task also finished in Edge.
+      if (current.id !== "edge" && id === "edge") {
+        const wasDisconnected = session.needsReconnect === true;
+        if (wasDisconnected) session = await this.reconnectEdge(session, signal);
         managedWindow = await this.edgeWindowHandoff("restoreAfterDesktopSwitch", signal);
+        if (!wasDisconnected && session.needsReconnect) {
+          await this.reconnectEdge(session, signal);
+          managedWindow = await this.edgeWindowHandoff("restoreAfterDesktopSwitch", signal);
+        }
+        if (signal.aborted) throw new Error("backend switch cancelled");
         // A visible but non-foreground Edge window remains a usable CDP
         // session. Only an unverified or absent window keeps the route on the
         // current backend for a retry.

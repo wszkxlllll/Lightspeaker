@@ -1053,7 +1053,37 @@ test("invalid observe proposals do not commit their model Plan/Memory update", a
   assert.equal(envelope.memory?.entries, undefined);
 });
 
-test("repeated stale same-class actions get one strategy hint then stop, while a changed scene resets the guard", async () => {
+test("repeated successful desktop presses with no visual progress give one hint and never block the next step", async () => {
+  const keys = ["f", "f", "Escape", "End"];
+  const provider = new QueueProvider(keys.map((key, i) => response("key-" + i, {
+    kind: "act", steps: [{ id: "stroke-" + i, action: "press", effect: "read",
+      arguments: { key, modifiers: key === "f" ? ["ctrl"] : [] }, target: {} }],
+  })));
+  let frame = 0;
+  const port = createHostAgentPort({ provider, browser: {
+    capabilities: (): GuiBackendCapabilities => ({
+      observe: { scopes: ["workspace"], supportsText: false, supportsStructured: false, supportsScreenshot: true },
+      actions: [{ name: "press", description: "keyboard", inputSchema: { type: "object", properties: { key: { type: "string" }, modifiers: { type: "array", items: { type: "string" } } } }, effects: ["read"], target: "none" }],
+    }),
+    async observeForAgent() {
+      frame++;
+      return { id: "frame-" + frame, summary: "desktop", complete: true,
+        image: { mediaType: "image/png" as const, dataBase64: frame === 4 ? "changed" : "same" } };
+    },
+  } });
+  const task = { taskId: "doc-repeat", revision: 0, controlGeneration: 0, userRequest: "edit the current draft", facts: [] };
+  const notes = [];
+  for (const key of keys) {
+    const result = await port.next({ task, signal: new AbortController().signal });
+    assert.equal(result.proposal.kind, "act");
+    const content = provider.requests.at(-1)?.input.at(-1)?.content?.[0];
+    notes.push(JSON.parse(content?.type === "text" ? content.text : "{}").memory?.latestProgress ?? "");
+    port.record(task.taskId, { kind: "act", execution: { status: "executed", receipt: { status: "performed" } } });
+  }
+  assert.deepEqual(notes.map(s => s.includes("输入焦点")), [false, false, true, false]);
+});
+
+test("repeated stale same-class actions get one strategy hint and a changed scene resets the hint", async () => {
   const repeatCapabilities: GuiBackendCapabilities = {
     observe: { scopes: ["workspace"], supportsText: false, supportsStructured: true, supportsScreenshot: true },
     actions: [{ name: "scroll", description: "scroll current desktop", inputSchema: { type: "object", additionalProperties: false, properties: { direction: { type: "string" } } }, effects: ["read"], target: "coordinates" }],

@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 import { ManagedBrowserWindowController, type ManagedBrowserControl } from "../managed-browser-host.js";
-import { parseNativeManagedWindowState } from "../native-managed-window.js";
+import { buildNativeManagedWindowScript, parseNativeManagedWindowState } from "../native-managed-window.js";
 
 type FakeWindowState = "normal" | "minimized" | "maximized" | "fullscreen" | "docked" | "unknown";
 
@@ -211,7 +212,7 @@ test("native foreground refusal is reported without blocking the managed browser
   });
 });
 
-test("native helper absence is conservative and does not claim activation", async () => {
+test("the same restored CDP window remains usable without claiming native focus", async () => {
   const control = new FakeBrowserControl();
   const controller = new ManagedBrowserWindowController(control, "target-owned", async () => undefined);
   await controller.prepareForDesktopSwitch();
@@ -219,8 +220,23 @@ test("native helper absence is conservative and does not claim activation", asyn
     action: "restored",
     changed: true,
     activated: false,
-    reason: "managed Edge native window state could not be verified",
+    visible: true,
+    reason: "managed Edge window restored by CDP; native focus unverified",
   });
+});
+
+test("CDP fallback never claims a different or still minimized window", async () => {
+  for (const change of ["moved", "minimized"]) {
+    const control = new FakeBrowserControl();
+    const controller = new ManagedBrowserWindowController(control, "target-owned", async () => {
+      if (change === "moved") control.windowId++;
+      else control.state = "minimized";
+      return undefined;
+    });
+    const result = await controller.restoreAfterDesktopSwitch();
+    assert.equal(result.activated, false);
+    assert.notEqual(result.visible, true);
+  }
 });
 
 test("native helper parser rejects malformed or non-boolean state", () => {
@@ -232,4 +248,39 @@ test("native helper parser rejects malformed or non-boolean state", () => {
     minimized: false,
     foreground: false,
   });
+});
+
+test("native helper follows an Edge launcher handoff without widening window ownership", () => {
+  const script = buildNativeManagedWindowScript(4242, "C:\\isolated\\lightspeaker-edge");
+  assert.doesNotMatch(script, /__LIGHTSPEAKER_(?:TARGET_PID|PROFILE_B64)__/u);
+  assert.match(script, /\[uint32\]4242/u);
+  assert.match(script, /Get-CimInstance -ClassName Win32_Process/u);
+  assert.match(script, /HashSet\[uint32\]/u);
+  assert.match(script, /ownedProcessIds\.Contains\(\$owner\)/u);
+  assert.match(script, /ownedProcessIds\.Count -ne 1/u);
+  assert.doesNotMatch(script, /ownedProcessIds\.Add\(\$targetProcessId/u);
+  assert.match(script, /--user-data-dir=/u);
+  assert.match(script, /Has-OwnedProfileArgument/u);
+  assert.match(script, /msedge\.exe/u);
+  assert.match(script, /msedge_proxy\.exe/u);
+  assert.doesNotMatch(script, /commandLine\.IndexOf\(\$profileMarker/u);
+  assert.match(script, /GetForegroundWindow/u);
+  assert.match(script, /QzpcaXNvbGF0ZWRcbGlnaHRzcGVha2VyLWVkZ2U=/u);
+});
+
+test("native profile match handles quoted paths and rejects prefixes without activating a window", { skip: process.platform !== "win32" }, () => {
+  const script = buildNativeManagedWindowScript(4242);
+  const matcher = script.slice(script.indexOf("function Has-OwnedProfileArgument"), script.indexOf("$ownedProcessIds ="));
+  const probe = matcher + String.raw`
+    $dir = 'E:\中文 资料\edge-[test]'
+    if (-not (Has-OwnedProfileArgument ('msedge.exe "--user-data-dir=' + $dir + '" --no-first-run') $dir)) { exit 1 }
+    if (-not (Has-OwnedProfileArgument ('msedge.exe --user-data-dir="' + $dir + '"') $dir)) { exit 2 }
+    if (-not (Has-OwnedProfileArgument 'msedge.exe --user-data-dir=E:\abc' 'e:\ABC')) { exit 3 }
+    if (Has-OwnedProfileArgument 'msedge.exe --user-data-dir=E:\abc2' 'E:\abc') { exit 4 }
+    if (Has-OwnedProfileArgument 'msedge.exe --user-data-dir=E:\abc' '') { exit 5 }
+    if (Has-OwnedProfileArgument 'msedge.exe --foo=--user-data-dir=E:\abc' 'E:\abc') { exit 6 }
+    exit 0
+  `;
+  const result = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(probe, "utf16le").toString("base64")], { windowsHide: true, timeout: 10_000 });
+  assert.equal(result.status, 0, result.stderr?.toString());
 });

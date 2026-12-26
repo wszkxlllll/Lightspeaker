@@ -109,6 +109,35 @@ test("public-web proxy uses the next validated address after a connect timeout",
   });
 });
 
+test("an opted-in loopback proxy cannot consume the last direct connection window", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 100_000 });
+  await withCleanProxyEnvironment(async (upstream) => {
+    let attempts = 0;
+    fakeConnectProxy(upstream, (socket) => {
+      attempts++;
+      t.mock.timers.tick(7_000);
+      socket.destroy();
+    });
+    const proxy = await PublicWebProxy.start({ resolver: dualStackResolver(), allowDirectFallback: true });
+    let timeLeft = 0;
+    // Exercise the actual local CONNECT transport. Never open an external
+    // test connection when the proxy switches to its validated direct route.
+    Object.assign(proxy, {
+      async connectDirectCandidates(_addresses: unknown, _port: number, _client: Socket, deadline: number) {
+        timeLeft = deadline - Date.now();
+        throw new Error("direct connection intentionally suppressed");
+      },
+    });
+    try {
+      await assert.rejects(proxyConnect(proxy.endpoint, "www.example.com:443"), /closed|ECONNRESET/);
+      assert.equal(attempts, 1);
+      assert.equal(timeLeft, 3_000);
+    } finally {
+      await proxy.close();
+    }
+  });
+});
+
 function dualStackResolver() {
   return async () => [
     { address: "2402:1f00:8001:320::80", family: 6 as const },

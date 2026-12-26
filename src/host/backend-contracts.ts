@@ -39,6 +39,8 @@ export interface HostBackendAgentBrowser {
  * not assemble an execution port from one backend with a review from another.
  */
 export interface HostBackendSession {
+  /** Replace the complete session, including Review and its old page bindings. */
+  readonly needsReconnect?: boolean;
   readonly descriptor: HostBackendDescriptor;
   readonly capabilities: GuiBackendCapabilities;
   readonly agentBrowser: HostBackendAgentBrowser;

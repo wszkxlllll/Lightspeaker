@@ -69,7 +69,14 @@ function createFixture() {
 
   function responseFor(command) {
     commands.push({ ...command });
-    if (command.kind === "speech_final" || command.kind === "text") {
+    const pause = command.kind === "urgent_stop";
+    const revise = snapshot.status === "paused" && command.kind === "speech_final";
+    if (pause || revise) {
+      assert.equal(command.taskId, snapshot.taskId);
+      snapshot = { ...snapshot, status: pause ? "paused" : "working",
+        controlGeneration: snapshot.controlGeneration + 1, revision: snapshot.revision + Number(revise),
+        progress: undefined, transcript: undefined, eventSequence: snapshot.eventSequence + 1 };
+    } else if (command.kind === "speech_final" || command.kind === "text") {
       taskCounter += 1;
       snapshot = {
         ...snapshot,
@@ -82,7 +89,7 @@ function createFixture() {
     return {
       receipt: {
         commandId: command.commandId,
-        status: "accepted",
+        status: pause || revise ? "applied" : "accepted",
         message: "local fixture",
         eventSequence: snapshot.eventSequence,
       },
@@ -404,6 +411,25 @@ async function runServerVoicePath() {
   assert.equal(fixture.taskCommands()[0].text, text, "server confirmation submits the original transcript only");
   assert.equal(fixture.commands.some((command) => command.kind === "approve"), false, "server delegation confirmation is not business approval");
   checks.push({ name: "server-qwen-chunks-finish-silence-and-original-text", passed: true });
+  // This path enters a readback without enqueuing the first ASR final. A
+  // completed empty drain must not swallow the next correction.
+  await waitFor(() => evaluate("document.querySelector('#delegationCard')?.classList.contains('hidden')"), "confirmed task view");
+  const activeTask = fixture.snapshot.taskId;
+  await click("#stopButton");
+  await waitFor(() => evaluate("!document.querySelector('#resumeButton')?.classList.contains('hidden')"), "confirmed pause");
+  const correction = "改为只看周日下午开放时间。";
+  fixture.setNextVoiceTranscript(correction);
+  await click("#micButton");
+  await waitFor(() => evaluate("Boolean(window.__fakeAudio.processor?.onaudioprocess)"), "paused correction capture");
+  await evaluate("window.__fakeAudio.emit(0.12)");
+  await click("#micButton");
+  await waitFor(() => fixture.taskCommands().length === 2, "new correction reaches the original task");
+  assert.deepEqual(fixture.commands.map(command => command.kind), ["speech_final", "urgent_stop", "speech_final"]);
+  assert.equal(fixture.snapshot.taskId, activeTask);
+  assert.equal(fixture.snapshot.revision, 1);
+  assert.equal(fixture.taskCommands()[1].text, correction);
+  assert.notEqual(fixture.taskCommands()[0].utteranceId, fixture.taskCommands()[1].utteranceId);
+  checks.push({ name: "server-readback-pause-and-correct-same-task", passed: true });
 }
 
 async function runServerVoiceRespeakPath() {

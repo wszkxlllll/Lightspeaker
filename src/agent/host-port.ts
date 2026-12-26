@@ -1,6 +1,6 @@
 import { appendFile } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
-import { applyModelState, buildProviderRequest, compactModelCallForHistory, compactModelContinuationForHistory, projectExperienceHints, projectObservationForHistory, projectObservationForModel } from "./context.js";
+import { applyModelState, buildProviderRequest, compactModelCallForHistory, compactModelContinuationForHistory, historyShortcut, projectExperienceHints, projectObservationForHistory, projectObservationForModel } from "./context.js";
 import { checkStatusClaims } from "./evidence.js";
 import { AgentTraceImageSink } from "./trace-image-sink.js";
 import { validateActProposal } from "./tool-schema.js";
@@ -238,7 +238,7 @@ export class HostAgentPort {
     this.setObservationNotice(task, observationState);
     const handoff = this.setHandoffObservation(task, observation);
     const historyObservation = projectObservationForHistory(observation, handoff);
-    this.updateRepeatObservation(task, observation);
+    this.updateRepeatObservation(task, observation, observationState.imageDigest);
     const sent = this.sentObservations.get(task.taskId);
     const repeatedObservation = sent?.revision === task.revision && sent.generation === task.controlGeneration && sent.observationId === observation.id;
     const modelObservation = repeatedObservation && observation.image === undefined
@@ -635,7 +635,10 @@ export class HostAgentPort {
 
   private updateRepeatFeedback(taskId: string, turn: PendingTurn, result: JsonValue): void {
     const actionKey = repeatActionKey(turn.response.decision);
-    if (actionKey === undefined) return;
+    if (actionKey === undefined) {
+      this.repeatPatterns.delete(taskId);
+      return;
+    }
     const record = asRecord(result);
     const stale = record?.kind === "review" && record.status === "needs_evidence";
     const backendKey = observationBackendKey(turn.observation);
@@ -659,8 +662,9 @@ export class HostAgentPort {
     this.repeatPatterns.set(taskId, next);
   }
 
-  private updateRepeatObservation(task: HostTaskView, observation: AgentObservation): RepeatPatternState {
-    const sceneFingerprint = observationSceneFingerprint(observation);
+  private updateRepeatObservation(task: HostTaskView, observation: AgentObservation, imageDigest?: string): RepeatPatternState {
+    // Desktop metadata can be constant while the visible document changes.
+    const sceneFingerprint = imageDigest ?? observationSceneFingerprint(observation);
     const backendKey = observationBackendKey(observation);
     const previous = this.repeatPatterns.get(task.taskId);
     const sameScene = previous !== undefined
@@ -668,33 +672,32 @@ export class HostAgentPort {
       && previous.generation === task.controlGeneration
       && previous.backendKey === backendKey
       && previous.sceneFingerprint === sceneFingerprint;
-    if (previous === undefined || previous.revision !== task.revision || previous.generation !== task.controlGeneration || previous.backendKey !== backendKey || !sameScene) {
+    if (!sameScene) {
       const reset: RepeatPatternState = {
-        actionKey: previous?.actionKey ?? "",
+        actionKey: "",
         ...(backendKey === undefined ? {} : { backendKey }),
         sceneFingerprint,
         revision: task.revision,
         generation: task.controlGeneration,
-        staleCount: sameScene ? previous!.staleCount : 0,
-        noProgressCount: sameScene && previous!.actionKey !== "" ? previous!.noProgressCount + 1 : 0,
-        noticeIssued: sameScene ? previous!.noticeIssued : false,
+        staleCount: 0,
+        noProgressCount: 0,
+        noticeIssued: false,
         blocked: false,
       };
       this.repeatPatterns.set(task.taskId, reset);
       return reset;
     }
-    if (previous.actionKey === "" || Math.max(previous.staleCount, previous.noProgressCount) < REPEAT_STALE_LIMIT) return previous;
-    if (!previous.noticeIssued) {
-      const notice: RepeatPatternState = { ...previous, noticeIssued: true };
-      this.repeatPatterns.set(task.taskId, notice);
-      const memory = this.memories.get(task.taskId);
-      if (memory !== undefined) {
-        memory.latestProgress = "同一后端的同类 GUI 动作已连续遇到过期目标或没有新的可见材料。请停止重复原提案，改用当前能力定位目标、必要时切换环境并使用新观察；若没有安全的新策略，交付已取得部分并说明缺口。";
-        this.memories.set(task.taskId, memory);
-      }
-      return notice;
+    if (!previous.actionKey) return previous;
+    const count = previous.noProgressCount + 1;
+    const issue = !previous.noticeIssued && Math.max(previous.staleCount, count) >= REPEAT_STALE_LIMIT;
+    const next = { ...previous, noProgressCount: count, noticeIssued: previous.noticeIssued || issue };
+    this.repeatPatterns.set(task.taskId, next);
+    const memory = this.memories.get(task.taskId);
+    if (issue && memory) {
+      // A one-turn hint, never a block or a replacement for the user's goal.
+      memory.observationNotice = "同一后端的同类 GUI 动作重复后没有可见进展。请对照当前画面确认输入焦点和操作区域，换一种方法继续，不要重复刚才的动作。";
     }
-    return previous;
+    return next;
   }
 
   private trackObservation(task: HostTaskView, observation: AgentObservation): ObservationState {
@@ -1659,7 +1662,10 @@ function observationFingerprint(observation: AgentObservation): { readonly finge
 
 function repeatActionKey(decision: ProviderResponse["decision"]): string | undefined {
   if (decision.kind !== "act" || decision.steps.length === 0) return undefined;
-  return decision.steps.map((step) => `${step.action}:${step.effect}`).join("|").slice(0, 240);
+  return decision.steps.map((step) => {
+    const chord = step.action === "press" ? JSON.stringify(historyShortcut(step.arguments)).toLowerCase() : "";
+    return `${step.action}:${step.effect}:${chord}`;
+  }).join("|").slice(0, 240);
 }
 
 function progressEffectForDecision(decision: ProviderResponse["decision"]): ActionEffect | undefined {

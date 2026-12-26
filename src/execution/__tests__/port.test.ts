@@ -150,6 +150,127 @@ test("screenshot fallback does not return an observation after cancellation or a
   await failedPort.close();
 });
 
+test("an in-flight browser action can be stopped again with the same durable generation", async () => {
+  const session = fakeSession("stop-retry-env");
+  const page = session.page as unknown as { click: (...args: any[]) => Promise<unknown> };
+  const originalClick = page.click.bind(page);
+  let clickCalls = 0;
+  let entered!: () => void;
+  const enteredPromise = new Promise<void>((resolve) => { entered = resolve; });
+  let release!: () => void;
+  const blocked = new Promise<void>((resolve) => { release = resolve; });
+  page.click = async (...args: any[]) => {
+    clickCalls += 1;
+    entered();
+    await blocked;
+    return originalClick(...args);
+  };
+  const port = new BrowserExecutionPort({ browserUrl: "https://example.test", browserOrigins: ["https://example.test"] }, {}, async () => session);
+  await port.observe({ task, proposal: observeProposal(task), signal: new AbortController().signal });
+  const draftProposal = { ...proposal, action: { steps: [{ ...proposal.action.steps[0]!, effect: "draft" as const }] } };
+  const running = port.execute({ task, proposal: draftProposal, signal: new AbortController().signal });
+  await enteredPromise;
+
+  const firstStop = await port.stop(task.taskId, task.controlGeneration);
+  assert.equal(firstStop.confirmed, false);
+  assert.match(firstStop.reason ?? "", /in-flight browser action/u);
+
+  release();
+  const execution = await running;
+  assert.equal(execution.status, "blocked");
+
+  // The action result remains bounded by the original operation and is never
+  // replayed. The second stop is allowed to settle the same durable generation
+  // instead of being rejected as stale after SerialExecutor's local bump.
+  const secondStop = await port.stop(task.taskId, task.controlGeneration);
+  assert.equal(secondStop.confirmed, true);
+  assert.equal(clickCalls, 1);
+  await port.close();
+});
+
+test("a confirmed retry resumes the incremented Task generation for an evidence-gated action", async () => {
+  const session = fakeSession("stop-resume-evidence-env");
+  const page = session.page as unknown as { click: (...args: any[]) => Promise<unknown> };
+  const originalClick = page.click.bind(page);
+  let entered!: () => void;
+  const enteredPromise = new Promise<void>((resolve) => { entered = resolve; });
+  let release!: () => void;
+  const blocked = new Promise<void>((resolve) => { release = resolve; });
+  page.click = async (...args: any[]) => {
+    entered();
+    await blocked;
+    return originalClick(...args);
+  };
+  const evidenceCalls: string[] = [];
+  const port = new BrowserExecutionPort({ browserUrl: "https://example.test", browserOrigins: ["https://example.test"] }, {
+    captureEvidence: async ({ step }) => {
+      evidenceCalls.push(step.action);
+      return {
+        facts: { observed: "draft", submitBoundary: "absent", automaticPersistence: "absent", consequences: [] },
+        control: { kind: "draft", enabled: true, located: true },
+      };
+    },
+  }, async () => session);
+  await port.observe({ task, proposal: observeProposal(task), signal: new AbortController().signal });
+  const draftProposal = { ...proposal, action: { steps: [{ ...proposal.action.steps[0]!, effect: "draft" as const }] } };
+  const running = port.execute({ task, proposal: draftProposal, signal: new AbortController().signal });
+  await enteredPromise;
+
+  assert.equal((await port.stop(task.taskId, 0)).confirmed, false);
+  release();
+  assert.equal((await running).status, "blocked");
+  assert.equal((await port.stop(task.taskId, 0)).confirmed, true);
+
+  // The first unknown stop did not advance durable Task state. The confirmed
+  // retry persists generation 1; the real Task resume then advances it to 2.
+  const resumedTask = { ...task, status: "running", controlGeneration: 2 };
+  const dragProposal = {
+    kind: "act" as const,
+    taskId: resumedTask.taskId,
+    revision: resumedTask.revision,
+    generation: resumedTask.controlGeneration,
+    action: { steps: [{ id: "evidence-drag", action: "drag", effect: "draft" as const, arguments: {}, target: { from: { reference: "css:#read" }, to: { reference: "css:#read" } } }] },
+  };
+  const resumed = await port.execute({ task: resumedTask, proposal: dragProposal, signal: new AbortController().signal });
+  assert.equal(resumed.status, "executed");
+  assert.deepEqual(evidenceCalls, ["drag"]);
+  await port.close();
+});
+
+test("a single stop confirms an in-flight read-only navigation and drains without replay", async () => {
+  const session = fakeSession("cancel-navigation-env");
+  const page = session.page as unknown as { navigate: (...args: any[]) => Promise<unknown> };
+  const originalNavigate = page.navigate.bind(page);
+  let entered!: () => void;
+  const enteredPromise = new Promise<void>((resolve) => { entered = resolve; });
+  let release!: () => void;
+  const blocked = new Promise<void>((resolve) => { release = resolve; });
+  let navigateCalls = 0;
+  page.navigate = async (...args: any[]) => {
+    navigateCalls += 1;
+    entered();
+    await blocked;
+    return originalNavigate(...args);
+  };
+  const port = new BrowserExecutionPort({ browserUrl: "https://example.test", browserOrigins: ["https://example.test"], publicWeb: true }, {}, async () => session);
+  const navigationProposal = {
+    kind: "act" as const,
+    taskId: task.taskId,
+    revision: task.revision,
+    generation: task.controlGeneration,
+    action: { steps: [{ id: "cancel-navigation", action: "navigate", effect: "read" as const, arguments: { mode: "back" }, target: { reference: "page:viewport" } }] },
+  };
+  const running = port.execute({ task, proposal: navigationProposal, signal: new AbortController().signal });
+  await enteredPromise;
+  const stopped = await port.stop(task.taskId, task.controlGeneration);
+  assert.equal(stopped.confirmed, true);
+  assert.match(stopped.reason ?? "", /read-only browser operation/u);
+  release();
+  assert.equal((await running).status, "blocked");
+  assert.equal(navigateCalls, 1);
+  await port.close();
+});
+
 test("concurrent callers share one browser startup and both use the same session", async () => {
   let starts = 0;
   let release!: () => void;

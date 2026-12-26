@@ -64,7 +64,13 @@ export class CuaDesktopDriver implements DesktopDriver {
   private readonly desktopCoordinateObservations = new Map<string, CuaObservation>();
   private readonly desktopPreviousObservations = new Map<string, CuaObservation>();
   private readonly windowRefs = new Map<string, CuaWindowTarget>();
-  private readonly active = new Map<string, Set<AbortController>>();
+  /**
+   * Keep the kind of work admitted for each task.  A screenshot/inspection is
+   * safe to cancel once its signal is aborted; a desktop action is different:
+   * it may already have crossed the native input boundary and must remain an
+   * outcome-unknown stop until the caller verifies it.
+   */
+  private readonly active = new Map<string, Set<ActiveOperation>>();
   private readonly authorizer: CuaAuthorizer;
   private readonly maxElements: number;
   private readonly maxDepth: number;
@@ -240,7 +246,7 @@ export class CuaDesktopDriver implements DesktopDriver {
   }
 
   public async observe(input: DesktopObserveRequest, signal: AbortSignal): Promise<DesktopObservation> {
-    return this.runTask(input.task.taskId, signal, (operationSignal) => this.enqueue(async () => {
+    return this.runTask(input.task.taskId, "read", signal, (operationSignal) => this.enqueue(async () => {
       this.assertNotClosed();
       await this.ensureOpen(operationSignal);
       await this.ensureForegroundForOpen(operationSignal);
@@ -253,7 +259,7 @@ export class CuaDesktopDriver implements DesktopDriver {
   }
 
   public async inspect(input: DesktopInspectRequest, signal: AbortSignal): Promise<DesktopInspection> {
-    return this.runTask(input.task.taskId, signal, (operationSignal) => this.enqueue(async () => {
+    return this.runTask(input.task.taskId, "read", signal, (operationSignal) => this.enqueue(async () => {
       this.assertNotClosed();
       await this.ensureOpen(operationSignal);
       if (input.observation.environmentId !== this.environmentId || !samePublicTarget(input.observation.target, this.environmentId, this.currentTarget)) {
@@ -304,7 +310,7 @@ export class CuaDesktopDriver implements DesktopDriver {
   }
 
   public async execute(input: DesktopExecuteRequest, signal: AbortSignal): Promise<DesktopActionResult> {
-    return this.runTask(input.task.taskId, signal, (operationSignal) => this.enqueue(async () => {
+    return this.runTask(input.task.taskId, "action", signal, (operationSignal) => this.enqueue(async () => {
       this.assertNotClosed();
       await this.ensureOpen(operationSignal);
       const operationId = randomUUID();
@@ -367,7 +373,7 @@ export class CuaDesktopDriver implements DesktopDriver {
   }
 
   public async verify(input: DesktopVerifyRequest, signal: AbortSignal): Promise<DesktopVerification> {
-    return this.runTask(input.task.taskId, signal, (operationSignal) => this.enqueue(async () => {
+    return this.runTask(input.task.taskId, "read", signal, (operationSignal) => this.enqueue(async () => {
       this.assertNotClosed();
       if (input.execution.status !== "performed") return { status: "unconfirmed", reason: "CUA_ACTION_NOT_PERFORMED", missing: ["driver dispatch"] };
       await this.ensureOpen(operationSignal);
@@ -414,14 +420,16 @@ export class CuaDesktopDriver implements DesktopDriver {
   public async stop(taskId: string, _controlGeneration: number): Promise<DesktopStopResult> {
     const operations = this.active.get(taskId);
     if (operations === undefined || operations.size === 0) return { confirmed: true };
-    for (const controller of operations) controller.abort(new Error("CUA task stopped"));
-    return { confirmed: false, reason: "CUA stop requested; an in-flight or pre-dispatch operation is not yet confirmed stopped" };
+    const hasAction = [...operations].some((operation) => operation.kind === "action");
+    for (const operation of operations) operation.controller.abort(new Error("CUA task stopped"));
+    if (!hasAction) return { confirmed: true, reason: "CUA read operation cancelled before it could update the task" };
+    return { confirmed: false, reason: "CUA stop requested; an in-flight or pre-dispatch desktop action is not yet confirmed stopped" };
   }
 
   public async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
-    for (const operations of this.active.values()) for (const controller of operations) controller.abort(new Error("CUA driver closed"));
+    for (const operations of this.active.values()) for (const operation of operations) operation.controller.abort(new Error("CUA driver closed"));
     this.active.clear();
     this.coordinateInspectionCache.clear();
     this.desktopCoordinateObservations.clear();
@@ -473,6 +481,11 @@ export class CuaDesktopDriver implements DesktopDriver {
         ...(this.maxImageDimension === undefined ? {} : { max_image_dimension: this.maxImageDimension }),
         ...(query === undefined ? {} : { query }),
       }, signal);
+    // Some native SDK versions return a pending screenshot even after the
+    // AbortSignal has fired. Do not let that late read replace the shared
+    // latest observation after a paused task has already handed the desktop to
+    // another task.
+    signal.throwIfAborted();
     if (result.isError === true) throw new CuaError(result.errorCode ?? "CUA_OBSERVE_FAILED", resultErrorMessage(result));
     if (result.degraded === true) throw new CuaError("CUA_OBSERVE_DEGRADED", result.text ?? "CUA observation was degraded");
     const structured = parseStructuredJson(result);
@@ -895,20 +908,26 @@ export class CuaDesktopDriver implements DesktopDriver {
     return run;
   }
 
-  private runTask<T>(taskId: string, parent: AbortSignal, operation: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  private runTask<T>(taskId: string, kind: ActiveOperation["kind"], parent: AbortSignal, operation: (signal: AbortSignal) => Promise<T>): Promise<T> {
     const controller = new AbortController();
     const abort = (): void => controller.abort(parent.reason);
     if (parent.aborted) abort(); else parent.addEventListener("abort", abort, { once: true });
-    const operations = this.active.get(taskId) ?? new Set<AbortController>();
-    operations.add(controller);
+    const active: ActiveOperation = { controller, kind };
+    const operations = this.active.get(taskId) ?? new Set<ActiveOperation>();
+    operations.add(active);
     this.active.set(taskId, operations);
     return operation(controller.signal).finally(() => {
       parent.removeEventListener("abort", abort);
-      operations.delete(controller);
+      operations.delete(active);
       if (operations.size === 0) this.active.delete(taskId);
     });
   }
 }
+
+type ActiveOperation = {
+  readonly controller: AbortController;
+  readonly kind: "read" | "action";
+};
 
 export const CuaDriverComputer = CuaDesktopDriver;
 

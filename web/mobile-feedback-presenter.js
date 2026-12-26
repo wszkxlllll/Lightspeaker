@@ -41,7 +41,11 @@ export class MobileFeedbackPresenter {
     if (snapshot.approval) return;
     // Ordinary progress remains visible in the page/timeline. Automatic
     // mobile speech is reserved for terminal results and explicit notes.
-    if (!snapshot.result || !["completed", "cancelled", "error"].includes(String(snapshot.status || "").toLocaleLowerCase())) return;
+    const terminal = ["completed", "cancelled", "error"].includes(String(snapshot.status || "").toLocaleLowerCase());
+    // Cancel/error snapshots may have no business result body, but their
+    // terminal state is still user-relevant and must be announced after a
+    // reconnect. Ordinary working snapshots remain silent here.
+    if (!terminal || (!snapshot.result && !["cancelled", "error"].includes(String(snapshot.status || "").toLocaleLowerCase()))) return;
     const kind = "result";
     const priority = MOBILE_FEEDBACK_PRIORITY.result;
     this.#latestPublic = { text: notice, taskId: snapshot.taskId, revision: snapshot.revision, kind, priority };
@@ -156,8 +160,19 @@ export class MobileFeedbackPresenter {
     const normalized = String(status || "");
     this.#state.lastControlReceipt = { kind, status: normalized, at: Date.now() };
     const accepted = normalized === "accepted" || normalized === "applied";
+    const snapshot = this.#state.snapshot;
+    const cancellationSettled = kind === "cancel" && snapshot?.status === "cancelled" && snapshot.controlPending !== true;
+    const pauseSettled = (kind === "pause" || kind === "urgent_stop")
+      && snapshot?.status === "paused"
+      && snapshot.controlPending !== true;
+    const resumeSettled = kind === "resume"
+      && snapshot?.status !== "paused"
+      && snapshot?.controlPending !== true;
     let text;
-    if (!accepted) {
+    if (!accepted
+      || (kind === "cancel" && !cancellationSettled)
+      || ((kind === "pause" || kind === "urgent_stop") && !pauseSettled)
+      || (kind === "resume" && !resumeSettled)) {
       text = kind === "resume"
         ? "电脑还没确认继续，任务先保持暂停。"
         : kind === "cancel"

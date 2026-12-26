@@ -14,12 +14,10 @@ export function createCloudDelivery({ root, requestInfo, download }) {
   let currentKey = "";
   let currentMetadata;
   let currentObjectUrl;
-  let loading = false;
 
   function clear() {
     currentKey = "";
     currentMetadata = undefined;
-    loading = false;
     revokeObjectUrl();
     root.replaceChildren();
     root.classList.add("hidden");
@@ -93,14 +91,9 @@ export function createCloudDelivery({ root, requestInfo, download }) {
       addRefreshButton(view, "刷新文档状态");
       return;
     }
-    setStatus(view.status, "文档已收取，可以下载到手机。", "ready");
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = "button button-primary cloud-download-button";
-    button.textContent = "下载文档";
-    button.setAttribute("aria-label", `下载云电脑文档：${filename}`);
-    button.addEventListener("click", () => void downloadDocument(view, button));
-    view.actions.append(button);
+    // Prepare the authenticated bytes before painting the link. A tap then
+    // triggers the browser's native download without an async popup.
+    void prepareDocument(view, metadata);
   }
 
   function addRefreshButton(view, label) {
@@ -113,11 +106,12 @@ export function createCloudDelivery({ root, requestInfo, download }) {
   }
 
   async function refresh(snapshot, view = renderShell(snapshot)) {
-    if (!requestInfo || loading || !snapshot?.taskId) return;
-    loading = true;
+    if (!requestInfo || view.loading || !snapshot?.taskId) return;
+    view.loading = true;
     setStatus(view.status, "正在读取云端文档状态……", "pending");
     try {
       const response = await requestInfo(snapshot.taskId);
+      if (!root.contains(view.actions)) return;
       if (!response) {
         setStatus(view.status, "暂时没有可取回的文档。原任务结果仍在，可以稍后再试。", "error");
         addRefreshButton(view, "重新读取文档状态");
@@ -129,19 +123,21 @@ export function createCloudDelivery({ root, requestInfo, download }) {
       setStatus(view.status, "暂时无法读取文档状态。请稍后再试，原任务不会重复执行。", "error");
       addRefreshButton(view, "重新读取文档状态");
     } finally {
-      loading = false;
+      view.loading = false;
     }
   }
 
-  async function downloadDocument(view, button) {
-    if (!download || !currentMetadata?.filename || !view.snapshot?.taskId || button.disabled) return;
-    button.disabled = true;
+  async function prepareDocument(view, metadata) {
+    if (!download || !metadata?.filename || !view.snapshot?.taskId) return;
+    const isCurrent = () => metadata === currentMetadata && root.contains(view.actions);
+    view.actions.replaceChildren();
     setStatus(view.status, "正在读取文档……", "pending");
     try {
       const result = await download(view.snapshot.taskId);
+      if (!isCurrent()) return;
       const blob = result?.blob;
       if (!blob || blob.size === 0) throw new Error("empty document");
-      const expected = currentMetadata.size;
+      const expected = metadata.size;
       if (Number.isSafeInteger(expected) && expected !== blob.size) {
         throw new Error("document size mismatch");
       }
@@ -149,22 +145,51 @@ export function createCloudDelivery({ root, requestInfo, download }) {
       currentObjectUrl = URL.createObjectURL(blob);
       const anchor = document.createElement("a");
       anchor.href = currentObjectUrl;
-      anchor.download = currentMetadata.filename;
-      anchor.target = "_blank";
+      anchor.download = metadata.filename;
       anchor.rel = "noopener";
-      anchor.className = "cloud-download-link";
-      anchor.textContent = "再次下载文档";
-      anchor.setAttribute("aria-label", `再次下载云电脑文档：${currentMetadata.filename}`);
-      anchor.addEventListener("click", () => setStatus(view.status, "已准备下载文档；若 Safari 打开预览，请在预览中使用分享或下载。", "ready"));
-      view.actions.replaceChildren(anchor);
-      setStatus(view.status, `已读取 ${formatBytes(blob.size)}，可以保存到手机。`, "ready");
-      // Keep an explicit link in the UI for Safari, while attempting the
-      // gesture-preserving download once. The link remains if the browser
-      // chooses a preview instead of a download shelf.
-      anchor.click();
+      anchor.className = "button button-primary cloud-download-button cloud-download-link";
+      anchor.textContent = "下载文档";
+      anchor.setAttribute("aria-label", `下载云电脑文档：${metadata.filename}`);
+      view.actions.append(anchor);
+      let fallback;
+      anchor.addEventListener("click", (event) => {
+        if (!isCurrent()) { event.preventDefault(); return; }
+        setStatus(view.status, "已准备下载文档，请在浏览器下载记录中查看。" + (fallback ? "若没有记录，可用系统分享保存。" : ""), "ready");
+        if (fallback && !fallback.isConnected) view.actions.append(fallback);
+      });
+      // The original tap's activation may have expired while fetching bytes.
+      // Share only a File on a fresh user gesture, never an authenticated URL.
+      let file;
+      if (typeof navigator.share === "function" && typeof File === "function") {
+        try {
+          const candidate = new File([blob], metadata.filename, { type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document" });
+          if (typeof navigator.canShare === "function" && navigator.canShare({ files: [candidate] })) file = candidate;
+        } catch { /* Retain a normal download link on unsupported browsers. */ }
+      }
+      if (file) {
+        const share = document.createElement("button");
+        share.className = "text-button cloud-file-share";
+        share.type = "button";
+        share.textContent = "没下载成功？用系统分享保存";
+        share.addEventListener("click", async () => {
+          if (!isCurrent() || share.disabled) return;
+          share.disabled = true;
+          try {
+            await navigator.share({ files: [file] });
+            if (isCurrent()) setStatus(view.status, "已交给系统处理。请到刚才选择的位置查看文件。", "ready");
+          } catch (error) {
+            if (isCurrent()) setStatus(view.status, error?.name === "AbortError"
+              ? "已取消分享，可重新选择保存位置。"
+              : "浏览器未能打开系统分享，请尝试浏览器下载。", "warning");
+          } finally { share.disabled = false; }
+        });
+        fallback = share;
+      }
+      setStatus(view.status, "文档已收取，点一下即可下载。", "ready");
     } catch {
-      setStatus(view.status, "文档没有完整取回，暂不能下载。请稍后重试。", "error");
-      button.disabled = false;
+      if (!isCurrent()) return;
+      setStatus(view.status, "云端文档已收取，手机尚未取回完整文件。请重试。", "error");
+      addRefreshButton(view, "重新读取文档");
     }
   }
 

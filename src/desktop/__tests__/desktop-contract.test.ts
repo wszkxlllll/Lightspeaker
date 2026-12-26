@@ -60,6 +60,7 @@ class FakeDesktopDriver implements DesktopDriver {
   public nextReceiptTargetKind: "desktop" | "window" | undefined;
   public omitAfter = false;
   public inspectionObservationIds: string[] = [];
+  public stopResult: { confirmed: boolean; reason?: string } = { confirmed: true };
 
   public capabilities(): GuiBackendCapabilities {
     return {
@@ -110,7 +111,7 @@ class FakeDesktopDriver implements DesktopDriver {
     return { status: "confirmed", result: { actualText: "read back from fake editor", source: input.execution.after?.observationId ?? "none" } };
   }
 
-  public async stop(): Promise<{ confirmed: boolean }> { return { confirmed: true }; }
+  public async stop(): Promise<{ confirmed: boolean; reason?: string }> { return this.stopResult; }
   public async close(): Promise<void> { this.closed = true; }
 }
 
@@ -193,6 +194,32 @@ test("desktop factory binds one driver to the shared Host session and verifies a
     await session.close();
   }
   assert.equal(driver.closed, true);
+});
+
+test("desktop stop keeps an unconfirmed generation retryable and task-local", async () => {
+  const driver = new FakeDesktopDriver();
+  const task = taskPort(baseTask, [], []);
+  const factory = createDesktopBackendFactory({ id: "desktop-test", descriptor: { id: "lightspeaker-desktop-test", version: "v1", kind: "native" }, createDriver: async () => driver });
+  const session = await factory.create(context(task, driver));
+  const otherTask = { ...baseTask, taskId: "desktop-contract-other-task" };
+  try {
+    await session.execution.observe?.({ task: baseTask, proposal: { kind: "observe", taskId: baseTask.taskId, revision: 0, generation: 0, request: {} }, signal: new AbortController().signal });
+    await session.execution.observe?.({ task: otherTask, proposal: { kind: "observe", taskId: otherTask.taskId, revision: 0, generation: 0, request: {} }, signal: new AbortController().signal });
+
+    driver.stopResult = { confirmed: false, reason: "desktop input may still be in flight" };
+    const first = await session.execution.stop(baseTask.taskId, 0);
+    assert.equal(first.confirmed, false);
+
+    driver.stopResult = { confirmed: true };
+    const other = await session.execution.stop(otherTask.taskId, 0);
+    assert.equal(other.confirmed, true);
+    // The failed stop above did not consume task A's durable generation.  A
+    // later cancel/pause with generation 0 must still reach the driver.
+    const retry = await session.execution.stop(baseTask.taskId, 0);
+    assert.equal(retry.confirmed, true);
+  } finally {
+    await session.close();
+  }
 });
 
 test("desktop execution continues only a declared read click after a known foreground handoff and keeps the native receipt", async () => {

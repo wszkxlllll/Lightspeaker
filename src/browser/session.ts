@@ -24,6 +24,8 @@ export interface BrowserSession {
   readonly pageId: string;
   readonly page: BrowserPage;
   readonly visible: boolean;
+  /** Only owned sessions can opt in to replacement at a read boundary. */
+  readonly needsReconnect?: boolean;
   navigate(url: string, signal?: AbortSignal): Promise<BrowserObservation>;
   observe(signal?: AbortSignal): Promise<BrowserObservation>;
   /** Optional only for a self-owned, visible managed browser window. */

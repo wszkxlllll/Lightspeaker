@@ -164,6 +164,7 @@ test("a timed-out public navigate quarantines a late chrome-error and keeps the 
       const record = error as { readonly code?: string; readonly message?: string };
       return record.code === "BROWSER_NAVIGATION_FAILED"
         && record.message?.includes("NET::ERR_TIMED_OUT") === true
+        && record.message.includes("local Page.navigate deadline")
         && record.message.includes("about:blank")
         && !record.message.includes("chrome-error");
     },
@@ -256,6 +257,211 @@ test("a second explicit navigation clears timeout quarantine before a late frame
   assert.equal(fake.navigateCount(failedUrl), 1);
   page.close();
 });
+
+test("public HTTP navigation, history, and reload share the thirty-second budget", async () => {
+  const fake = new NavigationTimingFakeCdp("https://public.example.com/start");
+  const page = new BrowserPage({
+    environmentId: "public-navigation-budget",
+    pageId: "public-navigation-budget",
+    approvedOrigins: [],
+    cdp: fake as unknown as CdpClient,
+    initialUrl: fake.url,
+    publicWeb: true,
+    publicWebResolver: async () => [{ address: "93.184.216.34", family: 4 as const }],
+  });
+  const waitTimeouts: number[] = [];
+  const originalWaitForReady = page.waitForReady.bind(page);
+  page.waitForReady = async (signal, minimumGeneration, timeoutMs, expectedUrl) => {
+    waitTimeouts.push(timeoutMs ?? 10_000);
+    return originalWaitForReady(signal, minimumGeneration, timeoutMs, expectedUrl);
+  };
+  try {
+    const before = await page.observe();
+    fake.emit({ method: "Network.requestWillBeSent", params: { type: "Document", request: { url: fake.url, method: "GET" } } });
+    await page.navigate({
+      mode: "open",
+      url: "https://public.example.com/target",
+      source: "public",
+      target: { locator: { kind: "page" }, expectedPageId: page.pageId, expectedObservationId: before.observationId },
+    });
+    const openCommand = fake.lastCommand("Page.navigate");
+    assert.ok(openCommand.timeoutMs !== undefined && openCommand.timeoutMs > 29_000 && openCommand.timeoutMs <= 30_000);
+    assert.ok(waitTimeouts[0] !== undefined && waitTimeouts[0] < openCommand.timeoutMs, "ready wait must receive the remaining shared budget");
+    const navigationReads = fake.readTimeouts.filter((timeout) => timeout !== undefined);
+    assert.ok(navigationReads.length >= 4, "the URL and snapshot are read for readiness and again after observer installation");
+    assert.ok(navigationReads.every((timeout) => timeout > 10_000 && timeout < openCommand.timeoutMs!), "reads during a redirect share the remaining budget");
+    await page.observe();
+    assert.equal(fake.readTimeouts.at(-1), undefined, "ordinary observations keep the default CDP timeout");
+
+    await page.navigate({ mode: "back" });
+    const historyCommand = fake.lastCommand("Page.navigateToHistoryEntry");
+    assert.ok(historyCommand.timeoutMs !== undefined && historyCommand.timeoutMs > 29_000 && historyCommand.timeoutMs <= 30_000);
+
+    await page.navigate({ mode: "reload" });
+    const reloadCommand = fake.lastCommand("Page.reload");
+    assert.ok(reloadCommand.timeoutMs !== undefined && reloadCommand.timeoutMs > 29_000 && reloadCommand.timeoutMs <= 30_000);
+  } finally {
+    page.close();
+  }
+});
+
+test("private navigation keeps the ordinary ten-second CDP default", async () => {
+  const fake = new NavigationTimingFakeCdp("https://example.test/start");
+  const page = new BrowserPage({
+    environmentId: "private-navigation-budget",
+    pageId: "private-navigation-budget",
+    approvedOrigins: ["https://example.test"],
+    cdp: fake as unknown as CdpClient,
+    initialUrl: fake.url,
+    publicWeb: false,
+  });
+  const waitTimeouts: number[] = [];
+  const originalWaitForReady = page.waitForReady.bind(page);
+  page.waitForReady = async (signal, minimumGeneration, timeoutMs, expectedUrl) => {
+    waitTimeouts.push(timeoutMs ?? 10_000);
+    return originalWaitForReady(signal, minimumGeneration, timeoutMs, expectedUrl);
+  };
+  try {
+    await page.observe();
+    await page.navigate({ mode: "open", url: "https://example.test/target", source: "explicit" });
+    const command = fake.lastCommand("Page.navigate");
+    assert.equal(command.timeoutMs, undefined);
+    assert.equal(waitTimeouts[0], 10_000);
+  } finally {
+    page.close();
+  }
+});
+
+test("a cancelled dispatched navigation stops only the current page load", async () => {
+  const fake = new CancellationNavigationFakeCdp("https://example.test/start");
+  const page = new BrowserPage({
+    environmentId: "navigation-cancel-stop",
+    pageId: "navigation-cancel-stop",
+    approvedOrigins: ["https://example.test"],
+    cdp: fake as unknown as CdpClient,
+    initialUrl: fake.url,
+    publicWeb: false,
+  });
+  const controller = new AbortController();
+  try {
+    const pending = page.navigate({ mode: "open", url: "https://example.test/slow", source: "explicit" }, controller.signal);
+    for (let attempt = 0; attempt < 10 && !fake.navigationStarted; attempt += 1) await Promise.resolve();
+    controller.abort(new Error("navigation cancelled"));
+    const cancelled = assert.rejects(pending, /navigation cancelled/u);
+    const nextRead = page.observe();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(fake.stopLoadingCount, 1);
+    assert.equal(fake.reads, 0, "a new task must not read the previous navigation while Edge is stopping");
+    fake.finishStopping();
+    await cancelled;
+    assert.equal((await nextRead).url, fake.url);
+    assert.ok(fake.reads > 0);
+  } finally {
+    page.close();
+  }
+});
+
+class NavigationTimingFakeCdp {
+  public url: string;
+  public readonly readTimeouts: (number | undefined)[] = [];
+  public readonly commands: { readonly method: string; readonly timeoutMs?: number }[] = [];
+  private readonly initialUrl: string;
+  private listener: ((event: CdpEvent) => void) | undefined;
+
+  public constructor(initialUrl: string) {
+    this.url = initialUrl;
+    this.initialUrl = initialUrl;
+  }
+
+  public onEvent(listener: (event: CdpEvent) => void): () => void {
+    this.listener = listener;
+    return () => { this.listener = undefined; };
+  }
+
+  public emit(event: CdpEvent): void { this.listener?.(event); }
+
+  public lastCommand(method: string): { readonly method: string; readonly timeoutMs?: number } {
+    const command = [...this.commands].reverse().find((entry) => entry.method === method);
+    assert.ok(command, `expected ${method} to be dispatched`);
+    return command;
+  }
+
+  public async command(method: string, params: Record<string, unknown> = {}, _signal?: AbortSignal, timeoutMs?: number): Promise<Record<string, unknown>> {
+    this.commands.push({ method, ...(timeoutMs === undefined ? {} : { timeoutMs }) });
+    if (method === "Page.getNavigationHistory") {
+      return {
+        entries: [
+          { id: 1, url: this.initialUrl, userTypedURL: this.initialUrl, transitionType: "typed" },
+          { id: 2, url: this.url, userTypedURL: this.url, transitionType: "typed" },
+        ],
+        currentIndex: this.url === this.initialUrl ? 0 : 1,
+      };
+    }
+    if (method === "Page.navigate") {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      this.url = String(params.url);
+      this.emit({ method: "Page.frameNavigated", params: { frame: { id: "main", url: this.url } } });
+    } else if (method === "Page.navigateToHistoryEntry") {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      this.url = this.initialUrl;
+      this.emit({ method: "Page.frameNavigated", params: { frame: { id: "main", url: this.url } } });
+    } else if (method === "Page.reload") {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      this.emit({ method: "Page.frameNavigated", params: { frame: { id: "main", url: this.url } } });
+    }
+    return {};
+  }
+
+  public async evaluate<T>(expression: string, _signal?: AbortSignal, timeoutMs?: number): Promise<T> {
+    this.readTimeouts.push(timeoutMs);
+    if (expression === "location.href") return this.url as T;
+    if (expression.includes("if (!Number.isInteger(window.__lightspeakerDomMutationVersion))")) return 0 as T;
+    return rawRecoveryObservation(this.url) as T;
+  }
+
+  public close(): void { this.listener = undefined; }
+}
+
+class CancellationNavigationFakeCdp {
+  public url: string;
+  public navigationStarted = false;
+  public stopLoadingCount = 0;
+  public reads = 0;
+  public finishStopping!: () => void;
+  private listener: ((event: CdpEvent) => void) | undefined;
+
+  public constructor(initialUrl: string) {
+    this.url = initialUrl;
+  }
+
+  public onEvent(listener: (event: CdpEvent) => void): () => void {
+    this.listener = listener;
+    return () => { this.listener = undefined; };
+  }
+
+  public async command(method: string, _params: Record<string, unknown> = {}, signal?: AbortSignal): Promise<Record<string, unknown>> {
+    if (method === "Page.navigate") {
+      this.navigationStarted = true;
+      return new Promise<Record<string, unknown>>((_resolve, reject) => {
+        signal?.addEventListener("abort", () => reject(signal.reason instanceof Error ? signal.reason : new Error("navigation cancelled")), { once: true });
+      });
+    }
+    if (method === "Page.stopLoading") {
+      this.stopLoadingCount += 1;
+      await new Promise<void>((resolve) => { this.finishStopping = resolve; });
+    }
+    return {};
+  }
+
+  public async evaluate<T>(expression: string): Promise<T> {
+    this.reads += 1;
+    if (expression === "location.href") return this.url as T;
+    if (expression.includes("if (!Number.isInteger(window.__lightspeakerDomMutationVersion))")) return 0 as T;
+    return rawRecoveryObservation(this.url) as T;
+  }
+
+  public close(): void { this.listener = undefined; }
+}
 
 class RecoveryFakeCdp {
   public url: string;

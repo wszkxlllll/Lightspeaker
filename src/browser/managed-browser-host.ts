@@ -139,7 +139,7 @@ export class ManagedBrowserWindowController {
       if (state !== undefined && info.state !== "minimized") {
         this.state = undefined;
         await this.control.command("Target.activateTarget", { targetId: this.targetId }, signal);
-        return { action: "unchanged", changed: false, ...await this.nativeActivation(signal), reason: "managed window state changed outside Host" };
+        return { action: "unchanged", changed: false, ...await this.nativeActivation(info.windowId, signal), reason: "managed window state changed outside Host" };
       }
       if (info.state === "minimized") {
         const previousState = state?.previousState === "normal" || state?.previousState === "maximized" || state?.previousState === "fullscreen" || state?.previousState === "docked"
@@ -158,7 +158,7 @@ export class ManagedBrowserWindowController {
         changed = true;
       }
       await this.control.command("Target.activateTarget", { targetId: this.targetId }, signal);
-      const native = await this.nativeActivation(signal);
+      const native = await this.nativeActivation(info.windowId, signal);
       this.state = undefined;
       return { action: changed ? "restored" : "unchanged", changed, ...native };
     } catch (error) {
@@ -170,10 +170,18 @@ export class ManagedBrowserWindowController {
     }
   }
 
-  private async nativeActivation(signal?: AbortSignal): Promise<Pick<BrowserWindowHandoffResult, "activated" | "visible" | "foreground" | "reason">> {
+  private async nativeActivation(windowId: number, signal?: AbortSignal): Promise<Pick<BrowserWindowHandoffResult, "activated" | "visible" | "foreground" | "reason">> {
     if (this.ensureNativeVisible === undefined) return { activated: true };
     const state = await this.ensureNativeVisible(signal);
-    if (state === undefined) return { activated: false, reason: "managed Edge native window state could not be verified" };
+    if (!state?.found) {
+      // If Windows process metadata isn't available, the owned target can
+      // still confirm its own non-minimized bounds. This does not imply focus.
+      const live = await this.windowInfo(signal);
+      if (live?.windowId === windowId && ["normal", "maximized", "fullscreen"].includes(live.state)) {
+        return { activated: false, visible: true, reason: "managed Edge window restored by CDP; native focus unverified" };
+      }
+      return { activated: false, reason: "managed Edge native window state could not be verified" };
+    }
     const visible = state.found && state.visible && !state.minimized;
     const foreground = visible && state.foreground;
     if (!visible) return { activated: false, visible: false, foreground: false, reason: "managed Edge window is not visible" };
@@ -475,6 +483,7 @@ export class ManagedBrowserSession implements BrowserSession {
   public get pageId(): string { return this.page.pageId; }
   public get profileRoot(): string { return this.host.profileRoot; }
   public get visible(): boolean { return this.host.visible; }
+  public get needsReconnect(): boolean { return this.closed || this.page.needsReconnect || this.host.disconnected; }
   public async navigate(url: string, signal?: AbortSignal): Promise<BrowserObservation> { return this.page.navigate(url, signal); }
   public async observe(signal?: AbortSignal): Promise<BrowserObservation> { return this.page.observe(signal); }
   public async prepareForDesktopSwitch(signal?: AbortSignal): Promise<BrowserWindowHandoffResult> { return this.host.prepareForDesktopSwitch(signal); }
@@ -488,6 +497,7 @@ export class ManagedBrowserSession implements BrowserSession {
 }
 
 export class ManagedBrowserHost {
+  public get disconnected(): boolean { return this.closed || this.browserCdp?.isClosed === true; }
   public readonly environmentId: string;
   public readonly profileRoot: string;
   public readonly visible: boolean;
@@ -679,7 +689,7 @@ export class ManagedBrowserHost {
   private async ensureNativeVisibleWindow(signal?: AbortSignal): Promise<NativeManagedWindowState | undefined> {
     const processId = this.child?.pid;
     if (processId === undefined) return undefined;
-    return showOwnedManagedEdgeWindow(processId, signal);
+    return showOwnedManagedEdgeWindow(processId, signal, this.profileRoot);
   }
 
   public async prepareForDesktopSwitch(signal?: AbortSignal): Promise<BrowserWindowHandoffResult> {

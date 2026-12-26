@@ -40,6 +40,7 @@ const BASE_INSTRUCTIONS = [
   "When the current observation says that no operation environment is selected, the first decision must be one act call containing only switch_app with a listed backend. Choose from the user's goal and the next capability needed: public website reading generally belongs on Edge, while operating an existing local application or reading a local document generally starts on CUA. This is semantic task judgment, not keyword routing; if the goal is ambiguous, ask one focused clarification. Do not observe again, finish, navigate, or touch a business page before that selection; this placeholder contains no personal screen or webpage. If no backend is listed, report that the authorized environment is unavailable and remain recoverable.",
   "If a full-desktop target is not visible, use Start, the taskbar, or a shortcut; never assume app activation.",
   "After a backend switch, use the returned frame; the named app is not assumed active. Reuse bounded public facts and sources, but never reuse old controls or references.",
+  "For document edits, focus the document body before typing. Find/search boxes only search the current document. If one is open unintentionally, dismiss it and focus the intended insertion point. After typing, check the text in the body on the next frame. If it is missing, inspect focus before retrying. Keep information already found when changing apps.",
   "An effect declaration is not approval. The program, Review, Execution, and Verifier—not you—decide whether a step is allowed, whether a write was dispatched, and whether a business result is verified.",
   "A task permission ceiling is not a request to submit. For a read-only or draft request, answer or finish from the observed facts even when the ceiling allows commit; only an explicit submission intent or a reliable pending submission requirement should lead you to propose an effect=commit step.",
   "Never use a clarify decision to ask for approval, rejection, phone confirmation, or permission to send/submit/save. Approval is a Host Review state, not missing user information. When the required write fields are complete and the current submit/send/save control is observed, propose an act step with effect=commit; Review will create the real approval card and pause before dispatch. A plain user reply never approves a write.",
@@ -165,7 +166,8 @@ function compactGuiArgumentsForHistory(name: ProviderToolCall["name"], value: Js
     const backend = action === "switch_app" && isJsonObject(step.arguments) && typeof step.arguments.backend === "string"
       ? compactMemoryText(step.arguments.backend, 80)
       : undefined;
-    const actionArguments: JsonObject = backend === undefined ? {} : { backend };
+    const actionArguments: JsonObject = backend !== undefined ? { backend }
+      : action === "press" && isJsonObject(step.arguments) ? historyShortcut(step.arguments) : {};
     const target = compactTargetForHistory(step.target);
     const expected = Array.isArray(step.expected)
       ? step.expected.slice(0, 2).map((item): JsonObject => {
@@ -192,6 +194,20 @@ function compactGuiArgumentsForHistory(name: ProviderToolCall["name"], value: Js
     ...(observationNote === undefined ? {} : { observationNote }),
     steps,
   };
+}
+
+/** Keep navigation shortcuts distinguishable without preserving typed characters. */
+export function historyShortcut(args: JsonObject): JsonObject {
+  const keys = Array.isArray(args.keys) ? args.keys : undefined;
+  const key = keys?.at(-1) ?? args.key;
+  const modifiers = keys ? keys.slice(0, -1) : args.modifiers ?? [];
+  if (typeof key !== "string" || !Array.isArray(modifiers) || modifiers.length > 3) return {};
+  if (modifiers.some((value) => typeof value !== "string" || !/^(?:ctrl|control|shift|meta|cmd|command|win|alt|option)$/iu.test(value))) return {};
+  const navigation = /^(?:escape|esc|tab|home|end|enter|return|pageup|pagedown|(?:arrow)?(?:left|right|up|down)|backspace|delete|f(?:[1-9]|1[0-2]))$/iu.test(key);
+  const shortcut = modifiers.some((value) => /^(?:ctrl|control|cmd|command|meta|win)$/iu.test(String(value)))
+    && /^[a-z]$/iu.test(key);
+  if (!navigation && !shortcut) return {};
+  return keys ? { keys } : { key, ...(modifiers.length ? { modifiers } : {}) };
 }
 
 function compactTargetForHistory(value: unknown): JsonObject {

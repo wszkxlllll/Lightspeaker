@@ -142,6 +142,68 @@ test("an unbound task can reuse an existing session and still performs the activ
   await manager.close();
 });
 
+test("each consecutive task selecting Edge restores its window, including after a previous Edge task", async () => {
+  const calls: string[] = [];
+  const manager = new HostBackendManager(registry(calls), { config: { backend: "edge", autoStartBackend: true } as any, task: {} as any }, "edge", undefined, { lazy: true });
+  for (const id of ["first", "next"]) {
+    const current = task(id);
+    await manager.prepareTask(id, "auto");
+    assert.equal((await manager.execute({ task: current, proposal: switchProposal(id, "edge"), signal: new AbortController().signal })).status, "executed");
+    await manager.finalizeTask(id);
+  }
+  assert.equal((await manager.prepareTask("manual", "edge")).accepted, true);
+  assert.deepEqual(calls, ["edge:create", "edge:restore", "edge:restore", "edge:restore"]);
+  await manager.close();
+});
+
+test("a failed explicit Edge handoff is not a successfully prepared task", async () => {
+  const calls: string[] = [];
+  const edge = makeSession("edge", calls);
+  edge.execution.restoreAfterDesktopSwitch = async () => ({ action: "unchanged", changed: false, activated: false, visible: false });
+  const manager = new HostBackendManager(registry(calls), { config: { backend: "edge", autoStartBackend: true } as any, task: {} as any }, "edge", edge, { lazy: true });
+  const prepared = await manager.prepareTask("manual", "edge");
+  assert.equal(prepared.accepted, false);
+  assert.equal(manager.capabilities("manual").backendId, "backend-selection");
+  await manager.close();
+});
+
+test("lost Edge rotates once on a read and cannot verify or repeat the old action in the new environment", async () => {
+  const calls: string[] = [];
+  let lost = false;
+  const previous = makeSession("edge", calls);
+  const disconnected = {
+    ...previous,
+    descriptor: { ...previous.descriptor, environmentId: "before-close" },
+    get needsReconnect() { return lost; },
+  };
+  const manager = new HostBackendManager(registry(calls), { config: { backend: "edge" } as any, task: {} as any }, "edge", disconnected);
+  const current = task("lost-browser");
+  const signal = new AbortController().signal;
+  const before = await manager.observeForAgent(current, signal);
+  const action = { task: current, signal, proposal: { ...switchProposal(current.taskId, "edge"),
+    action: { steps: [{ id: "one", action: "click", operationId: "click-1", arguments: {}, target: {}, effect: "read" }] } } } as any;
+  const execution = await manager.execute(action);
+  lost = true;
+  assert.equal((await manager.execute(action)).status, "blocked");
+  const [left, right] = await Promise.all([manager.observeForAgent(current, signal), manager.observeForAgent(current, signal)]);
+  assert.equal(manager.projectObservation(before, current.taskId), undefined);
+  assert.equal(manager.descriptor(current.taskId).environmentId, "edge-env");
+  assert.equal(left.id, right.id);
+  assert.equal((await manager.verify({ ...action, execution })).status, "unconfirmed");
+  for (const step of ["edge:create", "edge:close", "edge:execute"]) assert.equal(calls.filter(c => c === step).length, 1);
+  await manager.close();
+});
+
+test("an aborted observation never relaunches a disconnected Edge session", async () => {
+  const calls: string[] = [];
+  const manager = new HostBackendManager(registry(calls), { config: { backend: "edge" } as any, task: {} as any }, "edge", {
+    ...makeSession("edge", calls), needsReconnect: true,
+  });
+  await assert.rejects(manager.observeForAgent(task("cancelled"), AbortSignal.abort()), /abort/i);
+  assert.deepEqual(calls, []);
+  await manager.close();
+});
+
 test("concurrent first choices serialize shared startup and Edge handoff without duplicating sessions", async () => {
   const calls: string[] = [];
   const manager = new HostBackendManager(registry(calls), { config: { backend: "edge", autoStartBackend: true } as any, task: {} as any }, "edge", undefined, { lazy: true });

@@ -575,6 +575,29 @@ test("CUA stop aborts an admitted task without closing the target application", 
   assert.equal(fake.calls.some((call) => call.name === "kill_app"), false);
 });
 
+test("CUA confirms a stop for an in-flight screenshot read", async () => {
+  const { driver, fake } = rig();
+  let entered!: () => void;
+  const enteredPromise = new Promise<void>((resolve) => { entered = resolve; });
+  let release!: () => void;
+  const blocked = new Promise<void>((resolve) => { release = resolve; });
+  const original = fake.callTool.bind(fake);
+  fake.callTool = async (name, argumentsJson) => {
+    if (name === "get_window_state") {
+      entered();
+      await blocked;
+    }
+    return original(name, argumentsJson);
+  };
+  const running = driver.observe({ task, scope: "window", includeScreenshot: true }, new AbortController().signal);
+  await enteredPromise;
+  const stopped = await driver.stop(task.taskId, task.controlGeneration);
+  assert.equal(stopped.confirmed, true);
+  release();
+  await assert.rejects(running);
+  await driver.close();
+});
+
 test("CUA option validation fails closed without a target", () => {
   assert.throws(() => new CuaDesktopDriver({
     driverExecutablePath: "driver",

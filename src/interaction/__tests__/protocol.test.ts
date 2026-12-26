@@ -132,6 +132,96 @@ test("explicit cancel is distinct from the urgent pause control", async () => {
   assert.equal(controller.snapshot().status, "cancelled");
 });
 
+test("a paused task accepts a fresh voice correction without issuing another pause", async () => {
+  const controls: string[] = [];
+  const texts: string[] = [];
+  const controller = new InteractionController("paused-voice-correction", {
+    requestControl: async (request) => { controls.push(request.kind); return { applied: true }; },
+    onUserText: (input) => { texts.push(input.text); },
+  });
+  controller.setWorking();
+  const oldUtterance = "old-utterance";
+  assert.equal((await controller.handle(command(controller.taskId, "old-partial", "speech_partial", { utteranceId: oldUtterance, text: "旧要求" }))).status, "accepted");
+  assert.equal((await controller.handle(command(controller.taskId, "pause-before-correction", "urgent_stop"))).status, "applied");
+  assert.equal(controller.snapshot().status, "paused");
+  assert.equal(controller.snapshot().controlGeneration, 1);
+
+  const lateOldFinal = await controller.handle(command(controller.taskId, "old-final", "speech_final", { utteranceId: oldUtterance, text: "旧要求的迟到尾包" }));
+  assert.equal(lateOldFinal.status, "rejected");
+  assert.equal(lateOldFinal.message, "暂停前的语音转写已失效。");
+
+  const newUtterance = "new-utterance";
+  const onset = await controller.handle(command(controller.taskId, "new-onset", "speech_onset", { utteranceId: newUtterance }));
+  assert.equal(onset.status, "accepted");
+  assert.deepEqual(controls, ["urgent_stop"]);
+  assert.equal(controller.snapshot().status, "paused");
+  assert.equal(controller.snapshot().controlGeneration, 1);
+
+  const revised = await controller.handle(command(controller.taskId, "new-final", "speech_final", { utteranceId: newUtterance, text: "新的改口要求" }));
+  assert.equal(revised.status, "applied");
+  assert.deepEqual(texts, ["新的改口要求"]);
+  assert.equal(controller.snapshot().status, "working");
+  assert.equal(controller.snapshot().revision, 1);
+  assert.equal(controller.snapshot().controlGeneration, 2);
+});
+
+test("an authoritative paused projection retires an older transcript before voice correction", async () => {
+  const texts: string[] = [];
+  const controller = new InteractionController("projected-paused-voice", {
+    onUserText: (input) => { texts.push(input.text); },
+  });
+  controller.setWorking();
+  await controller.handle(command(controller.taskId, "old-partial", "speech_partial", { utteranceId: "projected-old", text: "旧要求" }));
+  controller.syncTaskView({ taskId: controller.taskId, status: "paused", revision: 0, controlGeneration: 1 });
+  const late = await controller.handle(command(controller.taskId, "projected-old-final", "speech_final", { utteranceId: "projected-old", text: "旧要求尾包" }));
+  assert.equal(late.status, "rejected");
+  const fresh = await controller.handle(command(controller.taskId, "projected-new-final", "speech_final", { utteranceId: "projected-new", text: "新的改口" }));
+  assert.equal(fresh.status, "applied");
+  assert.deepEqual(texts, ["新的改口"]);
+});
+
+test("a late paused snapshot cannot retire a new transcript after resume", async () => {
+  const texts: string[] = [];
+  const controller = new InteractionController("after-resume", { onUserText: ({ text }) => { texts.push(text); } });
+  controller.syncTaskView({ taskId: controller.taskId, status: "active", revision: 0, controlGeneration: 2 });
+  await controller.handle(command(controller.taskId, "fresh-draft", "speech_partial", { utteranceId: "fresh", text: "请改成" }));
+  controller.syncTaskView({ taskId: controller.taskId, status: "paused", revision: 0, controlGeneration: 1 });
+  assert.equal(controller.snapshot().transcript?.utteranceId, "fresh");
+  const result = await controller.handle(command(controller.taskId, "new-final", "speech_final", {
+    utteranceId: "fresh", text: "请改成下午", revision: 0, controlGeneration: 2,
+  }));
+  assert.equal(result.status, "applied");
+  assert.deepEqual(texts, ["请改成下午"]);
+});
+
+test("a correction bound to an old pause cannot revise the current task", async () => {
+  const texts: string[] = [];
+  const controller = new InteractionController("pause-guard", { onUserText: ({ text }) => { texts.push(text); } });
+  controller.syncTaskView({ taskId: controller.taskId, status: "paused", revision: 0, controlGeneration: 3 });
+  const stale = await controller.handle(command(controller.taskId, "late-final", "speech_final", {
+    utteranceId: "never-seen", text: "旧内容", revision: 0, controlGeneration: 1,
+  }));
+  assert.equal(stale.status, "rejected");
+  assert.deepEqual(texts, []);
+  const current = await controller.handle(command(controller.taskId, "fresh-final", "speech_final", {
+    utteranceId: "new", text: "改查下午", revision: 0, controlGeneration: 3,
+  }));
+  assert.equal(current.status, "applied");
+  assert.deepEqual(texts, ["改查下午"]);
+});
+
+test("paused correction final without a new onset is accepted after the old transcript is retired", async () => {
+  const texts: string[] = [];
+  const controller = new InteractionController("paused-final-only", { onUserText: (input) => { texts.push(input.text); } });
+  controller.setWorking();
+  await controller.handle(command(controller.taskId, "old-partial", "speech_partial", { utteranceId: "final-only-old", text: "旧要求" }));
+  await controller.handle(command(controller.taskId, "pause-final-only", "urgent_stop"));
+  const revised = await controller.handle(command(controller.taskId, "fresh-final-only", "speech_final", { utteranceId: "final-only-new", text: "暂停后的新要求" }));
+  assert.equal(revised.status, "applied");
+  assert.deepEqual(texts, ["暂停后的新要求"]);
+  assert.equal(controller.snapshot().revision, 1);
+});
+
 test("uncertain pause and cancel keep the prior task status until Host confirmation", async () => {
   for (const [kind, taskId] of [["pause", "task-uncertain-pause"], ["cancel", "task-uncertain-cancel"]] as const) {
     const controller = new InteractionController(taskId, {
@@ -144,6 +234,190 @@ test("uncertain pause and cancel keep the prior task status until Host confirmat
     assert.equal(controller.snapshot().controlPending, true);
     assert.equal(controller.snapshot().connection, "reconnecting");
   }
+});
+
+test("polling during a pause then cancel never observes a speculative terminal state", async () => {
+  const taskId = "phone-stop-poll";
+  const pending: Array<(value: { applied: boolean }) => void> = [];
+  const generations: number[] = [];
+  const controller = new InteractionController(taskId, {
+    requestControl: (request) => {
+      generations.push(request.controlGeneration);
+      return new Promise((resolve) => pending.push(resolve));
+    },
+  });
+  controller.setWorking();
+  const pause = controller.handle(command(taskId, "pause-1", "urgent_stop"));
+  const cancel = controller.handle(command(taskId, "cancel-1", "cancel"));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(controller.snapshot().status, "working");
+  assert.equal(controller.snapshot().controlPending, true);
+  assert.equal(controller.snapshot().controlGeneration, 0);
+  assert.equal(controller.setProgress({ text: "旧播报", phase: "observing", controlGeneration: 0 }), false);
+  pending[0]!({ applied: true });
+  assert.equal((await pause).status, "applied");
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(controller.snapshot().status, "paused");
+  assert.equal(controller.snapshot().controlPending, true);
+  pending[1]!({ applied: true });
+  assert.equal((await cancel).status, "applied");
+  assert.deepEqual(generations, [1, 2]);
+  assert.equal(controller.snapshot().status, "cancelled");
+  assert.equal(controller.snapshot().controlPending, false);
+});
+
+test("an unconfirmed stop does not consume the Host generation or admit an old approval", async () => {
+  const taskId = "phone-retry-stop";
+  const generations: number[] = [];
+  const controller = new InteractionController(taskId, {
+    requestControl: (request) => {
+      generations.push(request.controlGeneration);
+      if (request.kind === "urgent_stop") throw new Error("private driver error");
+      return { applied: request.kind === "cancel" };
+    },
+  });
+  controller.setWorking();
+  assert.equal((await controller.handle(command(taskId, "pause-1", "urgent_stop"))).status, "outcome_unknown");
+  assert.equal(controller.snapshot().controlGeneration, 0);
+  assert.equal(controller.snapshot().status, "working");
+  controller.setConnection("connected");
+  controller.syncTaskView({ taskId, revision: 0, controlGeneration: 0, status: "waiting_approval",
+    pendingApproval: { approvalId: "late", operationId: "old", expiresAt: Date.now() + 30000 } });
+  assert.equal(controller.snapshot().approval, undefined);
+  assert.equal((await controller.handle(command(taskId, "cancel-1", "cancel"))).status, "applied");
+  assert.deepEqual(generations, [1, 1]);
+  assert.equal(controller.snapshot().controlGeneration, 1);
+  assert.equal(controller.snapshot().status, "cancelled");
+});
+
+test("durable completion wins when it arrives during an unconfirmed cancel", async () => {
+  const taskId = "phone-finished-during-cancel";
+  const controller = new InteractionController(taskId);
+  controller.setWorking();
+  controller.bindCallbacks({
+    requestControl: () => {
+      controller.syncTaskView({ taskId, status: "completed", revision: 0, controlGeneration: 0 });
+      return { applied: false };
+    },
+  });
+  assert.equal((await controller.handle(command(taskId, "cancel-before-reply", "cancel"))).status, "rejected");
+  assert.equal(controller.snapshot().status, "completed");
+  assert.equal(controller.snapshot().controlPending, false);
+  assert.equal(controller.snapshot().controlGeneration, 0);
+});
+
+test("late durable cancel replaces the unknown phone receipt without a second dispatch", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let calls = 0;
+  const controller = new InteractionController("late-cancel", {
+    requestControl: () => { calls += 1; return new Promise<never>(() => {}); },
+  });
+  controller.setWorking();
+  const request = command(controller.taskId, "stop-once", "cancel");
+  const response = controller.handle(request);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  t.mock.timers.tick(3000);
+  assert.equal((await response).status, "outcome_unknown");
+  controller.syncTaskView({ taskId: controller.taskId, status: "active", controlGeneration: 0 });
+  assert.equal(controller.receipt(request.commandId)?.status, "outcome_unknown");
+  controller.syncTaskView({ taskId: controller.taskId, status: "cancelled", controlGeneration: 0 });
+  controller.syncTaskView({ taskId: controller.taskId, status: "cancelled", controlGeneration: 0 });
+  controller.syncTaskView({ taskId: controller.taskId, status: "paused", controlGeneration: 1 });
+  const snapshot = controller.snapshot();
+  assert.equal(snapshot.status, "cancelled");
+  assert.equal(snapshot.connection, "connected");
+  assert.equal(snapshot.controlPending, false);
+  assert.equal(snapshot.latestNotice, "任务已取消。");
+  assert.equal(controller.receipt(request.commandId)?.status, "applied");
+  assert.equal(controller.events().filter((event) => event.type === "control.applied").length, 1);
+  const duplicate = await controller.handle(request);
+  assert.equal(duplicate.status, "applied");
+  assert.equal(duplicate.duplicate, true);
+  assert.equal(calls, 1);
+});
+
+test("an adapter's late stop receipt settles only the command still pending", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const supersede of [false, true]) {
+    let acknowledge!: (receipt: { applied: boolean }) => void;
+    const controller = new InteractionController("late-pause", {
+      requestControl: ({ kind }) => kind === "cancel" ? { applied: true } : new Promise((resolve) => { acknowledge = resolve; }),
+    });
+    controller.setWorking();
+    const response = controller.handle(command(controller.taskId, "pause", "urgent_stop"));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    t.mock.timers.tick(3000);
+    assert.equal((await response).status, "outcome_unknown");
+    if (supersede) await controller.handle(command(controller.taskId, "end", "cancel"));
+    acknowledge({ applied: true });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(controller.snapshot().status, supersede ? "cancelled" : "paused");
+    assert.equal(controller.snapshot().controlPending, false);
+    assert.equal(controller.snapshot().connection, "connected");
+    assert.equal(controller.receipt("pause")?.status, supersede ? "outcome_unknown" : "applied");
+  }
+});
+
+test("an older pause cannot acknowledge the following cancel in the same generation", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const controls: string[] = [];
+  const controller = new InteractionController("overlapping-stops", {
+    requestControl: ({ kind }) => { controls.push(kind); return new Promise<never>(() => {}); },
+  });
+  controller.setWorking();
+  for (const kind of ["urgent_stop", "cancel"] as const) {
+    const response = controller.handle(command(controller.taskId, kind, kind));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    t.mock.timers.tick(3000);
+    assert.equal((await response).status, "outcome_unknown");
+  }
+  controller.syncTaskView({ taskId: controller.taskId, status: "paused", controlGeneration: 1 });
+  assert.equal(controller.snapshot().controlPending, true);
+  assert.equal(controller.receipt("cancel")?.status, "outcome_unknown");
+  controller.setConnection("connected");
+  assert.equal((await controller.handle(command(controller.taskId, "resume", "resume"))).status, "rejected");
+  controller.syncTaskView({ taskId: controller.taskId, status: "cancelled", controlGeneration: 1 });
+  assert.equal(controller.receipt("cancel")?.status, "applied");
+  assert.equal(controller.snapshot().status, "cancelled");
+  assert.equal(controller.snapshot().controlPending, false);
+  assert.deepEqual(controls, ["urgent_stop", "cancel"]);
+});
+
+test("a lost pause acknowledgement cannot hold up a queued cancel", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const requests: string[] = [];
+  const controller = new InteractionController("lost-pause", {
+    requestControl: async ({ kind }) => {
+      requests.push(kind);
+      if (kind === "urgent_stop") return new Promise<never>(() => {});
+      return { applied: true };
+    },
+  });
+  controller.setWorking();
+  const pause = controller.handle(command(controller.taskId, "one", "urgent_stop"));
+  const cancel = controller.handle(command(controller.taskId, "two", "cancel"));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  t.mock.timers.tick(3000);
+  assert.equal((await pause).status, "outcome_unknown");
+  assert.equal((await cancel).status, "applied");
+  assert.deepEqual(requests, ["urgent_stop", "cancel"]);
+  assert.equal(controller.snapshot().status, "cancelled");
+  controller.syncTaskView({ taskId: controller.taskId, status: "paused", controlGeneration: 1 });
+  assert.equal(controller.snapshot().status, "cancelled");
+});
+
+test("two overlapping copies of a stop command apply exactly once", async () => {
+  let requests = 0;
+  const controller = new InteractionController("phone-control-retry", {
+    requestControl: async () => { requests++; return { applied: true }; },
+  });
+  controller.setWorking();
+  const pause = command(controller.taskId, "same-id", "urgent_stop");
+  const [first, second] = await Promise.all([controller.handle(pause), controller.handle(pause)]);
+  assert.equal(first.status, "applied");
+  assert.equal(second.duplicate, true);
+  assert.equal(requests, 1);
+  assert.equal(controller.snapshot().controlGeneration, 1);
 });
 
 test("uncertain resume keeps the paused generation and an explicit retry can continue once", async () => {

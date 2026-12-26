@@ -52,6 +52,9 @@ type RawObservation = {
 
 const MAX_CAPTURE_TEXT_CHARS = 120_000;
 const MAX_PROJECTED_TEXT_CHARS = 16_000;
+const DEFAULT_NAVIGATION_WAIT_MS = 10_000;
+const PUBLIC_NAVIGATION_WAIT_MS = 30_000;
+const NAVIGATION_ABORT_STOP_TIMEOUT_MS = 1_000;
 const SCREENSHOT_SENSITIVE_VISIBLE = Symbol("screenshotSensitiveVisible");
 type ScreenshotObservation = BrowserObservation & { readonly [SCREENSHOT_SENSITIVE_VISIBLE]?: boolean };
 
@@ -251,18 +254,20 @@ function isChromeErrorUrl(value: unknown): value is string {
   return typeof value === "string" && /^chrome-error:/iu.test(value);
 }
 
-function isCdpNavigationTimeout(error: unknown): boolean {
+function cdpNavigationTimeoutMethod(error: unknown): string | undefined {
   const message = error instanceof Error ? error.message : String(error);
-  return /^CDP command timed out: Page\.(?:navigate|navigateToHistoryEntry|reload)$/u.test(message.trim());
+  const match = /^CDP command timed out: (Page\.(?:navigate|navigateToHistoryEntry|reload))$/u.exec(message.trim());
+  return match?.[1];
 }
 
-function publicNavigationNetworkError(failureCode: string, reset: boolean): Error & { readonly code: string } {
+function publicNavigationNetworkError(failureCode: string, reset: boolean, localTimeoutMethod?: string): Error & { readonly code: string } {
   const state = reset
     ? "the managed tab was reset to about:blank"
     : "the current authorized page was preserved";
+  const timeoutDetail = localTimeoutMethod === undefined ? "" : `; local ${localTimeoutMethod} deadline`;
   return navigationError(
     "BROWSER_NAVIGATION_FAILED",
-    `public web navigation failed (${failureCode}); ${state}; no request was replayed; choose another public HTTP(S) URL`,
+    `public web navigation failed (${failureCode})${timeoutDetail}; ${state}; no request was replayed; choose another public HTTP(S) URL`,
   );
 }
 
@@ -639,6 +644,7 @@ export class BrowserPage implements BrowserBackend {
   private readonly navigationMethods = new Map<string, NavigationMethodEvidence>();
   private publicNavigationFailure: Error | undefined;
   private navigationToken = 0;
+  private stoppingNavigation?: Promise<void>;
   private activePublicNavigation: ActivePublicNavigation | undefined;
   private pendingPublicNavigationRecovery: PendingPublicNavigationRecovery | undefined;
   private navigationRecoveryDepth = 0;
@@ -648,6 +654,7 @@ export class BrowserPage implements BrowserBackend {
   public readonly pageId: string;
 
   public get generation(): number { return this.pageGeneration; }
+  public get needsReconnect(): boolean { return this.closed || this.options.cdp.needsReconnect; }
 
   public constructor(private readonly options: BrowserPageOptions) {
     this.environmentId = options.environmentId;
@@ -745,6 +752,8 @@ export class BrowserPage implements BrowserBackend {
   /** @deprecated Internal startup compatibility; Host bridges should pass an object with source. */
   public async navigate(url: string, signal?: AbortSignal): Promise<BrowserObservation>;
   public async navigate(request: BrowserNavigationRequest | string, signal?: AbortSignal): Promise<BrowserObservation> {
+    if (this.stoppingNavigation) await this.stoppingNavigation;
+    signal?.throwIfAborted();
     const normalized = normalizeNavigationRequest(request);
     const token = ++this.navigationToken;
     if (normalized.mode === "open") return this.navigateOpen(normalized, signal, token);
@@ -774,16 +783,8 @@ export class BrowserPage implements BrowserBackend {
     }
     this.publicNavigationFailure = undefined;
     this.preparePublicNavigation(token, parsed.href, previousUrl);
-    return this.runNavigationWithRecovery(token, parsed.href, async () => {
-      this.recordNavigationEvidence(parsed.href, "get");
-      const beforeGeneration = this.pageGeneration;
-      const result = await this.options.cdp.command("Page.navigate", { url: parsed.href }, signal);
-      const errorText = typeof result.errorText === "string" ? result.errorText : undefined;
-      if (errorText) throw navigationError("BROWSER_NAVIGATION_FAILED", errorText);
-      await this.waitForReady(signal, beforeGeneration + 1, 10_000, parsed.href);
-      await this.installDomMutationObserver(signal);
-      return this.observe(signal);
-    });
+    this.recordNavigationEvidence(parsed.href, "get");
+    return this.dispatchNavigation(token, parsed.href, signal, "Page.navigate", { url: parsed.href });
   }
 
   private async navigateHistory(mode: Extract<BrowserNavigationRequest["mode"], "back" | "forward">, signal: AbortSignal | undefined, token: number): Promise<BrowserObservation> {
@@ -795,15 +796,7 @@ export class BrowserPage implements BrowserBackend {
     } else assertSafeHistoryEntry(entry, this.approvedOrigins, this.navigationMethodFor(entry));
     this.publicNavigationFailure = undefined;
     this.preparePublicNavigation(token, entry.url);
-    return this.runNavigationWithRecovery(token, entry.url, async () => {
-      const beforeGeneration = this.pageGeneration;
-      const result = await this.options.cdp.command("Page.navigateToHistoryEntry", { entryId: entry.id }, signal);
-      const errorText = typeof result.errorText === "string" ? result.errorText : undefined;
-      if (errorText) throw navigationError("BROWSER_NAVIGATION_FAILED", errorText);
-      await this.waitForReady(signal, beforeGeneration + 1, 10_000, entry.url);
-      await this.installDomMutationObserver(signal);
-      return this.observe(signal);
-    });
+    return this.dispatchNavigation(token, entry.url, signal, "Page.navigateToHistoryEntry", { entryId: entry.id });
   }
 
   private async navigateReload(signal: AbortSignal | undefined, token: number): Promise<BrowserObservation> {
@@ -812,14 +805,41 @@ export class BrowserPage implements BrowserBackend {
     if (this.publicWeb) await resolveAndAssertPublicWebUrl(current.url, this.publicWebResolver, { allowSensitiveQuery: true });
     this.publicNavigationFailure = undefined;
     this.preparePublicNavigation(token, current.url, current.url);
-    return this.runNavigationWithRecovery(token, current.url, async () => {
+    return this.dispatchNavigation(token, current.url, signal, "Page.reload", { ignoreCache: false });
+  }
+
+  private dispatchNavigation(
+    token: number, url: string, signal: AbortSignal | undefined,
+    method: "Page.navigate" | "Page.navigateToHistoryEntry" | "Page.reload", params: Record<string, unknown>,
+  ): Promise<BrowserObservation> {
+    return this.runNavigationWithRecovery(token, url, async () => {
       const beforeGeneration = this.pageGeneration;
-      const result = await this.options.cdp.command("Page.reload", { ignoreCache: false }, signal);
-      const errorText = typeof result.errorText === "string" ? result.errorText : undefined;
-      if (errorText) throw navigationError("BROWSER_NAVIGATION_FAILED", errorText);
-      await this.waitForReady(signal, beforeGeneration + 1, 10_000, current.url);
-      await this.installDomMutationObserver(signal);
-      return this.observe(signal);
+      // A redirect can keep Runtime.evaluate pending even after Page.navigate
+      // resolves. Give the navigation and its reads one shared deadline.
+      const deadline = this.publicWeb && /^https?:\/\//iu.test(url) ? Date.now() + PUBLIC_NAVIGATION_WAIT_MS : undefined;
+      const command = this.options.cdp.command(method, params, signal, remainingMs(deadline));
+      // Aborting the local CDP promise cannot undo a sent navigation. Block
+      // new reads and navigations synchronously, even on another task, until
+      // Edge processes the stop or the short cleanup deadline expires.
+      const stopLoading = () => {
+        if (this.closed || token !== this.navigationToken) return;
+        const stop = this.options.cdp.command("Page.stopLoading", {}, undefined, NAVIGATION_ABORT_STOP_TIMEOUT_MS)
+          .then(() => {}, () => {});
+        this.stoppingNavigation = stop;
+        void stop.then(() => { if (this.stoppingNavigation === stop) this.stoppingNavigation = undefined; });
+      };
+      signal?.addEventListener("abort", stopLoading, { once: true });
+      try {
+        const result = await command;
+        const errorText = typeof result.errorText === "string" ? result.errorText : undefined;
+        if (errorText) throw navigationError("BROWSER_NAVIGATION_FAILED", errorText);
+        await this.waitForReady(signal, beforeGeneration + 1, remainingMs(deadline) ?? DEFAULT_NAVIGATION_WAIT_MS, url);
+        await this.installDomMutationObserver(signal, deadline);
+        return await this.captureObservation({}, signal, deadline);
+      } finally {
+        signal?.removeEventListener("abort", stopLoading);
+        if (this.stoppingNavigation) await this.stoppingNavigation;
+      }
     });
   }
 
@@ -844,12 +864,13 @@ export class BrowserPage implements BrowserBackend {
         throw publicNavigationNetworkError(failureCode, reset);
       }
 
-      // CdpClient removes a Page.navigate request when its 10s command timer
+      // CdpClient removes a Page.navigate request when its local command timer
       // fires, but Edge can still deliver the corresponding loading failure or
       // chrome-error frame afterwards.  Keep a token-scoped recovery record;
       // otherwise the next model observation races the late frame and treats
       // the internal document as an ordinary unauthorized page.
-      if (this.publicWeb && isCdpNavigationTimeout(error)) {
+      const localTimeoutMethod = cdpNavigationTimeoutMethod(error);
+      if (this.publicWeb && localTimeoutMethod !== undefined) {
         const pending = this.pendingPublicNavigationRecovery;
         const timeoutFailureCode = pending?.token === token && pending.failureCode !== undefined
           ? pending.failureCode
@@ -868,7 +889,7 @@ export class BrowserPage implements BrowserBackend {
         }
         const reset = await this.recoverPublicNavigationFailure(token, requestedUrl, timeoutFailureCode, true);
         if (this.activePublicNavigation?.token === token) this.activePublicNavigation = undefined;
-        throw publicNavigationNetworkError(timeoutFailureCode, reset);
+        throw publicNavigationNetworkError(timeoutFailureCode, reset, localTimeoutMethod);
       }
 
       // A browser error document is never captured. If the network event was
@@ -982,8 +1003,8 @@ export class BrowserPage implements BrowserBackend {
     }
   }
 
-  private async installDomMutationObserver(signal?: AbortSignal): Promise<void> {
-    await this.options.cdp.evaluate(`(() => { if (!Number.isInteger(window.__lightspeakerDomMutationVersion)) { window.__lightspeakerDomMutationVersion = 0; new MutationObserver(() => { window.__lightspeakerDomMutationVersion += 1; }).observe(document, { subtree: true, childList: true, attributes: true }); } return window.__lightspeakerDomMutationVersion; })()`, signal).catch(() => undefined);
+  private async installDomMutationObserver(signal?: AbortSignal, deadline?: number): Promise<void> {
+    await this.options.cdp.evaluate(`(() => { if (!Number.isInteger(window.__lightspeakerDomMutationVersion)) { window.__lightspeakerDomMutationVersion = 0; new MutationObserver(() => { window.__lightspeakerDomMutationVersion += 1; }).observe(document, { subtree: true, childList: true, attributes: true }); } return window.__lightspeakerDomMutationVersion; })()`, signal, remainingMs(deadline)).catch(() => undefined);
   }
 
   public async observe(signal?: AbortSignal): Promise<BrowserObservation> {
@@ -992,17 +1013,24 @@ export class BrowserPage implements BrowserBackend {
 
   /** Read-only, compact observation for the model loop; never dispatches input. */
   public async observeWithOptions(options: BrowserObserveOptions = {}, signal?: AbortSignal): Promise<BrowserObservation> {
+    return this.captureObservation(options, signal);
+  }
+
+  private async captureObservation(options: BrowserObserveOptions, signal?: AbortSignal, deadline?: number): Promise<BrowserObservation> {
+    if (this.stoppingNavigation) await this.stoppingNavigation;
+    signal?.throwIfAborted();
     this.assertOpen();
     // Edge's internal network error page is not an authorized document. Check
     // only its URL before evaluating the snapshot expression so its inner
     // error text can never reach the model.
-    let currentUrl = await this.options.cdp.evaluate<string>("location.href", signal);
+    const readUrl = () => this.options.cdp.evaluate<string>("location.href", signal, remainingMs(deadline));
+    let currentUrl = await readUrl();
     const timedOut = this.pendingPublicNavigationRecovery?.token === this.navigationToken
       && this.pendingPublicNavigationRecovery.commandTimedOut === true;
     const recoveryPending = this.pendingPublicNavigationRecovery;
     if (this.publicWeb && recoveryPending?.token === this.navigationToken && recoveryPending.promise !== undefined && this.navigationRecoveryDepth === 0 && (timedOut || isChromeErrorUrl(currentUrl))) {
       await recoveryPending.promise.catch(() => false);
-      currentUrl = await this.options.cdp.evaluate<string>("location.href", signal);
+      currentUrl = await readUrl();
     }
     if (this.publicWeb && timedOut) {
       // A timeout is an unresolved read-only navigation, not permission to
@@ -1012,7 +1040,7 @@ export class BrowserPage implements BrowserBackend {
       const pending = this.pendingPublicNavigationRecovery!;
       if (pending.promise === undefined) {
         const reset = await this.recoverPublicNavigationFailure(this.navigationToken, pending.requestedUrl, pending.failureCode, true);
-        if (reset) currentUrl = await this.options.cdp.evaluate<string>("location.href", signal);
+        if (reset) currentUrl = await readUrl();
       }
     }
     if (isChromeErrorUrl(currentUrl)) {
@@ -1020,7 +1048,7 @@ export class BrowserPage implements BrowserBackend {
       if (this.publicWeb && pending?.token === this.navigationToken) {
         if (pending.promise === undefined) {
           const reset = await this.recoverPublicNavigationFailure(pending.token, pending.requestedUrl, pending.failureCode, pending.commandTimedOut === true);
-          if (reset) currentUrl = await this.options.cdp.evaluate<string>("location.href", signal);
+          if (reset) currentUrl = await readUrl();
         }
         if (!isChromeErrorUrl(currentUrl)) {
           // Recovery exposed a safe document; continue through the normal
@@ -1036,7 +1064,7 @@ export class BrowserPage implements BrowserBackend {
       throw fail("BROWSER_SOURCE_NOT_AUTHORIZED", "browser page is an internal chrome-error document; its content is not readable");
     }
     if (typeof currentUrl === "string") this.assertAuthorizedUrl(currentUrl);
-    const raw = await this.options.cdp.evaluate<RawObservation>(snapshotExpression(), signal);
+    const raw = await this.options.cdp.evaluate<RawObservation>(snapshotExpression(), signal, remainingMs(deadline));
     this.assertAuthorizedUrl(raw.url);
     const publicRaw = sanitizeObservation(raw, this.publicWeb);
     const selected = selectObservation(publicRaw, options);
@@ -1423,6 +1451,7 @@ export class BrowserPage implements BrowserBackend {
 
   public async waitForReady(signal?: AbortSignal, minimumGeneration = this.pageGeneration, timeoutMs = 10_000, expectedUrl?: string): Promise<void> {
     const deadline = Date.now() + timeoutMs;
+    const readDeadline = this.publicWeb && expectedUrl && /^https?:\/\//iu.test(expectedUrl) ? deadline : undefined;
     let lastUrl = "unknown";
     let lastComplete = false;
     let lastReadyState = "unknown";
@@ -1432,7 +1461,7 @@ export class BrowserPage implements BrowserBackend {
       if (this.publicNavigationFailure !== undefined) throw this.publicNavigationFailure;
       let observation: BrowserObservation;
       try {
-        observation = await this.observe(signal);
+        observation = await this.captureObservation({}, signal, readDeadline);
       } catch (error) {
         // Edge may expose a data:,/new-tab document for one or more CDP
         // ticks while Page.navigate attaches the explicitly approved URL.
@@ -1620,6 +1649,10 @@ function isPublicHrefLink(element: BrowserElementSnapshot, observedNavigation: {
 
 function isStartupPlaceholder(url: string): boolean {
   return url === "about:blank" || url.startsWith("data:") || url === "chrome://newtab/" || url === "edge://newtab/";
+}
+
+function remainingMs(deadline?: number): number | undefined {
+  return deadline === undefined ? undefined : Math.max(1, deadline - Date.now());
 }
 
 function isTransientStartupOriginError(error: unknown): boolean {

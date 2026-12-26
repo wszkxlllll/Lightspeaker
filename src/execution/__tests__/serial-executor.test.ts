@@ -98,6 +98,18 @@ test("serial lane stops the remainder of a batch after a pause", async () => {
   executor.clearLaneForTests();
 });
 
+test("retrying an already-paused lane does not advance its live generation twice", () => {
+  resetExecutionLanesForTests();
+  const executor = new SerialExecutor(new FakeBackend());
+  const first = executor.pauseTask("task", 0, "first stop is outcome-unknown");
+  const retry = executor.pauseTask("task", first.controlGeneration, "settle the same stop");
+  assert.equal(first.controlGeneration, 1);
+  assert.equal(retry.accepted, true);
+  assert.equal(retry.controlGeneration, 1);
+  assert.equal(retry.inFlightStatus, "none");
+  executor.clearLaneForTests();
+});
+
 test("commit requires a current one-shot approval", async () => {
   resetExecutionLanesForTests();
   const backend = new FakeBackend();

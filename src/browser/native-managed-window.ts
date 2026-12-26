@@ -8,11 +8,13 @@ export interface NativeManagedWindowState {
   readonly foreground: boolean;
 }
 
-const HELPER_TIMEOUT_MS = 2_000;
+// Bound Win32 metadata lookup and window activation on a busy host.
+const HELPER_TIMEOUT_MS = 5_000;
 
 // This helper receives only the PID of the Edge process that this Host
-// spawned.  It never accepts a title, path, or arbitrary HWND from a caller.
-// The PID check is repeated inside EnumWindows before any window operation.
+// spawned, plus the private profile marker for that launch. It never accepts
+// a title or arbitrary HWND from a caller. The ownership check is repeated
+// inside EnumWindows before any window operation.
 const NATIVE_WINDOW_SCRIPT = String.raw`
 $ErrorActionPreference = 'Stop'
 Add-Type @'
@@ -31,12 +33,39 @@ public static class LightspeakerManagedEdgeWindow {
 }
 '@
 $targetProcessId = [uint32]__LIGHTSPEAKER_TARGET_PID__
+$profileMarker = ''
+if ('__LIGHTSPEAKER_PROFILE_B64__' -ne '') {
+  try {
+    $profileMarker = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__LIGHTSPEAKER_PROFILE_B64__'))
+  } catch {
+    $profileMarker = ''
+  }
+}
+
+# The launcher can exit, and Windows may reuse its PID. Match the complete
+# private profile argument on the browser process, never a title or a prefix.
+function Has-OwnedProfileArgument([string]$commandLine, [string]$expectedProfile) {
+  if ([string]::IsNullOrWhiteSpace($expectedProfile)) { return $false }
+  $dir = [regex]::Escape($expectedProfile)
+  return $commandLine -match ('(?:^|\s)(?:"--user-data-dir=' + $dir + '"|--user-data-dir="' + $dir + '"|--user-data-dir=' + $dir + ')(?=\s|$)')
+}
+$ownedProcessIds = [System.Collections.Generic.HashSet[uint32]]::new()
+$filter = "Name='msedge.exe' OR Name='msedge_proxy.exe' OR Name='chrome.exe'"
+foreach ($process in Get-CimInstance -ClassName Win32_Process -Filter $filter -Property ProcessId,CommandLine) {
+  $line = [string]$process.CommandLine
+  if ($line -match '(?:^|\s)--type=' -or -not (Has-OwnedProfileArgument $line $profileMarker)) { continue }
+  [void]$ownedProcessIds.Add([uint32]$process.ProcessId)
+}
+if ($targetProcessId -eq 0 -or $ownedProcessIds.Count -ne 1) {
+  [pscustomobject]@{ found = $false; visible = $false; minimized = $false; foreground = $false } | ConvertTo-Json -Compress
+  exit 0
+}
 $targetWindows = [System.Collections.Generic.List[System.IntPtr]]::new()
 $callback = [LightspeakerManagedEdgeWindow+EnumWindowsProc]{
   param([IntPtr]$hwnd, [IntPtr]$lparam)
   $owner = [uint32]0
   [void][LightspeakerManagedEdgeWindow]::GetWindowThreadProcessId($hwnd, [ref]$owner)
-  if ($owner -eq $targetProcessId -and [LightspeakerManagedEdgeWindow]::IsWindow($hwnd) -and ([LightspeakerManagedEdgeWindow]::IsWindowVisible($hwnd) -or [LightspeakerManagedEdgeWindow]::IsIconic($hwnd))) {
+  if ($ownedProcessIds.Contains($owner) -and [LightspeakerManagedEdgeWindow]::IsWindow($hwnd) -and ([LightspeakerManagedEdgeWindow]::IsWindowVisible($hwnd) -or [LightspeakerManagedEdgeWindow]::IsIconic($hwnd))) {
     [void]$targetWindows.Add($hwnd)
   }
   return $true
@@ -74,17 +103,29 @@ export function parseNativeManagedWindowState(output: string): NativeManagedWind
   }
 }
 
+function encodeProfileMarker(profileRoot: string | undefined): string {
+  if (profileRoot === undefined || profileRoot.length === 0) return "";
+  return Buffer.from(profileRoot, "utf8").toString("base64");
+}
+
 /**
- * Restore and foreground only the top-level window owned by one spawned Edge
- * process.  Native focus can be refused by Windows (for example while another
- * application owns the foreground lock), so this is best effort and never
- * makes the browser task fail.
+ * Restore only the top-level window of the browser using this launch's
+ * private profile. Native focus can be
+ * refused by Windows (for example while another application owns the
+ * foreground lock), so this is best effort and never makes the browser task
+ * fail.
  */
-export async function showOwnedManagedEdgeWindow(processId: number, signal?: AbortSignal): Promise<NativeManagedWindowState | undefined> {
+export function buildNativeManagedWindowScript(processId: number, profileRoot?: string): string {
+  return NATIVE_WINDOW_SCRIPT
+    .replace("__LIGHTSPEAKER_TARGET_PID__", String(processId))
+    .replaceAll("__LIGHTSPEAKER_PROFILE_B64__", encodeProfileMarker(profileRoot));
+}
+
+export async function showOwnedManagedEdgeWindow(processId: number, signal?: AbortSignal, profileRoot?: string): Promise<NativeManagedWindowState | undefined> {
   if (process.platform !== "win32" || !Number.isSafeInteger(processId) || processId < 1 || processId > 0xffffffff) return undefined;
   signal?.throwIfAborted();
-  const script = NATIVE_WINDOW_SCRIPT.replace("__LIGHTSPEAKER_TARGET_PID__", String(processId));
-  const child = spawn(powershellPath(), ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script], {
+  const script = buildNativeManagedWindowScript(processId, profileRoot);
+  const child = spawn(powershellPath(), ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], {
     windowsHide: true,
     shell: false,
     stdio: ["ignore", "pipe", "ignore"],

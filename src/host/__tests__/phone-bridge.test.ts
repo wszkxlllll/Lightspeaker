@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createPhoneBridge } from "../phone-bridge.js";
 import type { HostServices, TaskView } from "../contracts.js";
+import { INTERACTION_PROTOCOL } from "../../interaction/protocol.js";
 
 function task(taskId: string): TaskView {
   return { taskId, status: "active", revision: 0, controlGeneration: 0, userRequest: "", facts: [] };
@@ -120,6 +121,47 @@ test("phone bridge exposes the formal page, pairing, and first text task through
   });
   assert.equal(cancel.status, 200);
   assert.equal(commands.at(-1)?.type, "cancel");
+  await bridge.close();
+});
+
+test("Host bridge routes a paused voice correction to revise without a second pause", async () => {
+  const taskId = "paused-voice-bridge";
+  let view: TaskView = { taskId, status: "paused", revision: 0, controlGeneration: 1, userRequest: "旧要求", facts: [] };
+  const commands: Array<{ type?: string; text?: string }> = [];
+  const fakeTask = {
+    async create() { return view; },
+    async view() { return view; },
+    async command() { return { accepted: true, view }; },
+    async close() {},
+  };
+  const services = {
+    task: fakeTask,
+    agent: { cancel() {}, async close() {} },
+    review: { async evaluate() { return { kind: "stop" as const, reason: "test" }; }, async decide() { return { accepted: true }; } },
+    execution: { async stop() { return { confirmed: true }; }, resume() {}, async execute() { return { status: "blocked" as const }; }, async health() { return {}; }, async close() {} },
+    verifier: { async verify() { return { status: "unconfirmed" as const }; } },
+  } as unknown as HostServices;
+  const runtime = {
+    async createTask() { return view; },
+    async view() { return view; },
+    async command(command: { type?: string; text?: string }) {
+      commands.push(command);
+      if (command.type === "revise") view = { ...view, status: "active", revision: 1, controlGeneration: 2, userRequest: command.text };
+      return { accepted: true, view };
+    },
+  };
+  const bridge = createPhoneBridge({ runtime, services, config: { phoneOrigin: "https://localhost:4780", port: 4780 } });
+  await bridge.interaction.publish(view);
+  const controller = bridge.interaction.controller(taskId);
+  const base = { protocol: INTERACTION_PROTOCOL, sessionId: "phone-1", taskId } as const;
+  const onset = await controller.handle({ ...base, commandId: "paused-voice-onset", kind: "speech_onset", utteranceId: "paused-voice-new" });
+  assert.equal(onset.status, "accepted");
+  const final = await controller.handle({ ...base, commandId: "paused-voice-final", kind: "speech_final", utteranceId: "paused-voice-new", text: "新的改口要求" });
+  assert.equal(final.status, "applied");
+  assert.deepEqual(commands.map((command) => command.type), ["revise"]);
+  assert.equal(commands[0]?.text, "新的改口要求");
+  assert.equal(view.revision, 1);
+  assert.equal(view.controlGeneration, 2);
   await bridge.close();
 });
 

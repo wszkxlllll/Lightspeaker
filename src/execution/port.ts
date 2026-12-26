@@ -59,6 +59,7 @@ export interface BrowserReadRequest {
 }
 
 export interface ExecutionPort {
+  readonly needsReconnect?: boolean;
   observe?(input: { readonly task: ExecutionTaskView; readonly proposal: { readonly kind: "observe"; readonly taskId: string; readonly revision: number; readonly generation: number; readonly request?: unknown }; readonly signal: AbortSignal }): Promise<ExecutionResult>;
   prepareRead?(input: { readonly taskId: string; readonly revision: number; readonly controlGeneration: number; readonly request?: BrowserReadRequest; readonly signal: AbortSignal }): Promise<ExecutionResult>;
   execute(context: BrowserExecutionContext): Promise<ExecutionResult>;
@@ -115,6 +116,9 @@ export async function createExecutionPort(context: FactoryContext = {}): Promise
 }
 
 export class BrowserExecutionPort implements ExecutionPort {
+  public get needsReconnect(): boolean {
+    return !this.closed && this.config.browserBackend !== "remote-cdp" && this.session?.needsReconnect === true;
+  }
   private session: BrowserSession | undefined;
   private executor: SerialExecutor | undefined;
   private sessionStart: Promise<BrowserSession | undefined> | undefined;
@@ -289,8 +293,27 @@ export class BrowserExecutionPort implements ExecutionPort {
     if (current !== undefined && current !== generation && liveGeneration !== generation) return { confirmed: false, reason: "stale stop generation" };
     const pause = this.executor.pauseTask(taskId, liveGeneration, "Host stop command");
     if (!pause.accepted) return { confirmed: false, reason: "stale stop generation" };
+    // SerialExecutor closes new input and advances its live lane generation
+    // before it can know whether a native browser call has crossed the input
+    // boundary. Keep the durable generation unchanged while dispatching is in
+    // flight: a follow-up pause/cancel must be able to retry this stop with the
+    // same user-visible generation instead of becoming a stale control. The
+    // action remains outcome-unknown; this does not turn it into a safe
+    // not-dispatched receipt or replay it.
+    if (pause.inFlightStatus === "dispatching") {
+      // A read-only browser operation (notably navigation) has no business
+      // write to reconcile. Abort closes future input, and the serial lane
+      // will drain the native call without allowing a later model action to
+      // interleave. Confirm the user stop now; commit/draft/unknown actions
+      // retain the outcome-unknown boundary below.
+      if (pause.inFlightEffect === "read") {
+        this.taskGenerations.set(taskId, generation + 1);
+        return { confirmed: true, reason: "read-only browser operation was stopped; no later input is admitted" };
+      }
+      if (current === undefined) this.taskGenerations.set(taskId, generation);
+      return { confirmed: false, reason: "new dispatch is closed, but the in-flight browser action may already have been sent; verify before retry" };
+    }
     this.taskGenerations.set(taskId, generation + 1);
-    if (pause.inFlightStatus === "dispatching") return { confirmed: false, reason: "new dispatch is closed, but the in-flight browser action may already have been sent; verify before retry" };
     return { confirmed: true, ...(pause.inFlightOperationId === undefined ? {} : { reason: `paused ${pause.inFlightOperationId}` }) };
   }
 

@@ -93,6 +93,7 @@ export interface PauseReceipt {
   readonly accepted: boolean;
   readonly controlGeneration: number;
   readonly inFlightOperationId?: string;
+  readonly inFlightEffect?: BrowserEffect;
   readonly inFlightStatus: "none" | "checking" | "dispatching";
   /** New input is closed even when a driver action may already be in flight. */
   readonly newInputBlocked?: boolean;
@@ -126,7 +127,7 @@ type TaskLane = {
   paused: boolean;
   controlGeneration: number;
   abortController: AbortController;
-  current?: { readonly operationId: string; status: "checking" | "dispatching" };
+  current?: { readonly operationId: string; readonly effect: BrowserEffect; status: "checking" | "dispatching" };
 };
 
 const lanes = new Map<string, LaneState>();
@@ -228,7 +229,26 @@ export class SerialExecutor {
   public pauseTask(taskId: string, expectedGeneration?: number, _reason = "user pause"): PauseReceipt {
     const task = taskLaneFor(this.lane, taskId, expectedGeneration);
     if (expectedGeneration !== undefined && expectedGeneration !== task.controlGeneration) {
-      return { accepted: false, controlGeneration: task.controlGeneration, ...(task.current === undefined ? {} : { inFlightOperationId: task.current.operationId }), inFlightStatus: task.current?.status ?? "none", newInputBlocked: false };
+      return {
+        accepted: false,
+        controlGeneration: task.controlGeneration,
+        ...(task.current === undefined ? {} : { inFlightOperationId: task.current.operationId, inFlightEffect: task.current.effect }),
+        inFlightStatus: task.current?.status ?? "none",
+        newInputBlocked: false,
+      };
+    }
+    // A retry of the same user stop must settle the already-paused lane, not
+    // mint another local generation. The first pause has already aborted the
+    // old signal and closed new input; repeated calls only re-check whether an
+    // operation that may have crossed the driver boundary is still in flight.
+    if (task.paused) {
+      return {
+        accepted: true,
+        controlGeneration: task.controlGeneration,
+        ...(task.current === undefined ? {} : { inFlightOperationId: task.current.operationId, inFlightEffect: task.current.effect }),
+        inFlightStatus: task.current?.status ?? "none",
+        newInputBlocked: true,
+      };
     }
     task.paused = true;
     task.controlGeneration += 1;
@@ -237,7 +257,7 @@ export class SerialExecutor {
     return {
       accepted: true,
       controlGeneration: task.controlGeneration,
-      ...(task.current === undefined ? {} : { inFlightOperationId: task.current.operationId }),
+      ...(task.current === undefined ? {} : { inFlightOperationId: task.current.operationId, inFlightEffect: task.current.effect }),
       inFlightStatus: task.current?.status ?? "none",
       newInputBlocked: true,
     };
@@ -362,7 +382,7 @@ export class SerialExecutor {
 
   private async runOne(action: ExecutionAction, context: ExecutionContext, task: TaskLane): Promise<ExecutionReceipt> {
     const signal = task.abortController.signal;
-    task.current = { operationId: action.operationId, status: "checking" };
+    task.current = { operationId: action.operationId, effect: action.effect, status: "checking" };
     let intentRegistered = false;
     let driverCallStarted = false;
     let navigationBefore: BrowserObservation | undefined;
@@ -413,7 +433,7 @@ export class SerialExecutor {
       if (action.approval !== undefined) this.lane.consumedApprovals.add(scopedKey(context.taskId, action.approval.approvalId));
       const thirdGate = this.gate(action, context, task);
       if (thirdGate !== undefined) return blockedReceipt(this.environmentId, context, action, thirdGate);
-      task.current = { operationId: action.operationId, status: "dispatching" };
+      task.current = { operationId: action.operationId, effect: action.effect, status: "dispatching" };
       let browser: BrowserOperationResult;
       if (action.kind === "click") {
         const hasVariant = action.button !== undefined || action.clickCount !== undefined;

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { applyModelState, buildProviderRequest, compactModelCallForHistory, compactModelContinuationForHistory, projectTaskMemory } from "../context.js";
 import { projectFactsForModel } from "../fact-projection.js";
+import type { JsonObject } from "../../provider/contracts.js";
 import type { AgentTaskInput } from "../contracts.js";
 
 const capabilities = {
@@ -425,6 +426,18 @@ test("old GUI history keeps action/effect facts but drops private values, contro
   const routeStep = (route.arguments.steps as readonly { arguments?: { backend?: string } }[])[0];
   assert.equal(routeStep?.arguments?.backend, "edge");
 
+});
+
+test("GUI history distinguishes navigation and find shortcuts without retaining typed characters", () => {
+  const inputs: JsonObject[] = [
+    { key: "f", modifiers: ["ctrl"] }, { key: "Escape" }, { keys: ["ctrl", "end"] },
+    { key: "s" }, { key: "Z", modifiers: ["shift"] }, { key: "private" }, { key: "x", modifiers: ["secret"] },
+  ];
+  const compact = compactModelCallForHistory({ id: "press", name: "act", arguments: {
+    steps: inputs.map((args, i) => ({ id: String(i), action: "press", arguments: args, effect: "read", target: {} })),
+  } });
+  const fields = (compact.arguments.steps as { arguments: unknown }[]).map(step => step.arguments);
+  assert.deepEqual(fields, [inputs[0], inputs[1], inputs[2], {}, {}, {}, {}]);
 });
 
 test("continuation history keeps tool pairing and opaque reasoning but drops old plaintext output", () => {

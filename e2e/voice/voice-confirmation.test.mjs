@@ -45,13 +45,28 @@ test("a final transcript without a fresh onset cannot approve anything", () => {
   assert.equal(capture.getState().phase, "armed");
 });
 
-test("mismatch is terminal for the one-shot capture and late callbacks stay inert", () => {
+test("a mismatch rejects that utterance and its late callbacks but permits a fresh confirmation", () => {
   const capture = createConfirmationPhraseCapture({ playbackEndedAt: 0, quietWindowMs: 0, timeoutMs: 1_000, now: () => 100 });
   assert.equal(capture.onSpeechOnset(1).status, "listening");
   const rejected = capture.onFinalTranscript("确认什么", { final: true, at: 2 });
   assert.deepEqual(rejected, { status: "ignored", reason: "phrase_mismatch", onsetAt: 1, settledAt: 2 });
-  assert.deepEqual(capture.onFinalTranscript("确认", { final: true, at: 3 }), rejected);
-  assert.equal(capture.getState().phase, "ignored");
+  assert.equal(capture.onFinalTranscript("确认", { final: true, at: 3 }).reason, "no_fresh_onset");
+  assert.equal(capture.getState().phase, "armed");
+  assert.equal(capture.onSpeechOnset(4).status, "listening");
+  assert.equal(capture.onFinalTranscript("确 认。", { final: true, at: 5 }).status, "confirmed");
+});
+
+test("noise, a blank transcript and a negative phrase never start a task or extend the window", () => {
+  const capture = createConfirmationPhraseCapture({ playbackEndedAt: 0, quietWindowMs: 0, timeoutMs: 1_000 });
+  for (const [index, text] of ["嗯", "", "不要确认", "外面有人说确认"].entries()) {
+    const timestamp = 100 * (index + 1);
+    assert.equal(capture.onSpeechOnset(timestamp).status, "listening");
+    assert.equal(capture.onFinalTranscript(text, { final: true, at: timestamp + 1 }).status, "ignored");
+    assert.equal(capture.remainingMs(timestamp + 1), 999 - timestamp);
+  }
+  assert.equal(capture.onSpeechOnset(900).status, "listening");
+  assert.equal(capture.onFinalTranscript("确认", { final: true, at: 1001 }).status, "timeout");
+  assert.equal(capture.onSpeechOnset(1002).status, "timeout");
 });
 
 test("timeout is finite and cancellation releases the boundary", () => {
@@ -67,5 +82,3 @@ test("timeout is finite and cancellation releases the boundary", () => {
   assert.equal(cancelled.cancel("user_cancelled").status, "cancelled");
   assert.equal(cancelled.onSpeechOnset(1).status, "cancelled");
 });
-
-console.log(JSON.stringify({ ok: true, checks: 6, offline: true, browserStarted: false, externalServices: false }));

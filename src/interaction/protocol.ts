@@ -7,6 +7,9 @@ import { createHash, randomUUID } from "node:crypto";
  */
 
 export const INTERACTION_PROTOCOL = "lightspeaker.interaction.v1" as const;
+// The Host can keep settling a driver operation. Do not hold the phone
+// command queue (especially an explicit cancel behind pause) indefinitely.
+const STOP_ACK_WAIT_MS = 3_000;
 
 export type InteractionStatus =
   | "idle"
@@ -397,9 +400,14 @@ export class InteractionController {
   private resultValue: ResultView | undefined;
   private observationNoteValue: { readonly revision: number; readonly controlGeneration: number; readonly text: string } | undefined;
   private readonly retiredQuestionIds = new Set<string>();
+  /** Utterances that were active when a stop became authoritative. */
+  private readonly retiredUtteranceIds = new Set<string>();
   private sequence = 0;
   private revisionValue = 0;
   private generationValue = 0;
+  // Suppress obsolete progress and approvals while the Host is stopping.
+  // The phone must not advance the durable generation just by asking.
+  private pendingStop?: { readonly generation: number; readonly kind: ControlKind; readonly commandId: string };
   private serial: Promise<unknown> = Promise.resolve();
 
   public constructor(taskId: string, callbacks: InteractionCallbacks = {}) {
@@ -474,7 +482,7 @@ export class InteractionController {
     // Progress is not an authority for either counter.  A delayed projection
     // may be ignored, while a future projection waits for Task's next view.
     if (revision !== this.revisionValue || controlGeneration !== this.generationValue) return false;
-    if (isTerminalInteractionStatus(this.snapshotValue.status)) return false;
+    if (this.pendingStop !== undefined || isTerminalInteractionStatus(this.snapshotValue.status)) return false;
     const previous = this.snapshotValue.progress;
     if (
       previous?.phase === input.phase
@@ -568,10 +576,28 @@ export class InteractionController {
     // task and its question. A new task gets a new controller/task id, so it
     // does not need an escape hatch here.
     if (isTerminalInteractionStatus(this.snapshotValue.status) && status !== this.snapshotValue.status) return;
+    const stop = this.pendingStop;
+    // A slow pause and the cancel queued behind it may target the very same
+    // generation. The pause must not acknowledge the newer cancel.
+    if (stop && !isTerminalInteractionStatus(status)
+      && (nextGeneration < stop.generation || stop.kind === "cancel" || status !== "paused")) return;
     const terminalRecovery = isTerminalInteractionStatus(status)
       && !isTerminalInteractionStatus(this.snapshotValue.status)
       && (this.snapshotValue.controlPending || this.snapshotValue.connection !== "connected");
     if ((nextRevision < this.revisionValue || nextGeneration < this.generationValue) && !terminalRecovery) return;
+    // Only an accepted pause may retire speech. An old poll arriving after
+    // resume must leave the current microphone's partial transcript intact.
+    const enteringPaused = status === "paused"
+      && (this.snapshotValue.status !== "paused" || nextGeneration > this.generationValue);
+    if (enteringPaused) {
+      this.retireUtterance(this.transcriptValue?.utteranceId);
+      this.transcriptValue = undefined;
+      this.speechOnsetValue = undefined;
+    }
+    if (stop !== undefined || isTerminalInteractionStatus(status)) {
+      this.pendingStop = undefined;
+      this.snapshotValue = { ...this.snapshotValue, controlPending: false };
+    }
     if (terminalRecovery && (nextRevision < this.revisionValue || nextGeneration < this.generationValue)) {
       // A local pause/resume command may speculatively advance the generation
       // before the durable Task view catches up. A terminal Task view is the
@@ -619,11 +645,22 @@ export class InteractionController {
       status,
       recap,
       progress,
+      ...(enteringPaused ? { transcript: undefined } : {}),
       ...(view.scope === undefined ? {} : { scope: normalizeTaskScope(view.scope) }),
       ...(pendingQuestionIsCurrent
         ? { question: { ...(pendingQuestion.questionId === undefined ? {} : { questionId: pendingQuestion.questionId }), question: pendingQuestion.question, revision: this.revisionValue, controlGeneration: this.generationValue }, latestNotice: pendingQuestion.question }
         : status === "waiting_user" ? {} : { question: undefined }),
     };
+    // A phone POST can finish before the desktop has acknowledged the stop.
+    // Once the matching Task view arrives, polling the original command must
+    // return the same answer as polling the task. Never send the command again.
+    if (stop && status === (stop.kind === "cancel" ? "cancelled" : "paused")) {
+      const record = this.seenCommands.get(stop.commandId);
+      if (record?.receipt.status === "outcome_unknown") {
+        const receipt = this.confirmStop(stop.commandId, stop.kind);
+        this.seenCommands.set(stop.commandId, { digest: record.digest, receipt });
+      }
+    }
     if (pendingQuestionIsCurrent) {
       if (priorNotice !== pendingQuestion.question) this.emit("notice", { text: pendingQuestion.question, delivery: "polite" });
     }
@@ -849,18 +886,20 @@ export class InteractionController {
   }
 
   public async handle(command: InteractionCommand): Promise<CommandReceipt> {
-    const record = this.seenCommands.get(command.commandId);
     const digest = digestCommand(command);
-    if (record !== undefined) {
-      if (record.digest !== digest) return this.rejected(command.commandId, "同一个命令编号对应了不同内容。", "command_conflict");
-      return { ...record.receipt, duplicate: true };
-    }
-    const taskId = command.taskId;
-    if (taskId !== this.taskId) return this.remember(command, this.rejected(command.commandId, "命令不属于当前任务。", "task_mismatch"), digest);
-    const operation = this.serial.then(() => this.apply(command));
+    // Check and store the receipt inside the same queue turn. A retry can
+    // arrive while the original control is still awaiting the desktop.
+    const operation = this.serial.then(async () => {
+      const record = this.seenCommands.get(command.commandId);
+      if (record !== undefined) {
+        if (record.digest !== digest) return this.rejected(command.commandId, "同一个命令编号对应了不同内容。", "command_conflict");
+        return { ...record.receipt, duplicate: true };
+      }
+      if (command.taskId !== this.taskId) return this.remember(command, this.rejected(command.commandId, "命令不属于当前任务。", "task_mismatch"), digest);
+      return this.remember(command, await this.apply(command), digest);
+    });
     this.serial = operation.then(() => undefined, () => undefined);
-    const receipt = await operation;
-    return this.remember(command, receipt, digest);
+    return operation;
   }
 
   private async apply(command: InteractionCommand): Promise<CommandReceipt> {
@@ -898,6 +937,12 @@ export class InteractionController {
     if (questionId === undefined) return;
     this.retiredQuestionIds.add(questionId);
     if (this.retiredQuestionIds.size > 128) this.retiredQuestionIds.delete(this.retiredQuestionIds.values().next().value!);
+  }
+
+  private retireUtterance(utteranceId: string | undefined): void {
+    if (utteranceId === undefined) return;
+    this.retiredUtteranceIds.add(utteranceId);
+    if (this.retiredUtteranceIds.size > 128) this.retiredUtteranceIds.delete(this.retiredUtteranceIds.values().next().value!);
   }
 
   private clarificationAnswerRequired(command: InteractionCommand): CommandReceipt {
@@ -947,49 +992,117 @@ export class InteractionController {
       this.emit("speech.onset", { utteranceId: command.utteranceId, playbackId: command.playbackId });
       return this.accepted(command.commandId, "已开始听取当前确认单的回答。", false);
     }
-    const priorStatus = this.snapshotValue.status;
-    this.generationValue += 1;
+    // A confirmed manual pause already stopped the old execution turn. A
+    // speech onset after that point is a correction to the same task, not a
+    // second pause control. Keep the durable generation unchanged and bind a
+    // fresh utterance so its final transcript can revise the task.
+    if (command.kind === "speech_onset" && this.snapshotValue.status === "paused") {
+      if (this.snapshotValue.controlPending || this.snapshotValue.connection !== "connected") {
+        return this.rejected(command.commandId, "暂停尚未确认，暂不能提交新的改口。", "control_pending");
+      }
+      if (!isSafeId(command.utteranceId ?? "")) return this.rejected(command.commandId, "没有可用的语音开始编号。", "invalid_transcript");
+      const startedAt = this.now();
+      this.transcriptValue = { utteranceId: command.utteranceId!, revision: this.revisionValue, text: "", final: false, startedAt };
+      this.speechOnsetValue = { utteranceId: command.utteranceId!, revision: this.revisionValue, startedAt };
+      this.snapshotValue = { ...this.snapshotValue, transcript: this.transcriptValue };
+      this.emit("speech.onset", { utteranceId: command.utteranceId, correction: true });
+      return this.accepted(command.commandId, "已开始听取新的改口要求。", false);
+    }
+    if (command.kind === "speech_onset" && this.snapshotValue.controlPending) {
+      return this.rejected(command.commandId, "电脑正在确认上一条暂停或结束指令，暂不重复发送控制。", "control_pending");
+    }
+    if (isTerminalInteractionStatus(this.snapshotValue.status)) return this.rejected(command.commandId, "任务已经结束，请查看结果。");
+    const nextGeneration = this.generationValue + 1;
+    const stop = { generation: nextGeneration, kind, commandId: command.commandId };
+    this.pendingStop = stop;
+    const requestedStatus = kind === "cancel" ? "cancelled" : "paused";
     this.observationNoteValue = undefined;
+    this.retireUtterance(this.transcriptValue?.utteranceId);
     this.speechOnsetValue = undefined;
+    this.transcriptValue = undefined;
     this.invalidatePlayback("control");
     this.snapshotValue = {
       ...this.snapshotValue,
-      controlGeneration: this.generationValue,
-      status: kind === "cancel" ? "cancelled" : "paused",
       controlPending: true,
       approval: undefined,
       playback: this.playbackValue ? this.snapshotValue.playback : undefined,
       progress: undefined,
+      transcript: undefined,
       latestNotice: kind === "cancel" ? "正在取消当前任务。" : "正在暂停电脑操作。",
     };
     this.approvalValue = undefined;
     this.emit("control.requested", { kind, reason: command.kind === "speech_onset" ? "speech_onset" : "user" });
-    const receipt = await this.callbacks.requestControl?.({
-      taskId: this.taskId,
-      pairingId: command.pairingId,
-      revision: this.revisionValue,
-      controlGeneration: this.generationValue,
-      kind,
-      reason: command.kind === "speech_onset" ? "speech_onset" : "user",
-    });
-    if (receipt?.applied) {
-      const message = receipt.message ?? (kind === "cancel" ? "任务已取消。" : "任务已暂停，之后的操作先不继续。");
-      this.snapshotValue = { ...this.snapshotValue, controlPending: false, latestNotice: message };
-      this.emit("control.applied", { kind, message });
-      return this.accepted(command.commandId, message);
+    let receipt: ControlReceipt | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let pending: Promise<ControlReceipt | undefined> | undefined;
+    try {
+      pending = Promise.resolve(this.callbacks.requestControl?.({
+        taskId: this.taskId,
+        pairingId: command.pairingId,
+        revision: this.revisionValue,
+        controlGeneration: nextGeneration,
+        kind,
+        reason: command.kind === "speech_onset" ? "speech_onset" : "user",
+      }));
+      receipt = await Promise.race([
+        pending,
+        new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), STOP_ACK_WAIT_MS); }),
+      ]);
+    } catch {
+      // A transport failure is not proof that the task stopped.
+    } finally {
+      clearTimeout(timer);
     }
-    const message = receipt?.message ?? "暂停还没确认。";
-    this.snapshotValue = { ...this.snapshotValue, status: priorStatus, controlPending: true, connection: "reconnecting", latestNotice: message };
+    // A real Task publication may beat (or replace) the command response.
+    // Never relabel an already finished task as cancelled or paused.
+    if (this.pendingStop === undefined && this.snapshotValue.status !== requestedStatus) {
+      return this.rejected(command.commandId, isTerminalInteractionStatus(this.snapshotValue.status)
+        ? "任务已经结束，请查看结果。" : "任务状态已变化，请查看当前进度。");
+    }
+    if (receipt?.applied || this.pendingStop === undefined) {
+      // A published terminal transition may keep the previous generation.
+      // Only synthesize an increment for adapters returning just a receipt.
+      if (this.pendingStop !== undefined) this.generationValue = nextGeneration;
+      this.pendingStop = undefined;
+      return this.confirmStop(command.commandId, kind, receipt?.applied ? receipt.message : undefined);
+    }
+    // Receipt-only adapters may finish after the response deadline. A newer
+    // stop or authoritative publication always supersedes this callback.
+    if (receipt === undefined && pending !== undefined) {
+      void pending.then(async (late) => {
+        if (!late?.applied) return;
+        await this.serial;
+        if (this.pendingStop !== stop) return;
+        this.syncTaskView({ taskId: this.taskId, status: requestedStatus, controlGeneration: nextGeneration });
+      }, () => {});
+    }
+    const message = kind === "cancel" ? "电脑还没有确认结束，请查看任务状态。" : "电脑还没有确认暂停，请查看任务状态。";
+    this.snapshotValue = { ...this.snapshotValue, controlPending: true, connection: "reconnecting", latestNotice: message };
     this.emit("control.uncertain", { kind, message });
     return {
       commandId: command.commandId,
       status: "outcome_unknown",
-      message: receipt?.message ?? "暂停还没确认，连接恢复前不会提交受保护操作。",
+      message,
       eventSequence: this.sequence,
     };
   }
 
+  private confirmStop(commandId: string, kind: ControlKind, notice?: string): CommandReceipt {
+    const message = notice ?? (kind === "cancel" ? "任务已取消。" : "任务已暂停，之后的操作先不继续。");
+    this.snapshotValue = {
+      ...this.snapshotValue,
+      status: kind === "cancel" ? "cancelled" : "paused",
+      connection: this.snapshotValue.connection === "reconnecting" ? "connected" : this.snapshotValue.connection,
+      controlGeneration: this.generationValue,
+      controlPending: false,
+      latestNotice: message,
+    };
+    this.emit("control.applied", { kind, message });
+    return this.accepted(commandId, message);
+  }
+
   private async applyResume(command: InteractionCommand): Promise<CommandReceipt> {
+    if (this.pendingStop) return this.rejected(command.commandId, "电脑正在确认暂停或取消，请稍后再继续。", "control_pending");
     if (this.snapshotValue.connection !== "connected") return this.rejected(command.commandId, "连接尚未恢复，不能继续。", "connection_unavailable");
     const priorGeneration = this.generationValue;
     this.generationValue += 1;
@@ -1028,6 +1141,7 @@ export class InteractionController {
   private applySpeechPartial(command: InteractionCommand): CommandReceipt {
     const text = command.text?.trim() ?? "";
     if (!text || !isSafeId(command.utteranceId ?? "")) return this.rejected(command.commandId, "没有可用的临时转写。", "invalid_transcript");
+    if (this.retiredUtteranceIds.has(command.utteranceId!)) return this.rejected(command.commandId, "暂停前的语音转写已失效。", "utterance_stale");
     if (command.revision !== undefined && command.revision !== this.revisionValue) return this.rejected(command.commandId, "旧发言的转写已失效。", "utterance_stale");
     const utteranceId = command.utteranceId!;
     const existing = this.transcriptValue;
@@ -1041,6 +1155,11 @@ export class InteractionController {
   private async applySpeechFinal(command: InteractionCommand): Promise<CommandReceipt> {
     const text = command.text?.trim() ?? "";
     if (!text || !isSafeId(command.utteranceId ?? "")) return this.rejected(command.commandId, "没有可用的完整转写。", "invalid_transcript");
+    if (this.retiredUtteranceIds.has(command.utteranceId!)) return this.rejected(command.commandId, "暂停前的语音转写已失效。", "utterance_stale");
+    if ((command.revision !== undefined && command.revision !== this.revisionValue)
+      || (command.controlGeneration !== undefined && command.controlGeneration !== this.generationValue)) {
+      return this.rejected(command.commandId, "语音对应的任务状态已变化，请重新说。", "utterance_stale");
+    }
     const existing = this.transcriptValue;
     if (existing !== undefined && existing.utteranceId !== command.utteranceId) return this.rejected(command.commandId, "旧发言的转写已失效。", "utterance_stale");
     if (command.questionId !== undefined && this.retiredQuestionIds.has(command.questionId)) return this.clarificationAnswerRequired(command);

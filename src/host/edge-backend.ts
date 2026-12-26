@@ -122,6 +122,7 @@ async function createBrowserBackendSession(
   const agentBrowser = createEdgeAgentBrowser(browser, capabilities, descriptor, context.learning);
   let closed = false;
   return {
+    get needsReconnect() { return browserBackend === "managed-edge" && execution.needsReconnect === true; },
     descriptor,
     capabilities,
     agentBrowser,
