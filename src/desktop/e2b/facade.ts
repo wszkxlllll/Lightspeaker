@@ -30,6 +30,20 @@ import {
   type E2bViewport,
 } from "./contracts.js";
 
+import {
+  E2bWriterDocumentError,
+  inspectE2bDocx,
+  makeE2bWriterArtifact,
+  validateE2bWriterContent,
+  validateE2bWriterRequest,
+  validateTaskBinding,
+  writerArtifactName,
+  writerOutputPath,
+  type E2bWriterArtifact,
+  type E2bWriterExportRequest,
+  type E2bWriterPrepareRequest,
+} from "./writer.js";
+
 export { E2B_DESKTOP_BACKEND_ID, E2B_DESKTOP_BACKEND_VERSION } from "./contracts.js";
 
 const DEFAULT_MAX_SCREENSHOT_BYTES = 8 * 1024 * 1024;
@@ -79,6 +93,8 @@ export class E2bDesktopDriverImpl implements E2bDesktopDriver {
   private opening: Promise<E2bDesktopSessionState> | undefined;
   private closing: Promise<void> | undefined;
   private closed = false;
+  private writerBinding: { readonly taskId: string; readonly ownerId: string } | undefined;
+  private writerArtifact: E2bWriterArtifact | undefined;
 
   public constructor(options: E2bDesktopDriverOptions) {
     if (!options || typeof options !== "object" || options.computer === undefined) throw new E2bDesktopError("E2B_COMPUTER_REQUIRED");
@@ -132,8 +148,8 @@ export class E2bDesktopDriverImpl implements E2bDesktopDriver {
       validateCapture(capture, viewport, this.maxScreenshotBytes);
       const fresh = toObservationEnvironment(input.task, input.observation.observationId, capture, this.capabilities(), input.observation.screenshot !== undefined, this.environmentId);
       this.observations.set(input.task.taskId, fresh);
-      const clickAdmission = await this.coordinateClickAdmission(input.task, input.step, fresh, mapped);
-      return { observationId: input.observation.observationId, live: true, evidence: evidenceFor(input.task, input.step, fresh, clickAdmission === "allow") };
+      const coordinateAdmission = await this.coordinateClickAdmission(input.task, input.step, fresh, mapped);
+      return { observationId: input.observation.observationId, live: true, evidence: evidenceFor(input.task, input.step, fresh, coordinateAdmission) };
     } catch (error) {
       return { observationId: input.observation.observationId, live: false, reason: `E2B_INSPECTION_FAILED:${errorMessage(error)}` };
     }
@@ -150,20 +166,23 @@ export class E2bDesktopDriverImpl implements E2bDesktopDriver {
     const dispatchKey = scopedDispatchKey(input.task, operationId);
     const action = mapStep(input.step, input.observation.observationId, session.computerSession.viewport, dispatchKey);
     if (action === undefined) return notDispatched(input.observation.observationId, "E2B_ACTION_UNSUPPORTED_OR_INVALID");
-    if (this.authorizeCoordinateClick !== undefined && isCoordinateClick(action)) {
+    if (action.kind === "drag" && (input.step.effect === "commit" || input.step.effect === "unknown")) {
+      return notDispatched(input.observation.observationId, "E2B_DRAG_REQUIRES_DRAFT_REVIEW");
+    }
+    if (this.authorizeCoordinateClick !== undefined && isCoordinateInputAction(action)) {
       // Coordinate policy is checked again immediately before dispatch. This
-      // closes the ordinary read-action bypass where Execution may call a
-      // driver without a separate Review permit. Commit/unknown clicks never
+      // closes the ordinary coordinate-input bypass where Execution may call
+      // a driver without a separate Review permit. Commit/unknown inputs never
       // become safe merely because a point policy exists.
-      if (input.step.effect === "commit" || input.step.effect === "unknown") return notDispatched(input.observation.observationId, "E2B_COORDINATE_CLICK_REQUIRES_REVIEW");
+      if (input.step.effect === "commit" || input.step.effect === "unknown") return notDispatched(input.observation.observationId, "E2B_COORDINATE_INPUT_REQUIRES_REVIEW");
       const latest = this.observations.get(input.task.taskId) ?? current;
       let clickAdmission: E2bCoordinateClickAdmission | undefined;
       try {
         clickAdmission = await this.coordinateClickAdmission(input.task, input.step, latest, action);
       } catch (error) {
-        return notDispatched(input.observation.observationId, `E2B_COORDINATE_CLICK_POLICY_ERROR:${errorMessage(error)}`);
+        return notDispatched(input.observation.observationId, `E2B_COORDINATE_INPUT_POLICY_ERROR:${errorMessage(error)}`);
       }
-      if (clickAdmission !== "allow") return notDispatched(input.observation.observationId, "E2B_COORDINATE_CLICK_NOT_AUTHORIZED");
+      if (clickAdmission !== "allow") return notDispatched(input.observation.observationId, "E2B_COORDINATE_INPUT_NOT_AUTHORIZED");
     }
     if (this.dispatchedActionIds.has(dispatchKey)) return notDispatched(input.observation.observationId, "E2B_ACTION_ALREADY_DISPATCHED");
     this.dispatchedActionIds.add(dispatchKey);
@@ -259,6 +278,8 @@ export class E2bDesktopDriverImpl implements E2bDesktopDriver {
       }
       this.observations.clear();
       this.dispatchedActionIds.clear();
+      this.writerBinding = undefined;
+      this.writerArtifact = undefined;
     })();
     return this.closing;
   }
@@ -275,21 +296,25 @@ export class E2bDesktopDriverImpl implements E2bDesktopDriver {
   }
 
   private async coordinateClickAdmission(task: DesktopTaskIdentity, _step: ActStepProposal, observation: DesktopObservation, action: E2bComputerAction): Promise<E2bCoordinateClickAdmission | undefined> {
-    if (this.authorizeCoordinateClick === undefined || !isCoordinateClick(action)) return undefined;
-    // A click authorizer must work from the current screenshot-bound frame;
+    if (this.authorizeCoordinateClick === undefined || !isCoordinateInputAction(action)) return undefined;
+    // A coordinate authorizer must work from the current screenshot-bound frame;
     // without that frame there is no local evidence for occlusion or target
-    // validity and the click remains unknown.
+    // validity and the input remains unknown.
     if (observation.screenshot === undefined) return "deny";
-    const button = action.kind === "click" || action.kind === "double_click" ? "left" : action.kind === "right_click" ? "right" : "middle";
+    const points = action.kind === "drag" ? [action.from, action.to] : [action.point];
+    const button = action.kind === "click" || action.kind === "double_click" || action.kind === "drag" ? "left" : action.kind === "right_click" ? "right" : "middle";
     const clickCount = action.kind === "double_click" ? 2 : 1;
-    const decision = await this.authorizeCoordinateClick({
-      task: { ...task },
-      observation,
-      point: { ...action.point },
-      button,
-      clickCount,
-    });
-    return decision === "allow" ? "allow" : "deny";
+    for (const point of points) {
+      const decision = await this.authorizeCoordinateClick({
+        task: { ...task },
+        observation,
+        point: { ...point },
+        button,
+        clickCount,
+      });
+      if (decision !== "allow") return "deny";
+    }
+    return "allow";
   }
 
   /** Host-only trusted initialization hook; it is deliberately absent from capabilities(). */
@@ -317,6 +342,79 @@ export class E2bDesktopDriverImpl implements E2bDesktopDriver {
     if (session === undefined) throw new E2bDesktopError("E2B_SESSION_NOT_OPEN");
     if (reader === undefined) throw new E2bDesktopError("E2B_HOST_FILE_READ_UNAVAILABLE");
     return reader(session.computerSession, path, signal);
+  }
+
+  /**
+   * Host-only Writer setup for a task that explicitly requests a downloadable
+   * document. The model still receives only the normal screenshot/actions.
+   */
+  public async prepareWriterDocument(request: E2bWriterPrepareRequest, signal: AbortSignal): Promise<void> {
+    validateTaskBinding(request);
+    if (this.writerBinding !== undefined && (this.writerBinding.taskId !== request.taskId || this.writerBinding.ownerId !== request.ownerId)) {
+      throw new E2bWriterDocumentError("E2B_WRITER_TASK_CONFLICT");
+    }
+    const session = await this.ensureSession(signal);
+    if (this.writerBinding === undefined) {
+      const launcher = this.computer.host?.launchApplication;
+      if (launcher === undefined) throw new E2bWriterDocumentError("E2B_WRITER_LAUNCH_UNAVAILABLE");
+      if (this.initialApplication !== "libreoffice-writer") await launcher(session.computerSession, "libreoffice-writer", signal);
+      this.writerBinding = { taskId: request.taskId, ownerId: request.ownerId };
+    }
+  }
+
+  /**
+   * Export the currently open Writer document through a fixed Host-only UNO
+   * path, read the resulting bytes, validate the actual DOCX, then remove the
+   * remote temporary output before returning the artifact to Host.
+   */
+  public async exportWriterDocument(request: E2bWriterExportRequest, signal: AbortSignal): Promise<E2bWriterArtifact> {
+    validateE2bWriterRequest(request);
+    signal.throwIfAborted();
+    if (this.writerBinding === undefined || this.writerBinding.taskId !== request.taskId || this.writerBinding.ownerId !== request.ownerId) {
+      throw new E2bWriterDocumentError("E2B_WRITER_TASK_NOT_PREPARED");
+    }
+    if (this.writerArtifact !== undefined) {
+      validateE2bWriterContent({ titleText: this.writerArtifact.titleText, bodyText: this.writerArtifact.bodyText }, request);
+      return cloneWriterArtifact(this.writerArtifact);
+    }
+    const session = this.session;
+    const exporter = this.computer.host?.exportWriterDocument;
+    const reader = this.computer.host?.readFile;
+    const remover = this.computer.host?.removeFile;
+    if (session === undefined) throw new E2bWriterDocumentError("E2B_SESSION_NOT_OPEN");
+    if (exporter === undefined) throw new E2bWriterDocumentError("E2B_WRITER_EXPORT_UNAVAILABLE");
+    if (reader === undefined) throw new E2bWriterDocumentError("E2B_HOST_FILE_READ_UNAVAILABLE");
+    if (remover === undefined) throw new E2bWriterDocumentError("E2B_HOST_FILE_REMOVE_UNAVAILABLE");
+    const nonce = randomUUID();
+    const filename = writerArtifactName(request, nonce);
+    const outputPath = writerOutputPath(filename);
+    let artifact: E2bWriterArtifact | undefined;
+    let failure: unknown;
+    let cleanupFailure: unknown;
+    try {
+      await this.run(request.taskId, signal, (operationSignal) => exporter(session.computerSession, outputPath, operationSignal));
+      signal.throwIfAborted();
+      const bytes = await this.run(request.taskId, signal, (operationSignal) => reader(session.computerSession, outputPath, operationSignal));
+      signal.throwIfAborted();
+      const inspection = inspectE2bDocx(bytes);
+      validateE2bWriterContent(inspection, request);
+      artifact = makeE2bWriterArtifact(filename, bytes, inspection);
+    } catch (error) {
+      failure = error;
+    }
+    try {
+      await remover(session.computerSession, outputPath, AbortSignal.timeout(10_000));
+    } catch (error) {
+      cleanupFailure = error;
+    }
+    if (failure !== undefined) throw failure;
+    if (artifact === undefined) throw new E2bWriterDocumentError("E2B_WRITER_ARTIFACT_MISSING");
+    signal.throwIfAborted();
+    const delivered = cleanupFailure !== undefined && !isMissingWriterOutput(cleanupFailure)
+      ? { ...artifact, cleanupWarning: "E2B_WRITER_REMOTE_TEMP_CLEANUP_DEFERRED" }
+      : artifact;
+    this.writerArtifact = delivered;
+    return cloneWriterArtifact(delivered);
   }
 
   private async ensureSession(signal: AbortSignal): Promise<E2bDesktopSessionState> {
@@ -432,11 +530,17 @@ type E2bCoordinateClickAction =
   | Extract<E2bComputerAction, { readonly kind: "right_click" }>
   | Extract<E2bComputerAction, { readonly kind: "middle_click" }>;
 
+type E2bCoordinateInputAction = E2bCoordinateClickAction | Extract<E2bComputerAction, { readonly kind: "drag" }>;
+
 function isCoordinateClick(action: E2bComputerAction): action is E2bCoordinateClickAction {
   return action.kind === "click" || action.kind === "double_click" || action.kind === "right_click" || action.kind === "middle_click";
 }
 
-function evidenceFor(task: DesktopTaskIdentity, step: ActStepProposal, observation: DesktopObservation, coordinateClickAdmitted = false) {
+function isCoordinateInputAction(action: E2bComputerAction): action is E2bCoordinateInputAction {
+  return isCoordinateClick(action) || action.kind === "drag";
+}
+
+function evidenceFor(task: DesktopTaskIdentity, step: ActStepProposal, observation: DesktopObservation, coordinateAdmission?: E2bCoordinateClickAdmission) {
   // Screenshot-only E2B has no business-field reader. It can nevertheless
   // classify bounded non-persistent desktop operations that the shared Host
   // contract can safely authorize. Clicks remain unknown because a screenshot
@@ -444,7 +548,7 @@ function evidenceFor(task: DesktopTaskIdentity, step: ActStepProposal, observati
   // are admitted only for an explicit focus/navigation or ordinary draft
   // editing chord; save/submit-like and arbitrary keys remain unknown.
   const actionName = step.action.trim().toLocaleLowerCase();
-  const effect = reviewableDesktopEffect(step, actionName, coordinateClickAdmitted);
+  const effect = reviewableDesktopEffect(step, actionName, coordinateAdmission);
   const readOnly = effect === "read";
   const draft = effect === "draft";
   const knownEffect = effect !== "unknown";
@@ -460,14 +564,15 @@ function evidenceFor(task: DesktopTaskIdentity, step: ActStepProposal, observati
   });
 }
 
-function reviewableDesktopEffect(step: ActStepProposal, actionName: string, coordinateClickAdmitted = false): "read" | "draft" | "unknown" {
+function reviewableDesktopEffect(step: ActStepProposal, actionName: string, coordinateAdmission?: E2bCoordinateClickAdmission): "read" | "draft" | "unknown" {
   if (actionName === "scroll" || actionName === "hover" || actionName === "switch") return mergeDeclaredE2bEffect(step, "read");
   if (actionName === "type") return mergeDeclaredE2bEffect(step, "draft");
   // Coordinate admission is not a risk classification. Once the Host has
   // admitted the current screenshot-bound point, Review may use only the
   // model's declared low-risk class (read/draft) as the request to evaluate;
   // commit/unknown remain unknown and are never silently downgraded.
-  if (actionName === "click") return coordinateClickAdmitted && (step.effect === "read" || step.effect === "draft") ? mergeDeclaredE2bEffect(step, step.effect) : "unknown";
+  if (actionName === "click") return coordinateAdmission === "allow" && (step.effect === "read" || step.effect === "draft") ? mergeDeclaredE2bEffect(step, step.effect) : "unknown";
+  if (actionName === "drag") return coordinateAdmission === "deny" || (step.effect !== "draft" && step.effect !== "read") ? "unknown" : mergeDeclaredE2bEffect(step, "draft");
   if (actionName !== "press") return "unknown";
   const keys = pressKeysForEvidence(step.arguments);
   if (keys === undefined) return "unknown";
@@ -648,6 +753,10 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function isMissingWriterOutput(error: unknown): boolean {
+  return /(?:not found|no such file|does not exist|enoent|404)/iu.test(errorMessage(error));
+}
+
 function waitForSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
   if (signal.aborted) return Promise.reject(signal.reason ?? new Error("operation aborted"));
   return new Promise<T>((resolve, reject) => {
@@ -656,4 +765,8 @@ function waitForSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> 
     signal.addEventListener("abort", onAbort, { once: true });
     promise.then((value) => { cleanup(); resolve(value); }, (error) => { cleanup(); reject(error); });
   });
+}
+
+function cloneWriterArtifact(artifact: E2bWriterArtifact): E2bWriterArtifact {
+  return { ...artifact, bytes: new Uint8Array(artifact.bytes) };
 }

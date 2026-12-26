@@ -5,10 +5,18 @@ import { VoiceAdapterError, VoiceSessionManager } from "./audio.js";
 import { stableDigest } from "../shared/ids.js";
 import type { PublicTaskContinuation } from "../task/types.js";
 import type { ConfirmationImage } from "../desktop/screenshot-crop.js";
+import { CloudDocumentError, normalizeCloudDocumentFilename, CLOUD_DOCUMENT_MAX_BYTES, CLOUD_DOCUMENT_MEDIA_TYPE, type CloudDocumentAccess, type CloudDocumentBytes, type PhoneCloudDocumentStore } from "./cloud-document.js";
 
 export type SessionExpiryReason = "control_lease_expired" | "session_revoked" | "session_disconnected" | "session_expired";
 /** User-selectable initial backend. This never changes an existing task route. */
-export type PhoneStartBackend = "auto" | "edge" | "cua";
+export type PhoneStartBackend = "auto" | "edge" | "cua" | "e2b";
+
+/** UTF-8 text read locally by the phone; the original file is never uploaded. */
+export interface PhoneReferenceMaterial {
+  readonly filename: string;
+  readonly mimeType: "text/plain; charset=utf-8";
+  readonly text: string;
+}
 
 export interface PhoneApiRequest {
   readonly method: string;
@@ -45,7 +53,15 @@ export interface PhoneApiOptions {
   readonly createTask?: (session: PairingSession, scope?: TaskScopeSelection) => Promise<{ readonly taskId: string; readonly snapshot?: unknown }> | { readonly taskId: string; readonly snapshot?: unknown };
   /** Prevent a same-device task switch from hiding an unresolved write. */
   readonly canStartNewTask?: (session: PairingSession, scope: TaskScopeSelection) => Promise<{ allowed: boolean; reason?: string }> | { allowed: boolean; reason?: string };
-  readonly createTaskFromText?: (session: PairingSession, text: string, scope?: TaskScopeSelection, continuation?: PublicTaskContinuation, startBackend?: PhoneStartBackend) => Promise<{ readonly taskId: string }> | { readonly taskId: string };
+  readonly createTaskFromText?: (session: PairingSession, text: string, scope?: TaskScopeSelection, continuation?: PublicTaskContinuation, startBackend?: PhoneStartBackend, cloudDocument?: boolean, referenceMaterial?: PhoneReferenceMaterial) => Promise<{ readonly taskId: string }> | { readonly taskId: string };
+  /** Host-private completed DOCX handoff. The store never exposes sandbox paths. */
+  readonly cloudDocuments?: PhoneCloudDocumentStore;
+  /** Optional resolver for a Host-owned artifact; bytes are fetched only for an authorized request. */
+  readonly resolveCloudDocument?: (access: CloudDocumentAccess) => Promise<CloudDocumentBytes | undefined> | CloudDocumentBytes | undefined;
+  /** Reject a start route that is not configured and ready on this Host. */
+  readonly isStartBackendAvailable?: (backend: PhoneStartBackend) => boolean | { readonly available: boolean; readonly reason?: string };
+  /** Validate a requested cloud document against the selected route and task scope. */
+  readonly isCloudDocumentAvailable?: (session: PairingSession, input: { readonly startBackend: PhoneStartBackend; readonly scope: TaskScopeSelection }) => Promise<boolean | { readonly available: boolean; readonly reason?: string }> | boolean | { readonly available: boolean; readonly reason?: string };
   /** Reclaim a Host task created after the phone session lost authority before delivery. */
   readonly onTaskCreationAborted?: (taskId: string, deviceId: string) => Promise<void> | void;
   /** Short control lease independent from the long-lived pairing session. */
@@ -54,6 +70,8 @@ export interface PhoneApiOptions {
   readonly onSessionExpired?: (session: PairingSession, reason: SessionExpiryReason) => void;
   /** Host-side ownership index. Called only after a task is assigned to a device. */
   readonly onTaskClaimed?: (taskId: string, deviceId: string) => void;
+  /** Host-side cleanup hook for a task that is no longer owned by its device. */
+  readonly onTaskReleased?: (taskId: string, deviceId?: string) => void;
   readonly now?: () => number;
   readonly defaultOrigin?: string;
 }
@@ -87,11 +105,16 @@ export class PhoneApi {
   private readonly createTask?: PhoneApiOptions["createTask"];
   private readonly canStartNewTask?: PhoneApiOptions["canStartNewTask"];
   private readonly createTaskFromText?: PhoneApiOptions["createTaskFromText"];
+  private cloudDocuments?: PhoneCloudDocumentStore;
+  private resolveCloudDocument?: PhoneApiOptions["resolveCloudDocument"];
+  private isStartBackendAvailable?: PhoneApiOptions["isStartBackendAvailable"];
+  private isCloudDocumentAvailable?: PhoneApiOptions["isCloudDocumentAvailable"];
   private readonly onTaskCreationAborted?: PhoneApiOptions["onTaskCreationAborted"];
   private readonly controlLeaseMs: number;
   private readonly onSessionConnected?: PhoneApiOptions["onSessionConnected"];
   private readonly onSessionExpired?: PhoneApiOptions["onSessionExpired"];
   private readonly onTaskClaimed?: PhoneApiOptions["onTaskClaimed"];
+  private onTaskReleased?: PhoneApiOptions["onTaskReleased"];
   private readonly now: () => number;
   private readonly defaultOrigin: string;
   private readonly taskOwners = new Map<string, string>();
@@ -120,11 +143,16 @@ export class PhoneApi {
     this.createTask = options.createTask;
     this.canStartNewTask = options.canStartNewTask;
     this.createTaskFromText = options.createTaskFromText;
+    this.cloudDocuments = options.cloudDocuments;
+    this.resolveCloudDocument = options.resolveCloudDocument;
+    this.isStartBackendAvailable = options.isStartBackendAvailable;
+    this.isCloudDocumentAvailable = options.isCloudDocumentAvailable;
     this.onTaskCreationAborted = options.onTaskCreationAborted;
     this.controlLeaseMs = positiveLease(options.controlLeaseMs, 30_000);
     this.onSessionConnected = options.onSessionConnected;
     this.onSessionExpired = options.onSessionExpired;
     this.onTaskClaimed = options.onTaskClaimed;
+    this.onTaskReleased = options.onTaskReleased;
     this.now = options.now ?? Date.now;
     this.defaultOrigin = options.defaultOrigin ?? "https://localhost";
     this.unsubscribePairingExpiry = this.pairing.onSessionExpired((session) => {
@@ -142,6 +170,19 @@ export class PhoneApi {
     return true;
   }
 
+  /**
+   * Host assembly can attach the private document handoff after composing the
+   * existing interaction port. This keeps the phone protocol independent of
+   * backend implementations and avoids a second task/event path.
+   */
+  public configureCloudDocumentSupport(options: Pick<PhoneApiOptions, "cloudDocuments" | "resolveCloudDocument" | "isStartBackendAvailable" | "isCloudDocumentAvailable" | "onTaskReleased">): void {
+    this.cloudDocuments = options.cloudDocuments;
+    this.resolveCloudDocument = options.resolveCloudDocument;
+    this.isStartBackendAvailable = options.isStartBackendAvailable;
+    this.isCloudDocumentAvailable = options.isCloudDocumentAvailable;
+    this.onTaskReleased = options.onTaskReleased;
+  }
+
   /** Remove the current owner; an expected device prevents a late cleanup from touching a reassigned task. */
   public releaseTask(taskId: string, expectedDeviceId?: string): void {
     const owner = this.taskOwners.get(taskId);
@@ -149,6 +190,7 @@ export class PhoneApi {
     this.taskOwners.delete(taskId);
     this.reservedTaskScopes.delete(taskId);
     this.reservedTaskSessions.delete(taskId);
+    this.onTaskReleased?.(taskId, owner);
   }
 
   public close(): void {
@@ -183,6 +225,10 @@ export class PhoneApi {
       const pairingSessionMatch = /^\/api\/pairing\/sessions\/([^/]+)$/u.exec(path);
       if (pairingSessionMatch && method === "POST" && this.bodyKind(request) === "revoke") return this.pairingRevoke(request, pairingSessionMatch[1]!);
       if (path === "/api/phone/approval-image" && method === "GET") return await this.approvalImage(request, url);
+      const documentInfoMatch = /^\/api\/phone\/tasks\/([A-Za-z0-9_-]{1,256})\/document\/info$/u.exec(path);
+      if (documentInfoMatch && method === "GET") return await this.cloudDocumentInfo(request, documentInfoMatch[1]!);
+      const documentMatch = /^\/api\/phone\/tasks\/([A-Za-z0-9_-]{1,256})\/document$/u.exec(path);
+      if (documentMatch && method === "GET") return await this.cloudDocumentDownload(request, documentMatch[1]!);
       if (path === "/api/phone/state" && method === "GET") return this.state(request, url);
       if (path === "/api/phone/events" && method === "GET") return this.events(request, url);
       const receiptMatch = /^\/api\/phone\/commands\/([^/]+)$/u.exec(path);
@@ -314,6 +360,75 @@ export class PhoneApi {
     return { ...output, headers: { ...output.headers, "cache-control": "no-store, private" } };
   }
 
+  private async cloudDocumentInfo(request: PhoneApiRequest, taskId: string): Promise<PhoneApiResponse> {
+    const session = this.authorize(request);
+    const accessError = this.taskAccessError(session, taskId);
+    if (accessError) return accessError;
+    const document = await this.resolveAuthorizedCloudDocument({ taskId, deviceId: session.deviceId, sessionId: session.sessionId });
+    if (!document) return errorResponse(404, "CLOUD_DOCUMENT_NOT_READY", "云文档尚未完成或不属于当前手机任务。" );
+    // Metadata is intentionally separate from task events.  In particular,
+    // no file bytes, sandbox path, or provider response enters SSE/state.
+    return response(200, {
+      documentId: document.documentId,
+      filename: document.filename,
+      size: document.size,
+      mediaType: document.mediaType,
+      ...(document.createdAt === undefined ? {} : { createdAt: document.createdAt }),
+      ...(document.expiresAt === undefined ? {} : { expiresAt: document.expiresAt }),
+      downloadPath: `/api/phone/tasks/${encodeURIComponent(taskId)}/document`,
+    });
+  }
+
+  private async cloudDocumentDownload(request: PhoneApiRequest, taskId: string): Promise<PhoneApiResponse> {
+    const session = this.authorize(request);
+    const accessError = this.taskAccessError(session, taskId);
+    if (accessError) return accessError;
+    const document = await this.resolveAuthorizedCloudDocument({ taskId, deviceId: session.deviceId, sessionId: session.sessionId });
+    if (!document) return errorResponse(404, "CLOUD_DOCUMENT_NOT_READY", "云文档尚未完成或不属于当前手机任务。" );
+    return {
+      status: 200,
+      headers: {
+        "content-type": document.mediaType,
+        "content-length": String(document.size),
+        "content-disposition": contentDisposition(document.filename),
+        "cache-control": "no-store, private",
+        // Safari accepts an attachment response from a fetch/blob handoff;
+        // this also prevents an intermediate cache from retaining the file.
+        "x-content-type-options": "nosniff",
+      },
+      body: document.bytes,
+    };
+  }
+
+  private async resolveAuthorizedCloudDocument(access: CloudDocumentAccess): Promise<{
+    readonly documentId: string;
+    readonly filename: string;
+    readonly mediaType: typeof CLOUD_DOCUMENT_MEDIA_TYPE;
+    readonly size: number;
+    readonly createdAt?: number;
+    readonly expiresAt?: number;
+    readonly bytes: Uint8Array;
+  } | undefined> {
+    if (this.cloudDocuments !== undefined) {
+      const document = this.cloudDocuments.download(access);
+      return document === undefined ? undefined : document;
+    }
+    if (this.resolveCloudDocument === undefined) return undefined;
+    const file = await this.resolveCloudDocument(access);
+    if (file === undefined) return undefined;
+    const filename = normalizeCloudDocumentFilename(file.filename);
+    if (!(file.bytes instanceof Uint8Array) || file.bytes.byteLength === 0 || file.bytes.byteLength > CLOUD_DOCUMENT_MAX_BYTES) {
+      throw new CloudDocumentError("CLOUD_DOCUMENT_INVALID", "云文档大小超出手机交付上限。", 400);
+    }
+    return {
+      documentId: `task-${access.taskId}`,
+      filename,
+      mediaType: CLOUD_DOCUMENT_MEDIA_TYPE,
+      size: file.bytes.byteLength,
+      bytes: new Uint8Array(file.bytes),
+    };
+  }
+
   private commandReceipt(request: PhoneApiRequest, url: URL, commandId: string): PhoneApiResponse {
     const session = this.authorize(request);
     const requestedTaskId = url.searchParams.get("taskId") ?? this.commandTaskIds.get(`${session.sessionId}:${commandId}`) ?? "default";
@@ -334,12 +449,40 @@ export class PhoneApi {
     if (body.scope !== undefined && requestedScope === undefined) return errorResponse(400, "TASK_SCOPE_INVALID", "权限上限无效，请从手机页面提供的三档范围中选择。" );
     const requestedStartBackend = parseStartBackend(body.startBackend);
     if (body.startBackend !== undefined && requestedStartBackend === undefined) return errorResponse(400, "START_BACKEND_INVALID", "起始入口无效，请从自动选择、网页或本机桌面中选择。" );
+    const requestedCloudDocument = parseCloudDocument(body.cloudDocument);
+    if (body.cloudDocument !== undefined && requestedCloudDocument === undefined && body.cloudDocument !== false) {
+      return errorResponse(400, "CLOUD_DOCUMENT_INVALID", "云文档选项无效，请使用 true 或省略该选项。" );
+    }
+    const requestedReferenceMaterial = parseReferenceMaterial(body.referenceMaterial);
+    if (body.referenceMaterial !== undefined && requestedReferenceMaterial === undefined) return errorResponse(400, "REFERENCE_MATERIAL_INVALID", "参考材料必须是手机本地读取的一份 UTF-8 .txt 文本。" );
+    if (requestedStartBackend !== undefined) {
+      const available = this.isStartBackendAvailable?.(requestedStartBackend);
+      if (available !== undefined && !startBackendAvailability(available).available) {
+        return errorResponse(409, "START_BACKEND_UNAVAILABLE", startBackendAvailability(available).reason ?? "所选起始入口尚未配置就绪。" );
+      }
+    }
     const requestedTaskId = stringValue(body.taskId) ?? "default";
     const commandId = stringValue(body.commandId);
     const taskId = this.resolvePendingAlias(session, requestedTaskId, commandId);
     const accessError = this.taskAccessError(session, taskId);
     if (accessError) return accessError;
     const reservedScope = this.reservedTaskScopes.get(taskId);
+    const effectiveScope = requestedScope ?? reservedScope ?? defaultTaskScope();
+    const existingController = taskId.startsWith("pending-") ? undefined : this.controllerFor(session, taskId);
+    const initialInput = stringValue(body.kind) === "text" || stringValue(body.kind) === "speech_final";
+    if (requestedCloudDocument && !initialInput) return errorResponse(409, "CLOUD_DOCUMENT_START_ONLY", "云文档只能随新任务的第一条文字或语音要求创建。" );
+    if (requestedCloudDocument && existingController !== undefined) return errorResponse(409, "CLOUD_DOCUMENT_TASK_ACTIVE", "正在执行的任务不能改为云文档任务，请先开始一项新任务。" );
+    if (requestedReferenceMaterial && !initialInput) return errorResponse(409, "REFERENCE_MATERIAL_START_ONLY", "参考材料只能随新任务的第一条文字或语音要求发送。" );
+    if (requestedReferenceMaterial && existingController !== undefined) return errorResponse(409, "REFERENCE_MATERIAL_TASK_ACTIVE", "正在执行的任务不能追加参考材料，请先开始新任务。" );
+    if (requestedCloudDocument && (requestedStartBackend !== "e2b" || effectiveScope.mode === "read")) {
+      return errorResponse(403, requestedStartBackend === "e2b" ? "CLOUD_DOCUMENT_WRITE_SCOPE_REQUIRED" : "CLOUD_DOCUMENT_E2B_REQUIRED", requestedStartBackend === "e2b" ? "取回云文档需要选择可写任务范围。" : "取回云文档只能选择已配置的 E2B 起始入口。" );
+    }
+    if (requestedReferenceMaterial && requestedStartBackend !== "e2b") return errorResponse(403, "REFERENCE_MATERIAL_E2B_REQUIRED", "参考材料只随 E2B 云文档任务发送；手机不会上传原始文件。" );
+    if (requestedCloudDocument && this.isCloudDocumentAvailable !== undefined) {
+      const available = await this.isCloudDocumentAvailable(session, { startBackend: "e2b", scope: effectiveScope });
+      const decision = startBackendAvailability(available);
+      if (!decision.available) return errorResponse(409, "CLOUD_DOCUMENT_UNAVAILABLE", decision.reason ?? "当前 Host 尚未提供云文档交付能力。" );
+    }
     if (taskId.startsWith("pending-") && reservedScope !== undefined && requestedScope !== undefined && !sameTaskScope(reservedScope, requestedScope)) {
       return errorResponse(409, "TASK_SCOPE_CONFLICT", "这项手机预留任务的权限范围已经锁定，第一条要求不能改动。" );
     }
@@ -366,7 +509,6 @@ export class PhoneApi {
     // reconnect materialized a placeholder controller, the first text must
     // create the durable Host task instead of being treated as a revise.
     let controller = taskId.startsWith("pending-") ? undefined : this.controllerFor(session, taskId);
-    const initialInput = stringValue(body.kind) === "text" || stringValue(body.kind) === "speech_final";
     const text = stringValue(body.text);
     let createdFollowup = false;
     let createdTaskId: string | undefined;
@@ -453,7 +595,7 @@ export class PhoneApi {
       // initial route.  The value is deliberately not forwarded to the
       // InteractionController below, so a retry/revise/approval cannot change
       // an already-created task's backend.
-      const created = await this.createTaskFromText(session, text, scope, undefined, requestedStartBackend);
+      const created = await this.createTaskFromText(session, text, scope, undefined, requestedStartBackend, requestedCloudDocument, requestedReferenceMaterial);
       if (created.taskId) {
         const sourceAccessError = this.taskAccessError(session, taskId);
         if (!this.sessionStillAuthorized(session)) {
@@ -505,7 +647,7 @@ export class PhoneApi {
     // authenticated device id for task ownership and audit attribution.
     // `startBackend` is a creation-only transport field. Never let it enter a
     // revise, clarification, approval, or control command after task creation.
-    const { startBackend: _startBackend, ...commandBody } = body;
+    const { startBackend: _startBackend, cloudDocument: _cloudDocument, referenceMaterial: _referenceMaterial, ...commandBody } = body;
     const command = { ...commandBody, ...(requestedScope === undefined ? {} : { scope: requestedScope }), sessionId: session.sessionId, pairingId: session.deviceId, taskId: activeTaskId, protocol: body.protocol ?? INTERACTION_PROTOCOL } as unknown as InteractionCommand;
     const commandKeyForStorage = `${session.sessionId}:${command.commandId}`;
     this.commandTaskIds.set(commandKeyForStorage, activeTaskId);
@@ -742,6 +884,7 @@ function taskStartFailureResponse(failure: FailedTaskCommand): PhoneApiResponse 
 }
 
 function toErrorResponse(error: unknown): PhoneApiResponse {
+  if (error instanceof CloudDocumentError) return errorResponse(error.status, error.code, error.message);
   if (error instanceof PairingError) {
     const status = error.code === "SESSION_INVALID" ? 401 : error.code === "PAIRING_BUSY" || error.code === "DEVICE_LIMIT_REACHED" ? 429 : error.code === "PAIRING_REQUEST_EXPIRED" ? 410 : 400;
     return errorResponse(status, error.code, pairingMessage(error.code));
@@ -827,7 +970,37 @@ function parseTaskScope(value: unknown): TaskScopeSelection | undefined {
 
 function parseStartBackend(value: unknown): PhoneStartBackend | undefined {
   if (value === undefined) return undefined;
-  return value === "auto" || value === "edge" || value === "cua" ? value : undefined;
+  return value === "auto" || value === "edge" || value === "cua" || value === "e2b" ? value : undefined;
+}
+
+function parseCloudDocument(value: unknown): boolean | undefined {
+  if (value === undefined || value === false) return undefined;
+  return value === true ? true : undefined;
+}
+
+function parseReferenceMaterial(value: unknown): PhoneReferenceMaterial | undefined {
+  if (value === undefined) return undefined;
+  const record = asRecord(value);
+  const filename = stringValue(record.filename);
+  const mimeType = record.mimeType;
+  const text = typeof record.text === "string" ? record.text : undefined;
+  if (!filename || !/\.txt$/iu.test(filename) || filename.length > 128 || /[/\\\u0000-\u001f\u007f<>:"|?*]/u.test(filename)) return undefined;
+  if (mimeType !== "text/plain; charset=utf-8" && mimeType !== "text/plain") return undefined;
+  if (text === undefined || text.length === 0 || text.includes("\u0000") || text.includes("\ufffd")) return undefined;
+  if (new TextEncoder().encode(text).byteLength > 128 * 1024) return undefined;
+  return { filename, mimeType: "text/plain; charset=utf-8", text };
+}
+
+function startBackendAvailability(value: boolean | { readonly available: boolean; readonly reason?: string }): { readonly available: boolean; readonly reason?: string } {
+  return typeof value === "boolean" ? { available: value } : value;
+}
+
+function contentDisposition(filename: string): string {
+  // normalizeCloudDocumentFilename has already rejected control characters
+  // and path separators. Keep a conservative ASCII fallback for old Safari,
+  // while filename* preserves the original Unicode display name.
+  const ascii = filename.replace(/[^A-Za-z0-9._-]/gu, "_").replace(/_+/gu, "_") || "document.docx";
+  return `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(filename)}`;
 }
 
 function sameTaskScope(left: TaskScopeSelection, right: TaskScopeSelection): boolean {

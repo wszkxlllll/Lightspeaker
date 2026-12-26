@@ -121,8 +121,30 @@
                 <option value="auto">自动选择</option>
                 <option value="edge">网页</option>
                 <option value="cua">本机桌面</option>
+                <option value="e2b">云电脑</option>
               </select>
             </div>
+            <section class="cloud-task-options hidden" id="cloudTaskOptions" aria-labelledby="cloudTaskOptionsTitle">
+              <div class="cloud-task-heading">
+                <div>
+                  <h3 id="cloudTaskOptionsTitle">云电脑任务</h3>
+                  <p class="help-text" id="cloudTaskOptionsHelp">会在独立的云电脑上工作，不占用本机。使用云电脑会消耗云端额度。</p>
+                </div>
+              </div>
+              <p class="help-text cloud-task-status" id="cloudTaskStatus" role="status" aria-live="polite">云电脑可以做普通任务；需要文档时请单独勾选下面的选项。</p>
+              <label class="cloud-document-choice" for="cloudDocument">
+                <input id="cloudDocument" type="checkbox" aria-describedby="cloudDocumentHelp cloudTaskStatus">
+                <span>生成文档供手机下载</span>
+              </label>
+              <p class="help-text setting-help" id="cloudDocumentHelp">勾选后，任务完成时才会尝试生成 Word 文档；结果页确认文档已准备好后，手机才会显示下载入口。请先选择“可编辑草稿”或“提交前问我”。</p>
+              <div class="cloud-material-field hidden" id="cloudMaterialField">
+                <label for="cloudMaterial">参考材料 <span class="optional">可选，仅限一份 UTF-8 .txt</span></label>
+                <input id="cloudMaterial" type="file" accept=".txt,text/plain" aria-describedby="cloudMaterialHelp cloudMaterialStatus">
+                <p class="help-text" id="cloudMaterialHelp">材料只作为这项云文档任务的参考，不替代委托，也不会整份朗读。选择文件后会显示名称和大小。</p>
+                <p class="help-text" id="cloudMaterialStatus" role="status" aria-live="polite">尚未选择参考材料。</p>
+                <button class="text-button hidden" id="cloudMaterialClear" type="button">移除参考材料</button>
+              </div>
+            </section>
             <div class="setting-row feedback-setting-row">
               <div>
                 <label for="feedbackMode">反馈方式</label>
@@ -242,6 +264,7 @@
         </div>
         <div class="result-answer"><p id="resultText" class="result-text"></p></div>
         <p id="resultSource" class="result-source hidden"><span class="source-label">来源</span><a id="resultSourceLink" target="_blank" rel="noopener noreferrer"><span id="resultSourceLinkText"></span><span class="sr-only">（在新标签页打开）</span></a></p>
+        <div id="cloudDelivery" class="cloud-delivery hidden" aria-live="polite"></div>
         <div class="result-actions" role="group" aria-label="结果操作">
           <button class="text-button" id="resultReplayButton" type="button">重听结果</button>
         </div>

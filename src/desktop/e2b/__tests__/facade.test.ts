@@ -295,6 +295,54 @@ test("formal DesktopReview allows a Host-authorized coordinate focus click", asy
   }
 });
 
+test("formal DesktopReview and Execution dispatch a Host-authorized draft drag with two live endpoints", async () => {
+  const fake = new FakeComputer();
+  const taskValue: TaskView = { ...hostReviewTask("drag-allow", "draft"), scope: { maxEffect: "draft", allowCommit: false, explicit: true } };
+  const allowedPoints = new Set(["120,80", "220,80"]);
+  const authorizer = ({ task: current, observation, point, button, clickCount }: Parameters<NonNullable<import("../contracts.js").E2bDesktopDriverOptions["authorizeCoordinateClick"]>>[0]) =>
+    current.taskId === taskValue.taskId
+      && observation.screenshot !== undefined
+      && button === "left"
+      && clickCount === 1
+      && allowedPoints.has(`${point.x},${point.y}`)
+      ? "allow" as const
+      : "deny" as const;
+  const driver = new E2bDesktopDriverImpl({ computer: fake, environmentId: "e2b-drag-allow", observationIdFactory: sequence("drag-observation"), authorizeCoordinateClick: authorizer });
+  const session = await createDesktopBackendSession({ config: reviewConfig(), task: taskPortFor(taskValue) }, driver, { id: "lightspeaker-e2b-desktop", version: "v1", kind: "cloud" }, "per-run-sandbox");
+  try {
+    await session.agentBrowser.observeForAgent(taskValue, new AbortController().signal);
+    const step = dragStep("draft-drag", [120, 80], [220, 80]);
+    const proposal = proposalFor(taskValue, step);
+    const decision = await session.review.evaluate({ task: taskValue, proposal, signal: new AbortController().signal });
+    assert.equal(decision.kind, "allow");
+    assert.equal(decision.effect, "draft");
+    const execution = await session.execution.execute({ task: taskValue, proposal, permit: decision.kind === "allow" ? decision.permit : undefined, signal: new AbortController().signal });
+    assert.equal(execution.status, "executed");
+    assert.equal(fake.actions[0]?.kind, "drag");
+    assert.deepEqual(fake.actions[0]?.kind === "drag" ? fake.actions[0].from : undefined, { x: 120, y: 80 });
+    assert.deepEqual(fake.actions[0]?.kind === "drag" ? fake.actions[0].to : undefined, { x: 220, y: 80 });
+  } finally {
+    await session.close();
+  }
+});
+
+test("formal DesktopReview keeps an unknown drag outside the ordinary draft path", async () => {
+  const fake = new FakeComputer();
+  const taskValue: TaskView = { ...hostReviewTask("drag-unknown", "draft"), scope: { maxEffect: "draft", allowCommit: false, explicit: true } };
+  const driver = new E2bDesktopDriverImpl({ computer: fake, environmentId: "e2b-drag-unknown", observationIdFactory: sequence("drag-unknown-observation"), authorizeCoordinateClick: () => "allow" });
+  const session = await createDesktopBackendSession({ config: reviewConfig(), task: taskPortFor(taskValue) }, driver, { id: "lightspeaker-e2b-desktop", version: "v1", kind: "cloud" }, "per-run-sandbox");
+  try {
+    await session.agentBrowser.observeForAgent(taskValue, new AbortController().signal);
+    const step = { ...dragStep("unknown-drag", [120, 80], [220, 80]), effect: "unknown" as const };
+    const proposal = proposalFor(taskValue, step);
+    const decision = await session.review.evaluate({ task: taskValue, proposal, signal: new AbortController().signal });
+    assert.notEqual(decision.kind, "allow");
+    assert.equal(fake.actions.length, 0);
+  } finally {
+    await session.close();
+  }
+});
+
 test("coordinate click authorization rejects occluded, stale, out-of-viewport, and commit clicks", async () => {
   const fake = new FakeComputer();
   let expectedObservationId = "";

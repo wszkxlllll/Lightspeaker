@@ -25,6 +25,8 @@ interface HostTaskView {
   readonly controlGeneration: number;
   readonly scope?: { readonly maxEffect?: string; readonly allowCommit?: boolean };
   readonly userRequest?: string;
+  readonly cloudDocument?: boolean;
+  readonly referenceMaterial?: { readonly filename: string; readonly mimeType: string; readonly text: string };
   readonly facts?: readonly { readonly key: string; readonly value: unknown; readonly source?: string }[];
   /** Optional Host-selected public context when a follow-up gets a new task id. */
   readonly continuation?: AgentTaskMemory;
@@ -249,6 +251,8 @@ export class HostAgentPort {
       revision: task.revision,
       controlGeneration: task.controlGeneration,
       userRequest: task.userRequest ?? "",
+      ...(task.cloudDocument === true ? { cloudDocument: true } : {}),
+      ...(task.referenceMaterial === undefined ? {} : { referenceMaterial: task.referenceMaterial }),
       facts: (task.facts ?? []).map((fact) => ({ key: fact.key, value: toJson(fact.value), ...(fact.source ? { source: fact.source } : {}) })),
       observations: [modelObservation],
       capabilities: this.browser.capabilities(task.taskId),

@@ -465,6 +465,34 @@ test("verified Host result is preserved as a public result without private evide
   assert.equal(controller.snapshot().status, "completed");
 });
 
+test("Host cloud-document delivery marker is preserved only from the Host runtime", () => {
+  const ready = new InteractionController("task-cloud-document-ready");
+  ready.syncTaskView({
+    taskId: "task-cloud-document-ready",
+    status: "succeeded",
+    lastResult: { outcome: "succeeded", text: "文件已验证可读取", source: "host-runtime", delivery: "cloud-document-ready" },
+  });
+  assert.equal(ready.snapshot().result?.delivery, "cloud-document-ready");
+
+  const unavailable = new InteractionController("task-cloud-document-unavailable");
+  unavailable.syncTaskView({
+    taskId: "task-cloud-document-unavailable",
+    status: "failed",
+    lastResult: { outcome: "failed", text: "文件未完成核验", source: "host-runtime", delivery: "cloud-document-unavailable" },
+  });
+  assert.equal(unavailable.snapshot().result?.delivery, "cloud-document-unavailable");
+});
+
+test("model-provided cloud delivery text cannot forge a public delivery marker", () => {
+  const controller = new InteractionController("task-cloud-document-untrusted");
+  controller.syncTaskView({
+    taskId: "task-cloud-document-untrusted",
+    status: "succeeded",
+    lastResult: { outcome: "succeeded", text: "文件已导出", delivery: "cloud-document-ready" },
+  });
+  assert.equal(controller.snapshot().result?.delivery, undefined);
+});
+
 test("partial Host result is visible without being reported as completed", () => {
   const controller = new InteractionController("task-partial-result");
   controller.syncTaskView({ taskId: "task-partial-result", status: "failed", lastResult: { outcome: "partial", text: "仍缺少一个字段" } });

@@ -202,6 +202,11 @@ test("public reverse phone listener exposes only the phone surface and keeps pai
     assert.equal(management.status, 403);
     const health = await requestText(`${phoneOrigin}/api/health`, { headers: publicHeaders });
     assert.equal(health.status, 404);
+    // The reverse listener may expose only phone routes; the document path is
+    // admitted to the same surface and then fails closed at phone auth, rather
+    // than being hidden behind a generic public 404.
+    const document = await requestText(`${phoneOrigin}/api/phone/tasks/task-id/document`, { headers: publicHeaders });
+    assert.equal(document.status, 401);
     const challenge = await requestText(`${phoneOrigin}/api/pairing/challenge`, { headers: publicHeaders });
     assert.equal(challenge.status, 403);
     const invalidPair = await requestText(`${phoneOrigin}/api/pairing/request`, {

@@ -1,10 +1,11 @@
 import type { AgentHandoff, AgentObservation } from "../agent/contracts.js";
 import type { ConfirmationImage } from "../desktop/screenshot-crop.js";
 import type { GuiActionCapability, GuiBackendCapabilities } from "../provider/contracts.js";
-import type { ExecutionContext, ExecutionPort, ExecutionResult, HostStartBackend, ReviewContext, ReviewDecision, ReviewPort, TaskView, VerifierPort } from "./contracts.js";
+import type { CloudDocumentArtifact, ExecutionContext, ExecutionPort, ExecutionResult, HostStartBackend, ReviewContext, ReviewDecision, ReviewPort, TaskView, VerifierPort } from "./contracts.js";
 import type { HostBackendDescriptor, HostBackendFactoryContext, HostBackendRegistry, HostBackendSession } from "./backend-contracts.js";
 
 export const BACKEND_SWITCH_ACTION = "switch_app";
+const CLOUD_DOCUMENT_TTL_MS = 30 * 60 * 1_000;
 
 interface SwitchRequest {
   readonly backend?: string;
@@ -18,8 +19,13 @@ interface SwitchTransition {
   readonly routeChanged: boolean;
   readonly applicationRequested?: string;
   readonly foregroundChanged: boolean | "unknown" | "not-requested";
-  readonly managedWindow?: { readonly action: "minimized" | "restored" | "unchanged"; readonly changed: boolean; readonly activated?: boolean; readonly reason?: string };
+  readonly managedWindow?: { readonly action: "minimized" | "restored" | "unchanged"; readonly changed: boolean; readonly activated?: boolean; readonly visible?: boolean; readonly foreground?: boolean; readonly reason?: string };
   readonly recoveryRequired?: boolean;
+}
+
+interface CloudTaskRequest {
+  readonly startBackend: HostStartBackend;
+  readonly cloudDocument: boolean;
 }
 
 type SwitchReceipt = {
@@ -33,11 +39,17 @@ type SwitchReceipt = {
   readonly applicationActivation?: "not-requested" | "visual-required";
   readonly environmentId: string;
   readonly epoch: number;
-  readonly managedWindow?: { readonly action: "minimized" | "restored" | "unchanged"; readonly changed: boolean; readonly activated?: boolean; readonly reason?: string };
+  readonly managedWindow?: { readonly action: "minimized" | "restored" | "unchanged"; readonly changed: boolean; readonly activated?: boolean; readonly visible?: boolean; readonly foreground?: boolean; readonly reason?: string };
 };
 
 export class HostBackendManager {
   private readonly sessions = new Map<string, HostBackendSession>();
+  /** E2B sessions are task-owned; they must never be shared across tasks. */
+  private readonly taskSessions = new Map<string, HostBackendSession>();
+  private readonly taskRequests = new Map<string, CloudTaskRequest>();
+  private readonly cloudArtifacts = new Map<string, CloudDocumentArtifact>();
+  private readonly cloudArtifactExpiresAt = new Map<string, number>();
+  private readonly cloudArtifactTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly operationSessions = new Map<string, { taskId: string; id: string; epoch: number }>();
   private readonly taskBindings = new Map<string, { id?: string; epoch: number }>();
   private readonly initialId: string;
@@ -60,29 +72,36 @@ export class HostBackendManager {
     if (initial !== undefined) this.sessions.set(initialId, initial);
   }
 
-  public descriptor(): HostBackendDescriptor { return this.active()?.descriptor ?? routeDescriptor(); }
+  public descriptor(taskId?: string): HostBackendDescriptor {
+    if (taskId !== undefined) {
+      const binding = this.binding(taskId);
+      const session = this.sessionFor(taskId, binding);
+      if (session !== undefined) return session.descriptor;
+    }
+    return this.active()?.descriptor ?? routeDescriptor();
+  }
   public epochId(taskId?: string): string {
     const binding = taskId === undefined ? { id: this.activeId, epoch: this.epoch } : this.binding(taskId);
-    const session = binding.id === undefined ? undefined : this.sessions.get(binding.id);
+    const session = taskId === undefined ? (binding.id === undefined ? undefined : this.sessions.get(binding.id)) : this.sessionFor(taskId, binding);
     return (session?.descriptor.environmentId ?? routeDescriptor().environmentId) + ":" + binding.epoch;
   }
   public capabilities(taskId?: string): GuiBackendCapabilities {
-    const binding = taskId === undefined ? { id: this.activeId } : this.binding(taskId);
-    const session = binding.id === undefined ? undefined : this.sessions.get(binding.id);
+    const binding = taskId === undefined ? { id: this.activeId, epoch: this.epoch } : this.binding(taskId);
+    const session = taskId === undefined ? (binding.id === undefined ? undefined : this.sessions.get(binding.id)) : this.sessionFor(taskId, binding);
     if (session === undefined) return routeCapabilities(this.switchableBackendIds(undefined));
     return addSwitch(session.capabilities, this.availableIds(binding.id), binding.id === undefined);
   }
 
   public async observeForAgent(task: Pick<TaskView, "taskId" | "revision" | "controlGeneration" | "userRequest" | "facts" | "scope" | "continuation">, signal: AbortSignal): Promise<AgentObservation> {
     const binding = this.binding(task.taskId);
-    const session = binding.id === undefined ? undefined : this.sessions.get(binding.id);
+    const session = this.sessionFor(task.taskId, binding);
     if (session === undefined) return this.pendingRouteObservation(task, binding.epoch);
     return addContext(await session.agentBrowser.observeForAgent(task, signal), session.descriptor, binding.epoch);
   }
   public cacheEpoch(taskId?: string): string { return this.epochId(taskId); }
   public rememberObservationForTaskId(taskId: string, observation: unknown): void {
     const binding = this.binding(taskId);
-    const session = binding.id === undefined ? undefined : this.sessions.get(binding.id);
+    const session = this.sessionFor(taskId, binding);
     if (session === undefined) return;
     if (isAgentObservation(observation) && !agentObservationMatchesBinding(observation, session.descriptor, binding.epoch)) return;
     session.agentBrowser.rememberObservationForTaskId?.(taskId, observation);
@@ -93,7 +112,7 @@ export class HostBackendManager {
       ? this.active()
       : binding?.id === undefined
         ? undefined
-        : this.sessions.get(binding.id);
+        : this.sessionFor(taskId, binding);
     if (session === undefined) return undefined;
     if (isAgentObservation(observation)) return binding === undefined || agentObservationMatchesBinding(observation, session.descriptor, binding.epoch) ? observation : undefined;
     const projected = session.agentBrowser.projectObservation?.(observation, taskId);
@@ -127,27 +146,23 @@ export class HostBackendManager {
       if (!target.ok) return { kind: "stop", reason: target.reason };
       return { kind: "allow", effect: "read", permit: { kind: BACKEND_SWITCH_ACTION, epoch: this.epochId(context.task.taskId), target: request } };
     }
-    const id = this.binding(context.task.taskId).id;
-    const session = id === undefined ? undefined : this.sessions.get(id);
+    const session = this.sessionFor(context.task.taskId, this.binding(context.task.taskId));
     if (session === undefined) return { kind: "stop", effect: "read", reason: "请先选择一个已授权的操作环境。" };
     return session.review.evaluate(context);
   }
   public async evaluate(context: ReviewContext): Promise<ReviewDecision> { return this.review(context); }
   public async decide(input: Parameters<NonNullable<ReviewPort["decide"]>>[0]): Promise<Awaited<ReturnType<NonNullable<ReviewPort["decide"]>>>> {
-    const id = this.binding(input.task.taskId).id;
-    const review = id === undefined ? undefined : this.sessions.get(id)?.review;
+    const review = this.sessionFor(input.task.taskId, this.binding(input.task.taskId))?.review;
     if (review === undefined) return { accepted: false, reason: "backend review is not ready" };
     return review.decide ? review.decide.call(review, input) : { accepted: false, reason: "backend review does not support decisions" };
   }
   public async authorize(input: Parameters<NonNullable<ReviewPort["authorize"]>>[0]): Promise<Awaited<ReturnType<NonNullable<ReviewPort["authorize"]>>>> {
-    const id = this.binding(input.task.taskId).id;
-    const review = id === undefined ? undefined : this.sessions.get(id)?.review;
+    const review = this.sessionFor(input.task.taskId, this.binding(input.task.taskId))?.review;
     if (review === undefined) return { authorized: false, reason: "backend review is not ready" };
     return review.authorize ? review.authorize.call(review, input) : { authorized: false, reason: "backend review does not support live authorization" };
   }
   public async confirmationImage(input: { readonly taskId: string; readonly approvalId: string; readonly revision: number; readonly controlGeneration: number }, signal?: AbortSignal): Promise<ConfirmationImage | undefined> {
-    const id = this.binding(input.taskId).id;
-    const review = (id === undefined ? undefined : this.sessions.get(id)?.review) as ReviewPort & {
+    const review = this.sessionFor(input.taskId, this.binding(input.taskId))?.review as ReviewPort & {
       confirmationImage?: (value: typeof input, signal?: AbortSignal) => Promise<ConfirmationImage | undefined>;
     } | undefined;
     return review?.confirmationImage?.call(review, input, signal);
@@ -159,7 +174,7 @@ export class HostBackendManager {
       const binding = this.binding(context.task.taskId);
       if (binding.id === undefined) return { status: "blocked", reason: "请先选择一个已授权的操作环境。" };
       const boundId = binding.id;
-      const session = this.sessions.get(boundId);
+      const session = this.sessionFor(context.task.taskId, binding);
       if (session === undefined) return { status: "blocked", reason: "当前操作环境尚未准备好，请重新选择。" };
       const execution = session.execution;
       const result = await execution.execute.call(execution, context);
@@ -180,7 +195,7 @@ export class HostBackendManager {
       // The normal Agent turn obtains exactly one fresh observation after this
       // execution result. Do not prefetch a second frame here: Runtime records
       // the receipt and HostAgentPort observes once on the next model turn.
-      const receipt = switchReceipt(transition, this.descriptor(), this.binding(context.task.taskId).epoch);
+      const receipt = switchReceipt(transition, this.descriptor(context.task.taskId), this.binding(context.task.taskId).epoch);
       if (transition.recoveryRequired) {
         return {
           status: "uncertain",
@@ -204,15 +219,13 @@ export class HostBackendManager {
     }
   }
   public async observe(input: Parameters<NonNullable<ExecutionPort["observe"]>>[0]): Promise<ExecutionResult> {
-    const id = this.binding(input.task.taskId).id;
-    const session = id === undefined ? undefined : this.sessions.get(id);
+    const session = this.sessionFor(input.task.taskId, this.binding(input.task.taskId));
     if (session === undefined) return { status: "blocked", reason: "请先选择一个已授权的操作环境。" };
     const observe = session.execution.observe;
     return observe ? observe.call(session.execution, input) : { status: "blocked", reason: "active backend cannot observe" };
   }
   public async prepareRead(input: Parameters<NonNullable<ExecutionPort["prepareRead"]>>[0]): Promise<ExecutionResult> {
-    const id = this.binding(input.taskId).id;
-    const session = id === undefined ? undefined : this.sessions.get(id);
+    const session = this.sessionFor(input.taskId, this.binding(input.taskId));
     if (session === undefined) return { status: "blocked", reason: "请先选择一个已授权的操作环境。" };
     const prepareRead = session.execution.prepareRead;
     return prepareRead ? prepareRead.call(session.execution, input) : { status: "blocked", reason: "active backend cannot prepare a read" };
@@ -257,13 +270,13 @@ export class HostBackendManager {
       if (this.switchableBackendIds().length === 1 && active !== undefined) return active.verifier.verify(input);
       return { status: "unconfirmed", missing: ["backend session for operation is unavailable"] };
     }
-    const session = this.sessions.get(binding.id);
+    const session = this.sessionFor(binding.taskId, { id: binding.id, epoch: binding.epoch });
     if (session === undefined) return { status: "unconfirmed", missing: ["backend session for operation is unavailable"] };
     return session.verifier.verify(input);
   }
   public async stop(taskId: string, generation: number): Promise<{ confirmed: boolean; reason?: string }> {
-    const id = this.binding(taskId).id;
-    const session = id === undefined ? undefined : this.sessions.get(id);
+    const binding = this.binding(taskId);
+    const session = this.sessionFor(taskId, binding);
     if (session === undefined) return { confirmed: true };
     return session.execution.stop(taskId, generation).catch((error) => ({ confirmed: false, reason: error instanceof Error ? error.message : String(error) }));
   }
@@ -271,9 +284,9 @@ export class HostBackendManager {
     const binding = taskId === undefined ? undefined : this.binding(taskId);
     const session = taskId === undefined
       ? this.active()
-      : binding?.id === undefined
+      : binding === undefined
         ? undefined
-        : this.sessions.get(binding.id);
+        : this.sessionFor(taskId, binding);
     session?.execution.resume?.(generation);
   }
   public async health(): Promise<Record<string, unknown>> {
@@ -284,28 +297,128 @@ export class HostBackendManager {
   }
   public async close(): Promise<void> {
     await this.routeTail.catch(() => undefined);
-    const sessions = [...this.sessions.values()];
+    const sessions = [...new Set([...this.sessions.values(), ...this.taskSessions.values()])];
     this.sessions.clear();
+    this.taskSessions.clear();
+    this.taskBindings.clear();
+    this.taskRequests.clear();
+    this.cloudArtifacts.clear();
+    this.cloudArtifactExpiresAt.clear();
+    for (const timer of this.cloudArtifactTimers.values()) clearTimeout(timer);
+    this.cloudArtifactTimers.clear();
     await Promise.all(sessions.map((session) => session.close().catch(() => undefined)));
   }
 
   /** Select the first environment without adding a model decision. */
-  public async prepareTask(taskId: string, startBackend: HostStartBackend = "auto"): Promise<{ accepted: boolean; reason?: string }> {
+  public availableStartBackends(): readonly HostStartBackend[] {
+    if (this.context.config.autoStartBackend !== true) return [];
+    const ids = this.startableBackendIds();
+    if (ids.length === 0) return [];
+    return ["auto", ...(ids.includes("edge") ? ["edge" as const] : []), ...(ids.includes("cua") ? ["cua" as const] : []), ...(ids.includes("e2b") ? ["e2b" as const] : [])];
+  }
+
+  public async prepareTask(taskId: string, startBackend: HostStartBackend = "auto", cloudDocument = false): Promise<{ accepted: boolean; reason?: string }> {
+    if (cloudDocument && startBackend !== "e2b") return { accepted: false, reason: "CLOUD_DOCUMENT_REQUIRES_E2B" };
     const current = this.binding(taskId);
+    this.taskRequests.set(taskId, { startBackend, cloudDocument });
     if (startBackend === "auto") {
+      if (current.id === "e2b") {
+        try {
+          await this.ensureTaskCloudSession(taskId);
+          return { accepted: true };
+        } catch (error) {
+          return { accepted: false, reason: error instanceof Error ? error.message : String(error) };
+        }
+      }
       if (current.id !== undefined || !this.lazy) return { accepted: true };
       this.taskBindings.set(taskId, { id: undefined, epoch: current.epoch });
       return { accepted: true };
     }
-    if (startBackend !== "edge" && startBackend !== "cua") return { accepted: false, reason: "HOST_START_BACKEND_INVALID" };
-    if (!this.switchableBackendIds(current.id).includes(startBackend)) return { accepted: false, reason: `HOST_BACKEND_SWITCH_NOT_ENABLED:${startBackend}` };
-    if (current.id === startBackend) return { accepted: true };
+    if (startBackend !== "edge" && startBackend !== "cua" && startBackend !== "e2b") return { accepted: false, reason: "HOST_START_BACKEND_INVALID" };
+    if (!this.startableBackendIds().includes(startBackend)) return { accepted: false, reason: `HOST_BACKEND_SWITCH_NOT_ENABLED:${startBackend}` };
+    if (current.id === startBackend) {
+      if (startBackend === "e2b" && cloudDocument) {
+        try {
+          await this.prepareCloudDocument(taskId, await this.ensureTaskCloudSession(taskId));
+        } catch (error) {
+          return { accepted: false, reason: error instanceof Error ? error.message : String(error) };
+        }
+      } else if (startBackend === "e2b") {
+        try { await this.ensureTaskCloudSession(taskId); }
+        catch (error) { return { accepted: false, reason: error instanceof Error ? error.message : String(error) }; }
+      }
+      return { accepted: true };
+    }
     try {
-      await this.switchTo(taskId, { backend: startBackend }, new AbortController().signal);
+      await this.switchTo(taskId, { backend: startBackend }, new AbortController().signal, true);
+      if (startBackend === "e2b" && cloudDocument) await this.prepareCloudDocument(taskId, this.sessionFor(taskId, this.binding(taskId)));
       return { accepted: true };
     } catch (error) {
+      await this.releaseTask(taskId).catch(() => undefined);
       return { accepted: false, reason: error instanceof Error ? error.message : String(error) };
     }
+  }
+
+  public getCloudDocument(taskId: string): CloudDocumentArtifact | undefined {
+    const artifact = this.cloudArtifacts.get(taskId);
+    const expiresAt = this.cloudArtifactExpiresAt.get(taskId);
+    if (artifact !== undefined && expiresAt !== undefined && expiresAt <= Date.now()) {
+      this.cloudArtifacts.delete(taskId);
+      this.cloudArtifactExpiresAt.delete(taskId);
+      const timer = this.cloudArtifactTimers.get(taskId);
+      if (timer !== undefined) clearTimeout(timer);
+      this.cloudArtifactTimers.delete(taskId);
+      return undefined;
+    }
+    return artifact === undefined ? undefined : { filename: artifact.filename, bytes: new Uint8Array(artifact.bytes) };
+  }
+
+  public async finalizeTask(taskId: string, status: "completed" | "failed" | "cancelled" = "completed"): Promise<{ released: boolean; document?: CloudDocumentArtifact; reason?: string }> {
+    const request = this.taskRequests.get(taskId);
+    const session = this.taskSessions.get(taskId);
+    if (session === undefined) return { released: true, ...(this.getCloudDocument(taskId) === undefined ? {} : { document: this.getCloudDocument(taskId) }) };
+    let document: CloudDocumentArtifact | undefined;
+    let reason: string | undefined;
+    try {
+      if (status === "completed" && request?.cloudDocument === true) {
+        const ownerId = session.descriptor.environmentId;
+        const exported = await session.cloudDocument?.exportDocument(taskId, ownerId, new AbortController().signal);
+        if (exported !== undefined) {
+          document = { filename: exported.filename, bytes: new Uint8Array(exported.bytes) };
+          this.cloudArtifacts.set(taskId, document);
+          this.armCloudArtifactExpiry(taskId);
+        } else {
+          reason = "CLOUD_DOCUMENT_EXPORT_UNAVAILABLE";
+        }
+      }
+    } catch (error) {
+      reason = error instanceof Error ? error.message : String(error);
+    } finally {
+      await this.releaseTask(taskId);
+    }
+    return { released: true, ...(document === undefined ? {} : { document }), ...(reason === undefined ? {} : { reason }) };
+  }
+
+  public async releaseTask(taskId: string): Promise<void> {
+    const session = this.taskSessions.get(taskId);
+    this.taskSessions.delete(taskId);
+    this.taskBindings.delete(taskId);
+    this.taskRequests.delete(taskId);
+    if (session !== undefined) await session.close().catch(() => undefined);
+  }
+
+  private armCloudArtifactExpiry(taskId: string): void {
+    const oldTimer = this.cloudArtifactTimers.get(taskId);
+    if (oldTimer !== undefined) clearTimeout(oldTimer);
+    const expiresAt = Date.now() + CLOUD_DOCUMENT_TTL_MS;
+    this.cloudArtifactExpiresAt.set(taskId, expiresAt);
+    const timer = setTimeout(() => {
+      this.cloudArtifacts.delete(taskId);
+      this.cloudArtifactExpiresAt.delete(taskId);
+      this.cloudArtifactTimers.delete(taskId);
+    }, CLOUD_DOCUMENT_TTL_MS);
+    timer.unref?.();
+    this.cloudArtifactTimers.set(taskId, timer);
   }
 
   private active(): HostBackendSession | undefined {
@@ -317,6 +430,31 @@ export class HostBackendManager {
     const created = { ...(this.lazy ? {} : { id: this.initialId }), epoch: 0 };
     this.taskBindings.set(taskId, created);
     return created;
+  }
+  private sessionFor(taskId: string, binding: { id?: string; epoch: number }): HostBackendSession | undefined {
+    if (binding.id === "e2b") return this.taskSessions.get(taskId);
+    return binding.id === undefined ? undefined : this.sessions.get(binding.id);
+  }
+  private async prepareCloudDocument(taskId: string, session: HostBackendSession | undefined): Promise<void> {
+    if (session === undefined) throw new Error("HOST_E2B_SESSION_NOT_READY");
+    if (session.cloudDocument === undefined) throw new Error("HOST_CLOUD_DOCUMENT_UNAVAILABLE");
+    await session.cloudDocument.prepare(taskId, session.descriptor.environmentId, new AbortController().signal);
+  }
+  private async ensureTaskCloudSession(taskId: string): Promise<HostBackendSession> {
+    const existing = this.taskSessions.get(taskId);
+    if (existing !== undefined) return existing;
+    // Dedicated `backend=e2b` mode may have created one compatibility session
+    // during Host startup. Claim it for the first task, then create a fresh
+    // session for every later task instead of reusing its sandbox.
+    let session = this.sessions.get("e2b");
+    if (session !== undefined) {
+      this.sessions.delete("e2b");
+      if (this.activeId === "e2b") this.activeId = undefined;
+    } else {
+      session = await this.registry.create("e2b", this.context);
+    }
+    this.taskSessions.set(taskId, session);
+    return session;
   }
   private pendingRouteObservation(task: Pick<TaskView, "taskId" | "revision">, epoch: number): AgentObservation {
     const available = this.switchableBackendIds(undefined);
@@ -332,7 +470,12 @@ export class HostBackendManager {
       },
     }, routeDescriptor(), epoch);
   }
-  private availableIds(currentId = this.activeId): readonly string[] { return this.switchableBackendIds(currentId).filter((id) => id !== currentId); }
+  private availableIds(currentId = this.activeId): readonly string[] {
+    // A cloud task is explicitly selected at creation and owns one sandbox;
+    // do not let a later model turn silently hand it to the local desktop.
+    if (currentId === "e2b") return [];
+    return this.switchableBackendIds(currentId).filter((id) => id !== currentId);
+  }
   /** Registry membership is not the same thing as a user-enabled switch target. */
   private switchableBackendIds(currentId = this.activeId): readonly string[] {
     const configured = normalizeTargetId(this.context.config.backend) ?? this.initialId;
@@ -340,16 +483,29 @@ export class HostBackendManager {
     const allowed = edgeCuaMode ? new Set(["edge", "cua"]) : new Set([configured]);
     return this.registry.list().map((factory) => factory.id).filter((id) => allowed.has(id));
   }
-  private switchTo(taskId: string, request: SwitchRequest, signal: AbortSignal): Promise<SwitchTransition> {
-    const run = this.routeTail.then(() => this.switchToUnlocked(taskId, request, signal));
+  /** Explicit task-start options may include a configured E2B factory, but
+   * model-driven switch_app remains local-only so a cloud sandbox is never
+   * started by an automatic fallback or an unapproved model choice. */
+  private startableBackendIds(): readonly string[] {
+    const configured = normalizeTargetId(this.context.config.backend) ?? this.initialId;
+    const registered = new Set(this.registry.list().map((factory) => factory.id));
+    if (configured === "e2b") return registered.has("e2b") ? ["e2b"] : [];
+    return [
+      ...(registered.has("edge") ? ["edge"] : []),
+      ...(registered.has("cua") && this.switchableBackendIds().includes("cua") ? ["cua"] : []),
+      ...(registered.has("e2b") ? ["e2b"] : []),
+    ];
+  }
+  private switchTo(taskId: string, request: SwitchRequest, signal: AbortSignal, includeCloud = false): Promise<SwitchTransition> {
+    const run = this.routeTail.then(() => this.switchToUnlocked(taskId, request, signal, includeCloud));
     this.routeTail = run.then(() => undefined, () => undefined);
     return run;
   }
 
-  private async switchToUnlocked(taskId: string, request: SwitchRequest, signal: AbortSignal): Promise<SwitchTransition> {
+  private async switchToUnlocked(taskId: string, request: SwitchRequest, signal: AbortSignal, includeCloud = false): Promise<SwitchTransition> {
     if (signal.aborted) throw new Error("backend switch cancelled");
     const current = this.binding(taskId);
-    const resolved = this.resolveSwitchTarget(taskId, request);
+    const resolved = this.resolveSwitchTarget(taskId, request, includeCloud);
     if (!resolved.ok) throw new Error(resolved.reason);
     const id = resolved.id;
     const applicationRequested = request.app;
@@ -368,7 +524,8 @@ export class HostBackendManager {
           throw new Error("backend switch cancelled");
         }
       }
-      let session = this.sessions.get(id);
+      const cloud = id === "e2b";
+      let session = cloud ? this.taskSessions.get(taskId) : this.sessions.get(id);
       if (session === undefined) {
         session = await this.registry.create(id, this.context);
         if (signal.aborted) {
@@ -377,15 +534,19 @@ export class HostBackendManager {
           else if (managedWindow !== undefined) await this.edgeWindowCancel();
           throw new Error("backend switch cancelled");
         }
-        this.sessions.set(id, session);
+        if (cloud) this.taskSessions.set(taskId, session);
+        else this.sessions.set(id, session);
       }
-      // Do not publish an Edge route until its owned visible window has been
-      // restored and activated. A real failure stays on CUA and is returned as
-      // an ordinary recoverable result; the next model turn obtains one fresh
-      // observation and may retry or choose another route.
-      if (handoffFrom === "cua" && id === "edge") {
+      // The first unselected -> Edge choice also has to perform the native
+      // visible-window handoff.  Do not publish a route with no owned window;
+      // a visible-but-not-foreground window remains usable through CDP and is
+      // kept as the selected route with truthful native state in the receipt.
+      if ((handoffFrom === "cua" || handoffFrom === undefined) && id === "edge") {
         managedWindow = await this.edgeWindowHandoff("restoreAfterDesktopSwitch", signal);
-        if (managedWindow.activated === false) {
+        // A visible but non-foreground Edge window remains a usable CDP
+        // session. Only an unverified or absent window keeps the route on the
+        // current backend for a retry.
+        if (managedWindow.activated === false && managedWindow.visible !== true) {
           return {
             from: current.id ?? "unselected",
             to: current.id ?? "unselected",
@@ -398,7 +559,7 @@ export class HostBackendManager {
       }
       const routeChanged = id !== current.id;
       if (routeChanged) {
-        this.activeId = id;
+        if (id !== "e2b") this.activeId = id;
         this.epoch += 1;
         this.taskBindings.set(taskId, { id, epoch: current.epoch + 1 });
       } else if (applicationRequested !== undefined) {
@@ -449,9 +610,9 @@ export class HostBackendManager {
     try { await execution?.cancelForDesktopSwitch?.(); }
     catch { /* cancellation cleanup is best effort and must not block routing */ }
   }
-  private resolveSwitchTarget(taskId: string, request: SwitchRequest): { ok: true; id: string } | { ok: false; reason: string } {
+  private resolveSwitchTarget(taskId: string, request: SwitchRequest, includeCloud = false): { ok: true; id: string } | { ok: false; reason: string } {
     const current = this.binding(taskId);
-    const enabled = this.switchableBackendIds(current.id);
+    const enabled = includeCloud ? this.startableBackendIds() : this.switchableBackendIds(current.id);
     let backend: string | undefined;
     try {
       backend = request.backend === undefined ? applicationBackendAlias(request.app) : normalizeTarget(request.backend, this.registry, enabled);
@@ -605,6 +766,8 @@ function switchReceiptFrom(value: unknown): SwitchReceipt | undefined {
         action: managedWindowRecord.action,
         changed: managedWindowRecord.changed,
         ...(typeof managedWindowRecord.activated === "boolean" ? { activated: managedWindowRecord.activated } : {}),
+        ...(typeof managedWindowRecord.visible === "boolean" ? { visible: managedWindowRecord.visible } : {}),
+        ...(typeof managedWindowRecord.foreground === "boolean" ? { foreground: managedWindowRecord.foreground } : {}),
         ...(typeof managedWindowRecord.reason === "string" ? { reason: managedWindowRecord.reason } : {}),
       } as SwitchReceipt["managedWindow"]
     : undefined;

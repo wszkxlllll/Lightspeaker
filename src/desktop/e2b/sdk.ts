@@ -82,6 +82,7 @@ interface E2bSdkSandbox {
   readonly files: {
     write(path: string, data: string | Uint8Array, options?: { signal?: AbortSignal }): Promise<unknown>;
     read(path: string, options?: { format?: "bytes"; signal?: AbortSignal }): Promise<Uint8Array | ArrayBuffer>;
+    remove?(path: string, options?: { signal?: AbortSignal }): Promise<void>;
   };
   kill(): Promise<void>;
 }
@@ -93,13 +94,18 @@ class DirectE2bComputer implements E2bComputerLike {
     const allowed = new Set(["google-chrome", "firefox", "libreoffice", "libreoffice-writer", "libreoffice-calc", "libreoffice-impress"]);
     if (!allowed.has(application)) throw new Error("E2B_APPLICATION_NOT_ALLOWED");
     const sandbox = this.require(session);
-    if (application === "libreoffice-writer" && uri !== undefined) {
-      if (!/^\/home\/user\/task\/(?:input|output)\/[^/]+$/u.test(uri)) throw new Error("E2B_HOST_FILE_PATH_INVALID");
+    if (application === "libreoffice-writer") {
+      if (uri !== undefined && !/^\/home\/user\/task\/(?:input|output)\/[^/]+$/u.test(uri)) throw new Error("E2B_HOST_FILE_PATH_INVALID");
       // Trusted Host initialization only. The model receives no command
-      // string; the filename is validated to one task child before quoting.
+      // string; the optional filename is validated to one task child before
+      // quoting. A per-sandbox profile keeps this Writer independent from any
+      // other task and the fixed UNO socket is loopback-only inside the sandbox.
       await assertDesktopSession(sandbox, signal);
+      const profile = writerProfilePath(session.id);
+      const uriArgument = uri === undefined ? "" : ` ${shellQuote(uri)}`;
+      const acceptArgument = shellQuote("--accept=socket,host=127.0.0.1,port=20000;urp;StarOffice.ComponentContext");
       const process = await sandbox.commands.run(
-        `DISPLAY=:0 /usr/bin/libreoffice --writer --norestore --nofirststartwizard -env:UserInstallation=file:///tmp/lightspeaker-lo-profile ${shellQuote(uri)} >/tmp/lightspeaker-libreoffice.log 2>&1 &`,
+        `DISPLAY=:0 /usr/bin/libreoffice --writer --norestore --nofirststartwizard --nologo ${acceptArgument} -env:UserInstallation=file:///tmp/${profile}${uriArgument} >/tmp/${profile}.log 2>&1 &`,
         { background: true, timeoutMs: 30_000, signal },
       ) as { readonly disconnect?: () => Promise<void> };
       await process.disconnect?.();
@@ -118,6 +124,28 @@ class DirectE2bComputer implements E2bComputerLike {
     if (!/^\/home\/user\/task\/(?:input|output)\/[^/]+$/u.test(path)) throw new Error("E2B_HOST_FILE_PATH_INVALID");
     const value = await this.require(session).files.read(path, { format: "bytes", signal });
     return value instanceof Uint8Array ? value : new Uint8Array(value);
+  }, exportWriterDocument: async (session: import("./contracts.js").E2bComputerSession, outputPath: string, signal: AbortSignal) => {
+    signal.throwIfAborted();
+    if (!/^\/home\/user\/task\/output\/lightspeaker-[a-f0-9]{24}-[a-f0-9-]{36}\.docx$/u.test(outputPath)) throw new Error("E2B_WRITER_OUTPUT_PATH_INVALID");
+    await assertDesktopSession(this.require(session), signal);
+    await runFixedWriterUnoExport(this.require(session), outputPath, signal);
+  }, removeFile: async (session: import("./contracts.js").E2bComputerSession, path: string, signal: AbortSignal) => {
+    signal.throwIfAborted();
+    if (!/^\/home\/user\/task\/output\/lightspeaker-[a-f0-9]{24}-[a-f0-9-]{36}\.docx$/u.test(path)) throw new Error("E2B_WRITER_OUTPUT_PATH_INVALID");
+    const files = this.require(session).files;
+    if (files.remove !== undefined) {
+      try {
+        await files.remove(path, { signal });
+        return;
+      } catch {
+        // Some @e2b/desktop filesystem versions reject a just-written file
+        // during the short RPC consistency window. The fixed, exact output
+        // path fallback is still Host-only and cannot touch user files.
+      }
+    }
+    const result = await this.require(session).commands.run(`rm -f -- ${shellQuote(path)}`, { timeoutMs: 5_000, signal });
+    const exitCode = result && typeof result === "object" ? (result as { readonly exitCode?: unknown }).exitCode : undefined;
+    if (typeof exitCode === "number" && exitCode !== 0) throw new Error("E2B_HOST_FILE_REMOVE_FAILED");
   } };
   public constructor(private readonly Sandbox: { readonly create: (...args: unknown[]) => Promise<unknown> }, private readonly options: E2bComputerFactoryOptions) {}
 
@@ -169,7 +197,7 @@ class DirectE2bComputer implements E2bComputerLike {
         await sandbox.middleClick();
       }
       else if (action.kind === "hover") await sandbox.moveMouse(action.point.x, action.point.y);
-      else if (action.kind === "type") await sandbox.write(action.text);
+      else if (action.kind === "type") await writeTextThroughClipboard(sandbox, session.id, action.text, signal);
       else if (action.kind === "keypress") await sandbox.press(action.keys as string[]);
       else if (action.kind === "scroll") {
         // E2B scrolls at the current pointer position; unlike the model-facing
@@ -208,6 +236,96 @@ class DirectE2bComputer implements E2bComputerLike {
 
 function shellQuote(value: string): string {
   return `'${value.replace(/'/gu, "'\\''")}'`;
+}
+
+function writerProfilePath(sessionId: string): string {
+  const safe = sessionId.replace(/[^A-Za-z0-9_-]/gu, "-").slice(0, 80) || "session";
+  return `lightspeaker-lo-profile-${safe}`;
+}
+
+/**
+ * Transfer literal UTF-8 text through a task-local file and the desktop
+ * clipboard. The user/model text is never interpolated into a shell command;
+ * only the generated, validated child filename is quoted.
+ */
+async function writeTextThroughClipboard(sandbox: E2bSdkSandbox, sessionId: string, text: string, signal: AbortSignal): Promise<void> {
+  signal.throwIfAborted();
+  const safeSession = sessionId.replace(/[^A-Za-z0-9_-]/gu, "-").slice(0, 64) || "session";
+  const path = `/home/user/task/input/lightspeaker-type-${safeSession}.txt`;
+  try {
+    await sandbox.files.write(path, new TextEncoder().encode(text), { signal });
+    const result = await sandbox.commands.run(`DISPLAY=:0 xclip -selection clipboard -in < ${shellQuote(path)} >/dev/null 2>&1 & clip_pid=$!; sleep 0.25; DISPLAY=:0 xdotool key --clearmodifiers ctrl+v; paste_status=$?; kill "$clip_pid" >/dev/null 2>&1 || true; exit "$paste_status"`, { timeoutMs: 30_000, signal });
+    const exitCode = result && typeof result === "object" ? (result as { readonly exitCode?: unknown }).exitCode : undefined;
+    if (typeof exitCode === "number" && exitCode !== 0) throw new Error("E2B_TEXT_PASTE_FAILED");
+  } finally {
+    if (sandbox.files.remove !== undefined) await sandbox.files.remove(path, { signal: AbortSignal.timeout(5_000) }).catch(() => undefined);
+  }
+}
+
+/**
+ * Export the live Writer component without sending a GUI save shortcut. The
+ * script is fixed source; the only interpolated value is a validated direct
+ * child output path. It never accepts a model command or reads a user path.
+ */
+async function runFixedWriterUnoExport(sandbox: E2bSdkSandbox, outputPath: string, signal: AbortSignal): Promise<void> {
+  const quotedOutputPath = JSON.stringify(outputPath);
+  const command = `test ! -e ${shellQuote(outputPath)} && /usr/bin/python3 - <<'PY'
+import time
+import uno
+from com.sun.star.beans import PropertyValue
+
+OUT = ${quotedOutputPath}
+local = uno.getComponentContext()
+resolver = local.ServiceManager.createInstanceWithContext("com.sun.star.bridge.UnoUrlResolver", local)
+context = None
+last_error = None
+for _ in range(40):
+    try:
+        context = resolver.resolve("uno:socket,host=127.0.0.1,port=20000;urp;StarOffice.ComponentContext")
+        break
+    except Exception as error:
+        last_error = error
+        time.sleep(0.25)
+if context is None:
+    raise RuntimeError("UNO_CONNECT_FAILED") from last_error
+desktop = context.ServiceManager.createInstanceWithContext("com.sun.star.frame.Desktop", context)
+component = desktop.getCurrentComponent()
+if component is None or not component.supportsService("com.sun.star.text.TextDocument"):
+    component = None
+    items = desktop.getComponents().createEnumeration()
+    while items.hasMoreElements():
+        candidate = items.nextElement()
+        if candidate.supportsService("com.sun.star.text.TextDocument"):
+            component = candidate
+            break
+if component is None:
+    raise RuntimeError("WRITER_DOCUMENT_NOT_OPEN")
+def prop(name, value):
+    item = PropertyValue()
+    item.Name = name
+    item.Value = value
+    return item
+component.storeToURL(uno.systemPathToFileUrl(OUT), (prop("FilterName", "Office Open XML Text"), prop("Overwrite", False)))
+print("WRITER_EXPORT_OK")
+PY`;
+  try {
+    const result = await sandbox.commands.run(command, { timeoutMs: 30_000, signal });
+    const exitCode = result && typeof result === "object" ? (result as { readonly exitCode?: unknown }).exitCode : undefined;
+    if (typeof exitCode === "number" && exitCode !== 0) throw new Error("E2B_WRITER_EXPORT_FAILED");
+  } catch (error) {
+    // LibreOffice/pyuno may exit abnormally after storeToURL has already
+    // committed the output. Preserve that real file for the independent Host
+    // read/ZIP validation instead of treating the process exit alone as proof
+    // that no artifact exists. If the fixed output is still absent, rethrow.
+    try {
+      const check = await sandbox.commands.run(`test -s ${shellQuote(outputPath)}`, { timeoutMs: 5_000, signal });
+      const checkExitCode = check && typeof check === "object" ? (check as { readonly exitCode?: unknown }).exitCode : undefined;
+      if (typeof checkExitCode === "number" && checkExitCode !== 0) throw new Error("E2B_WRITER_OUTPUT_ABSENT");
+      return;
+    } catch {
+      throw error;
+    }
+  }
 }
 
 async function assertDesktopSession(sandbox: E2bSdkSandbox, signal: AbortSignal): Promise<void> {

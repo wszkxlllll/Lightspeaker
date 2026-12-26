@@ -55,10 +55,20 @@ export interface TaskView {
     expiresAt?: number;
   };
   lastResult?: unknown;
+  /** Host-owned marker for a task that explicitly requested a fresh cloud document. */
+  cloudDocument?: boolean;
+  /** Explicit user-provided UTF-8 reference material for the same task. */
+  referenceMaterial?: TaskReferenceMaterial;
+}
+
+export interface TaskReferenceMaterial {
+  readonly filename: string;
+  readonly mimeType: string;
+  readonly text: string;
 }
 
 export interface TaskPort {
-  create(input: { text: string; pairingId?: string; scope?: TaskScopeInput; continuation?: PublicTaskContinuation }): Promise<TaskView>;
+  create(input: { text: string; pairingId?: string; scope?: TaskScopeInput; continuation?: PublicTaskContinuation; cloudDocument?: boolean; referenceMaterial?: TaskReferenceMaterial }): Promise<TaskView>;
   view(taskId: string): Promise<TaskView | undefined>;
   command(command: HostCommand): Promise<{ accepted: boolean; view: TaskView; reason?: string }>;
   /** Revoke an unconsumed Task approval when Review did not accept the same decision. */
@@ -167,11 +177,25 @@ export interface ExecutionResult {
  * leaves the first decision to the model after it has received only the user
  * request and the environments already authorized for this Host.
  */
-export type HostStartBackend = "auto" | "edge" | "cua";
+export type HostStartBackend = "auto" | "edge" | "cua" | "e2b";
+
+/**
+ * A cloud document is only a transport artifact after the Host has exported
+ * bytes from the task-owned sandbox.  A screenshot, model claim, or GUI
+ * receipt is intentionally not this type.
+ */
+export interface CloudDocumentArtifact {
+  readonly filename: string;
+  readonly bytes: Uint8Array;
+}
 
 export interface ExecutionPort {
   /** Optional task-start hook used by the lazy backend router. */
-  prepareTask?(taskId: string, startBackend?: HostStartBackend): Promise<{ accepted: boolean; reason?: string } | void>;
+  prepareTask?(taskId: string, startBackend?: HostStartBackend, cloudDocument?: boolean): Promise<{ accepted: boolean; reason?: string } | void>;
+  /** Export an explicitly requested cloud document, then release its sandbox. */
+  finalizeTask?(taskId: string, status?: "completed" | "failed" | "cancelled"): Promise<{ released: boolean; document?: CloudDocumentArtifact; reason?: string }>;
+  /** Release a task-owned cloud sandbox without exporting an artifact. */
+  releaseTask?(taskId: string): Promise<void>;
   observe?(input: {
     task: TaskView;
     proposal: Extract<AgentProposal, { kind: "observe" }>;
@@ -189,8 +213,8 @@ export interface ExecutionPort {
   stop(taskId: string, generation: number): Promise<{ confirmed: boolean; reason?: string }>;
   resume?(generation: number, taskId?: string): void;
   /** Optional self-owned visible Edge handoff; remote/headless backends omit it. */
-  prepareForDesktopSwitch?(signal?: AbortSignal): Promise<{ action: "minimized" | "restored" | "unchanged"; changed: boolean; activated?: boolean; reason?: string }>;
-  restoreAfterDesktopSwitch?(signal?: AbortSignal): Promise<{ action: "minimized" | "restored" | "unchanged"; changed: boolean; activated?: boolean; reason?: string }>;
+  prepareForDesktopSwitch?(signal?: AbortSignal): Promise<{ action: "minimized" | "restored" | "unchanged"; changed: boolean; activated?: boolean; visible?: boolean; foreground?: boolean; reason?: string }>;
+  restoreAfterDesktopSwitch?(signal?: AbortSignal): Promise<{ action: "minimized" | "restored" | "unchanged"; changed: boolean; activated?: boolean; visible?: boolean; foreground?: boolean; reason?: string }>;
   cancelForDesktopSwitch?(): Promise<void>;
   health(): Promise<Record<string, unknown>>;
   close(): Promise<void>;
@@ -226,6 +250,8 @@ export interface HostServices {
   experience?: ExperiencePort;
   /** Concrete backend identity/capabilities assembled for this Host session. */
   backend?: HostBackendBinding;
+  /** Read-only access to a previously exported task-owned cloud artifact. */
+  getCloudDocument?(taskId: string): CloudDocumentArtifact | undefined;
   clock?: Clock;
 }
 

@@ -145,6 +145,9 @@ export interface PendingQuestionView {
   readonly controlGeneration: number;
 }
 
+/** Host-owned terminal delivery markers safe to expose to the phone. */
+export type PublicResultDelivery = "cloud-document-ready" | "cloud-document-unavailable";
+
 export interface ResultView {
   readonly operationId?: string;
   readonly outcome: "succeeded" | "partial" | "rejected" | "cancelled" | "unknown";
@@ -154,6 +157,8 @@ export interface ResultView {
   readonly sourceUrl?: string;
   /** Host must state this explicitly; a model summary alone is not verified. */
   readonly verified?: boolean;
+  /** Only copied from a Host-runtime cloud-document result after validation. */
+  readonly delivery?: PublicResultDelivery;
 }
 
 /**
@@ -689,7 +694,15 @@ export class InteractionController {
         && result.status !== "verified"
         && result.outcome !== "failed";
       if (text && !suppressTaskReason) {
-        this.setResult({ outcome, text, checkedAt: this.now(), ...(verified ? { verified: true } : {}), ...(sourceUrl === undefined ? {} : { sourceUrl }) });
+        const delivery = publicHostResultDelivery(result);
+        this.setResult({
+          outcome,
+          text,
+          checkedAt: this.now(),
+          ...(verified ? { verified: true } : {}),
+          ...(sourceUrl === undefined ? {} : { sourceUrl }),
+          ...(delivery === undefined ? {} : { delivery }),
+        });
       }
     }
   }
@@ -1421,6 +1434,13 @@ function publicResultText(value: unknown, result: Record<string, unknown>): stri
   if (category === "model_timeout" || text === "MODEL_TIMEOUT") return "这次处理有点久，任务还没完成。";
   if (category === "model_network" || category === "OPENAI_NETWORK_ERROR" || category === "OPENAI_STREAM_NETWORK_ERROR") return "连接没有恢复，任务已停下；已保留当前进展。";
   return text;
+}
+
+function publicHostResultDelivery(result: Record<string, unknown>): PublicResultDelivery | undefined {
+  if (result.source !== "host-runtime") return undefined;
+  return result.delivery === "cloud-document-ready" || result.delivery === "cloud-document-unavailable"
+    ? result.delivery
+    : undefined;
 }
 
 function publicSourceOrigin(value: unknown): string | undefined {

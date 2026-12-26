@@ -1,5 +1,6 @@
 import type { DesktopCoordinateMode, DesktopDriver, DesktopIsolation, DesktopObservation } from "../contracts.js";
 import type { GuiBackendCapabilities } from "../../provider/contracts.js";
+import type { E2bWriterArtifact, E2bWriterExportRequest, E2bWriterPrepareRequest } from "./writer.js";
 
 /** Physical pixels are the only coordinates accepted by E2B Desktop. */
 export interface E2bViewport {
@@ -70,6 +71,9 @@ export interface E2bComputerLike {
     launchApplication(session: E2bComputerSession, application: E2bAllowedApplication, signal: AbortSignal, uri?: string): Promise<void>;
     writeFile?(session: E2bComputerSession, path: string, data: Uint8Array | string, signal: AbortSignal): Promise<void>;
     readFile?(session: E2bComputerSession, path: string, signal: AbortSignal): Promise<Uint8Array>;
+    /** Fixed-parameter export from the currently open Writer document. */
+    exportWriterDocument?(session: E2bComputerSession, outputPath: string, signal: AbortSignal): Promise<void>;
+    removeFile?(session: E2bComputerSession, path: string, signal: AbortSignal): Promise<void>;
   };
 }
 
@@ -94,8 +98,9 @@ export interface E2bDesktopDriverOptions {
   readonly isolation?: DesktopIsolation;
   /**
    * Host-only coordinate policy. The model cannot supply this callback or
-   * influence its result. A click remains unknown unless the Host authorizer
-   * accepts the exact point on the current screenshot-bound observation.
+   * influence its result. A click or drag endpoint remains unknown unless the
+   * Host authorizer accepts the exact point on the current screenshot-bound
+   * observation.
    */
   readonly authorizeCoordinateClick?: E2bCoordinateClickAuthorizer;
 }
@@ -107,11 +112,12 @@ export interface E2bCoordinateClickAuthorizationInput {
   readonly task: E2bTaskBinding;
   readonly observation: DesktopObservation;
   readonly point: E2bPoint;
+  /** Drag endpoints are reported as left-button, single-click admission. */
   readonly button: "left" | "right" | "middle";
   readonly clickCount: 1 | 2;
 }
 
-/** A bounded Host decision about current-frame coordinate admission only. */
+/** A bounded Host decision about current-frame click/drag endpoint admission. */
 export type E2bCoordinateClickAuthorizer = (
   input: E2bCoordinateClickAuthorizationInput,
 ) => E2bCoordinateClickAdmission | Promise<E2bCoordinateClickAdmission>;
@@ -167,6 +173,9 @@ export interface E2bDesktopSessionState {
 
 export interface E2bDesktopDriver extends DesktopDriver {
   readonly sessionState?: E2bDesktopSessionState;
+  /** Host-only Writer lifecycle; these methods are never model capabilities. */
+  prepareWriterDocument?(request: E2bWriterPrepareRequest, signal: AbortSignal): Promise<void>;
+  exportWriterDocument?(request: E2bWriterExportRequest, signal: AbortSignal): Promise<E2bWriterArtifact>;
 }
 
 export const E2B_DESKTOP_BACKEND_ID = "lightspeaker-e2b-desktop";

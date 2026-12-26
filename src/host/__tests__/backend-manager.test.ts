@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { HostBackendManager } from "../backend-manager.js";
+import { HostRuntime } from "../runtime.js";
+import type { HostServices, TaskView } from "../contracts.js";
 import type { HostBackendFactory, HostBackendSession } from "../backend-contracts.js";
 
 function session(id: string, calls: string[]): HostBackendSession {
@@ -215,4 +217,123 @@ test("manager binds a cached native observation before exposing it to Agent", ()
   assert.equal((projected?.fields?.["backend.id"] as any)?.value, "edge");
   assert.equal((projected?.fields?.["backend.environmentId"] as any)?.value, "edge-environment");
   assert.equal((projected?.fields?.["backend.epoch"] as any)?.value, 0);
+});
+
+test("E2B is an explicit task-start option and each selected task owns a separate cloud session", async () => {
+  const calls: string[] = [];
+  let created = 0;
+  const edge = session("edge", calls);
+  const factories: HostBackendFactory[] = [
+    { id: "edge", descriptor: { id: "edge", version: "test", kind: "browser" }, async create() { return edge; } },
+    {
+      id: "e2b",
+      descriptor: { id: "e2b", version: "test", kind: "cloud" },
+      async create() {
+        created += 1;
+        const id = `e2b-${created}`;
+        const cloud = session(id, calls);
+        const exported = new Uint8Array([created, 7, 9]);
+        return {
+          ...cloud,
+          descriptor: { id: "e2b", version: "test", kind: "cloud" as const, environmentId: id },
+          cloudDocument: {
+            async prepare(taskId: string, ownerId: string) { calls.push(`prepare:${taskId}:${ownerId}`); },
+            async exportDocument(taskId: string, ownerId: string) { calls.push(`export:${taskId}:${ownerId}`); return { filename: `${taskId}.docx`, bytes: exported }; },
+          },
+        } as HostBackendSession;
+      },
+    },
+  ];
+  const registry = {
+    list: () => factories,
+    resolve: (id?: string) => factories.find((factory) => factory.id === id) ?? (() => { throw new Error("unknown"); })(),
+    create: async (id: string | undefined, context: any) => (await registry.resolve(id).create(context)),
+  } as any;
+  const manager = new HostBackendManager(registry, { config: { backend: "edge", autoStartBackend: true } as any, task: {} as any }, "edge", undefined, { lazy: true });
+  assert.deepEqual(manager.availableStartBackends(), ["auto", "edge", "e2b"]);
+  assert.equal(created, 0, "an unselected cloud task must not allocate a session");
+  const taskA = { taskId: "cloud-a", revision: 0, controlGeneration: 0, status: "active", scope: { maxEffect: "draft", allowCommit: false }, facts: [] } as any;
+  const taskB = { ...taskA, taskId: "cloud-b" };
+  assert.equal((await manager.prepareTask(taskA.taskId, "auto")).accepted, true);
+  assert.equal(created, 0);
+  assert.equal((await manager.prepareTask(taskA.taskId, "e2b", true)).accepted, true);
+  assert.equal(created, 1);
+  assert.equal((await manager.prepareTask(taskB.taskId, "e2b", true)).accepted, true);
+  assert.equal(created, 2);
+  assert.deepEqual(calls.filter((value) => value.startsWith("prepare:")), ["prepare:cloud-a:e2b-1", "prepare:cloud-b:e2b-2"]);
+  await manager.finalizeTask(taskA.taskId, "completed");
+  assert.deepEqual(manager.getCloudDocument(taskA.taskId), { filename: "cloud-a.docx", bytes: new Uint8Array([1, 7, 9]) });
+  assert.equal(manager.getCloudDocument(taskB.taskId), undefined);
+  await manager.releaseTask(taskB.taskId);
+  await manager.close();
+});
+
+test("cloud document requests cannot silently fall back to auto or local backends", async () => {
+  const edge = session("edge", []);
+  const factories: HostBackendFactory[] = [{ id: "edge", descriptor: { id: "edge", version: "test", kind: "browser" }, async create() { return edge; } }];
+  const registry = {
+    list: () => factories,
+    resolve: (id?: string) => factories.find((factory) => factory.id === id) ?? (() => { throw new Error("unknown"); })(),
+    create: async (id: string | undefined, context: any) => (await registry.resolve(id).create(context)),
+  } as any;
+  const manager = new HostBackendManager(registry, { config: { backend: "edge", autoStartBackend: true } as any, task: {} as any }, "edge", undefined, { lazy: true });
+  const rejected = await manager.prepareTask("cloud-required", "auto", true);
+  assert.equal(rejected.accepted, false);
+  assert.equal(rejected.reason, "CLOUD_DOCUMENT_REQUIRES_E2B");
+  await manager.close();
+});
+
+test("HostRuntime invokes the real manager finalizer with its receiver and delivers the exported document", async () => {
+  const calls: string[] = [];
+  const edge = session("edge", calls);
+  const baseCloud = session("e2b", calls);
+  const cloud = {
+    ...baseCloud,
+    descriptor: { id: "e2b", version: "test", kind: "cloud" as const, environmentId: "e2b-environment" },
+    cloudDocument: {
+      async prepare(taskId: string, ownerId: string) { calls.push(`prepare:${taskId}:${ownerId}`); },
+      async exportDocument(taskId: string, ownerId: string) { calls.push(`export:${taskId}:${ownerId}`); return { filename: "报告.docx", bytes: new Uint8Array([80, 75, 3, 4]) }; },
+    },
+  } as unknown as HostBackendSession;
+  const factories: HostBackendFactory[] = [
+    { id: "edge", descriptor: { id: "edge", version: "test", kind: "browser" }, async create() { return edge; } },
+    { id: "e2b", descriptor: { id: "e2b", version: "test", kind: "cloud" }, async create() { return cloud; } },
+  ];
+  const registry = {
+    list: () => factories,
+    resolve: (id?: string) => factories.find((factory) => factory.id === id) ?? (() => { throw new Error(`unknown:${id}`); })(),
+    create: async (id: string | undefined, context: any) => (await registry.resolve(id).create(context)),
+  } as any;
+  let state: TaskView = { taskId: "runtime-real-manager", status: "active", revision: 0, controlGeneration: 0, facts: [] };
+  const taskPort = {
+    async create(input: { cloudDocument?: boolean }) { state = { ...state, ...(input.cloudDocument === true ? { cloudDocument: true } : {}) }; return state; },
+    async view() { return state; },
+    async recordFact() {},
+    async finish() { state = { ...state, status: "succeeded", lastResult: { outcome: "succeeded", text: "finished", checkedAt: Date.now(), source: "task" } }; return { accepted: true, view: state }; },
+    async close() {},
+  };
+  const manager = new HostBackendManager(registry, { config: { backend: "edge", autoStartBackend: true } as any, task: taskPort as any }, "edge", undefined, { lazy: true });
+  const published: TaskView[] = [];
+  const services = {
+    task: taskPort,
+    agent: {
+      async next() { return { requestId: "real-manager-finish", proposal: { kind: "finish" as const, taskId: state.taskId, revision: state.revision, generation: state.controlGeneration, result: { status: "success", summary: "model claimed complete" } } }; },
+      forget() {},
+      cancel() {},
+      async close() {},
+    },
+    review: manager,
+    execution: manager,
+    verifier: manager,
+    interaction: { async publish(view: TaskView) { published.push(view); }, async close() {} },
+  } as unknown as HostServices;
+  const runtime = new HostRuntime(services);
+  await runtime.createTask({ text: "write with real manager", startBackend: "e2b", cloudDocument: true });
+  for (let attempt = 0; attempt < 100 && !calls.some((call) => call.startsWith("export:")); attempt += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.ok(calls.includes("prepare:runtime-real-manager:e2b-environment"));
+  assert.ok(calls.includes("export:runtime-real-manager:e2b-environment"));
+  assert.ok(calls.includes("close:e2b"));
+  assert.ok(published.some((view) => (view.lastResult as { delivery?: unknown } | undefined)?.delivery === "cloud-document-ready"));
+  assert.deepEqual(manager.getCloudDocument("runtime-real-manager"), { filename: "报告.docx", bytes: new Uint8Array([80, 75, 3, 4]) });
+  await runtime.close();
 });

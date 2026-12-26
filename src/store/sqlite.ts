@@ -990,6 +990,7 @@ function unresolvedWriteOperation(state: TaskState, excludeOperationId?: Operati
 
 function hasCurrentReadEvidence(state: TaskState, explicitEvidence?: unknown): boolean {
   if (verifiableFinishEvidence(explicitEvidence, state)) return true;
+  if (verifiableCloudDocumentExportEvidence(explicitEvidence, state) && hasCloudDocumentExportFact(state)) return true;
   return state.facts.some((fact) =>
     /^(?:read|observation)\./u.test(fact.kind) &&
     fact.revision === state.revision &&
@@ -997,6 +998,32 @@ function hasCurrentReadEvidence(state: TaskState, explicitEvidence?: unknown): b
     /^(?:browser|web|application)$/iu.test(fact.source) &&
     verifiableReadPayload(fact.payload, state.taskId),
   );
+}
+
+/** A Host-owned DOCX export is a narrow completion proof for an explicitly
+ * cloud-document task. It is never a browser observation and is accepted only
+ * alongside the same-revision Host fact recorded immediately before finish. */
+function verifiableCloudDocumentExportEvidence(value: unknown, state: TaskState): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  return record.source === "cloud-document-export"
+    && (record.taskId === undefined || record.taskId === state.taskId)
+    && record.revision === state.revision
+    && record.generation === state.controlGeneration
+    && record.format === "docx"
+    && record.readable === true
+    && Number.isSafeInteger(record.byteLength)
+    && (record.byteLength as number) > 0;
+}
+
+function hasCloudDocumentExportFact(state: TaskState): boolean {
+  return state.facts.some((fact) => {
+    if (fact.kind !== "cloud.document.ready" || fact.source !== "host" || fact.revision !== state.revision || fact.controlGeneration !== state.controlGeneration) return false;
+    if (!fact.payload || typeof fact.payload !== "object" || Array.isArray(fact.payload)) return false;
+    const payload = fact.payload as Record<string, unknown>;
+    const evidence = payload.exportEvidence;
+    return verifiableCloudDocumentExportEvidence(evidence, state) && payload.delivery === "cloud-document-ready";
+  });
 }
 
 /**

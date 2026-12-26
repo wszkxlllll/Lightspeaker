@@ -9,12 +9,13 @@ import type { HostRuntime } from "./runtime.js";
 import { createInteractionPort, type InteractionPort as PhoneInteractionPort } from "../interaction/port.js";
 import type { InteractionCallbacks, TaskScopeSelection } from "../interaction/protocol.js";
 import type { VoiceProvider } from "../phone/audio.js";
-import type { PhoneStartBackend, SessionExpiryReason } from "../phone/api.js";
+import type { PhoneReferenceMaterial, PhoneStartBackend, SessionExpiryReason } from "../phone/api.js";
 import { createQwenRealtimeVoiceProvider, type QwenVoiceEnvironment } from "../phone/qwen.js";
 import type { PairingSession } from "../phone/pairing.js";
 import type { PublicTaskContinuation, TaskScopeInput } from "../task/types.js";
 import type { ConfirmationImage } from "../desktop/screenshot-crop.js";
 import { contentTypeForAsset, isHostStaticAssetName } from "./static-assets.js";
+import type { CloudDocumentAccess, CloudDocumentBytes } from "../phone/cloud-document.js";
 
 /** Framework-neutral static response for the integration HTTP listener. */
 export interface PhoneStaticAsset {
@@ -27,12 +28,14 @@ export interface PhoneBridgeOptions {
     readonly answerClarification?: (input: { taskId: string; questionId: string; text: string; pairingId?: string }) => Promise<{ accepted: boolean; view: TaskView; reason?: string }>;
   };
   readonly services: HostServices;
-  readonly config: Pick<HostConfig, "phoneOrigin" | "port"> & { readonly envFile?: string; readonly allowCommit?: boolean; readonly autoStartBackend?: boolean };
+  readonly config: Pick<HostConfig, "phoneOrigin" | "port"> & { readonly envFile?: string; readonly allowCommit?: boolean; readonly autoStartBackend?: boolean; readonly backend?: string; readonly e2bConfigured?: boolean };
   readonly voiceProvider?: VoiceProvider;
   /** Primarily for deterministic Host integration tests; production defaults to 30s. */
   readonly controlLeaseMs?: number;
   /** Injectable clock for deterministic lease integration tests. */
   readonly now?: () => number;
+  /** Host/Writer callback returning the already-collected DOCX bytes. */
+  readonly getCloudDocument?: (taskId: string) => Promise<CloudDocumentBytes | undefined> | CloudDocumentBytes | undefined;
 }
 
 /**
@@ -53,19 +56,25 @@ export class PhoneBridge {
   private readonly services: HostServices;
   private readonly initialTexts = new Map<string, string>();
   private readonly tasksByDevice = new Map<string, Set<string>>();
+  private readonly cloudDocumentTasks = new Map<string, { readonly deviceId: string; readonly sessionId: string }>();
+  private readonly getCloudDocument?: PhoneBridgeOptions["getCloudDocument"];
+  private readonly e2bRouteAvailable: boolean;
 
   public constructor(options: PhoneBridgeOptions) {
     this.runtime = options.runtime;
     this.services = options.services;
+    this.getCloudDocument = options.getCloudDocument ?? cloudDocumentProviderFromServices(options.services) ?? cloudDocumentProviderFromServices(options.runtime);
+    this.e2bRouteAvailable = availableStartBackends(options.config.autoStartBackend, options.services.backend, options.config.backend, options.config.e2bConfigured)?.includes("e2b") ?? false;
     let composed: PhoneInteractionPort | undefined;
     composed = createInteractionPort({
       config: { phoneOrigin: options.config.phoneOrigin, port: options.config.port },
       voiceProvider: options.voiceProvider ?? createQwenRealtimeVoiceProvider(readVoiceEnvironment(options.config.envFile)),
       getPublicBootstrap: () => {
-        const startBackends = availableStartBackends(options.config.autoStartBackend, options.services.backend);
+        const startBackends = availableStartBackends(options.config.autoStartBackend, options.services.backend, options.config.backend, options.config.e2bConfigured);
         return {
           scope: { maxEffect: options.config.allowCommit === true ? "commit" : "draft", allowCommit: options.config.allowCommit === true, explicit: true },
           ...(startBackends === undefined ? {} : { startBackends }),
+          ...(this.isCloudDocumentRouteAvailable() ? { cloudDocument: { available: true, materials: true } } : {}),
         };
       },
       getApprovalImage: async ({ taskId, approvalId, revision, controlGeneration }): Promise<ConfirmationImage | undefined> => {
@@ -83,8 +92,8 @@ export class PhoneBridge {
       interactionCallbacks: (taskId) => this.callbacksFor(taskId),
       getTaskContinuation: (session, taskId) => this.getTaskContinuation(session, taskId),
       canStartNewTask: (session, scope) => this.canStartNewTask(session, scope),
-      createTaskFromText: async (session, text, scope, continuation, startBackend) => {
-        const view = await this.createTaskFromPhone(session, text, scope, continuation, startBackend);
+      createTaskFromText: async (session, text, scope, continuation, startBackend, cloudDocument?: boolean, referenceMaterial?: PhoneReferenceMaterial) => {
+        const view = await this.createTaskFromPhone(session, text, scope, continuation, startBackend, cloudDocument, referenceMaterial);
         return { taskId: view.taskId };
       },
       createTask: async (session) => {
@@ -96,12 +105,23 @@ export class PhoneBridge {
       },
     });
     this.interaction = composed;
+    this.phoneApi = composed.phoneApi;
+    this.phoneApi.configureCloudDocumentSupport({
+      cloudDocuments: undefined,
+      resolveCloudDocument: (access) => this.resolveCloudDocument(access),
+      isStartBackendAvailable: (backend) => this.isStartBackendAvailable(backend, options),
+      isCloudDocumentAvailable: (_session, input) => ({ available: input.startBackend === "e2b" && input.scope.mode !== "read" && this.isCloudDocumentRouteAvailable(), reason: "当前 Host 尚未提供可写的 E2B 云文档交付。" }),
+      onTaskReleased: (taskId, deviceId) => {
+        this.revokeCloudDocumentTask(taskId, deviceId);
+        if (deviceId !== undefined) this.forgetTaskClaim(taskId, deviceId);
+      },
+    });
     const publish = composed.publish.bind(composed);
     composed.publish = async (view) => {
+      await this.prepareCloudDocumentLifecycle(view).catch(() => undefined);
       await publish(view);
       await this.refreshReadOnlyAvailability(view.taskId).catch(() => undefined);
     };
-    this.phoneApi = composed.phoneApi;
     // HostRuntime reads services.interaction on every publish. Assigning this
     // single port here prevents a second, hidden phone state path.
     this.services.interaction = this.interaction;
@@ -140,6 +160,7 @@ export class PhoneBridge {
   }
 
   public async close(): Promise<void> {
+    this.cloudDocumentTasks.clear();
     this.phoneApi.close();
     await this.interaction.close();
   }
@@ -231,15 +252,17 @@ export class PhoneBridge {
     };
   }
 
-  private async createTaskFromPhone(session: PairingSession, text: string, scope?: TaskScopeSelection, continuation?: PublicTaskContinuation, startBackend?: PhoneStartBackend): Promise<TaskView> {
+  private async createTaskFromPhone(session: PairingSession, text: string, scope?: TaskScopeSelection, continuation?: PublicTaskContinuation, startBackend?: PhoneStartBackend, cloudDocument?: boolean, referenceMaterial?: PhoneReferenceMaterial): Promise<TaskView> {
     const taskScope = scope === undefined ? undefined : taskScopeFromSelection(scope);
-    type RuntimeCreateTaskInput = Parameters<PhoneBridgeOptions["runtime"]["createTask"]>[0] & { readonly startBackend?: HostStartBackend };
+    type RuntimeCreateTaskInput = Parameters<PhoneBridgeOptions["runtime"]["createTask"]>[0] & { readonly startBackend?: HostStartBackend | "e2b"; readonly cloudDocument?: boolean; readonly referenceMaterial?: PhoneReferenceMaterial };
     const input = {
       text,
       pairingId: session.deviceId,
       ...(taskScope === undefined ? {} : { scope: taskScope }),
       ...(continuation === undefined ? {} : { continuation }),
       ...(startBackend === undefined ? {} : { startBackend }),
+      ...(cloudDocument === true ? { cloudDocument: true } : {}),
+      ...(referenceMaterial === undefined ? {} : { referenceMaterial }),
     } as RuntimeCreateTaskInput;
     const view = await this.runtime.createTask(input);
     // A rejected initial backend route is already a failed Host task. Do not
@@ -247,6 +270,7 @@ export class PhoneBridge {
     // next command must remain a fresh retry/new-task decision, never receive
     // the `{ initial: true }` shortcut.
     if (!failedInitialTaskView(view)) this.initialTexts.set(view.taskId, text);
+    if (cloudDocument === true && !failedInitialTaskView(view)) this.cloudDocumentTasks.set(view.taskId, { deviceId: session.deviceId, sessionId: session.sessionId });
     return view;
   }
 
@@ -403,6 +427,11 @@ export class PhoneBridge {
    * the phone projection so an old approval cannot be replayed after a drop.
    */
   private handleSessionExpired(session: PairingSession, reason: SessionExpiryReason = "control_lease_expired"): void {
+    if (reason !== "control_lease_expired") {
+      for (const [taskId, access] of this.cloudDocumentTasks) {
+        if (access.sessionId === session.sessionId) this.revokeCloudDocumentTask(taskId, session.deviceId);
+      }
+    }
     const taskIds = [...(this.tasksByDevice.get(session.deviceId) ?? [])];
     for (const taskId of taskIds) {
       // A pending reservation has no public task state to invalidate yet.
@@ -463,6 +492,50 @@ export class PhoneBridge {
       // rejection during lease cleanup.
     }
   }
+
+  private isStartBackendAvailable(backend: PhoneStartBackend, options: PhoneBridgeOptions): boolean {
+    if (backend !== "e2b") return true;
+    return availableStartBackends(options.config.autoStartBackend, options.services.backend, options.config.backend, options.config.e2bConfigured)?.includes("e2b") ?? false;
+  }
+
+  private isCloudDocumentRouteAvailable(): boolean {
+    return this.getCloudDocument !== undefined && this.e2bRouteAvailable;
+  }
+
+  /**
+   * Runtime finalizes the E2B session before entering this wrapper. Keep the
+   * terminal phone projection behind one bounded Host-byte read so a refresh
+   * cannot observe `completed` and cache a transient document 404.
+   */
+  private async prepareCloudDocumentLifecycle(view: { readonly taskId: string; readonly status?: string }): Promise<void> {
+    const selection = this.cloudDocumentTasks.get(view.taskId);
+    if (selection === undefined) return;
+    const status = String(view.status ?? "").toLowerCase();
+    if (status === "cancelled" || status === "canceled" || status === "failed" || status === "error") {
+      this.revokeCloudDocumentTask(view.taskId, selection.deviceId);
+      return;
+    }
+    if (!isSuccessfulTask(view.status) || this.getCloudDocument === undefined) return;
+    // This is a readiness check only. The file remains Host-owned; the phone
+    // resolver reads it again after authorization and never receives it via
+    // task state or SSE.
+    const file = await this.getCloudDocument(view.taskId);
+    if (file === undefined) return;
+  }
+
+  private async resolveCloudDocument(access: CloudDocumentAccess): Promise<CloudDocumentBytes | undefined> {
+    const selected = this.cloudDocumentTasks.get(access.taskId);
+    if (selected === undefined || selected.deviceId !== access.deviceId || selected.sessionId !== access.sessionId || this.getCloudDocument === undefined) return undefined;
+    const view = await this.runtime.view(access.taskId);
+    if (view === undefined || !isSuccessfulTask(view.status)) return undefined;
+    return this.getCloudDocument(access.taskId);
+  }
+
+  private revokeCloudDocumentTask(taskId: string, expectedDeviceId?: string): void {
+    const selected = this.cloudDocumentTasks.get(taskId);
+    if (expectedDeviceId !== undefined && selected !== undefined && selected.deviceId !== expectedDeviceId) return;
+    this.cloudDocumentTasks.delete(taskId);
+  }
 }
 
 function taskScopeFromSelection(selection: TaskScopeSelection): TaskScopeInput {
@@ -470,12 +543,35 @@ function taskScopeFromSelection(selection: TaskScopeSelection): TaskScopeInput {
   return { maxEffect, allowCommit: selection.allowCommit, explicit: true };
 }
 
-function availableStartBackends(enabled: boolean | undefined, binding?: HostBackendBinding): readonly HostStartBackend[] | undefined {
-  if (enabled !== true || binding === undefined) return undefined;
-  const available = new Set<Exclude<HostStartBackend, "auto">>();
+function availableStartBackends(
+  enabled: boolean | undefined,
+  binding?: HostBackendBinding,
+  configuredBackend?: string,
+  e2bConfigured?: boolean,
+): readonly PhoneStartBackend[] | undefined {
+  if (binding === undefined) return undefined;
   const descriptor = binding.descriptor.id.toLocaleLowerCase();
+  const configuredE2b = configuredBackend?.toLocaleLowerCase() === "e2b";
+  const advertised = (binding as HostBackendBinding & { readonly availableStartBackends?: unknown }).availableStartBackends;
+  if (Array.isArray(advertised)) {
+    const available = new Set<Exclude<PhoneStartBackend, "auto">>();
+    for (const value of advertised) if (value === "edge" || value === "cua" || value === "e2b") available.add(value);
+    // A single explicitly configured E2B Host may intentionally hide the
+    // route selector while still allowing the first task to request E2B.
+    if (configuredE2b && descriptor.includes("e2b")) available.add("e2b");
+    if (available.size === 0) return undefined;
+    return [
+      ...(advertised.includes("auto") ? ["auto" as const] : []),
+      ...(available.has("edge") ? ["edge" as const] : []),
+      ...(available.has("cua") ? ["cua" as const] : []),
+      ...(available.has("e2b") ? ["e2b" as const] : []),
+    ];
+  }
+  const available = new Set<Exclude<PhoneStartBackend, "auto">>();
   if (descriptor.includes("edge")) available.add("edge");
   if (descriptor.includes("cua")) available.add("cua");
+  if (descriptor.includes("e2b") && (enabled === true || configuredE2b || e2bConfigured === true)) available.add("e2b");
+  if (enabled !== true && !configuredE2b && e2bConfigured !== true) return undefined;
   const switchAction = binding.capabilities.actions.find((action) => action.name === "switch_app");
   const schema = switchAction?.inputSchema;
   const properties = schema && typeof schema === "object" && !Array.isArray(schema)
@@ -488,10 +584,18 @@ function availableStartBackends(enabled: boolean | undefined, binding?: HostBack
     ? (backend as { enum?: unknown }).enum
     : undefined;
   if (Array.isArray(values)) {
-    for (const value of values) if (value === "edge" || value === "cua") available.add(value);
+    for (const value of values) {
+      if (value === "edge" || value === "cua") available.add(value);
+      if (value === "e2b" && enabled === true) available.add(value);
+    }
   }
   if (available.size === 0) return undefined;
-  return ["auto", ...(available.has("edge") ? ["edge" as const] : []), ...(available.has("cua") ? ["cua" as const] : [])];
+  return [
+    ...(enabled === true ? ["auto" as const] : []),
+    ...(available.has("edge") ? ["edge" as const] : []),
+    ...(available.has("cua") ? ["cua" as const] : []),
+    ...(available.has("e2b") ? ["e2b" as const] : []),
+  ];
 }
 
 function failedInitialTaskView(view: TaskView): boolean {
@@ -625,4 +729,19 @@ function readVoiceEnvironment(envFile: string | undefined): QwenVoiceEnvironment
 
 function isTerminalTask(status: string): boolean {
   return ["finished", "succeeded", "completed", "failed", "cancelled", "canceled"].includes(status.toLowerCase());
+}
+
+function isSuccessfulTask(status: string | undefined): boolean {
+  if (status === undefined) return false;
+  return ["finished", "succeeded", "completed"].includes(status.toLowerCase());
+}
+
+function cloudDocumentProviderFromServices(value: unknown): ((taskId: string) => Promise<CloudDocumentBytes | undefined> | CloudDocumentBytes | undefined) | undefined {
+  const candidates = [value, (value as { backend?: unknown } | undefined)?.backend];
+  for (const candidate of candidates) {
+    if (!candidate || typeof candidate !== "object") continue;
+    const provider = (candidate as { getCloudDocument?: unknown }).getCloudDocument;
+    if (typeof provider === "function") return (taskId) => (provider as (taskId: string) => Promise<CloudDocumentBytes | undefined> | CloudDocumentBytes | undefined).call(candidate, taskId);
+  }
+  return undefined;
 }

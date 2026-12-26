@@ -7,3 +7,4 @@ export * from "./cua/index.js";
 export * from "./e2b/contracts.js";
 export * from "./e2b/facade.js";
 export * from "./e2b/sdk.js";
+export * from "./e2b/writer.js";

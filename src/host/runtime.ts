@@ -6,6 +6,7 @@ import type {
   HostServices,
   HostStartBackend,
   ReviewDecision,
+  TaskReferenceMaterial,
   TaskView,
 } from "./contracts.js";
 import type { PublicTaskContinuation, TaskScopeInput } from "../task/types.js";
@@ -56,6 +57,32 @@ interface StepActResult {
   readonly agentOutput?: unknown;
 }
 
+interface CloudDocumentFinalization {
+  readonly ready: boolean;
+  readonly bindingMatches: boolean;
+  readonly exportEvidence?: CloudDocumentExportEvidence;
+}
+
+interface CloudDocumentBinding {
+  readonly revision: number;
+  readonly generation: number;
+  readonly status: string;
+}
+
+interface CloudDocumentExportEvidence {
+  readonly source: "cloud-document-export";
+  readonly taskId: string;
+  readonly revision: number;
+  readonly generation: number;
+  readonly format: "docx";
+  readonly readable: true;
+  readonly byteLength: number;
+}
+
+const CLOUD_DOCUMENT_READY_TEXT = "云端文档已导出，文件已验证可读取，可在手机端下载。";
+const CLOUD_DOCUMENT_UNAVAILABLE_TEXT = "云端文档未完成核验，暂不可下载。";
+const CLOUD_DOCUMENT_CANCELLED_TEXT = "云端文档任务已取消，未提供可下载文件。";
+
 /**
  * Product-level orchestration.  It does not know a web site, a mail field or a
  * model vendor.  All durable task facts stay in TaskPort; the runtime only
@@ -78,6 +105,9 @@ export class HostRuntime {
   /** One pure model-request recovery per task revision; never an action replay. */
   private readonly modelRecoveries = new Map<string, ModelRecoveryState>();
   private readonly verificationRechecks = new Map<string, VerificationRecheckHandle>();
+  /** Cloud document delivery is task-local and must be proved before success is projected. */
+  private readonly cloudDocumentTasks = new Set<string>();
+  private readonly cloudDocumentFinalizations = new Map<string, CloudDocumentFinalization>();
   private readonly taskExperience: TaskExperienceCoordinator;
   private readonly listeners = new Set<Listener>();
   private sequence = 0;
@@ -108,23 +138,33 @@ export class HostRuntime {
 
   private readonly eventLog: HostEvent[] = [];
 
-  async createTask(input: { text: string; pairingId?: string; scope?: TaskScopeInput; continuation?: PublicTaskContinuation; startBackend?: HostStartBackend }): Promise<TaskView> {
+  async createTask(input: { text: string; pairingId?: string; scope?: TaskScopeInput; continuation?: PublicTaskContinuation; startBackend?: HostStartBackend; cloudDocument?: boolean; referenceMaterial?: TaskReferenceMaterial }): Promise<TaskView> {
     this.ensureOpen();
     // Route preference is a Host/session concern. Keep it out of Task
     // persistence so a retry or later task does not inherit an old choice.
     const { startBackend, ...taskInput } = input;
+    const cloudDocument = input.cloudDocument;
+    const referenceMaterial = input.referenceMaterial;
     const view = await this.services.task.create(taskInput);
-    const prepared = await this.services.execution.prepareTask?.(view.taskId, startBackend);
+    if (cloudDocument === true) this.cloudDocumentTasks.add(view.taskId);
+    const markedView = {
+      ...view,
+      ...(cloudDocument === true ? { cloudDocument: true } : {}),
+      ...(referenceMaterial === undefined ? {} : { referenceMaterial }),
+    };
+    const prepared = await this.services.execution.prepareTask?.(view.taskId, startBackend, cloudDocument);
     if (prepared && "accepted" in prepared && prepared.accepted === false) {
       // Task persistence intentionally keeps no route preference, but the
       // materialized task must become an explicit terminal failure. Returning
       // a working view here would let the phone acknowledge its initial text
       // even though no model turn was scheduled.
-      const reason = prepared.reason ?? "initial backend selection was rejected";
+      const reason = cloudDocument === true
+        ? CLOUD_DOCUMENT_UNAVAILABLE_TEXT
+        : prepared.reason ?? "initial backend selection was rejected";
       await this.services.task.fail?.(view.taskId, reason);
       const failed = await this.services.task.view(view.taskId);
       const result = failed ?? {
-        ...view,
+        ...markedView,
         status: "failed",
         lastResult: { outcome: "unknown", text: reason, checkedAt: Date.now(), source: "host-route" },
       };
@@ -133,15 +173,26 @@ export class HostRuntime {
       if (terminalTask(result.status)) this.taskExperience.terminal(result);
       return result;
     }
-    await this.taskExperience.bindTask(view, input.pairingId);
-    this.emit("task.created", view.taskId, { status: view.status, revision: view.revision });
-    await this.publish(view);
-    this.requestRun(view.taskId);
-    return view;
+    await this.taskExperience.bindTask(markedView, input.pairingId);
+    this.emit("task.created", markedView.taskId, { status: markedView.status, revision: markedView.revision, ...(cloudDocument === true ? { cloudDocument: true } : {}) });
+    await this.publish(markedView);
+    this.requestRun(markedView.taskId);
+    return markedView;
   }
 
   async view(taskId: string): Promise<TaskView | undefined> {
-    return this.services.task.view(taskId);
+    const view = await this.services.task.view(taskId);
+    if (view === undefined || !terminalTask(view.status)) return view;
+    const status = view.status.toLowerCase();
+    const terminalStatus = status === "completed" || status === "succeeded"
+      ? "completed"
+      : status === "cancelled" || status === "canceled"
+        ? "cancelled"
+        : "failed";
+    const finalized = await this.finalizeCloudDocument(taskId, terminalStatus, { revision: view.revision, generation: view.controlGeneration, status: view.status });
+    return this.isCloudDocumentTask(view)
+      ? terminalStatus === "completed" && finalized.ready ? withCloudDocumentReady(view) : withCloudDocumentUnavailable(view, terminalStatus)
+      : view;
   }
 
   /**
@@ -344,6 +395,8 @@ export class HostRuntime {
     this.pendingBatches.clear();
     this.observationFailures.clear();
     this.modelRecoveries.clear();
+    this.cloudDocumentTasks.clear();
+    this.cloudDocumentFinalizations.clear();
     this.taskExperience.close();
     for (const handle of this.verificationRechecks.values()) handle.cancel();
     this.verificationRechecks.clear();
@@ -482,6 +535,51 @@ export class HostRuntime {
             this.emit("agent.partial", taskId, { remaining: unfinished, revision: current.revision, controlGeneration: current.controlGeneration });
           }
           this.emit("task.finished.proposed", taskId, { result: finishResult });
+          // A cloud-document task is not terminally successful until the Host
+          // has exported and externally validated the real DOCX bytes. Do this
+          // before Task.finish, because a terminal Task cannot be changed to
+          // failed if export later reports an error.
+          if (this.isCloudDocumentTask(current)) {
+            const canExportCloudDocument = finishStatus(finishResult) === "success" && unfinished.length === 0;
+            if (!canExportCloudDocument) {
+              // A partial/blocked model finish is never upgraded by the mere
+              // presence of a non-empty DOCX. Release the sandbox without
+              // exporting and preserve the bounded partial/blocked outcome.
+              await this.finalizeCloudDocument(taskId, "failed");
+              await this.recordCloudDocumentFact(taskId, false);
+              finishResult = cloudDocumentIncompleteFinishResult(finishResult);
+            } else {
+            const finalized = await this.finalizeCloudDocument(taskId, "completed", { revision: current.revision, generation: current.controlGeneration, status: current.status });
+            if (!finalized.bindingMatches) {
+              const latest = await this.services.task.view(taskId);
+              if (latest !== undefined) {
+                await this.publish(latest);
+                if (terminalTask(latest.status)) {
+                  this.services.agent.forget?.(taskId);
+                  this.taskExperience.terminal(latest);
+                }
+              }
+              return;
+            }
+            if (!finalized.ready) {
+                await this.recordCloudDocumentFact(taskId, false);
+                // Never publish the model's claimed summary or an SDK reason as
+                // a document result. The safe public notice is enough for the
+                // phone to keep the task recoverable without offering a file.
+                if (this.services.task.fail !== undefined) await this.services.task.fail(taskId, CLOUD_DOCUMENT_UNAVAILABLE_TEXT);
+                else await this.services.task.finish?.(taskId, { status: "blocked", summary: CLOUD_DOCUMENT_UNAVAILABLE_TEXT });
+                const failed = await this.services.task.view(taskId);
+                if (failed !== undefined) {
+                  await this.publish(failed);
+                  this.services.agent.forget?.(taskId);
+                  this.taskExperience.terminal(failed);
+                }
+                return;
+              }
+              await this.recordCloudDocumentFact(taskId, true, finalized.exportEvidence);
+              finishResult = cloudDocumentReadyFinishResult(finishResult, finalized.exportEvidence);
+            }
+          }
           const finishedWrite = await this.services.task.finish?.(taskId, finishResult);
           if (finishedWrite && finishedWrite.accepted === false) {
             await this.handleFinishRejection(taskId, finishedWrite.reason, finishedWrite.view);
@@ -1241,7 +1339,97 @@ export class HostRuntime {
   }
 
   private async publish(view: TaskView): Promise<void> {
-    await this.services.interaction?.publish(view);
+    let publicView = view;
+    if (terminalTask(view.status)) {
+      const status = view.status.toLowerCase();
+      const terminalStatus = status === "completed" || status === "succeeded"
+        ? "completed"
+        : status === "cancelled" || status === "canceled"
+          ? "cancelled"
+          : "failed";
+      const finalized = await this.finalizeCloudDocument(view.taskId, terminalStatus, { revision: view.revision, generation: view.controlGeneration, status: view.status });
+      if (this.isCloudDocumentTask(view)) {
+        publicView = terminalStatus === "completed" && finalized.ready
+          ? withCloudDocumentReady(view)
+          : withCloudDocumentUnavailable(view, terminalStatus);
+      }
+    }
+    await this.services.interaction?.publish(publicView);
+  }
+
+  private isCloudDocumentTask(view: Pick<TaskView, "taskId" | "cloudDocument">): boolean {
+    return view.cloudDocument === true || this.cloudDocumentTasks.has(view.taskId);
+  }
+
+  private async finalizeCloudDocument(taskId: string, status: "completed" | "failed" | "cancelled", expected?: CloudDocumentBinding): Promise<CloudDocumentFinalization> {
+    const existing = this.cloudDocumentFinalizations.get(taskId);
+    if (existing !== undefined) return existing;
+    let finalization: CloudDocumentFinalization = { ready: false, bindingMatches: true };
+    if (this.services.execution.finalizeTask !== undefined) {
+      try {
+        const result = await this.services.execution.finalizeTask(taskId, status);
+        const artifact = result.document;
+        const current = expected === undefined ? undefined : await this.services.task.view(taskId);
+        const bindingMatches = expected === undefined
+          || current !== undefined
+            && current.revision === expected.revision
+            && current.controlGeneration === expected.generation
+            && current.status === expected.status;
+        finalization = {
+          ready: bindingMatches
+            && status === "completed"
+            && result.reason === undefined
+            && artifact !== undefined
+            && artifact.bytes instanceof Uint8Array
+            && artifact.bytes.byteLength > 0
+            && typeof artifact.filename === "string"
+            && artifact.filename.trim().length > 0,
+          bindingMatches,
+        };
+        if (finalization.ready && artifact !== undefined) {
+          const task = await this.services.task.view(taskId);
+          if (task !== undefined) {
+            finalization = {
+              ...finalization,
+              exportEvidence: {
+                source: "cloud-document-export",
+                taskId,
+                revision: task.revision,
+                generation: task.controlGeneration,
+                format: "docx",
+                readable: true,
+                byteLength: artifact.bytes.byteLength,
+              },
+            };
+          }
+        }
+      } catch (error) {
+        try { this.emit("cloud.document.finalize.failed", taskId, { code: cloudDocumentFinalizerFaultCode(error), status }); } catch { /* local diagnostics must not affect cleanup */ }
+        try { await this.services.execution.releaseTask?.(taskId); } catch { /* best effort fallback cleanup */ }
+        // The public boundary intentionally does not expose SDK, path, or
+        // cleanup diagnostics. The task simply remains not downloadable.
+      }
+    } else {
+      try { await this.services.execution.releaseTask?.(taskId); } catch { /* best effort fallback cleanup */ }
+    }
+    this.cloudDocumentFinalizations.set(taskId, finalization);
+    return finalization;
+  }
+
+  private async recordCloudDocumentFact(taskId: string, ready: boolean, exportEvidence?: CloudDocumentExportEvidence): Promise<void> {
+    try {
+      await this.services.task.recordFact?.(taskId, {
+        kind: ready ? "cloud.document.ready" : "cloud.document.unavailable",
+        source: "host",
+        payload: {
+          delivery: ready ? "cloud-document-ready" : "cloud-document-unavailable",
+          ...(exportEvidence === undefined ? {} : { exportEvidence }),
+        },
+      });
+    } catch {
+      // The terminal result below remains the public fallback if fact
+      // persistence is unavailable.
+    }
   }
 
   private scheduleVerificationRecheck(task: TaskView, operationId: string): void {
@@ -1627,6 +1815,77 @@ function approvalIdFromPermit(value: unknown): string | undefined {
 
 function stale(proposal: AgentProposal, task: TaskView): boolean {
   return proposal.taskId !== task.taskId || proposal.revision !== task.revision || proposal.generation !== task.controlGeneration;
+}
+
+function cloudDocumentReadyFinishResult(value: unknown, exportEvidence?: CloudDocumentExportEvidence): Record<string, unknown> {
+  const original = asRecord(value) ?? {};
+  return {
+    ...original,
+    ...(original.evidence === undefined && exportEvidence === undefined ? {} : original.evidence === undefined ? { evidence: exportEvidence } : {}),
+    status: "success",
+    summary: CLOUD_DOCUMENT_READY_TEXT,
+    delivery: "cloud-document-ready",
+  };
+}
+
+function cloudDocumentIncompleteFinishResult(value: unknown): Record<string, unknown> {
+  return {
+    ...(asRecord(value) ?? {}),
+    status: finishStatus(value) === "partial" ? "partial" : "blocked",
+    summary: CLOUD_DOCUMENT_UNAVAILABLE_TEXT,
+    delivery: "cloud-document-unavailable",
+  };
+}
+
+function finishStatus(value: unknown): "success" | "partial" | "blocked" | undefined {
+  const status = asRecord(value)?.status;
+  return status === "success" || status === "partial" || status === "blocked" ? status : undefined;
+}
+
+function cloudDocumentFinalizerFaultCode(error: unknown): "FINALIZER_TIMEOUT" | "FINALIZER_ABORTED" | "FINALIZER_FAILED" {
+  const message = error instanceof Error ? error.message : String(error);
+  if (/(?:timeout|timed out)/iu.test(message)) return "FINALIZER_TIMEOUT";
+  if (/(?:abort|cancel)/iu.test(message)) return "FINALIZER_ABORTED";
+  return "FINALIZER_FAILED";
+}
+
+function withCloudDocumentReady(view: TaskView): TaskView {
+  return {
+    ...view,
+    lastResult: {
+      outcome: "succeeded",
+      text: CLOUD_DOCUMENT_READY_TEXT,
+      checkedAt: Date.now(),
+      source: "host-runtime",
+      delivery: "cloud-document-ready",
+    },
+  };
+}
+
+function withCloudDocumentUnavailable(view: TaskView, terminalStatus: "completed" | "failed" | "cancelled"): TaskView {
+  if (terminalStatus === "cancelled") {
+    return {
+      ...view,
+      lastResult: {
+        outcome: "cancelled",
+        text: CLOUD_DOCUMENT_CANCELLED_TEXT,
+        checkedAt: Date.now(),
+        source: "host-runtime",
+        delivery: "cloud-document-unavailable",
+      },
+    };
+  }
+  return {
+    ...view,
+    ...(terminalStatus === "completed" ? { status: "failed" } : {}),
+    lastResult: {
+      outcome: terminalStatus === "failed" ? "failed" : "partial",
+      text: CLOUD_DOCUMENT_UNAVAILABLE_TEXT,
+      checkedAt: Date.now(),
+      source: "host-runtime",
+      delivery: "cloud-document-unavailable",
+    },
+  };
 }
 
 function terminalTask(status: string): boolean {

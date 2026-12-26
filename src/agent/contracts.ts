@@ -98,6 +98,9 @@ export interface AgentTaskInput {
   readonly revision: number;
   readonly controlGeneration: number;
   readonly userRequest: string;
+  /** Explicit Host-selected cloud Writer task; never inferred from user text. */
+  readonly cloudDocument?: boolean;
+  readonly referenceMaterial?: { readonly filename: string; readonly mimeType: string; readonly text: string };
   readonly facts: readonly AgentFact[];
   readonly observations: readonly AgentObservation[];
   readonly capabilities: GuiBackendCapabilities;

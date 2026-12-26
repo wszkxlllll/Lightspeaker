@@ -1,6 +1,6 @@
 import type { GuiBackendCapabilities } from "../provider/contracts.js";
 import type { AgentHandoff, AgentObservation } from "../agent/contracts.js";
-import type { ExecutionPort, ReviewPort, TaskPort, TaskView, VerifierPort } from "./contracts.js";
+import type { CloudDocumentArtifact, ExecutionPort, HostStartBackend, ReviewPort, TaskPort, TaskView, VerifierPort } from "./contracts.js";
 import type { HostConfig } from "./config.js";
 import type { MailIntegration } from "../verify/mail-integration.js";
 import type { ExperiencePort } from "./experience-port.js";
@@ -45,6 +45,11 @@ export interface HostBackendSession {
   readonly execution: ExecutionPort;
   readonly review: ReviewPort;
   readonly verifier: VerifierPort;
+  /** Optional Host-only export; never exposed as an Agent action. */
+  readonly cloudDocument?: {
+    prepare(taskId: string, ownerId: string, signal: AbortSignal): Promise<void>;
+    exportDocument(taskId: string, ownerId: string, signal: AbortSignal): Promise<CloudDocumentArtifact | undefined>;
+  };
   close(): Promise<void>;
 }
 
@@ -84,6 +89,10 @@ export interface HostBackendFactory {
 export interface HostBackendBinding {
   readonly descriptor: HostBackendDescriptor;
   readonly capabilities: GuiBackendCapabilities;
+  /** Explicit task-start choices visible to the phone, not an auto-fallback policy. */
+  readonly availableStartBackends?: readonly HostStartBackend[];
+  /** Read-only lookup of bytes exported by a completed task-owned cloud session. */
+  readonly getCloudDocument?: (taskId: string) => CloudDocumentArtifact | undefined;
   close(): Promise<void>;
 }
 

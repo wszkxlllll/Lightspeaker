@@ -91,6 +91,14 @@ const dom = {
   voiceConfirmCancelButton: document.querySelector("#delegationCancelButton") || document.querySelector("#voiceConfirmCancelButton"),
   startBackend: document.querySelector("#startBackend"),
   startBackendSetting: document.querySelector("#startBackendSetting"),
+  startBackendHelp: document.querySelector("#startBackendHelp"),
+  cloudTaskOptions: document.querySelector("#cloudTaskOptions"),
+  cloudTaskStatus: document.querySelector("#cloudTaskStatus"),
+  cloudDocument: document.querySelector("#cloudDocument"),
+  cloudMaterialField: document.querySelector("#cloudMaterialField"),
+  cloudMaterial: document.querySelector("#cloudMaterial"),
+  cloudMaterialStatus: document.querySelector("#cloudMaterialStatus"),
+  cloudMaterialClear: document.querySelector("#cloudMaterialClear"),
   transcriptBox: document.querySelector("#transcriptBox"),
   transcriptText: document.querySelector("#transcriptText"),
   approvalCard: document.querySelector("#approvalCard"),
@@ -118,6 +126,7 @@ const dom = {
   resultSourceLinkText: document.querySelector("#resultSourceLinkText"),
   resultReplayButton: document.querySelector("#resultReplayButton"),
   resultHandoff: document.querySelector("#resultHandoff"),
+  cloudDelivery: document.querySelector("#cloudDelivery"),
   savedMethods: document.querySelector("#savedMethods"),
   timeline: document.querySelector("#timeline"),
   syncText: document.querySelector("#syncText"),
@@ -176,6 +185,16 @@ const state = {
   startBackend: "auto",
   startBackendOptions: [],
   startBackendLocked: false,
+  cloudBackendAvailable: false,
+  cloudDocumentAvailable: false,
+  cloudMaterialAvailable: false,
+  cloudBackendReason: "",
+  cloudDocumentRequested: false,
+  cloudDocumentTaskId: undefined,
+  cloudDocumentProbe: new Map(),
+  cloudDocumentProbeRequests: new Map(),
+  cloudMaterial: undefined,
+  cloudMaterialError: "",
   voiceUtteranceGeneration: 0,
   voiceOnsetQueue: [],
   utteranceId: undefined,
@@ -395,6 +414,24 @@ async function requestJson(path, options = {}) {
   return payload;
 }
 
+async function requestBytes(path) {
+  const headers = new Headers();
+  headers.set("Accept", "application/vnd.openxmlformats-officedocument.wordprocessingml.document, application/octet-stream");
+  if (state.session?.sessionToken) headers.set("Authorization", `Bearer ${state.session.sessionToken}`);
+  let response;
+  try {
+    response = await fetch(url(path), { method: "GET", headers, credentials: "same-origin", cache: "no-store" });
+  } catch {
+    throw new PhoneError("电脑服务暂时无法连接，文档没有下载。", "HOST_UNREACHABLE", 0);
+  }
+  if (!response.ok) {
+    const detail = await response.json().catch(() => ({}));
+    throw new PhoneError(detail?.error?.message || "文档下载没有完成，请稍后重试。", detail?.error?.code || "DOCUMENT_DOWNLOAD_FAILED", response.status);
+  }
+  const blob = await response.blob();
+  return { blob, contentDisposition: response.headers.get("Content-Disposition") || "" };
+}
+
 function setConnection(mode, text) {
   const nextMode = String(mode || "offline");
   const nextText = String(text || "");
@@ -541,6 +578,10 @@ function publicSourceOrigin(value) {
 }
 
 function resultAnnouncementText(snapshot) {
+  // Host publishes this marker only after DOCX export and byte verification;
+  // it is the single spoken delivery-ready source. cloud-delivery.js remains
+  // visual/download-only so metadata refreshes cannot create a second utterance.
+  if (snapshot?.result?.delivery === "cloud-document-ready") return "Word 文档已准备好，可以在结果页下载。";
   const prefix = snapshot.result.verified === true ? "已核验结果：" : "任务结果：";
   return `${prefix}${resultBodyText(snapshot.result)}`;
 }
@@ -627,6 +668,124 @@ async function updateResultHandoff(snapshot) {
   } else {
     resultHandoff.clear(resultHandoffBinding);
   }
+}
+
+let cloudDelivery;
+let cloudDeliveryLoading;
+
+async function loadCloudDelivery() {
+  if (cloudDelivery !== undefined) return cloudDelivery;
+  cloudDeliveryLoading ??= import("./cloud-delivery.js").then((module) => {
+    cloudDelivery = typeof module.createCloudDelivery === "function"
+      ? module.createCloudDelivery({
+        root: dom.cloudDelivery,
+        requestInfo: requestCloudDocumentInfo,
+        download: async (taskId) => requestBytes(`/api/phone/tasks/${encodeURIComponent(taskId)}/document`),
+      })
+      : false;
+  }).catch(() => { cloudDelivery = false; });
+  await cloudDeliveryLoading;
+  return cloudDelivery;
+}
+
+async function requestCloudDocumentInfo(taskId) {
+  const pending = state.cloudDocumentProbeRequests.get(taskId);
+  if (pending) return pending;
+  let request;
+  request = (async () => {
+    try {
+      const info = await requestJson(`/api/phone/tasks/${encodeURIComponent(taskId)}/document/info`);
+      state.cloudDocumentProbe.set(taskId, info);
+      return info;
+    } catch (error) {
+      if (error?.status === 404 || error?.code === "CLOUD_DOCUMENT_NOT_READY" || error?.code === "CLOUD_DOCUMENT_UNAVAILABLE") {
+        const prior = state.cloudDocumentProbe.get(taskId);
+        state.cloudDocumentProbe.set(taskId, {
+          status: "not-ready",
+          checkedAt: Date.now(),
+          attempts: prior?.status === "not-ready" ? prior.attempts + 1 : 1,
+        });
+        return undefined;
+      }
+      throw error;
+    } finally {
+      if (state.cloudDocumentProbeRequests.get(taskId) === request) state.cloudDocumentProbeRequests.delete(taskId);
+    }
+  })();
+  state.cloudDocumentProbeRequests.set(taskId, request);
+  return request;
+}
+
+function isCloudDocumentTask(snapshot = state.snapshot) {
+  if (!snapshot) return false;
+  const result = snapshot.result;
+  const delivery = result?.delivery;
+  return (state.cloudDocumentRequested === true && state.cloudDocumentTaskId === snapshot.taskId)
+    || result?.cloudDocument === true
+    || delivery === "cloud-document-ready"
+    || delivery === "cloud-document-unavailable"
+    || (result?.document && typeof result.document === "object")
+    || (snapshot.document && typeof snapshot.document === "object");
+}
+
+async function updateCloudDelivery(snapshot) {
+  if (!dom.cloudDelivery) return;
+  if (state.snapshot?.taskId !== snapshot?.taskId || state.snapshot?.revision !== snapshot?.revision) return;
+  if (!isCloudDocumentTask(snapshot)) {
+    // Do not even load the cloud handoff module for ordinary local/web tasks.
+    cloudDelivery?.clear?.();
+    return;
+  }
+  const delivery = await loadCloudDelivery();
+  if (!delivery || delivery === false) return;
+  if (state.snapshot?.taskId !== snapshot?.taskId || state.snapshot?.revision !== snapshot?.revision) return;
+  let eligible = true;
+  let prefetchedMetadata;
+  if (snapshot?.status === "completed" && snapshot?.taskId) {
+    const probe = state.cloudDocumentProbe.get(snapshot.taskId);
+    if (probe && probe.status === "not-ready") {
+      const age = Date.now() - probe.checkedAt;
+      if (probe.attempts >= 3 || age < 2_000) {
+        delivery.clear();
+        return;
+      }
+    }
+    if (probe && typeof probe === "object" && probe.status !== "not-ready") {
+      prefetchedMetadata = probe;
+      eligible = true;
+    } else if (probe !== true) {
+      try {
+        const info = await requestCloudDocumentInfo(snapshot.taskId);
+        if (!info) {
+          delivery.clear();
+          return;
+        }
+        state.cloudDocumentProbe.set(snapshot.taskId, info);
+        prefetchedMetadata = info;
+        state.cloudDocumentRequested = true;
+        state.cloudDocumentTaskId = snapshot.taskId;
+        eligible = true;
+      } catch {
+        delivery.clear();
+        return;
+      }
+    } else eligible = true;
+  }
+  if (!eligible) {
+    delivery.clear();
+    return;
+  }
+  const currentProbe = state.cloudDocumentProbe.get(snapshot.taskId);
+  if (currentProbe?.status === "not-ready") {
+    const age = Date.now() - currentProbe.checkedAt;
+    if (currentProbe.attempts >= 3 || age < 2_000) return;
+    delivery.clear();
+  }
+  await delivery.render(snapshot, { isCloudDocumentTask: eligible, metadata: prefetchedMetadata });
+}
+
+function clearCloudDelivery() {
+  cloudDelivery?.clear?.();
 }
 
 let savedMethods;
@@ -765,7 +924,8 @@ function updateSettingsSummary() {
   const scope = TASK_SCOPE_LABELS[dom.taskScope?.value] || TASK_SCOPE_LABELS.read;
   const feedbackMode = normalizeFeedbackMode(dom.feedbackMode?.value || state.feedbackMode);
   const confirmation = state.voiceConfirmationEnabled ? "语音转写后确认" : "语音直接发送";
-  const backend = state.startBackendOptions.length > 0 ? ` · 起始：${state.startBackend}` : "";
+  const backendLabels = { auto: "自动选择", edge: "网页", cua: "本机桌面", e2b: "云电脑" };
+  const backend = state.startBackendOptions.length > 0 ? ` · 起始：${backendLabels[state.startBackend] || "自动选择"}` : "";
   dom.settingsSummaryValue.textContent = `${scope} · ${FEEDBACK_MODE_LABELS[feedbackMode]} · ${confirmation}${backend}`;
   if (dom.voiceConfirmationEnabled) {
     dom.voiceConfirmationEnabled.checked = state.voiceConfirmationEnabled;
@@ -788,10 +948,11 @@ function selectedTaskScope() {
   return { mode, allowCommit: mode === "ask_before_commit", explicit: true };
 }
 
-const START_BACKEND_VALUES = new Set(["auto", "edge", "cua"]);
+const START_BACKEND_VALUES = new Set(["auto", "edge", "cua", "e2b"]);
 
 function normalizeStartBackend(value) {
   const normalized = String(value || "auto").toLocaleLowerCase("en-US");
+  if (normalized === "cloud" || normalized === "cloud-computer" || normalized === "e2b-desktop") return "e2b";
   return START_BACKEND_VALUES.has(normalized) ? normalized : "auto";
 }
 
@@ -800,25 +961,190 @@ function selectedStartBackend({ terminalFollowup = false } = {}) {
   return normalizeStartBackend(dom.startBackend?.value || state.startBackend);
 }
 
+const CLOUD_MATERIAL_MAX_BYTES = 128 * 1024;
+
+function clearCloudMaterial() {
+  state.cloudMaterial = undefined;
+  state.cloudMaterialError = "";
+  if (dom.cloudMaterial) dom.cloudMaterial.value = "";
+  if (dom.cloudMaterialStatus) {
+    dom.cloudMaterialStatus.textContent = "尚未选择参考材料。";
+    delete dom.cloudMaterialStatus.dataset.tone;
+  }
+  dom.cloudMaterialClear?.classList?.add?.("hidden");
+}
+
+function clearCloudSelection() {
+  state.cloudDocumentRequested = false;
+  state.cloudDocumentTaskId = undefined;
+  if (dom.cloudDocument) dom.cloudDocument.checked = false;
+  dom.cloudMaterialField?.classList?.add?.("hidden");
+  clearCloudMaterial();
+  updateCloudTaskUi();
+}
+
+async function readCloudMaterial(file) {
+  if (!file) {
+    clearCloudMaterial();
+    updateCloudTaskUi();
+    return true;
+  }
+  if (!/\.txt$/iu.test(file.name || "") || (file.type && file.type !== "text/plain" && file.type !== "text/plain;charset=utf-8")) {
+    state.cloudMaterialError = "参考材料只能是一份 .txt 文本文件。";
+    clearCloudMaterial();
+    state.cloudMaterialError = "参考材料只能是一份 .txt 文本文件。";
+    if (dom.cloudMaterialStatus) {
+      dom.cloudMaterialStatus.textContent = state.cloudMaterialError;
+      dom.cloudMaterialStatus.dataset.tone = "error";
+    }
+    return false;
+  }
+  if (file.size > CLOUD_MATERIAL_MAX_BYTES) {
+    state.cloudMaterialError = "参考材料过大，请选择不超过 128 KB 的小型 UTF-8 .txt 文件。";
+    clearCloudMaterial();
+    state.cloudMaterialError = "参考材料过大，请选择不超过 128 KB 的小型 UTF-8 .txt 文件。";
+    if (dom.cloudMaterialStatus) {
+      dom.cloudMaterialStatus.textContent = state.cloudMaterialError;
+      dom.cloudMaterialStatus.dataset.tone = "error";
+    }
+    return false;
+  }
+  try {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    if (text.includes("\u0000")) throw new Error("NUL");
+    state.cloudMaterial = { filename: String(file.name || "参考材料.txt"), mimeType: "text/plain; charset=utf-8", text };
+    state.cloudMaterialError = "";
+    if (dom.cloudMaterialStatus) {
+      dom.cloudMaterialStatus.textContent = `已选择 ${state.cloudMaterial.filename}（${formatMaterialBytes(bytes.byteLength)}）。发送时会标明“以下为参考材料”，不会整份朗读。`;
+      delete dom.cloudMaterialStatus.dataset.tone;
+    }
+    dom.cloudMaterialClear?.classList?.remove?.("hidden");
+    return true;
+  } catch {
+    state.cloudMaterialError = "参考材料不是可读取的 UTF-8 文本，未随任务发送。";
+    clearCloudMaterial();
+    state.cloudMaterialError = "参考材料不是可读取的 UTF-8 文本，未随任务发送。";
+    if (dom.cloudMaterialStatus) {
+      dom.cloudMaterialStatus.textContent = state.cloudMaterialError;
+      dom.cloudMaterialStatus.dataset.tone = "error";
+    }
+    return false;
+  }
+}
+
+function formatMaterialBytes(size) {
+  if (size < 1024) return `${size} B`;
+  return `${(size / 1024).toFixed(size >= 10 * 1024 ? 0 : 1)} KB`;
+}
+
+function cloudInitialCommandExtras({ notify = true } = {}) {
+  if (selectedStartBackend() !== "e2b") return {};
+  if (!state.cloudBackendAvailable) {
+    if (notify) showNotice(state.cloudBackendReason || "当前还不能使用云电脑，未发送这项委托。", "warning");
+    return undefined;
+  }
+  const documentRequested = dom.cloudDocument?.checked === true;
+  state.cloudDocumentRequested = documentRequested;
+  if (documentRequested && !state.cloudDocumentAvailable) {
+    if (notify) showNotice("当前还不能生成云端文档，未发送这项文档任务。", "warning");
+    return undefined;
+  }
+  if (documentRequested && dom.taskScope?.value === "read") {
+    updateCloudTaskUi();
+    if (notify) showNotice("生成文档需要至少“可编辑草稿”权限，请先在设置中选择。", "warning");
+    return undefined;
+  }
+  if (state.cloudMaterialError) {
+    if (notify) showNotice(state.cloudMaterialError, "warning");
+    return undefined;
+  }
+  return {
+    startBackend: "e2b",
+    ...(documentRequested ? { cloudDocument: true } : {}),
+    ...(documentRequested && state.cloudMaterialAvailable && state.cloudMaterial ? {
+      referenceMaterial: {
+        label: "以下为参考材料",
+        filename: state.cloudMaterial.filename,
+        mimeType: state.cloudMaterial.mimeType,
+        text: state.cloudMaterial.text,
+      },
+    } : {}),
+  };
+}
+
 function applyStartBackendCapabilities(capabilities) {
   const options = Array.isArray(capabilities?.startBackends)
     ? capabilities.startBackends.map(normalizeStartBackend).filter((value, index, values) => values.indexOf(value) === index)
     : [];
   state.startBackendOptions = options;
+  const cloudInfo = capabilities?.cloudComputer ?? capabilities?.cloud ?? capabilities?.cloudDocument ?? capabilities?.e2b;
+  const explicitCloudUnavailable = cloudInfo && typeof cloudInfo === "object" && cloudInfo.available === false;
+  state.cloudBackendAvailable = options.includes("e2b");
+  state.cloudDocumentAvailable = state.cloudBackendAvailable
+    && Boolean(cloudInfo && typeof cloudInfo === "object")
+    && !explicitCloudUnavailable;
+  state.cloudMaterialAvailable = state.cloudDocumentAvailable && cloudInfo?.materials === true;
+  state.cloudBackendReason = typeof cloudInfo?.reason === "string" && cloudInfo.reason.trim()
+    ? cloudInfo.reason.trim()
+    : state.cloudBackendAvailable ? "" : "当前还没有配置云电脑，请先完成配置后再选择。";
   if (!dom.startBackendSetting || !dom.startBackend) return;
   dom.startBackendSetting.classList.toggle("hidden", options.length === 0);
   [...dom.startBackend.options].forEach((option) => {
     option.disabled = options.length > 0 && !options.includes(normalizeStartBackend(option.value));
   });
-  const preferred = options.includes(normalizeStartBackend(state.startBackend)) ? normalizeStartBackend(state.startBackend) : options.includes("auto") ? "auto" : options[0] || "auto";
+  const cloudOption = [...dom.startBackend.options].find((option) => normalizeStartBackend(option.value) === "e2b");
+  if (cloudOption) {
+    cloudOption.disabled = !state.cloudBackendAvailable;
+    cloudOption.textContent = state.cloudBackendAvailable ? "云电脑" : "云电脑（未配置）";
+  }
+  const selectableOptions = options.filter((value) => value !== "e2b" || state.cloudBackendAvailable);
+  const preferred = selectableOptions.includes(normalizeStartBackend(state.startBackend)) ? normalizeStartBackend(state.startBackend) : selectableOptions.includes("auto") ? "auto" : selectableOptions[0] || "auto";
   state.startBackend = preferred;
   dom.startBackend.value = preferred;
   dom.startBackend.disabled = state.startBackendLocked;
+  if (dom.startBackendHelp) {
+    dom.startBackendHelp.textContent = state.cloudBackendAvailable
+      ? "自动选择最合适的入口；云电脑只在你明确选择时启用，不会替代网页或本机桌面。"
+      : state.cloudBackendReason || "自动选择最合适的入口；本机操作会使用当前桌面截图。云电脑当前不可用。";
+  }
+  updateCloudTaskUi();
 }
 
 function lockStartBackend(locked) {
   state.startBackendLocked = locked === true;
   if (dom.startBackend) dom.startBackend.disabled = state.startBackendLocked;
+  updateCloudTaskUi();
+}
+
+function updateCloudTaskUi() {
+  if (!dom.cloudTaskOptions || !dom.startBackend) return;
+  const selected = selectedStartBackend();
+  const visible = selected === "e2b" && state.cloudBackendAvailable && !state.startBackendLocked && isInitialTaskInput();
+  dom.cloudTaskOptions.classList.toggle("hidden", !visible);
+  if (!visible) return;
+  const documentRequested = dom.cloudDocument?.checked === true;
+  state.cloudDocumentRequested = documentRequested;
+  if (dom.cloudDocument) dom.cloudDocument.disabled = state.startBackendLocked || !state.cloudDocumentAvailable;
+  const draftSelected = dom.taskScope?.value === "draft" || dom.taskScope?.value === "ask_before_commit";
+  if (dom.cloudTaskStatus) {
+    if (documentRequested && !state.cloudDocumentAvailable) {
+      dom.cloudTaskStatus.textContent = "当前还不能生成可下载文档；云电脑普通任务仍可使用。";
+      dom.cloudTaskStatus.dataset.tone = "error";
+    } else if (documentRequested && !draftSelected) {
+      dom.cloudTaskStatus.textContent = "请先选择“可编辑草稿”或“提交前问我”，才能生成文档。";
+      dom.cloudTaskStatus.dataset.tone = "error";
+    } else if (documentRequested) {
+      dom.cloudTaskStatus.textContent = "已选择生成 Word 文档；任务完成后会在结果页显示准备状态。";
+      dom.cloudTaskStatus.dataset.tone = "ready";
+    } else {
+      dom.cloudTaskStatus.textContent = state.cloudDocumentAvailable
+        ? "云电脑可以做普通任务；需要文档时请单独勾选下面的选项。"
+        : "云电脑可以做普通任务；当前还不能生成文档。";
+      delete dom.cloudTaskStatus.dataset.tone;
+    }
+  }
+  dom.cloudMaterialField?.classList.toggle("hidden", !documentRequested || !state.cloudMaterialAvailable);
 }
 
 function applyScopeCapability(scope) {
@@ -1199,9 +1525,11 @@ function renderSnapshot(snapshot) {
   setTaskStatus(statusText(snapshot));
   renderRecap(snapshot);
   void updateResultHandoff(snapshot).catch(() => undefined);
+  void updateCloudDelivery(snapshot).catch(() => undefined);
   void updateSavedMethods(snapshot).catch(() => undefined);
   try { feedbackPresenter.enqueueSnapshot(snapshot); } catch { state.lastFeedbackKey = undefined; }
   renderTaskScope(snapshot);
+  updateCloudTaskUi();
   if (canStartReadOnlyTask(snapshot)) {
     state.scopeMode = "read";
     state.scopeLocked = true;
@@ -1243,7 +1571,7 @@ function renderSnapshot(snapshot) {
     dom.resultCard.classList.remove("hidden");
     dom.resultReplayButton.disabled = snapshot.connection !== "connected";
     const source = publicSourceUrl(snapshot.result.sourceUrl);
-    dom.resultText.textContent = `${snapshot.result.verified === true ? "已核验结果：" : "任务结果："}${resultBodyText(snapshot.result, source)}`;
+    dom.resultText.textContent = resultAnnouncementText(snapshot);
     if (source) {
       dom.resultSource.classList.remove("hidden");
       setTextIfChanged(dom.resultSourceLinkText || dom.resultSourceLink, source);
@@ -1278,8 +1606,20 @@ function renderSnapshot(snapshot) {
 
 function applyPayload(payload) {
   if (payload?.snapshot?.taskId && payload.snapshot.taskId !== state.taskId) {
+    const materializingInitialTask = state.taskId === "default" || state.pendingTask;
     resetVoiceForTaskSwitch();
+    if (!materializingInitialTask) {
+      state.cloudDocumentRequested = false;
+      state.cloudDocumentTaskId = undefined;
+      clearCloudMaterial();
+    }
     state.taskId = payload.snapshot.taskId;
+    if (materializingInitialTask && state.cloudDocumentRequested === true) {
+      // The first command is sent against the temporary `default` slot. Bind
+      // the document handoff to the Host-issued canonical task id before any
+      // metadata request, including a reconnect that only returns this snapshot.
+      state.cloudDocumentTaskId = payload.snapshot.taskId;
+    }
     state.pendingTask = false;
     sessionStorage.setItem(TASK_KEY, state.taskId);
   }
@@ -1615,9 +1955,12 @@ async function submitTask(event) {
   if (state.voiceConfirmation) cancelVoiceTranscriptConfirmation("已放弃待开始语音委托，改用文字输入。", { notice: false });
   const text = dom.taskInput.value.trim();
   if (!text) { dom.taskInput.focus(); return; }
+  const initialTask = isInitialTaskInput();
+  const cloudExtras = initialTask ? cloudInitialCommandExtras() : {};
+  if (cloudExtras === undefined) return;
+  const cloudDocumentSelected = initialTask && cloudExtras.cloudDocument === true;
   state.sending = true;
   dom.sendTaskButton.disabled = true;
-  const initialTask = isInitialTaskInput();
   // A local new-task draft keeps the old terminal snapshot out of the
   // follow-up branch. Its first command must carry the newly selected scope;
   // only a direct follow-up on the still-terminal task is forced read-only.
@@ -1629,9 +1972,13 @@ async function submitTask(event) {
   const textPayload = await sendCommand("text", {
     text,
     ...(terminalFollowup ? {} : currentQuestionCommandExtras()),
-    ...(terminalFollowup ? { startBackend: "auto" } : !initialTask ? {} : { scope: selectedTaskScope(), startBackend: selectedStartBackend() }),
+    ...(terminalFollowup ? { startBackend: "auto" } : !initialTask ? {} : { scope: selectedTaskScope(), startBackend: selectedStartBackend(), ...cloudExtras }),
   });
-  if (initialTask && textPayload) lockStartBackend(true);
+  if (initialTask && textPayload) {
+    if (cloudDocumentSelected) state.cloudDocumentTaskId = state.taskId;
+    lockStartBackend(true);
+    if (cloudDocumentSelected && state.snapshot?.result) void updateCloudDelivery(state.snapshot).catch(() => undefined);
+  }
   state.sending = false;
   dom.sendTaskButton.disabled = false;
   if (state.snapshot?.approval) focusApprovalCard();
@@ -1902,9 +2249,11 @@ function voiceFinalCommandExtras(onset) {
   const revisionOnly = onset?.revisionOnly === true;
   const approval = state.snapshot?.approval;
   const playback = state.snapshot?.playback;
+  const cloudExtras = !revisionOnly && initial ? cloudInitialCommandExtras({ notify: false }) : {};
+  if (cloudExtras === undefined) return undefined;
   return {
     ...(revisionOnly ? {} : currentQuestionCommandExtras()),
-    ...(revisionOnly || !initial ? {} : { scope: selectedTaskScope(), startBackend: selectedStartBackend() }),
+    ...(revisionOnly || !initial ? {} : { scope: selectedTaskScope(), startBackend: selectedStartBackend(), ...cloudExtras }),
     ...(terminalFollowup ? { startBackend: "auto" } : {}),
     ...(!revisionOnly && approval ? { approvalId: approval.approvalId, revision: approval.revision } : {}),
     ...(!revisionOnly && playback ? { playbackId: playback.playbackId } : {}),
@@ -2108,6 +2457,11 @@ async function replayVoiceTranscriptDraft() {
 function holdVoiceTranscriptForConfirmation(value, onset) {
   if (state.voiceConfirmation) return true;
   const commandExtras = voiceFinalCommandExtras(onset);
+  if (commandExtras === undefined) {
+    setVoiceStatus("云电脑任务的选择或参考材料还没有满足条件，未发送语音委托。", "error");
+    showNotice("请先完成云电脑文档选择和权限提示，再重新说这项委托。", "warning");
+    return false;
+  }
   const confirmation = {
     generation: ++state.voiceConfirmationGeneration,
     delegationId: `voice-confirmation:${state.voiceConfirmationGeneration}`,
@@ -2142,10 +2496,16 @@ async function confirmVoiceTranscriptDraft({ fromVoice = false } = {}) {
   if (!voiceConfirmationContextMatches(confirmation)) return false;
   clearTimeout(state.voiceConfirmationTimer);
   const { text, utteranceId, commandExtras } = confirmation.draft;
+  if (!commandExtras) {
+    finishVoiceConfirmationWithMessage("云电脑任务的选择或参考材料还没有满足条件，未发送委托。", { notice: true });
+    return false;
+  }
   const payload = await sendCommand("speech_final", { utteranceId, text, ...commandExtras });
   confirmation.phase = "sent";
   state.voiceConfirmation = undefined;
+  if (payload && commandExtras.cloudDocument === true) state.cloudDocumentTaskId = state.taskId;
   lockStartBackend(true);
+  if (payload && commandExtras.cloudDocument === true && state.snapshot?.result) void updateCloudDelivery(state.snapshot).catch(() => undefined);
   applyPhoneView(state.snapshot?.approval ? "approval" : state.snapshot?.result ? "result" : "task");
   if (payload) setVoiceStatus("已确认，委托开始执行。后续发送、付款或删除仍会单独询问。", "listening");
   else setVoiceStatus("确认命令已发出，等待电脑回执；手机不会自动重发。", "error");
@@ -2299,8 +2659,19 @@ async function submitSpeechTranscript(text, record = {}) {
     return;
   }
   const initialTask = onset.initialTask === true || isInitialTaskInput();
-  const payload = await sendCommand("speech_final", { utteranceId: onset.utteranceId, text: value, ...voiceFinalCommandExtras(onset) });
-  if (initialTask && payload) lockStartBackend(true);
+  const commandExtras = voiceFinalCommandExtras(onset);
+  if (commandExtras === undefined) {
+    setVoiceStatus("云电脑任务的选择或参考材料还没有满足条件，未发送语音委托。", "error");
+    showNotice("请先完成云电脑文档选择和权限提示，再重新说这项委托。", "warning");
+    clearVoiceOnset(onset);
+    return;
+  }
+  const payload = await sendCommand("speech_final", { utteranceId: onset.utteranceId, text: value, ...commandExtras });
+  if (initialTask && payload) {
+    if (commandExtras.cloudDocument === true) state.cloudDocumentTaskId = state.taskId;
+    lockStartBackend(true);
+    if (commandExtras.cloudDocument === true && state.snapshot?.result) void updateCloudDelivery(state.snapshot).catch(() => undefined);
+  }
   clearVoiceOnset(onset);
 }
 
@@ -3004,6 +3375,7 @@ async function enterTaskView() {
     state.voiceCapabilities = bootstrap.voice;
     applyStartBackendCapabilities(bootstrap);
     applyScopeCapability(bootstrap.scope);
+    updateCloudTaskUi();
     state.voiceDisclosureAccepted = false;
     updateVoiceDisclosure(bootstrap.voice);
     if (!bootstrap.voice?.available) setVoiceStatus("当前没有配置语音识别；可以直接输入文字，或尝试浏览器自身语音入口。", "idle");
@@ -3049,6 +3421,7 @@ async function startNextTask({ focus = true } = {}) {
   state.startBackend = "auto";
   if (dom.startBackend) dom.startBackend.value = "auto";
   lockStartBackend(false);
+  clearCloudSelection();
   state.scopeLocked = readOnlyEscape;
   applyScopeCapability(readOnlyEscape
     ? { maxEffect: "read", allowCommit: false }
@@ -3143,6 +3516,7 @@ dom.taskScope?.addEventListener("change", () => {
   }
   state.scopeMode = selectedTaskScope().mode;
   setTextIfChanged(dom.taskScopeStatus, taskScopeStatus(state.scopeMode));
+  updateCloudTaskUi();
   updateSettingsSummary();
 });
 dom.approveButton.addEventListener("click", () => void approve());
@@ -3181,7 +3555,21 @@ dom.startBackend?.addEventListener("change", () => {
     return;
   }
   state.startBackend = selectedStartBackend();
+  if (state.startBackend !== "e2b") clearCloudSelection();
+  updateCloudTaskUi();
   updateSettingsSummary();
+});
+dom.cloudDocument?.addEventListener("change", () => {
+  state.cloudDocumentRequested = dom.cloudDocument.checked === true;
+  if (!state.cloudDocumentRequested) clearCloudMaterial();
+  updateCloudTaskUi();
+});
+dom.cloudMaterial?.addEventListener("change", () => {
+  void readCloudMaterial(dom.cloudMaterial.files?.[0]);
+});
+dom.cloudMaterialClear?.addEventListener("click", () => {
+  clearCloudMaterial();
+  updateCloudTaskUi();
 });
 dom.followupTextButton?.addEventListener("click", () => {
   state.followupComposerOpen = !state.followupComposerOpen;

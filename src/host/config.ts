@@ -51,6 +51,8 @@ export interface HostConfig {
   cuaAllowCoordinateInput?: boolean;
   /** E2B credentials are read-only configuration and are never logged or sent to the phone. */
   e2bApiKey?: string;
+  /** Redacted capability flag used by the phone bootstrap; never contains the key. */
+  e2bConfigured?: boolean;
   e2bTemplate?: string;
   e2bSandboxTimeoutMs?: number;
   e2bOperationTimeoutMs?: number;
@@ -204,7 +206,7 @@ export function loadHostConfig(args: readonly string[], cwd = process.cwd()): Ho
     ...(env("LIGHTSPEAKER_CUA_TARGET_NAME") ? { cuaTargetDisplayName: env("LIGHTSPEAKER_CUA_TARGET_NAME") } : {}),
     cuaDesktopMode: env("LIGHTSPEAKER_CUA_DESKTOP_MODE") === "true" || backend === "cua",
     ...(env("LIGHTSPEAKER_CUA_ALLOW_COORDINATE_INPUT") === undefined ? {} : { cuaAllowCoordinateInput: env("LIGHTSPEAKER_CUA_ALLOW_COORDINATE_INPUT") === "true" }),
-    ...(env("E2B_API_KEY") ? { e2bApiKey: env("E2B_API_KEY") } : {}),
+    ...(env("E2B_API_KEY") ? { e2bApiKey: env("E2B_API_KEY"), e2bConfigured: true } : {}),
     ...(env("LIGHTSPEAKER_E2B_TEMPLATE") ? { e2bTemplate: env("LIGHTSPEAKER_E2B_TEMPLATE") } : {}),
     ...(parseOptionalBoundedInteger(env("LIGHTSPEAKER_E2B_SANDBOX_TIMEOUT_MS"), 1_000, 3_600_000) === undefined ? {} : { e2bSandboxTimeoutMs: parseOptionalBoundedInteger(env("LIGHTSPEAKER_E2B_SANDBOX_TIMEOUT_MS"), 1_000, 3_600_000) }),
     ...(parseOptionalBoundedInteger(env("LIGHTSPEAKER_E2B_OPERATION_TIMEOUT_MS"), 100, 600_000) === undefined ? {} : { e2bOperationTimeoutMs: parseOptionalBoundedInteger(env("LIGHTSPEAKER_E2B_OPERATION_TIMEOUT_MS"), 100, 600_000) }),

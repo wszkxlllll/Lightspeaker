@@ -205,7 +205,7 @@ function isPublicPhoneRequest(methodValue: string | undefined, rawPath: string |
 
 function publicMethodAllowed(method: string, path: string): boolean {
   if (path === "/" || path === "/phone" || isPhoneModuleAssetName(path.replace(/^\/phone\//u, "").replace(/^\//u, ""))) return method === "GET";
-  if (path === "/api/phone/bootstrap" || path === "/api/phone/state" || path === "/api/phone/events" || /^\/api\/phone\/commands\/[A-Za-z0-9_-]{1,256}$/u.test(path)) return method === "GET";
+  if (path === "/api/phone/bootstrap" || path === "/api/phone/state" || path === "/api/phone/events" || /^\/api\/phone\/commands\/[A-Za-z0-9_-]{1,256}$/u.test(path) || /^\/api\/phone\/tasks\/[A-Za-z0-9_-]{1,256}\/document(?:\/info)?$/u.test(path)) return method === "GET";
   if (path === "/api/voice/capabilities" || /^\/api\/voice\/sessions\/[A-Za-z0-9_-]{1,256}\/events$/u.test(path)) return method === "GET";
   if (/^\/api\/pairing\/requests\/[A-Za-z0-9_-]{1,256}$/u.test(path)) return method === "GET";
   if (path === "/api/pairing/request" || path === "/api/phone/commands" || path === "/api/phone/playback" || path === "/api/phone/tasks/new" || path === "/api/phone/disconnect" || path === "/api/voice/sessions" || /^\/api\/voice\/sessions\/[A-Za-z0-9_-]{1,256}\/(chunks|finish|cancel)$/u.test(path)) return method === "POST";
@@ -218,6 +218,7 @@ function isPublicPhonePath(path: string, query: URLSearchParams, preflight: bool
   if (isPhoneModuleAssetName(assetName)) return true;
   if (path === "/api/phone/bootstrap" || path === "/api/phone/state" || path === "/api/phone/events") return true;
   if (/^\/api\/phone\/commands\/[A-Za-z0-9_-]{1,256}$/u.test(path)) return true;
+  if (/^\/api\/phone\/tasks\/[A-Za-z0-9_-]{1,256}\/document(?:\/info)?$/u.test(path)) return true;
   if (path === "/api/phone/commands" || path === "/api/phone/playback" || path === "/api/phone/tasks/new" || path === "/api/phone/disconnect") return true;
   if (path === "/api/pairing/request") return true;
   if (/^\/api\/pairing\/requests\/[A-Za-z0-9_-]{1,256}$/u.test(path)) return true;
@@ -231,7 +232,7 @@ function isPublicPhonePath(path: string, query: URLSearchParams, preflight: bool
 function publicQueryIsAllowed(method: string, path: string, query: URLSearchParams): boolean {
   const allowed = path === "/" || path === "/phone"
     ? new Set(["pair", "voiceSource"])
-    : /^\/api\/pairing\/requests\/[A-Za-z0-9_-]{1,256}$/u.test(path) ? new Set(["token"]) : path === "/api/phone/state" || path === "/api/phone/events" ? new Set(["taskId", "after"]) : /^\/api\/phone\/commands\//u.test(path) ? new Set(["taskId"]) : /^\/api\/voice\/sessions\/.+\/events$/u.test(path) ? new Set(["after"]) : new Set<string>();
+    : /^\/api\/pairing\/requests\/[A-Za-z0-9_-]{1,256}$/u.test(path) ? new Set(["token"]) : path === "/api/phone/state" || path === "/api/phone/events" ? new Set(["taskId", "after"]) : /^\/api\/phone\/tasks\/[A-Za-z0-9_-]{1,256}\/document(?:\/info)?$/u.test(path) ? new Set<string>() : /^\/api\/phone\/commands\//u.test(path) ? new Set(["taskId"]) : /^\/api\/voice\/sessions\/.+\/events$/u.test(path) ? new Set(["after"]) : new Set<string>();
   const entries = [...query.keys()];
   if (entries.some((key) => !allowed.has(key)) || new Set(entries).size !== entries.length) return false;
   for (const [key, value] of query) {
@@ -298,7 +299,7 @@ async function route(
   if (interaction?.phoneApi && (url.pathname.startsWith("/api/phone") || url.pathname.startsWith("/api/pairing") || url.pathname.startsWith("/api/voice"))) {
     const body = request.method === "GET" || request.method === "HEAD" ? undefined : await readJson(request);
     const result = await interaction.phoneApi.handle({ method: request.method ?? "GET", path: `${url.pathname}${url.search}`, headers: normalizeHeaders(request.headers), body, local: entry?.mode !== "public-reverse" && isLoopbackAddress(request.socket.remoteAddress), origin: phoneOrigin ?? config.phoneOrigin });
-    writeJson(response, result.status, result.body, result.headers);
+    writePhoneResult(response, result.status, result.body, result.headers);
     return;
   }
   if (request.method === "GET" && url.pathname === "/api/health") {
@@ -350,6 +351,15 @@ async function readJson(request: IncomingMessage): Promise<Record<string, unknow
 function writeJson(response: ServerResponse, status: number, payload: unknown, headers?: Readonly<Record<string, string>>): void {
   response.writeHead(status, { ...corsHeaders(), "content-type": "application/json; charset=utf-8", "cache-control": "no-store", ...(headers ?? {}) });
   response.end(JSON.stringify(payload));
+}
+
+function writePhoneResult(response: ServerResponse, status: number, payload: unknown, headers?: Readonly<Record<string, string>>): void {
+  if (payload instanceof Uint8Array) {
+    response.writeHead(status, { ...corsHeaders(), ...(headers ?? {}), "content-length": String(payload.byteLength) });
+    response.end(Buffer.from(payload));
+    return;
+  }
+  writeJson(response, status, payload, headers);
 }
 
 function writeHtml(response: ServerResponse, html: string): void {

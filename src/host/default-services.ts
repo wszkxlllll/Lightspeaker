@@ -1,7 +1,7 @@
 import { OpenAiResponsesProvider, isOpenAiModel } from "../provider/openai-responses.js";
 import { createHostAgentPort } from "../agent/host-port.js";
 import type { AgentObservation } from "../agent/contracts.js";
-import type { AgentPort, HostServices, TaskPort } from "./contracts.js";
+import type { AgentPort, HostServices, TaskPort, TaskReferenceMaterial } from "./contracts.js";
 import type { HostConfig } from "./config.js";
 import { createMailIntegrationForConfig, createReadOnlyPreparation } from "./edge-backend.js";
 import { createDefaultHostBackendRegistry, normalizeBackendId } from "./backend-registry.js";
@@ -27,7 +27,7 @@ export async function createDefaultHostServices(config: HostConfig, options: Hos
     throw new Error("HOST_NATIVE_UIA_GRANT_RESOLVER_REQUIRED");
   }
   const configuredDesktopFactories = options.desktopFactories ?? createConfiguredDesktopFactories(config);
-  if (options.backendRegistry === undefined && (backendId === "cua" || backendId === "e2b") && configuredDesktopFactories.length === 0) {
+  if (options.backendRegistry === undefined && (backendId === "cua" || backendId === "e2b") && !configuredDesktopFactories.some((factory) => factory.id.trim().toLowerCase() === backendId)) {
     await task.close?.();
     throw new Error(backendId === "cua" ? "HOST_CUA_CONFIGURATION_REQUIRED" : "HOST_E2B_CONFIGURATION_REQUIRED");
   }
@@ -72,8 +72,11 @@ export async function createDefaultHostServices(config: HostConfig, options: Hos
       backend: {
         descriptor: manager.descriptor(),
         capabilities: manager.capabilities(),
+        availableStartBackends: manager.availableStartBackends(),
+        getCloudDocument: (taskId: string) => manager.getCloudDocument(taskId),
         close: () => manager.close(),
       },
+      getCloudDocument: (taskId: string) => manager.getCloudDocument(taskId),
       ...(options.experience === undefined ? {} : { experience: options.experience }),
     };
   } catch (error) {
@@ -238,17 +241,21 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 /** Task state remains the durable source of the request. */
 function decorateTaskPort(base: TaskPort): TaskPort {
   const requests = new Map<string, string>();
+  const cloudDocuments = new Set<string>();
+  const referenceMaterials = new Map<string, TaskReferenceMaterial>();
   return {
-    async create(input: { text: string; pairingId?: string; scope?: TaskScopeInput; continuation?: PublicTaskContinuation }) {
+    async create(input: { text: string; pairingId?: string; scope?: TaskScopeInput; continuation?: PublicTaskContinuation; cloudDocument?: boolean; referenceMaterial?: TaskReferenceMaterial }) {
       const view = await base.create(input);
       requests.set(view.taskId, input.text);
-      return { ...view, userRequest: input.text, facts: view.facts ?? [] };
+      if (input.cloudDocument === true) cloudDocuments.add(view.taskId);
+      if (input.referenceMaterial !== undefined) referenceMaterials.set(view.taskId, input.referenceMaterial);
+      return { ...view, userRequest: input.text, facts: view.facts ?? [], ...(input.cloudDocument === true ? { cloudDocument: true } : {}), ...(input.referenceMaterial === undefined ? {} : { referenceMaterial: input.referenceMaterial }) };
     },
     async view(taskId: string) {
       const view = await base.view(taskId);
       return view === undefined
         ? undefined
-        : { ...view, ...(requests.has(taskId) ? { userRequest: requests.get(taskId) } : {}), facts: view.facts ?? [] };
+        : { ...view, ...(requests.has(taskId) ? { userRequest: requests.get(taskId) } : {}), facts: view.facts ?? [], ...(cloudDocuments.has(taskId) ? { cloudDocument: true } : {}), ...(referenceMaterials.has(taskId) ? { referenceMaterial: referenceMaterials.get(taskId) } : {}) };
     },
     async command(command) {
       const result = await base.command(command);
